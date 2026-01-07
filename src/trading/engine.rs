@@ -1,0 +1,516 @@
+use tokio::sync::broadcast;
+use sqlx::PgPool;
+use uuid::Uuid;
+use rust_decimal::{Decimal, prelude::FromPrimitive};
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+use anyhow::Result;
+use scylla::statement::unprepared::Statement;
+use scylla::statement::Consistency;
+
+use crate::models::{TradingBot, TechnicalIndicatorsWebSocket};
+use crate::trading::strategies::EnhancedTradingStrategy;
+use crate::trading::indicators::TechnicalIndicatorCalculator;
+use crate::trading::bot_distributor::BotDistributor;
+use crate::brokers::traits::{Broker, WebSocketSignal, BrokerType};
+use crate::brokers::binance_spot::BinanceSpotBroker;
+use crate::brokers::binance_futures::BinanceFuturesBroker;
+use crate::brokers::coinbase::CoinbaseBroker;
+use crate::brokers::kraken::KrakenBroker;
+use crate::brokers::kucoin::KuCoinBroker;
+use crate::brokers::coinex::CoinExBroker;
+use crate::brokers::pancakeswap::PancakeSwapBroker;
+use crate::brokers::sushiswap::SushiSwapBroker;
+use crate::utils::InstanceManager;
+use crate::database::{BotCacheRedis, CassandraClient};
+
+// Broker instance identifier
+#[derive(Hash, Eq, PartialEq, Clone, Debug)]
+pub struct BrokerInstanceKey {
+    pub broker_type: BrokerType,
+    pub symbol: String,
+    pub timeframe: String,
+}
+
+// Shared broker instance that can serve multiple bots
+pub struct SharedBrokerInstance {
+    pub key: BrokerInstanceKey,
+    pub broker: Box<dyn Broker>,
+    pub bot_ids: Vec<Uuid>,
+    pub websocket_started: bool,
+}
+
+pub struct TradingEngine {
+    pub pool: PgPool,
+    pub broadcast_tx: broadcast::Sender<String>,
+    pub strategies: Arc<RwLock<HashMap<Uuid, EnhancedTradingStrategy>>>,
+    pub calculators: Arc<RwLock<HashMap<Uuid, TechnicalIndicatorCalculator>>>,
+    pub active_bots: Arc<RwLock<HashMap<Uuid, TradingBot>>>,
+    pub broker_instances: Arc<RwLock<HashMap<BrokerInstanceKey, SharedBrokerInstance>>>,
+    pub websocket_rx: broadcast::Receiver<WebSocketSignal>,
+    pub websocket_tx: broadcast::Sender<WebSocketSignal>,
+    pub use_predefined: bool,
+    pub bot_distributor: BotDistributor,
+    pub instance_manager: InstanceManager,
+    pub bot_cache: Arc<BotCacheRedis>,
+}
+
+impl TradingEngine {
+    pub fn new(
+        pool: PgPool,
+        broadcast_tx: broadcast::Sender<String>,
+        cassandra: Arc<CassandraClient>,
+        bot_cache: Arc<BotCacheRedis>,
+        use_predefined: bool,
+    ) -> Result<Self> {
+        let (websocket_tx, websocket_rx) = broadcast::channel(1000);
+        let instance_manager = InstanceManager::new()?;
+        let bot_distributor =
+            BotDistributor::new(cassandra.clone(), bot_cache.clone(), instance_manager.clone());
+        
+        Ok(Self {
+            pool,
+            broadcast_tx,
+            strategies: Arc::new(RwLock::new(HashMap::new())),
+            calculators: Arc::new(RwLock::new(HashMap::new())),
+            active_bots: Arc::new(RwLock::new(HashMap::new())),
+            broker_instances: Arc::new(RwLock::new(HashMap::new())),
+            websocket_rx,
+            websocket_tx,
+            use_predefined,
+            bot_distributor,
+            instance_manager,
+            bot_cache,
+        })
+    }
+
+    // Create simple engine with predefined settings
+    pub fn new_simple(
+        pool: PgPool,
+        broadcast_tx: broadcast::Sender<String>,
+        cassandra: Arc<CassandraClient>,
+        bot_cache: Arc<BotCacheRedis>,
+    ) -> Result<Self> {
+        Self::new(pool, broadcast_tx, cassandra, bot_cache, true)
+    }
+
+    // Create advanced engine with customizable settings
+    pub fn new_advanced(
+        pool: PgPool,
+        broadcast_tx: broadcast::Sender<String>,
+        cassandra: Arc<CassandraClient>,
+        bot_cache: Arc<BotCacheRedis>,
+    ) -> Result<Self> {
+        Self::new(pool, broadcast_tx, cassandra, bot_cache, false)
+    }
+
+    pub async fn start(&self) -> Result<()> {
+        // Load active bots from database
+        tracing::info!("🚦 Trading engine: loading active bots and reclaiming leases");
+        self.load_active_bots().await?;
+        
+        // Start the main WebSocket signal processing loop
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.websocket_signal_loop().await;
+        });
+
+        tracing::info!("✅ Trading engine started successfully");
+        Ok(())
+    }
+
+    async fn load_active_bots(&self) -> Result<()> {
+        // Reclaim orphaned bots from dead instances
+        self.bot_distributor.reclaim_orphaned_bots().await?;
+        
+        // Claim available bots for this instance
+        let claimed_bots = self.bot_distributor.claim_available_bots().await?;
+
+        for bot in claimed_bots {
+            self.add_bot_internal(bot).await?;
+        }
+
+        // Start heartbeat task for bot lease management
+        self.start_heartbeat_task();
+
+        println!("Loaded {} bots for instance {}", 
+                self.active_bots.read().await.len(), 
+                self.instance_manager.get_instance_id());
+        Ok(())
+    }
+    
+    fn start_heartbeat_task(&self) {
+        let bot_distributor = self.bot_distributor.clone();
+        let instance_id = self.instance_manager.get_instance_id().to_string();
+        
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+            
+            loop {
+                interval.tick().await;
+                
+                if let Err(e) = bot_distributor.heartbeat_assigned_bots().await {
+                    eprintln!("❌ Heartbeat failed for instance {}: {}", instance_id, e);
+                }
+            }
+        });
+    }
+
+    async fn add_bot_internal(&self, bot: TradingBot) -> Result<()> {
+        // Determine timeframe based on engine type
+        let timeframe = if self.use_predefined {
+            "1m".to_string() // Simple engine uses fixed 1-minute timeframe
+        } else {
+            bot.timeframe.clone() // Advanced engine uses bot's custom timeframe
+        };
+
+        // Create broker instance key
+        let broker_key = BrokerInstanceKey {
+            broker_type: self.parse_broker_type(&bot.broker),
+            symbol: bot.symbol.clone(),
+            timeframe: timeframe.clone(),
+        };
+
+        // Check if broker instance already exists
+        let mut broker_instances = self.broker_instances.write().await;
+        let broker_exists = broker_instances.contains_key(&broker_key);
+
+        if broker_exists {
+            // Add bot to existing broker instance
+            if let Some(instance) = broker_instances.get_mut(&broker_key) {
+                instance.bot_ids.push(bot.id);
+                println!("Bot {} added to existing broker instance {:?}", bot.name, broker_key);
+            }
+        } else {
+            // Create new broker instance
+            let broker = self.create_broker_for_bot(&bot)?;
+            let instance = SharedBrokerInstance {
+                key: broker_key.clone(),
+                broker,
+                bot_ids: vec![bot.id],
+                websocket_started: false,
+            };
+            broker_instances.insert(broker_key.clone(), instance);
+            println!("Created new broker instance {:?} for bot {}", broker_key, bot.name);
+        }
+
+        // Start WebSocket if not already started
+        if let Some(instance) = broker_instances.get_mut(&broker_key) {
+            if !instance.websocket_started {
+                instance.broker.start_kline_websocket(
+                    &broker_key.symbol,
+                    &timeframe,
+                    bot.id, // Use any bot ID for the WebSocket, signals will be sent to all bots
+                    self.websocket_tx.clone(),
+                ).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+                instance.websocket_started = true;
+                println!("Started WebSocket for broker instance {:?}", broker_key);
+            }
+        }
+
+        // Initialize calculator with historical data
+        if let Ok(calculator) = self.initialize_calculator_for_bot(&bot, &timeframe).await {
+            let mut calculators = self.calculators.write().await;
+            calculators.insert(bot.id, calculator);
+        }
+        
+        // Add to active bots and strategies
+        let mut active_bots = self.active_bots.write().await;
+        let mut strategies = self.strategies.write().await;
+        
+        strategies.insert(bot.id, EnhancedTradingStrategy::new());
+        active_bots.insert(bot.id, bot);
+        
+        Ok(())
+    }
+    
+    pub async fn add_bot(&self, bot: TradingBot) -> Result<()> {
+        // This is called from the API to add a new bot
+        // The bot will be picked up by claim_available_bots in the next cycle
+        println!("New bot added: {} - will be assigned to an instance", bot.name);
+        Ok(())
+    }
+
+    pub async fn remove_bot(&self, bot_id: Uuid) -> Result<()> {
+        // Update database to release the bot
+        let mut query = Statement::new(
+            "UPDATE trading_bots SET instance_id = null, heartbeat_at = null, lease_expires_at = null WHERE bot_id = ?"
+        );
+        query.set_consistency(Consistency::Quorum);
+        // TODO: Needs Cassandra session integration
+        // self.session.execute(&query, (bot_id,)).await?;
+
+        self.remove_bot_internal(bot_id).await
+    }
+    
+    async fn remove_bot_internal(&self, bot_id: Uuid) -> Result<()> {
+        let bot = {
+            let mut active_bots = self.active_bots.write().await;
+            active_bots.remove(&bot_id)
+        };
+
+        if let Some(bot) = bot {
+            let timeframe = if self.use_predefined {
+                "1m".to_string()
+            } else {
+                bot.timeframe.clone()
+            };
+
+            let broker_key = BrokerInstanceKey {
+                broker_type: self.parse_broker_type(&bot.broker),
+                symbol: bot.symbol.clone(),
+                timeframe,
+            };
+
+            let mut broker_instances = self.broker_instances.write().await;
+            
+            // Remove bot from broker instance
+            if let Some(instance) = broker_instances.get_mut(&broker_key) {
+                instance.bot_ids.retain(|&id| id != bot_id);
+                
+                // If no more bots using this instance, remove it and stop WebSocket
+                if instance.bot_ids.is_empty() {
+                    instance.broker.stop_kline_websocket(bot_id).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+                    broker_instances.remove(&broker_key);
+                    println!("Removed broker instance {:?} - no more bots using it", broker_key);
+                }
+            }
+        }
+
+        // Remove from other collections
+        let mut strategies = self.strategies.write().await;
+        let mut calculators = self.calculators.write().await;
+        
+        strategies.remove(&bot_id);
+        calculators.remove(&bot_id);
+        
+        println!("Removed bot {}", bot_id);
+        Ok(())
+    }
+
+    async fn initialize_calculator_for_bot(&self, bot: &TradingBot, timeframe: &str) -> Result<TechnicalIndicatorCalculator> {
+        let broker = self.create_broker_for_bot(bot)?;
+        
+        // Get historical data to initialize calculator
+        let klines = broker.get_klines(&bot.symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+        
+        let mut calculator = TechnicalIndicatorCalculator::default();
+        for kline in klines {
+            calculator.add_price_data(kline.close, kline.volume, kline.high, kline.low);
+        }
+        
+        Ok(calculator)
+    }
+
+    fn parse_broker_type(&self, broker: &str) -> BrokerType {
+        match broker {
+            "binance_spot" => BrokerType::BinanceSpot,
+            "binance_futures" => BrokerType::BinanceFutures,
+            "coinbase" => BrokerType::Coinbase,
+            "kraken" => BrokerType::Kraken,
+            "kucoin" => BrokerType::KuCoin,
+            "coinex" => BrokerType::CoinEx,
+            "pancakeswap" => BrokerType::PancakeSwap,
+            "sushiswap" => BrokerType::SushiSwap,
+            _ => BrokerType::BinanceSpot, // Default fallback
+        }
+    }
+
+    fn create_broker_for_bot(&self, bot: &TradingBot) -> Result<Box<dyn Broker>> {
+        let api_key = bot.api_key_encrypted.clone().unwrap_or_default();
+        let secret_key = bot.secret_key_encrypted.clone().unwrap_or_default();
+        let passphrase = bot.passphrase_encrypted.clone().unwrap_or_default();
+
+        if self.use_predefined {
+            // Simple engine with predefined demo credentials
+            let broker: Box<dyn Broker> = match bot.broker.as_str() {
+                "binance_spot" => Box::new(BinanceSpotBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "binance_futures" => Box::new(BinanceFuturesBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "coinbase" => Box::new(CoinbaseBroker::new("demo_key".to_string(), "demo_secret".to_string(), "demo_passphrase".to_string())),
+                "kraken" => Box::new(KrakenBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "kucoin" => Box::new(KuCoinBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "coinex" => Box::new(CoinExBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "pancakeswap" => Box::new(PancakeSwapBroker::new()),
+                "sushiswap" => Box::new(SushiSwapBroker::new()),
+                _ => return Err(anyhow::anyhow!("Unsupported broker for simple engine")),
+            };
+            Ok(broker)
+        } else {
+            // Advanced engine with custom credentials
+            let broker: Box<dyn Broker> = match bot.broker.as_str() {
+                "binance_spot" => Box::new(BinanceSpotBroker::new(api_key, secret_key)),
+                "binance_futures" => Box::new(BinanceFuturesBroker::new(api_key, secret_key)),
+                "coinbase" => Box::new(CoinbaseBroker::new(api_key, secret_key, passphrase)),
+                "kraken" => Box::new(KrakenBroker::new(api_key, secret_key)),
+                "kucoin" => Box::new(KuCoinBroker::new(api_key, secret_key)),
+                "coinex" => Box::new(CoinExBroker::new(api_key, secret_key)),
+                "pancakeswap" => Box::new(PancakeSwapBroker::new()),
+                "sushiswap" => Box::new(SushiSwapBroker::new()),
+                _ => return Err(anyhow::anyhow!("Unsupported broker")),
+            };
+            Ok(broker)
+        }
+    }
+
+    async fn websocket_signal_loop(&self) {
+        let mut rx = self.websocket_tx.subscribe();
+        
+        while let Ok(signal) = rx.recv().await {
+            if let Err(e) = self.process_websocket_signal(signal).await {
+                eprintln!("Error processing WebSocket signal: {}", e);
+            }
+        }
+    }
+
+    async fn process_websocket_signal(&self, signal: WebSocketSignal) -> Result<()> {
+        // Find all bots that should receive this signal
+        let broker_key = BrokerInstanceKey {
+            broker_type: signal.broker_type.clone(),
+            symbol: signal.symbol.clone(),
+            timeframe: signal.timeframe.clone(),
+        };
+
+        let bot_ids = {
+            let broker_instances = self.broker_instances.read().await;
+            broker_instances.get(&broker_key)
+                .map(|instance| instance.bot_ids.clone())
+                .unwrap_or_default()
+        };
+
+        // Process signal for each bot using this broker instance
+        for bot_id in bot_ids {
+            self.process_signal_for_bot(bot_id, &signal).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn process_signal_for_bot(&self, bot_id: Uuid, signal: &WebSocketSignal) -> Result<()> {
+        let bot = {
+            let active_bots = self.active_bots.read().await;
+            match active_bots.get(&bot_id) {
+                Some(bot) => bot.clone(),
+                None => return Ok(()), // Bot no longer active
+            }
+        };
+
+        // Update calculator with new kline data
+        {
+            let mut calculators = self.calculators.write().await;
+            if let Some(calculator) = calculators.get_mut(&bot_id) {
+                calculator.add_price_data(signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low);
+            }
+        }
+
+        // Generate trading signal using updated calculator
+        let trading_signal = {
+            let mut strategies = self.strategies.write().await;
+            
+            if let Some(strategy) = strategies.get_mut(&bot_id) {
+                Some(strategy.analyze(&bot, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low))
+            } else {
+                None
+            }
+        };
+
+        // Execute trade if signal is strong enough
+        if let Some(trading_signal) = trading_signal {
+            let strategies = self.strategies.read().await;
+            if let Some(strategy) = strategies.get(&bot_id) {
+                if strategy.should_execute_trade(&trading_signal, &bot) {
+                    self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
+                }
+            }
+        }
+
+        // Broadcast technical indicators
+        let mut calculators = self.calculators.write().await;
+        if let Some(calculator) = calculators.get_mut(&bot_id) {
+            self.broadcast_technical_indicators(&bot, calculator, signal.kline.close).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn execute_trade(&self, bot: &TradingBot, signal: &crate::trading::strategies::TradingSignal, current_price: Decimal) -> Result<()> {
+        let side = match signal.recommendation.as_str() {
+            "BUY" | "STRONG_BUY" => "BUY",
+            "SELL" | "STRONG_SELL" => "SELL",
+            _ => return Ok(()),
+        };
+
+        println!("Executing {} trade for bot {} at price {}", side, bot.name, current_price);
+
+        // TODO: Record trade in Cassandra trading_history table instead of PostgreSQL
+        // Trades have been migrated to Cassandra for horizontal scaling
+        // Implementation needed when Cassandra client is integrated into TradingEngine
+
+        Ok(())
+    }
+
+    async fn broadcast_technical_indicators(&self, bot: &TradingBot, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Result<()> {
+        let indicators = TechnicalIndicatorsWebSocket {
+            bot_id: bot.id,
+            symbol: bot.symbol.clone(),
+            timestamp: chrono::Utc::now(),
+            price: current_price,
+            volume: calculator.volumes.back().copied().unwrap_or(Decimal::from(1000)),
+            rsi: Some(calculator.calculate_rsi(14).unwrap_or(Decimal::from(50))),
+            vwap: Some(current_price),
+            macd: Some(Decimal::from(0)),
+            signal: Some(Decimal::from(0)),
+            short_ema: Some(calculator.calculate_ema(bot.ema_short_period as usize).unwrap_or(current_price)),
+            long_ema: Some(calculator.calculate_ema(bot.ema_long_period as usize).unwrap_or(current_price)),
+            upper_band: Some(current_price * Decimal::new(102, 2)),
+            lower_band: Some(current_price * Decimal::new(98, 2)),
+            tenkan_sen: Some(current_price),
+            kijun_sen: Some(current_price),
+            senkou_span_a: Some(current_price),
+            senkou_span_b: Some(current_price),
+            buy_signals: Decimal::ZERO,
+            sell_signals: Decimal::ZERO,
+            recommendation: "HOLD".to_string(),
+        };
+
+        // Broadcast via channel (serialized to JSON string)
+        if let Ok(json) = serde_json::to_string(&indicators) {
+            let _ = self.broadcast_tx.send(json);
+        }
+        Ok(())
+    }
+
+    pub async fn get_active_bots(&self) -> Vec<TradingBot> {
+        let active_bots = self.active_bots.read().await;
+        active_bots.values().cloned().collect()
+    }
+
+    pub async fn get_bot_count(&self) -> usize {
+        let active_bots = self.active_bots.read().await;
+        active_bots.len()
+    }
+
+    pub async fn get_broker_instance_count(&self) -> usize {
+        let broker_instances = self.broker_instances.read().await;
+        broker_instances.len()
+    }
+}
+
+impl Clone for TradingEngine {
+    fn clone(&self) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            broadcast_tx: self.broadcast_tx.clone(),
+            strategies: Arc::clone(&self.strategies),
+            calculators: Arc::clone(&self.calculators),
+            active_bots: Arc::clone(&self.active_bots),
+            broker_instances: Arc::clone(&self.broker_instances),
+            websocket_rx: self.websocket_tx.subscribe(),
+            websocket_tx: self.websocket_tx.clone(),
+            use_predefined: self.use_predefined,
+            bot_distributor: self.bot_distributor.clone(),
+            instance_manager: self.instance_manager.clone(),
+            bot_cache: self.bot_cache.clone(),
+        }
+    }
+}

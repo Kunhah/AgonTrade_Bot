@@ -1,0 +1,276 @@
+use axum::{
+    extract::State,
+    http::StatusCode,
+    Extension, Json,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use chrono::Utc;
+use rust_decimal::Decimal;
+use scylla::statement::Consistency;
+
+use crate::models::copy_trading::{CreateCopyTradingConfig, UpdateCopyTradingConfig, CopyTradingConfigResponse};
+use crate::security::auth::UserInfo;
+use crate::api::AppState;
+use crate::database::cassandra_helpers::{CopyTradingConfigRow, to_cassandra_decimal, from_cassandra_decimal};
+
+#[derive(sqlx::FromRow)]
+struct BotBrokerRow {
+    broker: String,
+}
+
+#[derive(scylla::SerializeRow)]
+struct InsertCopyTradingConfigParams<'a> {
+    user_id: Uuid,
+    config_id: Uuid,
+    bot_id: Uuid,
+    broker: &'a str,
+    wallet_address: &'a str,
+    chain: &'a str,
+    is_active: bool,
+    copy_percentage: scylla::value::CqlDecimal,
+    max_amount_per_trade: scylla::value::CqlDecimal,
+    min_amount_per_trade: scylla::value::CqlDecimal,
+    include_tokens: Option<&'a str>,
+    exclude_tokens: Option<&'a str>,
+    slippage_tolerance: scylla::value::CqlDecimal,
+    total_trades_copied: i32,
+    successful_copies: i32,
+    failed_copies: i32,
+    total_profit_loss: scylla::value::CqlDecimal,
+    last_copied_at: Option<i64>,
+    created_at: i64,
+    updated_at: Option<i64>,
+}
+
+pub async fn create_copy_trading_config(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Json(request): Json<CreateCopyTradingConfig>,
+) -> Result<Json<CopyTradingConfigResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let bot = sqlx::query_as::<_, BotBrokerRow>(
+        r#"SELECT broker FROM trading_bots WHERE id = $1 AND user_id = $2"#,
+    )
+    .bind(request.bot_id)
+    .bind(user_id)
+    .fetch_optional(&app_state.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    
+    let config_id = Uuid::new_v4();
+    let now = Utc::now().timestamp() * 1000;
+    
+    let copy_percentage = to_cassandra_decimal(&request.copy_percentage)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let max_amount_per_trade = to_cassandra_decimal(&request.max_amount_per_trade)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let min_amount_per_trade = to_cassandra_decimal(&request.min_amount_per_trade)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let slippage_tolerance = to_cassandra_decimal(&request.slippage_tolerance)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let zero_decimal = to_cassandra_decimal(&Decimal::ZERO)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    let query = r#"
+        INSERT INTO copy_trading_configs (
+            user_id, config_id, bot_id, broker, wallet_address, chain, is_active,
+            copy_percentage, max_amount_per_trade, min_amount_per_trade,
+            include_tokens, exclude_tokens, slippage_tolerance,
+            total_trades_copied, successful_copies, failed_copies,
+            total_profit_loss, last_copied_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "#;
+    
+    let params = InsertCopyTradingConfigParams {
+        user_id,
+        config_id,
+        bot_id: request.bot_id,
+        broker: &bot.broker,
+        wallet_address: &request.wallet_address,
+        chain: &request.chain,
+        is_active: true,
+        copy_percentage,
+        max_amount_per_trade,
+        min_amount_per_trade,
+        include_tokens: request.include_tokens.as_deref(),
+        exclude_tokens: request.exclude_tokens.as_deref(),
+        slippage_tolerance,
+        total_trades_copied: 0,
+        successful_copies: 0,
+        failed_copies: 0,
+        total_profit_loss: zero_decimal,
+        last_copied_at: None,
+        created_at: now,
+        updated_at: None,
+    };
+    
+    app_state.cassandra
+        .execute_void(query, params, Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    Ok(Json(CopyTradingConfigResponse {
+        config_id,
+        bot_id: request.bot_id,
+        wallet_address: request.wallet_address,
+        chain: request.chain,
+        is_active: true,
+        copy_percentage: request.copy_percentage,
+        max_amount_per_trade: request.max_amount_per_trade,
+        min_amount_per_trade: request.min_amount_per_trade,
+        include_tokens: request.include_tokens,
+        exclude_tokens: request.exclude_tokens,
+        slippage_tolerance: request.slippage_tolerance,
+        total_trades_copied: 0,
+        successful_copies: 0,
+        failed_copies: 0,
+        total_profit_loss: Decimal::ZERO,
+        last_copied_at: None,
+        created_at: chrono::DateTime::from_timestamp(now / 1000, 0).unwrap(),
+    }))
+}
+
+pub async fn list_copy_trading_configs(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Result<Json<Vec<CopyTradingConfigResponse>>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let query = "SELECT * FROM copy_trading_configs WHERE user_id = ?";
+    
+    let rows: Vec<CopyTradingConfigRow> = app_state.cassandra
+        .execute_typed(query, (user_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    let mut configs = Vec::new();
+    for row in rows {
+        configs.push(CopyTradingConfigResponse {
+            config_id: row.config_id,
+            bot_id: row.bot_id,
+            wallet_address: row.wallet_address,
+            chain: row.chain,
+            is_active: row.is_active,
+            copy_percentage: from_cassandra_decimal(row.copy_percentage)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            max_amount_per_trade: from_cassandra_decimal(row.max_amount_per_trade)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            min_amount_per_trade: from_cassandra_decimal(row.min_amount_per_trade)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            include_tokens: row.include_tokens,
+            exclude_tokens: row.exclude_tokens,
+            slippage_tolerance: from_cassandra_decimal(row.slippage_tolerance)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            total_trades_copied: row.total_trades_copied,
+            successful_copies: row.successful_copies,
+            failed_copies: row.failed_copies,
+            total_profit_loss: from_cassandra_decimal(row.total_profit_loss)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            last_copied_at: row.last_copied_at.and_then(|ts| 
+                chrono::DateTime::from_timestamp(ts / 1000, 0)
+            ),
+            created_at: chrono::DateTime::from_timestamp(row.created_at / 1000, 0).unwrap(),
+        });
+    }
+    
+    Ok(Json(configs))
+}
+
+pub async fn get_copy_trading_config(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    axum::extract::Path(config_id): axum::extract::Path<Uuid>,
+) -> Result<Json<CopyTradingConfigResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let query = "SELECT * FROM copy_trading_configs WHERE user_id = ? AND config_id = ?";
+    
+    let rows: Vec<CopyTradingConfigRow> = app_state.cassandra
+        .execute_typed(query, (user_id, config_id), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    
+    Ok(Json(CopyTradingConfigResponse {
+        config_id: row.config_id,
+        bot_id: row.bot_id,
+        wallet_address: row.wallet_address,
+        chain: row.chain,
+        is_active: row.is_active,
+        copy_percentage: from_cassandra_decimal(row.copy_percentage)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        max_amount_per_trade: from_cassandra_decimal(row.max_amount_per_trade)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        min_amount_per_trade: from_cassandra_decimal(row.min_amount_per_trade)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        include_tokens: row.include_tokens,
+        exclude_tokens: row.exclude_tokens,
+        slippage_tolerance: from_cassandra_decimal(row.slippage_tolerance)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        total_trades_copied: row.total_trades_copied,
+        successful_copies: row.successful_copies,
+        failed_copies: row.failed_copies,
+        total_profit_loss: from_cassandra_decimal(row.total_profit_loss)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        last_copied_at: row.last_copied_at.and_then(|ts| 
+            chrono::DateTime::from_timestamp(ts / 1000, 0)
+        ),
+        created_at: chrono::DateTime::from_timestamp(row.created_at / 1000, 0).unwrap(),
+    }))
+}
+
+pub async fn update_copy_trading_config(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    axum::extract::Path(config_id): axum::extract::Path<Uuid>,
+    Json(request): Json<UpdateCopyTradingConfig>,
+) -> Result<Json<CopyTradingConfigResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let now = Utc::now().timestamp() * 1000;
+    
+    if request.is_active.is_none() && request.copy_percentage.is_none() 
+        && request.max_amount_per_trade.is_none() && request.min_amount_per_trade.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    
+    let is_active = request.is_active;
+    let copy_percentage = request.copy_percentage.map(|v| to_cassandra_decimal(&v)).transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let max_amount = request.max_amount_per_trade.map(|v| to_cassandra_decimal(&v)).transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let min_amount = request.min_amount_per_trade.map(|v| to_cassandra_decimal(&v)).transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let query = "UPDATE copy_trading_configs SET is_active = ?, copy_percentage = ?, max_amount_per_trade = ?, min_amount_per_trade = ?, updated_at = ? WHERE user_id = ? AND config_id = ?";
+    
+    app_state.cassandra.execute_void(
+        query,
+        (is_active, copy_percentage, max_amount, min_amount, now, user_id, config_id),
+        Consistency::Quorum,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    get_copy_trading_config(State(app_state), Extension(user), axum::extract::Path(config_id)).await
+}
+
+pub async fn delete_copy_trading_config(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    axum::extract::Path(config_id): axum::extract::Path<Uuid>,
+) -> Result<StatusCode, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    
+    let query = "DELETE FROM copy_trading_configs WHERE user_id = ? AND config_id = ?";
+    
+    app_state.cassandra.execute_void(query, (user_id, config_id), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    
+    Ok(StatusCode::NO_CONTENT)
+}

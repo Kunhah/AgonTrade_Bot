@@ -1,0 +1,372 @@
+use crate::brokers::traits::*;
+use crate::brokers::websocket_manager::*;
+use async_trait::async_trait;
+use reqwest::Client;
+use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
+use serde_json::Value;
+use std::collections::HashMap;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+use tokio_tungstenite::tungstenite::Message;
+use futures_util::{StreamExt, SinkExt};
+use serde_json::json;
+
+pub struct CoinbaseBroker {
+    client: Client,
+    api_key: String,
+    secret_key: String,
+    passphrase: String,
+    base_url: String,
+}
+
+impl CoinbaseBroker {
+    pub fn new(api_key: String, secret_key: String, passphrase: String) -> Self {
+        Self {
+            client: Client::new(),
+            api_key,
+            secret_key,
+            passphrase,
+            base_url: "https://api.exchange.coinbase.com".to_string(),
+        }
+    }
+    
+    pub fn new_sandbox(api_key: String, secret_key: String, passphrase: String) -> Self {
+        Self {
+            client: Client::new(),
+            api_key,
+            secret_key,
+            passphrase,
+            base_url: "https://api-public.sandbox.exchange.coinbase.com".to_string(),
+        }
+    }
+    
+    fn generate_signature(&self, timestamp: &str, method: &str, request_path: &str, body: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        use base64::{Engine as _, engine::general_purpose};
+        
+        let message = format!("{}{}{}{}", timestamp, method, request_path, body);
+        let secret = general_purpose::STANDARD.decode(&self.secret_key).unwrap();
+        
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(&secret).unwrap();
+        mac.update(message.as_bytes());
+        general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+}
+
+#[async_trait]
+impl Broker for CoinbaseBroker {
+    fn get_type(&self) -> BrokerType {
+        BrokerType::Coinbase
+    }
+    
+    async fn get_symbols(&self) -> BrokerResult<Vec<String>> {
+        let url = format!("{}/products", self.base_url);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        
+        let symbols = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|product| product["id"].as_str())
+            .map(|s| s.to_string())
+            .collect();
+            
+        Ok(symbols)
+    }
+    
+    async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
+        let url = format!("{}/products/{}/ticker", self.base_url, symbol);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        
+        Ok(MarketData {
+            symbol: symbol.to_string(),
+            price: response["price"].as_str().unwrap().parse()?,
+            bid_price: response["bid"].as_str().unwrap().parse()?,
+            ask_price: response["ask"].as_str().unwrap().parse()?,
+            volume: response["volume"].as_str().unwrap().parse()?,
+            timestamp: chrono::Utc::now(),
+        })
+    }
+    
+    async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let request_path = "/orders";
+        
+        let order_data = serde_json::json!({
+            "product_id": order.symbol,
+            "side": match order.side {
+                OrderSide::Buy => "buy",
+                OrderSide::Sell => "sell",
+            },
+            "type": match order.order_type {
+                OrderType::Market => "market",
+                OrderType::Limit => "limit",
+                _ => "market",
+            },
+            "size": order.quantity.to_string(),
+            "price": order.price.map(|p| p.to_string()),
+        });
+        
+        let body = order_data.to_string();
+        let signature = self.generate_signature(&timestamp, "POST", request_path, &body);
+        
+        let url = format!("{}{}", self.base_url, request_path);
+        let response = self.client
+            .post(&url)
+            .header("CB-ACCESS-KEY", &self.api_key)
+            .header("CB-ACCESS-SIGN", signature)
+            .header("CB-ACCESS-TIMESTAMP", timestamp)
+            .header("CB-ACCESS-PASSPHRASE", &self.passphrase)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await?;
+            
+        let json: Value = response.json().await?;
+        
+        Ok(OrderResponse {
+            id: json["id"].as_str().unwrap().to_string(),
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
+            price: json["price"].as_str().unwrap_or("0").parse()?,
+            status: OrderStatus::New,
+            created_at: chrono::Utc::now(),
+        })
+    }
+    
+    async fn cancel_order(&self, _symbol: &str, order_id: &str) -> BrokerResult<()> {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let request_path = format!("/orders/{}", order_id);
+        let signature = self.generate_signature(&timestamp, "DELETE", &request_path, "");
+        
+        let url = format!("{}{}", self.base_url, request_path);
+        self.client
+            .delete(&url)
+            .header("CB-ACCESS-KEY", &self.api_key)
+            .header("CB-ACCESS-SIGN", signature)
+            .header("CB-ACCESS-TIMESTAMP", timestamp)
+            .header("CB-ACCESS-PASSPHRASE", &self.passphrase)
+            .send()
+            .await?;
+            
+        Ok(())
+    }
+    
+    async fn get_order(&self, _symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let request_path = format!("/orders/{}", order_id);
+        let signature = self.generate_signature(&timestamp, "GET", &request_path, "");
+        
+        let url = format!("{}{}", self.base_url, request_path);
+        let response = self.client
+            .get(&url)
+            .header("CB-ACCESS-KEY", &self.api_key)
+            .header("CB-ACCESS-SIGN", signature)
+            .header("CB-ACCESS-TIMESTAMP", timestamp)
+            .header("CB-ACCESS-PASSPHRASE", &self.passphrase)
+            .send()
+            .await?;
+            
+        let json: Value = response.json().await?;
+        
+        Ok(OrderResponse {
+            id: order_id.to_string(),
+            symbol: json["product_id"].as_str().unwrap().to_string(),
+            side: if json["side"].as_str().unwrap() == "buy" {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            quantity: json["size"].as_str().unwrap().parse()?,
+            filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
+            price: json["price"].as_str().unwrap_or("0").parse()?,
+            status: OrderStatus::New,
+            created_at: chrono::Utc::now(),
+        })
+    }
+    
+    async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let request_path = "/accounts";
+        let signature = self.generate_signature(&timestamp, "GET", request_path, "");
+        
+        let url = format!("{}{}", self.base_url, request_path);
+        let response = self.client
+            .get(&url)
+            .header("CB-ACCESS-KEY", &self.api_key)
+            .header("CB-ACCESS-SIGN", signature)
+            .header("CB-ACCESS-TIMESTAMP", timestamp)
+            .header("CB-ACCESS-PASSPHRASE", &self.passphrase)
+            .send()
+            .await?;
+            
+        let json: Value = response.json().await?;
+        
+        let balances = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| AccountBalance {
+                asset: account["currency"].as_str().unwrap().to_string(),
+                free: account["available"].as_str().unwrap().parse().unwrap_or(Decimal::ZERO),
+                locked: account["hold"].as_str().unwrap().parse().unwrap_or(Decimal::ZERO),
+            })
+            .collect();
+            
+        Ok(balances)
+    }
+    
+    async fn get_positions(&self) -> BrokerResult<Vec<Position>> {
+        // Coinbase Pro doesn't have traditional positions like futures
+        Ok(vec![])
+    }
+    
+    async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> BrokerResult<()> {
+        Err("Leverage not supported by Coinbase".into())
+    }
+    
+    async fn get_klines(&self, symbol: &str, interval: &str, limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
+        let granularity = match interval {
+            "1m" => 60,
+            "5m" => 300,
+            "15m" => 900,
+            "1h" => 3600,
+            "6h" => 21600,
+            "1d" => 86400,
+            _ => 3600,
+        };
+        
+        let url = format!(
+            "{}/products/{}/candles?granularity={}",
+            self.base_url, symbol, granularity
+        );
+        
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        
+        let klines = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(limit.unwrap_or(500) as usize)
+            .map(|candle| {
+                let c = candle.as_array().unwrap();
+                Kline {
+                    open_time: c[0].as_i64().unwrap() * 1000,
+                    low: c[1].as_str().unwrap().parse().unwrap(),
+                    high: c[2].as_str().unwrap().parse().unwrap(),
+                    open: c[3].as_str().unwrap().parse().unwrap(),
+                    close: c[4].as_str().unwrap().parse().unwrap(),
+                    volume: c[5].as_str().unwrap().parse().unwrap(),
+                    close_time: (c[0].as_i64().unwrap() + granularity) * 1000,
+                }
+            })
+            .collect();
+            
+        Ok(klines)
+    }
+
+    async fn start_kline_websocket(
+        &self,
+        symbol: &str,
+        timeframe: &str,
+        bot_id: Uuid,
+        signal_sender: broadcast::Sender<WebSocketSignal>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ws_url = "wss://ws-feed.exchange.coinbase.com";
+        
+        println!("🔗 Starting Coinbase WebSocket for {} on {} (bot: {})", symbol, timeframe, bot_id);
+        
+        let symbol = symbol.to_string();
+        let timeframe = timeframe.to_string();
+        
+        tokio::spawn(async move {
+            loop {
+                match connect_with_retry(ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        println!("✅ Connected to Coinbase WebSocket");
+                        let (mut write, mut read) = ws_stream.split();
+                        
+                        let subscribe_msg = json!({
+                            "type": "subscribe",
+                            "product_ids": [symbol.clone()],
+                            "channels": [{
+                                "name": "candles",
+                                "product_ids": [symbol.clone()]
+                            }]
+                        });
+                        
+                        if let Err(e) = write.send(Message::Text(subscribe_msg.to_string().into())).await {
+                            println!("⚠️ Failed to subscribe: {}", e);
+                            continue;
+                        }
+                        
+                        let mut heartbeat_interval = tokio::time::interval(tokio::time::Duration::from_secs(30));
+                        
+                        loop {
+                            tokio::select! {
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                                                if let Ok(kline) = parse_coinbase_candle(&json) {
+                                                let signal = WebSocketSignal {
+                                                    bot_id,
+                                                    symbol: symbol.clone(),
+                                                    timeframe: timeframe.clone(),
+                                                    kline,
+                                                    broker_type: BrokerType::Coinbase,
+                                                };
+                                                
+                                                if signal_sender.send(signal).is_err() {
+                                                    println!("❌ Signal sender closed for bot {}", bot_id);
+                                                    return;
+                                                }
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) => {
+                                            println!("🔌 Coinbase WebSocket closed by server");
+                                            break;
+                                        }
+                                        Some(Err(e)) => {
+                                            println!("⚠️ Coinbase WebSocket error: {}", e);
+                                            break;
+                                        }
+                                        None => break,
+                                        _ => {}
+                                    }
+                                }
+                                
+                                _ = heartbeat_interval.tick() => {
+                                    let heartbeat = json!({"type": "heartbeat"});
+                                    if let Err(e) = write.send(Message::Text(heartbeat.to_string().into())).await {
+                                        println!("⚠️ Failed to send heartbeat: {}", e);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        
+                        println!("🔄 Reconnecting Coinbase WebSocket...");
+                    }
+                    Err(e) => {
+                        println!("❌ Failed to connect to Coinbase WebSocket: {}", e);
+                        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+        
+        Ok(())
+    }
+    
+    async fn stop_kline_websocket(&self, bot_id: Uuid) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        println!("Stopping Coinbase WebSocket for bot {}", bot_id);
+        Ok(())
+    }
+}

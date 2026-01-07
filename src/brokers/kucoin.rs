@@ -1,0 +1,335 @@
+use crate::brokers::traits::{
+    AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest, OrderResponse, OrderSide,
+    OrderStatus, OrderType, Position, TimeInForce, WebSocketSignal,
+};
+use crate::brokers::websocket_manager::connect_with_retry;
+use async_trait::async_trait;
+use futures_util::{StreamExt, SinkExt};
+use reqwest::Client;
+use rust_decimal::Decimal;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+use std::time::Duration;
+
+pub struct KuCoinBroker {
+    client: Client,
+    api_key: String,
+    secret_key: String,
+    base_url: String,
+}
+
+impl KuCoinBroker {
+    pub fn new(api_key: String, secret_key: String) -> Self {
+        Self {
+            client: Client::new(),
+            api_key,
+            secret_key,
+            base_url: "https://api.kucoin.com".to_string(),
+        }
+    }
+
+    fn map_interval(timeframe: &str) -> &str {
+        match timeframe {
+            "1m" => "1min",
+            "3m" => "3min",
+            "5m" => "5min",
+            "15m" => "15min",
+            "30m" => "30min",
+            "1h" => "1hour",
+            "2h" => "2hour",
+            "4h" => "4hour",
+            "6h" => "6hour",
+            "8h" => "8hour",
+            "12h" => "12hour",
+            "1d" => "1day",
+            _ => "1min",
+        }
+    }
+
+    fn interval_millis(timeframe: &str) -> i64 {
+        match timeframe {
+            "1m" => 60_000,
+            "3m" => 180_000,
+            "5m" => 300_000,
+            "15m" => 900_000,
+            "30m" => 1_800_000,
+            "1h" => 3_600_000,
+            "2h" => 7_200_000,
+            "4h" => 14_400_000,
+            "6h" => 21_600_000,
+            "8h" => 28_800_000,
+            "12h" => 43_200_000,
+            "1d" => 86_400_000,
+            _ => 60_000,
+        }
+    }
+
+    async fn fetch_ws_token(&self) -> BrokerResult<(String, String, u64)> {
+        let url = format!("{}/api/v1/bullet-public", self.base_url);
+        let resp: Value = self.client.post(url).send().await?.json().await?;
+
+        let data = resp
+            .get("data")
+            .and_then(|d| d.as_object())
+            .ok_or("Missing data field from KuCoin bullet response")?;
+
+        let token = data
+            .get("token")
+            .and_then(|t| t.as_str())
+            .ok_or("Missing token from KuCoin bullet response")?
+            .to_string();
+
+        let instance = data
+            .get("instanceServers")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .ok_or("Missing instanceServers from KuCoin bullet response")?;
+
+        let endpoint = instance
+            .get("endpoint")
+            .and_then(|t| t.as_str())
+            .ok_or("Missing endpoint for KuCoin WebSocket")?
+            .to_string();
+
+        let ping_interval = instance
+            .get("pingInterval")
+            .and_then(|t| t.as_u64())
+            .unwrap_or(20_000);
+
+        Ok((endpoint, token, ping_interval))
+    }
+}
+
+#[async_trait]
+impl Broker for KuCoinBroker {
+    fn get_type(&self) -> BrokerType {
+        BrokerType::KuCoin
+    }
+
+    async fn get_symbols(&self) -> BrokerResult<Vec<String>> {
+        let url = format!("{}/api/v2/symbols", self.base_url);
+        let resp: Value = self.client.get(url).send().await?.json().await?;
+        let symbols = resp["data"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .filter_map(|s| s.get("symbol").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        Ok(symbols)
+    }
+
+    async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
+        let url = format!("{}/api/v1/market/orderbook/level1?symbol={}", self.base_url, symbol);
+        let resp: Value = self.client.get(url).send().await?.json().await?;
+        let data = resp.get("data").ok_or("Missing market data")?;
+
+        Ok(MarketData {
+            symbol: symbol.to_string(),
+            price: data["price"].as_str().unwrap_or("0").parse()?,
+            bid_price: data["bestBid"].as_str().unwrap_or("0").parse()?,
+            ask_price: data["bestAsk"].as_str().unwrap_or("0").parse()?,
+            volume: data["size"].as_str().unwrap_or("0").parse()?,
+            timestamp: chrono::Utc::now(),
+        })
+    }
+
+    async fn place_order(&self, _order: OrderRequest) -> BrokerResult<OrderResponse> {
+        Err("KuCoin trading is not implemented yet".into())
+    }
+
+    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
+        Err("KuCoin cancel order not implemented yet".into())
+    }
+
+    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
+        Err("KuCoin get order not implemented yet".into())
+    }
+
+    async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
+        Err("KuCoin balances not implemented yet".into())
+    }
+
+    async fn get_positions(&self) -> BrokerResult<Vec<Position>> {
+        Err("KuCoin positions not supported for spot".into())
+    }
+
+    async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> BrokerResult<()> {
+        Err("KuCoin leverage not implemented".into())
+    }
+
+    async fn get_klines(&self, symbol: &str, interval: &str, limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
+        let mapped = Self::map_interval(interval);
+        let url = format!(
+            "{}/api/v1/market/candles?type={}&symbol={}&limit={}",
+            self.base_url,
+            mapped,
+            symbol,
+            limit.unwrap_or(200)
+        );
+        let resp: Value = self.client.get(url).send().await?.json().await?;
+        let data = resp["data"]
+            .as_array()
+            .ok_or("Missing candle data")?;
+
+        let candles = data
+            .iter()
+            .filter_map(|entry| entry.as_array())
+            .filter_map(|values| {
+                let ts = values.get(0)?.as_str()?.parse::<i64>().ok()?;
+                let open = values.get(1)?.as_str()?.parse().ok()?;
+                let close = values.get(2)?.as_str()?.parse().ok()?;
+                let high = values.get(3)?.as_str()?.parse().ok()?;
+                let low = values.get(4)?.as_str()?.parse().ok()?;
+                let volume = values.get(5)?.as_str()?.parse().ok()?;
+                Some(Kline {
+                    open_time: ts * 1000,
+                    close_time: ts * 1000 + Self::interval_millis(interval),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                })
+            })
+            .collect();
+
+        Ok(candles)
+    }
+
+    async fn start_kline_websocket(
+        &self,
+        symbol: &str,
+        timeframe: &str,
+        bot_id: Uuid,
+        signal_sender: broadcast::Sender<WebSocketSignal>,
+    ) -> BrokerResult<()> {
+        let (endpoint, token, ping_interval) = self.fetch_ws_token().await?;
+        let connect_id = Uuid::new_v4().to_string();
+        let ws_url = format!("{endpoint}?token={token}&connectId={connect_id}");
+
+        let topic = format!("/market/candles:{}_{}", symbol, Self::map_interval(timeframe));
+        let symbol = symbol.to_string();
+        let timeframe = timeframe.to_string();
+
+        tokio::spawn(async move {
+            loop {
+                match connect_with_retry(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        println!("✅ Connected to KuCoin WebSocket: {}", topic);
+                        let (mut write, mut read) = ws_stream.split();
+
+                        let sub_msg = json!({
+                            "id": connect_id,
+                            "type": "subscribe",
+                            "topic": topic,
+                            "privateChannel": false,
+                            "response": true
+                        });
+
+                        if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await {
+                            println!("⚠️ KuCoin subscribe failed: {}", e);
+                            continue;
+                        }
+
+                        let mut ping_timer = tokio::time::interval(Duration::from_millis(ping_interval.saturating_sub(500)));
+
+                        loop {
+                            tokio::select! {
+                                _ = ping_timer.tick() => {
+                                    let ping = json!({"id": chrono::Utc::now().timestamp_millis().to_string(), "type": "ping"});
+                                    if let Err(e) = write.send(Message::Text(ping.to_string().into())).await {
+                                        println!("⚠️ KuCoin ping failed: {}", e);
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(json_msg) = serde_json::from_str::<Value>(&text) {
+                                                match json_msg.get("type").and_then(|v| v.as_str()) {
+                                                    Some("message") => {
+                                                        if let Some(data) = json_msg.get("data") {
+                                                            if let Some(candles) = data.get("candles").and_then(|c| c.as_array()) {
+                                                                if candles.len() >= 6 {
+                                                                    if let (Some(ts), Some(open), Some(close), Some(high), Some(low), Some(volume)) = (
+                                                                        candles.get(0).and_then(|v| v.as_str()).and_then(|s| s.parse::<i64>().ok()),
+                                                                        candles.get(1).and_then(|v| v.as_str()).and_then(|s| s.parse::<Decimal>().ok()),
+                                                                        candles.get(2).and_then(|v| v.as_str()).and_then(|s| s.parse::<Decimal>().ok()),
+                                                                        candles.get(3).and_then(|v| v.as_str()).and_then(|s| s.parse::<Decimal>().ok()),
+                                                                        candles.get(4).and_then(|v| v.as_str()).and_then(|s| s.parse::<Decimal>().ok()),
+                                                                        candles.get(5).and_then(|v| v.as_str()).and_then(|s| s.parse::<Decimal>().ok()),
+                                                                    ) {
+                                                                        let kline = Kline {
+                                                                            open_time: ts * 1000,
+                                                                            close_time: ts * 1000 + Self::interval_millis(&timeframe),
+                                                                            open,
+                                                                            high,
+                                                                            low,
+                                                                            close,
+                                                                            volume,
+                                                                        };
+                                                                        let signal = WebSocketSignal {
+                                                                            bot_id,
+                                                                            symbol: symbol.clone(),
+                                                                            timeframe: timeframe.clone(),
+                                                                            kline,
+                                                                            broker_type: BrokerType::KuCoin,
+                                                                        };
+                                                                        if signal_sender.send(signal).is_err() {
+                                                                            println!("❌ KuCoin signal channel closed");
+                                                                            return;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    Some("ping") => {
+                                                        // Respond to KuCoin server ping promptly to avoid disconnects
+                                                        let pong = json!({"id": json_msg.get("id").cloned().unwrap_or(Value::Null), "type": "pong"});
+                                                        if let Err(e) = write.send(Message::Text(pong.to_string().into())).await {
+                                                            println!("⚠️ KuCoin pong failed: {}", e);
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if let Err(e) = write.send(Message::Pong(payload)).await {
+                                                println!("⚠️ KuCoin pong failed: {}", e);
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) => break,
+                                        Some(Err(e)) => {
+                                            println!("⚠️ KuCoin WebSocket error: {}", e);
+                                            break;
+                                        }
+                                        None => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        println!("🔄 Reconnecting KuCoin WebSocket...");
+                    }
+                    Err(e) => {
+                        println!("❌ KuCoin WebSocket connection failed: {}", e);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn stop_kline_websocket(&self, bot_id: Uuid) -> BrokerResult<()> {
+        println!("Stopping KuCoin WebSocket for bot {}", bot_id);
+        Ok(())
+    }
+}

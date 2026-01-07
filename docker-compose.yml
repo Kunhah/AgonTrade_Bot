@@ -1,0 +1,93 @@
+version: "3.9"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      # API/Server
+      - RUST_LOG=info
+      - PORT=5000
+      # PostgreSQL
+      - DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER not set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}@postgres:${POSTGRES_PORT:-5432}/${POSTGRES_DB:?POSTGRES_DB not set}
+      - PGUSER=${POSTGRES_USER:?POSTGRES_USER not set}
+      - PGPASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
+      - PGHOST=postgres
+      - PGPORT=${POSTGRES_PORT:-5432}
+      - PGDATABASE=${POSTGRES_DB:?POSTGRES_DB not set}
+      # Auth/Secrets (override in Dockploy)
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET not set}
+      - MASTER_ENCRYPTION_KEY=${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY not set}
+      # Cassandra / ScyllaDB
+      - CASSANDRA_NODES=cassandra:9042
+      - CASSANDRA_KEYSPACE=kairos
+      - CASSANDRA_REPLICATION_FACTOR=1
+      # Redis / Valkey
+      - REDIS_URL=redis://redis:6379
+      # Optional feature flags
+      - USE_PREDEFINED_BROKER=${USE_PREDEFINED_BROKER:-false}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      cassandra:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB not set}
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  cassandra:
+    image: cassandra:4.1
+    environment:
+      - CASSANDRA_CLUSTER_NAME=KairosCluster
+      - MAX_HEAP_SIZE=1G
+      - HEAP_NEWSIZE=256M
+    ports:
+      - "9042:9042"
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh localhost 9042 -e 'SELECT now() FROM system.local;'"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    volumes:
+      - cassandra_data:/var/lib/cassandra
+    restart: unless-stopped
+
+  redis:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  cassandra_data:
+  redis_data:

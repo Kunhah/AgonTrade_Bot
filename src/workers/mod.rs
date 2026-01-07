@@ -1,0 +1,66 @@
+pub mod wallet_monitor;
+pub mod token_launch_detector;
+pub mod limit_order_evaluator;
+pub mod dca_scheduler;
+pub mod trade_executor;
+
+use std::sync::Arc;
+
+use crate::database::{CassandraClient, RedisClient, BotCacheRedis};
+
+pub struct WorkerContext {
+    pub cassandra: Arc<CassandraClient>,
+    pub redis: Arc<RedisClient>,
+    pub bot_cache: Arc<BotCacheRedis>,
+}
+
+impl WorkerContext {
+    pub fn new(
+        cassandra: Arc<CassandraClient>,
+        redis: Arc<RedisClient>,
+        bot_cache: Arc<BotCacheRedis>,
+    ) -> Self {
+        Self {
+            cassandra,
+            redis,
+            bot_cache,
+        }
+    }
+}
+
+/// Initialize and spawn all background workers
+pub async fn start_all_workers(context: Arc<WorkerContext>) {
+    tracing::info!("Starting background workers...");
+    
+    // Spawn wallet monitoring worker for Copy Trading
+    let wallet_context = context.clone();
+    tokio::spawn(async move {
+        wallet_monitor::run_wallet_monitor(wallet_context).await;
+    });
+    
+    // Spawn token launch detector for Sniper
+    let sniper_context = context.clone();
+    tokio::spawn(async move {
+        token_launch_detector::run_launch_detector(sniper_context).await;
+    });
+    
+    // Spawn limit order evaluator
+    let limit_order_context = context.clone();
+    tokio::spawn(async move {
+        limit_order_evaluator::run_limit_order_evaluator(limit_order_context).await;
+    });
+    
+    // Spawn DCA scheduler
+    let dca_context = context.clone();
+    tokio::spawn(async move {
+        dca_scheduler::run_dca_scheduler(dca_context).await;
+    });
+    
+    // Spawn trade executor
+    let executor_context = context.clone();
+    tokio::spawn(async move {
+        trade_executor::run_trade_executor(executor_context).await;
+    });
+    
+    tracing::info!("All background workers started");
+}

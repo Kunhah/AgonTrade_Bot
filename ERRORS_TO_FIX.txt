@@ -1,0 +1,23 @@
+BATCH 1: Broker Constructors (4 fixes - simple)
+Line 89: BinanceSpot::new(api_key, secret_key, false) → remove false
+Line 90: BinanceFutures::new(api_key, secret_key, false) → remove false
+Line 91: CoinbasePro::new(api_key, secret_key, passphrase, false) → remove false  
+Line 92: Kraken::new(api_key, secret_key, false) → remove false
+
+BATCH 2: OnChainBroker error conversions (4 fixes)
+Lines 197, 202, 210, 215: Box<dyn StdError + Send + Sync> → already in code, need to remove conversions
+
+BATCH 3: WebSocket String conversions (4 fixes)
+Coinbase 304: subscribe_msg.to_string() → subscribe_msg.to_string().into()
+Coinbase 346: heartbeat.to_string() → heartbeat.to_string().into()
+Kraken 318: subscribe_msg.to_string() → subscribe_msg.to_string().into()
+
+BATCH 4: WebSocket parse patterns (6 fixes)
+All brokers: if let Some(kline) = parse_X(&text) → if let Ok(kline) = parse_X(&json)
+Need to parse text as JSON first
+
+BATCH 5: Other fixes
+- TradingEngine fields
+- DateTime conversions
+- DEX Copy derive
+- Technical indicator API

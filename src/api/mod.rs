@@ -1,0 +1,195 @@
+pub mod auth;
+pub mod users;
+pub mod trading_bots;
+pub mod trading;
+pub mod broker_endpoints;
+pub mod solana_swaps;
+pub mod evm_swaps;
+pub mod public_trading;
+pub mod free_tier;
+pub mod monte_carlo;
+pub mod limit_orders;
+pub mod dca;
+pub mod portfolio;
+pub mod copy_trading;
+pub mod sniper;
+
+use axum::{
+    http::StatusCode,
+    response::Json,
+    routing::{get, post, put, delete},
+    Router,
+    extract::{Extension, State},
+    middleware,
+};
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use std::sync::Arc;
+use tower_http::cors::CorsLayer;
+use crate::security::auth::{AuthService, jwt_auth_middleware, create_rate_limit_middleware};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool, // will be deleted because it won't be used anymore
+    pub auth_service: Arc<AuthService>,
+    pub cassandra: Arc<crate::database::cassandra::CassandraClient>,
+}
+
+pub fn create_router(pool: PgPool, auth_service: Arc<AuthService>, cassandra: Arc<crate::database::cassandra::CassandraClient>) -> Router {
+    let app_state = AppState {
+        pool,
+        auth_service: auth_service.clone(),
+        cassandra,
+    };
+    // Create public routes (no authentication required)
+    // These endpoints collect 0.97% fee on-chain via smart contract
+    let public_routes = Router::new()
+        .route("/health", get(health_check))
+        .route("/api/auth/login", post(auth::login))
+        .route("/api/auth/register", post(free_tier::register_free_tier))
+        
+        // Fee and tier information (public)
+        .route("/api/fees", get(public_trading::get_fee_info))
+        .route("/api/tiers", get(free_tier::get_all_tiers_info))
+        .route("/api/tiers/free", get(free_tier::get_free_tier_info))
+        
+        // Public market data (no auth required)
+        .route("/api/public/tokens", get(public_trading::get_supported_tokens))
+        .route("/api/public/prices", get(public_trading::get_market_prices))
+        .route("/api/public/gas", get(public_trading::get_gas_prices))
+        .route("/api/public/quote", post(public_trading::get_quick_quote))
+        .route("/api/public/estimate", post(public_trading::estimate_transaction_cost))
+        
+        // Public Solana swap endpoints (0.97% on-chain fee via Swap.rs program)
+        .route("/api/solana/quote", post(solana_swaps::get_swap_quote))
+        .route("/api/solana/swap", post(solana_swaps::execute_swap))
+        .route("/api/solana/status/{signature}", get(solana_swaps::get_transaction_status))
+        
+        // Public EVM swap endpoints (0.97% on-chain fee via SwapLib.sol)
+        .route("/api/evm/chains", get(evm_swaps::get_supported_chains))
+        .route("/api/evm/quote", post(evm_swaps::get_swap_quote))
+        .route("/api/evm/build-tx", post(evm_swaps::build_transaction))
+        .route("/api/evm/swap", post(evm_swaps::execute_swap))
+        .route("/api/evm/status/{chain}/{tx_hash}", get(evm_swaps::get_transaction_status));
+    
+    // Create protected routes with JWT authentication and tier-based rate limiting
+    let protected_routes = Router::new()
+        // User management endpoints  
+        .route("/api/users", post(users::create_user))
+        .route("/api/users/me", get(users::get_current_user))
+        .route("/api/users/me", put(users::update_current_user))
+        
+        // Trading bot endpoints with tier-based limits
+        .route("/api/bots", 
+            get(trading_bots::list_bots)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("get_bots"))))
+        .route("/api/bots",
+            post(trading_bots::create_bot)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("create_bot"))))
+        .route("/api/bots/indicators", get(trading_bots::list_indicators))
+        .route("/api/bots/{id}", get(trading_bots::get_bot))
+        .route("/api/bots/{id}", put(trading_bots::update_bot))
+        .route("/api/bots/{id}", 
+            delete(trading_bots::delete_bot)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("delete_bot"))))
+        .route("/api/bots/{id}/start", post(trading_bots::start_bot))
+        .route("/api/bots/{id}/stop", post(trading_bots::stop_bot))
+        .route("/api/bots/{id}/performance", get(trading_bots::get_bot_performance))
+        
+        // Trading endpoints with strict tier-based limits
+        .route("/api/trading/buy", 
+            post(trading::buy_order)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("buy_trade"))))
+        .route("/api/trading/sell", 
+            post(trading::sell_order)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("sell_trade"))))
+        .route("/api/trading/history/{bot_id}", get(trading::get_trading_history))
+        
+        // Monte Carlo simulation endpoints with tier-based limits
+        .route("/api/monte-carlo", 
+            post(monte_carlo::create_simulation)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("monte_carlo_simulations"))))
+        .route("/api/monte-carlo/{id}", get(monte_carlo::get_simulation))
+        .route("/api/monte-carlo/bot/{bot_id}", get(monte_carlo::list_bot_simulations))
+        
+        // Broker endpoints with market data limits
+        .route("/api/brokers", get(broker_endpoints::get_supported_brokers))
+        .route("/api/brokers/symbols", get(broker_endpoints::get_broker_symbols))
+        .route("/api/brokers/market-data", 
+            get(broker_endpoints::get_market_data)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("get_market_data"))))
+        .route("/api/brokers/leverage", post(broker_endpoints::set_leverage))
+        .route("/api/brokers/positions", get(broker_endpoints::get_positions))
+        
+        // Authenticated Solana swap endpoints (tier-based benefits: analytics, history, reduced/no fees)
+        .route("/api/solana/history", get(solana_swaps::get_user_swap_history))
+        .route("/api/solana/analytics", get(solana_swaps::get_user_analytics))
+        
+        // Authenticated EVM swap endpoints (tier-based benefits: analytics, history, reduced/no fees)
+        .route("/api/evm/history", get(evm_swaps::get_user_swap_history))
+        .route("/api/evm/analytics", get(evm_swaps::get_user_analytics))
+        
+        // Free tier usage tracking
+        .route("/api/tier/usage", get(free_tier::get_free_tier_usage))
+        
+        // Limit Orders endpoints with tier-based limits
+        .route("/api/limit-orders",
+            post(limit_orders::create_limit_order)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("active_limit_orders"))))
+        .route("/api/limit-orders", get(limit_orders::list_limit_orders))
+        .route("/api/limit-orders/{id}", get(limit_orders::get_limit_order))
+        .route("/api/limit-orders/{id}", put(limit_orders::update_limit_order))
+        .route("/api/limit-orders/{id}", delete(limit_orders::delete_limit_order))
+        
+        // DCA Strategy endpoints with tier-based limits
+        .route("/api/dca",
+            post(dca::create_dca_strategy)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("active_dca_strategies"))))
+        .route("/api/dca", get(dca::list_dca_strategies))
+        .route("/api/dca/{id}", get(dca::get_dca_strategy))
+        .route("/api/dca/{id}", put(dca::update_dca_strategy))
+        .route("/api/dca/{id}", delete(dca::delete_dca_strategy))
+        
+        // Portfolio Management endpoints
+        .route("/api/portfolio", get(portfolio::get_portfolio_summary))
+        .route("/api/portfolio/sync", post(portfolio::sync_portfolio))
+        .route("/api/portfolio/sources", post(portfolio::add_portfolio_source))
+        .route("/api/portfolio/holdings", get(portfolio::list_holdings))
+        
+        // Copy Trading endpoints with tier-based limits
+        .route("/api/copy-trading",
+            post(copy_trading::create_copy_trading_config)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("copy_trading_wallets"))))
+        .route("/api/copy-trading", get(copy_trading::list_copy_trading_configs))
+        .route("/api/copy-trading/{id}", get(copy_trading::get_copy_trading_config))
+        .route("/api/copy-trading/{id}", put(copy_trading::update_copy_trading_config))
+        .route("/api/copy-trading/{id}", delete(copy_trading::delete_copy_trading_config))
+        
+        // Sniper endpoints with tier-based limits
+        .route("/api/sniper",
+            post(sniper::create_sniper_config)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("active_sniper_configs"))))
+        .route("/api/sniper", get(sniper::list_sniper_configs))
+        .route("/api/sniper/{id}", get(sniper::get_sniper_config))
+        .route("/api/sniper/{id}", put(sniper::update_sniper_config))
+        .route("/api/sniper/{id}", delete(sniper::delete_sniper_config))
+        
+        // Apply JWT authentication middleware to all protected routes
+        .route_layer(middleware::from_fn_with_state(auth_service.clone(), jwt_auth_middleware));
+    
+    // Combine public and protected routes
+    Router::new()
+        .merge(public_routes)
+        .merge(protected_routes)
+        .with_state(app_state)
+        .layer(CorsLayer::permissive())
+}
+
+async fn health_check() -> Json<Value> {
+    Json(json!({
+        "status": "healthy",
+        "service": "Kairos Trading Bot Platform",
+        "motto": "Fortune's Right Moment",
+        "timestamp": chrono::Utc::now()
+    }))
+}

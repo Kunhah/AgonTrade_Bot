@@ -1,0 +1,856 @@
+use anyhow::{Context, Result};
+use scylla::client::session::Session;
+use scylla::client::session_builder::SessionBuilder;
+use scylla::statement::Consistency;
+use scylla::statement::Statement;
+use scylla::serialize::row::SerializeRow;
+use scylla::value::Row;
+use scylla::response::query_result::QueryResult;
+use scylla::deserialize::row::DeserializeRow;
+use std::sync::Arc;
+use tracing::{info, error};
+
+pub struct CassandraClient {
+    session: Arc<Session>,
+}
+
+impl CassandraClient {
+    pub async fn new(nodes: Vec<String>, keyspace: &str) -> Result<Self> {
+        info!("🔌 Connecting to Cassandra cluster: {:?}", nodes);
+        
+        let mut session_builder = SessionBuilder::new();
+        for node in nodes {
+            session_builder = session_builder.known_node(node);
+        }
+        
+        let session = session_builder
+            .build()
+            .await
+            .context("Failed to connect to Cassandra")?;
+        
+        info!("✅ Connected to Cassandra cluster");
+        
+        let client = CassandraClient {
+            session: Arc::new(session),
+        };
+        
+        client.initialize_keyspace(keyspace).await?;
+        client.initialize_schema().await?;
+        
+        Ok(client)
+    }
+
+    /// Optional helper to clear all bot performance counters.
+    /// Useful when you can't rely on TTLs (counters don't support them) but want a fresh start.
+    pub async fn truncate_bot_counters(&self) -> Result<()> {
+        self.session
+            .query_unpaged("TRUNCATE bot_performance_counters", &[])
+            .await
+            .context("Failed to truncate bot_performance_counters")?;
+        Ok(())
+    }
+    
+    pub async fn from_env() -> Result<Self> {
+        let nodes_str = std::env::var("CASSANDRA_NODES")
+            .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
+        let nodes: Vec<String> = nodes_str.split(',').map(|s| s.to_string()).collect();
+        let keyspace = std::env::var("CASSANDRA_KEYSPACE")
+            .unwrap_or_else(|_| "kairos".to_string());
+        
+        Self::new(nodes, &keyspace).await
+    }
+    
+    async fn initialize_keyspace(&self, keyspace: &str) -> Result<()> {
+        info!("🔧 Initializing Cassandra keyspace: {}", keyspace);
+        
+        // IMPORTANT: Replication factor 3 is the default for production-ready deployments
+        // This ensures data durability and availability with QUORUM consistency
+        let replication_factor = std::env::var("CASSANDRA_REPLICATION_FACTOR")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(3); // Default to RF=3 for production
+        
+        let create_keyspace_query = format!(
+            "CREATE KEYSPACE IF NOT EXISTS {} WITH replication = {{\
+                'class': 'SimpleStrategy', 'replication_factor': {}\
+            }} AND durable_writes = true",
+            keyspace, replication_factor
+        );
+        
+        self.session
+            .query_unpaged(create_keyspace_query, &[])
+            .await
+            .context("Failed to create keyspace")?;
+        
+        self.session
+            .use_keyspace(keyspace, false)
+            .await
+            .context("Failed to use keyspace")?;
+        
+        info!("✅ Keyspace {} initialized (replication_factor={})", keyspace, replication_factor);
+        Ok(())
+    }
+    
+    async fn initialize_schema(&self) -> Result<()> {
+        info!("📊 Initializing Cassandra schema for trading data and analytics");
+        
+        let schema_queries = vec![
+            // Trading bots table - partitioned by user_id for efficient user queries
+            // CRITICAL: Uses QUORUM consistency for bot configuration to ensure data safety
+            // COMPLETE SCHEMA: Includes ALL fields from PostgreSQL TradingBot model
+            r#"
+            CREATE TABLE IF NOT EXISTS trading_bots (
+                id uuid,
+                user_id uuid,
+                bot_id uuid,
+                name text,
+                broker text,
+                symbol text,
+                timeframe text,
+                is_active boolean,
+                is_minimal boolean,
+                simulation_mode boolean,
+                
+                -- Instance coordination (horizontal scaling)
+                instance_id text,
+                heartbeat_at timestamp,
+                lease_expires_at timestamp,
+                last_signal_at timestamp,
+                
+                -- Trading parameters
+                sensitivity_buy decimal,
+                sensitivity_sell decimal,
+                threshold decimal,
+                quantity decimal,
+                
+                -- Stop loss parameters
+                stop_loss_partial decimal,
+                stop_loss_lower_half_average decimal,
+                stop_loss_last decimal,
+                stop_loss_trailing_start decimal,
+                stop_loss_trailing_end decimal,
+                
+                -- Take profit parameters
+                take_profit_partial decimal,
+                take_profit_lower_half_average decimal,
+                take_profit_last decimal,
+                take_profit_trailing_start decimal,
+                take_profit_trailing_end decimal,
+                
+                -- Technical indicators periods
+                ema_short_period int,
+                ema_long_period int,
+                bollinger_period int,
+                signal_period int,
+                tenkan_period int,
+                kijun_period int,
+                senkou_span_b_period int,
+                chikou_span_period int,
+                
+                -- Strategy exponents
+                ema_exponent decimal,
+                bollinger_exponent decimal,
+                macd_exponent decimal,
+                rsi_exponent decimal,
+                vwap_exponent decimal,
+                ichimoku_exponent decimal,
+                selling_exponent decimal,
+                
+                -- API credentials (encrypted)
+                api_key_encrypted text,
+                secret_key_encrypted text,
+                passphrase_encrypted text,
+                
+                -- Futures trading parameters (Binance Futures, etc.)
+                leverage int,
+                margin_type text,  -- ISOLATED or CROSSED
+                position_side text,  -- BOTH, LONG, SHORT
+                indicator_config text,
+                
+                -- Performance metrics
+                profit decimal,
+                total_trades int,
+                winning_trades int,
+                
+                created_at timestamp,
+                updated_at timestamp,
+
+                isVolumeBased boolean,
+                
+                PRIMARY KEY (user_id, bot_id)
+            ) WITH CLUSTERING ORDER BY (bot_id ASC)
+              AND comment = 'Trading bots configuration and performance data - QUORUM consistency'
+            "#,
+            
+            // Trading history table - time-series data partitioned by bot_id
+            r#"
+            CREATE TABLE IF NOT EXISTS trading_history (
+                bot_id uuid,
+                timestamp timestamp,
+                trade_id uuid,
+                order_type text,
+                quantity decimal,
+                price decimal,
+                total_amount decimal,
+                profit_loss decimal,
+                
+                PRIMARY KEY (bot_id, timestamp, trade_id)
+            ) WITH CLUSTERING ORDER BY (timestamp DESC, trade_id ASC)
+              AND comment = 'Time-series trading history for analytical queries'
+              AND default_time_to_live = 7776000
+            "#,
+
+            r#"
+            CREATE TABLE IF NOT EXISTS bot_performance_counters (
+            bot_id uuid PRIMARY KEY,
+            total_trades counter,
+            winning_trades counter
+            )
+            "#,
+
+            r#"
+            CREATE TABLE IF NOT EXISTS bot_performance_metrics (
+            bot_id uuid PRIMARY KEY,
+            total_profit_loss double,   -- use double (or decimal if you prefer)
+            max_profit double,
+            max_loss double,
+            updated_at timestamp
+            )
+            "#,
+
+            // Technical indicators table - time-series data partitioned by bot_id
+            r#"
+            CREATE TABLE IF NOT EXISTS technical_indicators (
+                bot_id uuid,
+                timestamp timestamp,
+                
+                -- Price data
+                price decimal,
+                volume decimal,
+                
+                -- EMA indicators
+                short_ema decimal,
+                long_ema decimal,
+                
+                -- Bollinger Bands
+                upper_band decimal,
+                lower_band decimal,
+                middle_band decimal,
+                
+                -- MACD
+                macd decimal,
+                signal decimal,
+                histogram decimal,
+                
+                -- RSI
+                rsi decimal,
+                
+                -- VWAP
+                vwap decimal,
+                
+                -- Ichimoku Cloud
+                tenkan_sen decimal,
+                kijun_sen decimal,
+                senkou_span_a decimal,
+                senkou_span_b decimal,
+                chikou_span decimal,
+                
+                PRIMARY KEY (bot_id, timestamp)
+            ) WITH CLUSTERING ORDER BY (timestamp DESC)
+              AND comment = 'Time-series technical indicators for trading analysis'
+              AND default_time_to_live = 7776000
+            "#,
+            
+            // Monte Carlo simulation results - partitioned by user_id
+            r#"
+            CREATE TABLE IF NOT EXISTS monte_carlo_simulations (
+                user_id uuid,
+                bot_id uuid,
+                simulation_id uuid,
+                simulation_name text,
+                iterations int,
+                initial_balance decimal,
+                final_balance_avg decimal,
+                final_balance_std decimal,
+                max_drawdown decimal,
+                win_rate decimal,
+                sharpe_ratio decimal,
+                parameters text,  // JSON string
+                created_at timestamp,
+                
+                PRIMARY KEY (user_id, bot_id, simulation_id)
+            ) WITH CLUSTERING ORDER BY (bot_id ASC, simulation_id DESC)
+              AND comment = 'Monte Carlo simulation results for strategy validation'
+            "#,
+            
+            // Backtest results - partitioned by user_id
+            r#"
+            CREATE TABLE IF NOT EXISTS backtest_results (
+                user_id uuid,
+                bot_id uuid,
+                backtest_id uuid,
+                backtest_name text,
+                start_date timestamp,
+                end_date timestamp,
+                initial_balance decimal,
+                final_balance decimal,
+                total_trades int,
+                winning_trades int,
+                losing_trades int,
+                win_rate decimal,
+                profit_loss decimal,
+                max_drawdown decimal,
+                sharpe_ratio decimal,
+                parameters text,  // JSON string
+                created_at timestamp,
+                
+                PRIMARY KEY (user_id, bot_id, backtest_id)
+            ) WITH CLUSTERING ORDER BY (bot_id ASC, backtest_id DESC)
+              AND comment = 'Historical backtest results for strategy analysis'
+            "#,
+            
+            // User monthly analytics - partitioned by user_id
+            r#"
+            CREATE TABLE IF NOT EXISTS user_monthly_analytics (
+                user_id uuid,
+                month timestamp,  // First day of month (e.g., 2025-10-01)
+                
+                -- Trading metrics
+                total_trades int,
+                winning_trades int,
+                losing_trades int,
+                win_rate decimal,
+                
+                -- Profit/Loss
+                total_profit decimal,
+                total_loss decimal,
+                net_profit_loss decimal,
+                profit_percentage decimal,
+                
+                -- Volume metrics
+                total_volume_traded decimal,
+                average_trade_size decimal,
+                
+                -- Risk metrics
+                max_drawdown decimal,
+                sharpe_ratio decimal,
+                
+                -- Bot activity
+                active_bots int,
+                total_bot_hours decimal,
+                
+                -- Additional analytics
+                best_performing_symbol text,
+                worst_performing_symbol text,
+                total_fees_paid decimal,
+                
+                updated_at timestamp,
+                
+                PRIMARY KEY (user_id, month)
+            ) WITH CLUSTERING ORDER BY (month DESC)
+              AND comment = 'Monthly aggregated analytics per user for performance tracking'
+            "#,
+            
+            // Bot daily performance - partitioned by bot_id for granular tracking
+            r#"
+            CREATE TABLE IF NOT EXISTS bot_daily_performance (
+                bot_id uuid,
+                date date,
+                
+                -- Daily metrics
+                trades_count int,
+                winning_trades int,
+                losing_trades int,
+                win_rate decimal,
+                daily_profit_loss decimal,
+                daily_volume decimal,
+                
+                -- Intraday metrics
+                max_drawdown decimal,
+                peak_profit decimal,
+                hours_active decimal,
+                
+                -- Market conditions
+                average_spread decimal,
+                average_price decimal,
+                volatility decimal,
+                
+                updated_at timestamp,
+                
+                PRIMARY KEY (bot_id, date)
+            ) WITH CLUSTERING ORDER BY (date DESC)
+              AND comment = 'Daily performance metrics per bot for detailed analytics'
+              AND default_time_to_live = 31536000
+            "#,
+            
+            // Copy Trading Configurations - track wallets to replicate
+            r#"
+            CREATE TABLE IF NOT EXISTS copy_trading_configs (
+                user_id uuid,
+                config_id uuid,
+                wallet_address text,
+                chain text,
+                broker text,
+                is_active boolean,
+                
+                -- Copy parameters
+                copy_buy boolean,
+                copy_sell boolean,
+                min_value_usd decimal,
+                max_value_usd decimal,
+                copy_percentage decimal,
+                
+                -- Filters
+                allowed_tokens list<text>,
+                blocked_tokens list<text>,
+                min_liquidity_usd decimal,
+                
+                -- Statistics
+                total_trades_copied int,
+                total_profit_loss decimal,
+                success_rate decimal,
+                
+                created_at timestamp,
+                updated_at timestamp,
+                
+                PRIMARY KEY (user_id, config_id)
+            ) WITH comment = 'Copy trading wallet configurations with filters and stats'
+            "#,
+            
+            // Limit Orders - trigger-based automated trading
+            r#"
+            CREATE TABLE IF NOT EXISTS limit_orders (
+                user_id uuid,
+                order_id uuid,
+                bot_id uuid,
+                broker text,
+                symbol text,
+                order_type text,
+                is_active boolean,
+                
+                -- Trigger conditions
+                trigger_type text,
+                trigger_price decimal,
+                trigger_percentage decimal,
+                trigger_market_cap decimal,
+                
+                -- Order parameters
+                side text,
+                quantity decimal,
+                max_slippage decimal,
+                
+                -- Execution tracking
+                status text,
+                triggered_at timestamp,
+                executed_at timestamp,
+                executed_price decimal,
+                executed_quantity decimal,
+                
+                created_at timestamp,
+                expires_at timestamp,
+                
+                PRIMARY KEY (user_id, order_id)
+            ) WITH CLUSTERING ORDER BY (order_id DESC)
+              AND comment = 'Limit orders with price/percentage/market-cap triggers'
+            "#,
+            
+            // DCA Strategies - dollar-cost averaging schedules
+            r#"
+            CREATE TABLE IF NOT EXISTS dca_strategies (
+                user_id uuid,
+                strategy_id uuid,
+                bot_id uuid,
+                broker text,
+                symbol text,
+                is_active boolean,
+                
+                -- Schedule parameters
+                interval_type text,
+                interval_value int,
+                next_execution_at timestamp,
+                
+                -- Investment parameters
+                amount_per_execution decimal,
+                total_budget decimal,
+                remaining_budget decimal,
+                
+                -- Execution tracking
+                total_executions int,
+                successful_executions int,
+                failed_executions int,
+                total_invested decimal,
+                average_buy_price decimal,
+                
+                created_at timestamp,
+                last_execution_at timestamp,
+                expires_at timestamp,
+                
+                PRIMARY KEY (user_id, strategy_id)
+            ) WITH comment = 'Dollar-cost averaging strategies with interval scheduling'
+            "#,
+            
+            // Sniper Configurations - new token launch sniping
+            r#"
+            CREATE TABLE IF NOT EXISTS sniper_configs (
+                user_id uuid,
+                config_id uuid,
+                chain text,
+                dex text,
+                is_active boolean,
+                
+                -- Snipe parameters
+                min_liquidity_usd decimal,
+                max_liquidity_usd decimal,
+                min_market_cap decimal,
+                max_market_cap decimal,
+                buy_amount decimal,
+                max_slippage decimal,
+                
+                -- Safety filters
+                check_honeypot boolean,
+                check_contract_verified boolean,
+                min_holders int,
+                blacklisted_deployers list<text>,
+                
+                -- Auto-sell parameters
+                take_profit_percentage decimal,
+                stop_loss_percentage decimal,
+                auto_sell_after_seconds int,
+                
+                -- Statistics
+                total_snipes int,
+                successful_snipes int,
+                failed_snipes int,
+                total_profit_loss decimal,
+                
+                created_at timestamp,
+                updated_at timestamp,
+                
+                PRIMARY KEY (user_id, config_id)
+            ) WITH comment = 'Sniper configurations for new token launches with safety filters'
+            "#,
+            
+            // Portfolio Holdings - aggregate multi-source holdings
+            r#"
+            CREATE TABLE IF NOT EXISTS portfolio_holdings (
+                user_id uuid,
+                source_type text,
+                source_id text,
+                token_symbol text,
+                chain text,
+                
+                -- Holdings data
+                quantity decimal,
+                average_buy_price decimal,
+                current_price decimal,
+                value_usd decimal,
+                
+                -- PNL tracking
+                unrealized_pnl decimal,
+                unrealized_pnl_percentage decimal,
+                realized_pnl decimal,
+                
+                -- Source metadata
+                wallet_address text,
+                exchange_name text,
+                protocol_name text,
+                
+                last_synced_at timestamp,
+                updated_at timestamp,
+                
+                PRIMARY KEY (user_id, source_type, source_id, token_symbol)
+            ) WITH comment = 'Portfolio holdings aggregated from CEX, DEX, DeFi with PNL tracking'
+            "#,
+            
+            // Copy Trading Execution History
+            r#"
+            CREATE TABLE IF NOT EXISTS copy_trade_executions (
+                config_id uuid,
+                execution_id uuid,
+                wallet_address text,
+                
+                -- Trade details
+                token_symbol text,
+                side text,
+                original_quantity decimal,
+                copied_quantity decimal,
+                original_price decimal,
+                executed_price decimal,
+                
+                -- Results
+                profit_loss decimal,
+                timestamp timestamp,
+                
+                PRIMARY KEY (config_id, execution_id)
+            ) WITH CLUSTERING ORDER BY (execution_id DESC)
+              AND comment = 'Execution history for copy trading'
+              AND default_time_to_live = 7776000
+            "#,
+
+            // Users table - Core user data with QUORUM consistency for security
+            r#"
+            CREATE TABLE IF NOT EXISTS users (
+                user_id uuid PRIMARY KEY,
+                username text,
+                email text,
+                password_hash text,
+                tier text,
+                is_active boolean,
+                email_verified boolean,
+                two_factor_enabled boolean,
+                two_factor_secret text,
+                created_at timestamp,
+                updated_at timestamp,
+                last_login_at timestamp
+            ) WITH comment = 'User accounts - QUORUM consistency for auth operations'
+            "#,
+            
+            // Users by email - for login lookups
+            r#"
+            CREATE TABLE IF NOT EXISTS users_by_email (
+                email text PRIMARY KEY,
+                user_id uuid
+            ) WITH comment = 'Email to user_id lookup for login'
+            "#,
+            
+            // Users by username - for username uniqueness checks
+            r#"
+            CREATE TABLE IF NOT EXISTS users_by_username (
+                username text PRIMARY KEY,
+                user_id uuid
+            ) WITH comment = 'Username to user_id lookup for uniqueness'
+            "#,
+            
+            // Auth tokens table - JWT refresh tokens with TTL
+            r#"
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                user_id uuid,
+                token_id uuid,
+                token_hash text,
+                device_info text,
+                ip_address text,
+                is_revoked boolean,
+                created_at timestamp,
+                expires_at timestamp,
+                last_used_at timestamp,
+                PRIMARY KEY (user_id, token_id)
+            ) WITH CLUSTERING ORDER BY (token_id DESC)
+              AND default_time_to_live = 2592000
+              AND comment = 'JWT refresh tokens with 30-day TTL'
+            "#,
+            
+            // User API keys - for programmatic access
+            r#"
+            CREATE TABLE IF NOT EXISTS user_api_keys (
+                user_id uuid,
+                key_id uuid,
+                key_hash text,
+                key_name text,
+                permissions list<text>,
+                is_active boolean,
+                last_used_at timestamp,
+                created_at timestamp,
+                expires_at timestamp,
+                PRIMARY KEY (user_id, key_id)
+            ) WITH CLUSTERING ORDER BY (key_id DESC)
+              AND comment = 'User API keys for programmatic access'
+            "#,
+            
+            // Rate limiting - track API usage per user
+            r#"
+            CREATE TABLE IF NOT EXISTS rate_limit_counters (
+                user_id uuid,
+                action text,
+                window_start timestamp,
+                count counter,
+                PRIMARY KEY ((user_id, action), window_start)
+            ) WITH CLUSTERING ORDER BY (window_start DESC)
+              
+              AND comment = 'Rate limiting counters with 24-hour TTL'
+            "#,
+            //AND default_time_to_live = 86400
+            
+            // User tier configurations - cached tier limits
+            r#"
+            CREATE TABLE IF NOT EXISTS user_tier_limits (
+                tier text PRIMARY KEY,
+                max_bots int,
+                max_api_calls_per_minute int,
+                max_trades_per_day int,
+                features_enabled list<text>,
+                created_at timestamp,
+                updated_at timestamp
+            ) WITH comment = 'Tier-based rate limits and feature access'
+            "#,
+        ];
+        
+        for query in schema_queries {
+            self.session
+                .query_unpaged(query, &[])
+                .await
+                .context("Failed to create table")?;
+        }
+
+        // Ensure the id column exists for indexed lookups (older deployments may miss it).
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD id uuid", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name id because it conflicts")
+                || msg.contains("Column id was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add id column to trading_bots");
+            }
+            info!("trading_bots.id column already exists, skipping alter");
+        }
+
+        // Ensure indicator_config column exists for storing serialized indicator settings.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD indicator_config text", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name indicator_config because it conflicts")
+                || msg.contains("Column indicator_config was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add indicator_config column to trading_bots");
+            }
+            info!("trading_bots.indicator_config column already exists, skipping alter");
+        }
+
+        // Create index on id for single-column lookups.
+        if let Err(err) = self
+            .session
+            .query_unpaged("CREATE INDEX IF NOT EXISTS trading_bots_id_idx ON trading_bots (id)", &[])
+            .await
+        {
+            let msg = err.to_string();
+            if !msg.contains("already exists") {
+                return Err(err).context("Failed to create index on trading_bots.id");
+            } else {
+                info!("trading_bots_id_idx already exists");
+            }
+        }
+
+        info!("✅ Cassandra schema initialized successfully");
+        info!("   - trading_bots: Partitioned by user_id (QUORUM consistency)");
+        info!("   - trading_history: Time-series by bot_id (90 day TTL, ONE consistency)");
+        info!("   - technical_indicators: Time-series by bot_id (90 day TTL, ONE consistency)");
+        info!("   - monte_carlo_simulations: Partitioned by user_id/bot_id (ONE consistency)");
+        info!("   - backtest_results: Partitioned by user_id/bot_id (ONE consistency)");
+        info!("   - user_monthly_analytics: Partitioned by user_id (ONE consistency)");
+        info!("   - bot_daily_performance: Partitioned by bot_id (1 year TTL, ONE consistency)");
+        info!("   - copy_trading_configs: Partitioned by user_id (ONE consistency)");
+        info!("   - limit_orders: Partitioned by user_id (ONE consistency)");
+        info!("   - dca_strategies: Partitioned by user_id (ONE consistency)");
+        info!("   - sniper_configs: Partitioned by user_id (ONE consistency)");
+        info!("   - portfolio_holdings: Partitioned by user_id/source/token (ONE consistency)");
+        info!("   - copy_trade_executions: Partitioned by config_id (90 day TTL, ONE consistency)");
+        
+        Ok(())
+    }
+    
+    pub fn session(&self) -> Arc<Session> {
+        Arc::clone(&self.session)
+    }
+
+    pub async fn execute_void(
+        &self,
+        query: &str,
+        params: impl SerializeRow,
+        consistency: Consistency,
+    ) -> Result<()> {
+        let mut stmt = Statement::new(query);
+        stmt.set_consistency(consistency);
+
+        self.session
+            .query_unpaged(stmt, params)
+            .await
+            .context("Failed executing Cassandra write query")?;
+
+        Ok(())
+    }
+
+    pub async fn execute_rows(
+        &self,
+        query: &str,
+        params: impl SerializeRow,
+        consistency: Consistency,
+    ) -> Result<Vec<Row>> {
+
+        let mut stmt = Statement::new(query);
+        stmt.set_consistency(consistency);
+
+        // First get QueryResult
+        let qr = self.session
+            .query_unpaged(stmt, params)
+            .await
+            .context("Failed executing Cassandra query")?;
+
+        // Convert QueryResult → QueryRowsResult
+        let rows_result = qr
+            .into_rows_result()
+            .context("Cassandra query did not return rows")?;
+
+        // Iterate rows as Row objects
+        let mut out = Vec::with_capacity(rows_result.rows_num());
+
+        let mut iter = rows_result.rows::<Row>()?;
+        while let Some(row) = iter.next().transpose()? {
+            out.push(row);
+        }
+
+        Ok(out)
+    }
+
+    pub async fn execute_typed<T>(
+        &self,
+        query: &str,
+        params: impl SerializeRow,
+        consistency: Consistency,
+    ) -> Result<Vec<T>>
+    where
+        T: for<'r> DeserializeRow<'r, 'r>,
+    {
+        let mut stmt = Statement::new(query);
+        stmt.set_consistency(consistency);
+
+        let qr = self.session
+            .query_unpaged(stmt, params)
+            .await
+            .context("Failed executing Cassandra query")?;
+
+        let rows_result = qr
+            .into_rows_result()
+            .context("Cassandra query did not return rows")?;
+
+        let mut out = Vec::with_capacity(rows_result.rows_num());
+        let mut iter = rows_result.rows::<T>()?;
+        while let Some(row) = iter.next().transpose()? {
+            out.push(row);
+        }
+
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    
+    #[tokio::test]
+    #[ignore] // Requires running Cassandra instance
+    async fn test_cassandra_connection() {
+        let client = CassandraClient::new(
+            vec!["127.0.0.1:9042".to_string()],
+            "kairos_test"
+        ).await;
+        
+        assert!(client.is_ok());
+    }
+}

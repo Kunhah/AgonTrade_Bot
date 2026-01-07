@@ -1,0 +1,219 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Extension, Path,
+    },
+    response::Response,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
+
+#[derive(sqlx::FromRow)]
+struct BotRow {
+    id: Uuid,
+    name: String,
+    symbol: String,
+    is_active: bool,
+}
+
+pub type BroadcastTx = broadcast::Sender<String>;
+
+pub async fn websocket_handler(
+    ws: WebSocketUpgrade,
+    Extension(pool): Extension<PgPool>,
+    Extension(tx): Extension<BroadcastTx>,
+    Path(bot_id): Path<Uuid>,
+) -> Response {
+    ws.on_upgrade(move |socket| websocket_connection(socket, pool, tx, bot_id))
+}
+
+async fn websocket_connection(
+    mut socket: WebSocket,
+    pool: PgPool,
+    tx: BroadcastTx,
+    bot_id: Uuid,
+) {
+    // Verify bot exists
+    let bot = match sqlx::query_as::<_, BotRow>(
+        "SELECT id, name, symbol, is_active FROM trading_bots WHERE id = $1",
+    )
+    .bind(bot_id)
+    .fetch_optional(&pool)
+    .await
+    {
+        Ok(Some(bot)) => bot,
+        _ => {
+            let _ = socket
+                .send(Message::Text(
+                    json!({
+                        "error": "Bot not found",
+                        "bot_id": bot_id
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    // Send initial bot info
+    let welcome_msg = json!({
+        "type": "welcome",
+        "bot_id": bot.id,
+        "bot_name": bot.name,
+        "symbol": bot.symbol,
+        "is_active": bot.is_active,
+        "timestamp": chrono::Utc::now()
+    });
+
+    if socket
+        .send(Message::Text(welcome_msg.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // Subscribe to broadcasts for this bot
+    let mut rx = tx.subscribe();
+
+    // Handle incoming messages and broadcast updates
+    loop {
+        tokio::select! {
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if text == "ping" {
+                            let pong = json!({
+                                "type": "pong",
+                                "timestamp": chrono::Utc::now()
+                            });
+                            if socket.send(Message::Text(pong.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        break;
+                    }
+                    Some(Err(_)) => break,
+                    None => break,
+                    _ => {}
+                }
+            }
+
+            // Handle broadcast messages
+            broadcast_msg = rx.recv() => {
+                match broadcast_msg {
+                    Ok(msg) => {
+                        if let Ok(data) = serde_json::from_str::<serde_json::Value>(&msg) {
+                            if let Some(msg_bot_id) = data.get("bot_id").and_then(|v| v.as_str()) {
+                                if msg_bot_id == bot_id.to_string() {
+                                    if socket.send(Message::Text(msg.clone().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Connection closed
+    println!("WebSocket connection closed for bot: {}", bot_id);
+}
+
+// Function to broadcast technical indicators to WebSocket clients
+pub async fn broadcast_technical_indicators(
+    tx: &BroadcastTx,
+    indicators: &TechnicalIndicatorsWebSocket,
+) {
+    let message = json!({
+        "type": "technical_indicators",
+        "bot_id": indicators.bot_id,
+        "symbol": indicators.symbol,
+        "timestamp": indicators.timestamp,
+        "data": {
+            "price": indicators.price,
+            "volume": indicators.volume,
+            "rsi": indicators.rsi,
+            "vwap": indicators.vwap,
+            "macd": indicators.macd,
+            "signal": indicators.signal,
+            "ema_short": indicators.short_ema,
+            "ema_long": indicators.long_ema,
+            "bollinger_upper": indicators.upper_band,
+            "bollinger_lower": indicators.lower_band,
+            "ichimoku": {
+                "tenkan_sen": indicators.tenkan_sen,
+                "kijun_sen": indicators.kijun_sen,
+                "senkou_span_a": indicators.senkou_span_a,
+                "senkou_span_b": indicators.senkou_span_b
+            },
+            "signals": {
+                "buy_strength": indicators.buy_signals,
+                "sell_strength": indicators.sell_signals,
+                "recommendation": indicators.recommendation
+            }
+        }
+    });
+
+    let _ = tx.send(message.to_string());
+}
+
+// Function to broadcast market data updates
+pub async fn broadcast_market_data(
+    tx: &BroadcastTx,
+    market_data: &MarketData,
+    bot_id: Option<Uuid>,
+) {
+    let message = json!({
+        "type": "market_data",
+        "bot_id": bot_id,
+        "symbol": market_data.symbol,
+        "timestamp": market_data.timestamp,
+        "data": {
+            "price": market_data.price,
+            "volume": market_data.volume,
+            "change_24h": market_data.change_24h,
+            "change_percent_24h": market_data.change_percent_24h
+        }
+    });
+
+    let _ = tx.send(message.to_string());
+}
+
+// Function to broadcast trade execution updates
+pub async fn broadcast_trade_execution(
+    tx: &BroadcastTx,
+    bot_id: Uuid,
+    trade_type: &str,
+    quantity: rust_decimal::Decimal,
+    price: rust_decimal::Decimal,
+    profit_loss: Option<rust_decimal::Decimal>,
+) {
+    let message = json!({
+        "type": "trade_execution",
+        "bot_id": bot_id,
+        "timestamp": chrono::Utc::now(),
+        "data": {
+            "trade_type": trade_type,
+            "quantity": quantity,
+            "price": price,
+            "profit_loss": profit_loss,
+            "total_amount": quantity * price
+        }
+    });
+
+    let _ = tx.send(message.to_string());
+}
