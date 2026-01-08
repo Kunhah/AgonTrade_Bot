@@ -17,6 +17,7 @@ pub struct CassandraClient {
 impl CassandraClient {
     pub async fn new(nodes: Vec<String>, keyspace: &str) -> Result<Self> {
         info!("🔌 Connecting to Cassandra cluster: {:?}", nodes);
+        validate_keyspace(keyspace)?;
         
         let mut session_builder = SessionBuilder::new();
         for node in nodes {
@@ -56,7 +57,7 @@ impl CassandraClient {
         let nodes: Vec<String> = nodes_str.split(',').map(|s| s.to_string()).collect();
         let keyspace = std::env::var("CASSANDRA_KEYSPACE")
             .unwrap_or_else(|_| "kairos".to_string());
-        
+
         Self::new(nodes, &keyspace).await
     }
     
@@ -836,6 +837,22 @@ impl CassandraClient {
 
         Ok(out)
     }
+}
+
+fn validate_keyspace(keyspace: &str) -> Result<()> {
+    let mut chars = keyspace.chars();
+    let first = chars
+        .next()
+        .context("Keyspace name is empty")?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        anyhow::bail!("Invalid keyspace name: must start with a letter or underscore");
+    }
+    for ch in chars {
+        if !(ch.is_ascii_alphanumeric() || ch == '_') {
+            anyhow::bail!("Invalid keyspace name: only letters, numbers, and underscores allowed");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
