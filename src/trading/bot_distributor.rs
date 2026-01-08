@@ -316,7 +316,6 @@ impl BotDistributor {
 
             claimed.push(bot);
         }
-
         info!("✅ Claimed {} bots for instance {}", claimed.len(), instance_id);
         Ok(claimed)
     }

@@ -665,7 +665,6 @@ impl CassandraClient {
                 count counter,
                 PRIMARY KEY ((user_id, action), window_start)
             ) WITH CLUSTERING ORDER BY (window_start DESC)
-              
               AND comment = 'Rate limiting counters with 24-hour TTL'
             "#,
             //AND default_time_to_live = 86400
