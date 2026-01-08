@@ -5,14 +5,17 @@ use axum::{
     },
     response::Response,
 };
+use scylla::statement::Consistency;
+use scylla::DeserializeRow;
 use serde_json::json;
-use sqlx::PgPool;
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use std::sync::Arc;
 
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
+use crate::database::CassandraClient;
 
-#[derive(sqlx::FromRow)]
+#[derive(DeserializeRow)]
 struct BotRow {
     id: Uuid,
     name: String,
@@ -24,33 +27,46 @@ pub type BroadcastTx = broadcast::Sender<String>;
 
 pub async fn websocket_handler(
     ws: WebSocketUpgrade,
-    Extension(pool): Extension<PgPool>,
+    Extension(cassandra): Extension<Arc<CassandraClient>>,
     Extension(tx): Extension<BroadcastTx>,
     Path(bot_id): Path<Uuid>,
 ) -> Response {
-    ws.on_upgrade(move |socket| websocket_connection(socket, pool, tx, bot_id))
+    ws.on_upgrade(move |socket| websocket_connection(socket, cassandra, tx, bot_id))
 }
 
 async fn websocket_connection(
     mut socket: WebSocket,
-    pool: PgPool,
+    cassandra: Arc<CassandraClient>,
     tx: BroadcastTx,
     bot_id: Uuid,
 ) {
     // Verify bot exists
-    let bot = match sqlx::query_as::<_, BotRow>(
-        "SELECT id, name, symbol, is_active FROM trading_bots WHERE id = $1",
-    )
-    .bind(bot_id)
-    .fetch_optional(&pool)
-    .await
+    let query = "SELECT id, name, symbol, is_active FROM trading_bots WHERE id = ?";
+    let bot = match cassandra
+        .execute_typed::<BotRow>(query, (bot_id,), Consistency::Quorum)
+        .await
     {
-        Ok(Some(bot)) => bot,
-        _ => {
+        Ok(mut rows) => match rows.pop() {
+            Some(bot) => bot,
+            None => {
+                let _ = socket
+                    .send(Message::Text(
+                        json!({
+                            "error": "Bot not found",
+                            "bot_id": bot_id
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await;
+                return;
+            }
+        },
+        Err(_) => {
             let _ = socket
                 .send(Message::Text(
                     json!({
-                        "error": "Bot not found",
+                        "error": "Failed to load bot",
                         "bot_id": bot_id
                     })
                     .to_string()

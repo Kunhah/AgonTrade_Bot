@@ -1,5 +1,4 @@
 use tokio::sync::broadcast;
-use sqlx::PgPool;
 use uuid::Uuid;
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use std::collections::HashMap;
@@ -42,7 +41,6 @@ pub struct SharedBrokerInstance {
 }
 
 pub struct TradingEngine {
-    pub pool: PgPool,
     pub broadcast_tx: broadcast::Sender<String>,
     pub strategies: Arc<RwLock<HashMap<Uuid, EnhancedTradingStrategy>>>,
     pub calculators: Arc<RwLock<HashMap<Uuid, TechnicalIndicatorCalculator>>>,
@@ -58,7 +56,6 @@ pub struct TradingEngine {
 
 impl TradingEngine {
     pub fn new(
-        pool: PgPool,
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
         bot_cache: Arc<BotCacheRedis>,
@@ -70,7 +67,6 @@ impl TradingEngine {
             BotDistributor::new(cassandra.clone(), bot_cache.clone(), instance_manager.clone());
         
         Ok(Self {
-            pool,
             broadcast_tx,
             strategies: Arc::new(RwLock::new(HashMap::new())),
             calculators: Arc::new(RwLock::new(HashMap::new())),
@@ -87,22 +83,20 @@ impl TradingEngine {
 
     // Create simple engine with predefined settings
     pub fn new_simple(
-        pool: PgPool,
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
         bot_cache: Arc<BotCacheRedis>,
     ) -> Result<Self> {
-        Self::new(pool, broadcast_tx, cassandra, bot_cache, true)
+        Self::new(broadcast_tx, cassandra, bot_cache, true)
     }
 
     // Create advanced engine with customizable settings
     pub fn new_advanced(
-        pool: PgPool,
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
         bot_cache: Arc<BotCacheRedis>,
     ) -> Result<Self> {
-        Self::new(pool, broadcast_tx, cassandra, bot_cache, false)
+        Self::new(broadcast_tx, cassandra, bot_cache, false)
     }
 
     pub async fn start(&self) -> Result<()> {
@@ -499,7 +493,6 @@ impl TradingEngine {
 impl Clone for TradingEngine {
     fn clone(&self) -> Self {
         Self {
-            pool: self.pool.clone(),
             broadcast_tx: self.broadcast_tx.clone(),
             strategies: Arc::clone(&self.strategies),
             calculators: Arc::clone(&self.calculators),

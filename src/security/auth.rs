@@ -13,7 +13,6 @@ use axum::{
     Json,
 };
 use serde_json::json;
-use sqlx::PgPool;
 use scylla::statement::Consistency;
 
 use crate::database::cassandra::CassandraClient;
@@ -22,7 +21,7 @@ use scylla::DeserializeRow;
 
 #[derive(DeserializeRow)]
 struct TierRow {
-    tier: i32,
+    tier: Option<String>,
 }
 
 #[derive(DeserializeRow)]
@@ -58,6 +57,17 @@ impl UserTier {
             4 => UserTier::VIP,
             5 => UserTier::Enterprise,
             _ => UserTier::Free, // Default to Free for unknown values
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_lowercase().as_str() {
+            "basic" => UserTier::Basic,
+            "pro" => UserTier::Pro,
+            "advanced" => UserTier::Advanced,
+            "vip" => UserTier::VIP,
+            "enterprise" => UserTier::Enterprise,
+            _ => UserTier::Free,
         }
     }
 }
@@ -382,21 +392,10 @@ impl AuthService {
             .await
             .map_err(|e| anyhow!("Database error: {}", e))?;
 
-        let tier_val: i32 = if let Some(typed) = rows.into_iter().next() {
-            typed.tier
+        let tier = if let Some(typed) = rows.into_iter().next() {
+            UserTier::from_str(typed.tier.as_deref().unwrap_or("free"))
         } else {
             return Err(anyhow!("User not found"));
-        };
-
-        // Map integer to enum
-        let tier = match tier_val {
-            0 => UserTier::Free,
-            1 => UserTier::Basic,
-            2 => UserTier::Pro,
-            3 => UserTier::Advanced,
-            4 => UserTier::VIP,
-            5 => UserTier::Enterprise,
-            _ => UserTier::Free,
         };
 
         Ok(tier)

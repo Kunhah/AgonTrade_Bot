@@ -23,21 +23,18 @@ use axum::{
     middleware,
 };
 use serde_json::{json, Value};
-use sqlx::PgPool;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use crate::security::auth::{AuthService, jwt_auth_middleware, create_rate_limit_middleware};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: PgPool, // will be deleted because it won't be used anymore
     pub auth_service: Arc<AuthService>,
     pub cassandra: Arc<crate::database::cassandra::CassandraClient>,
 }
 
-pub fn create_router(pool: PgPool, auth_service: Arc<AuthService>, cassandra: Arc<crate::database::cassandra::CassandraClient>) -> Router {
+pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::database::cassandra::CassandraClient>) -> Router {
     let app_state = AppState {
-        pool,
         auth_service: auth_service.clone(),
         cassandra,
     };

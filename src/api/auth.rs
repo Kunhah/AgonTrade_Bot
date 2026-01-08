@@ -22,11 +22,11 @@ use crate::api::AppState;
 
 #[derive(Debug, DeserializeRow)]
 struct AuthUserRow {
-    id: Uuid,
+    user_id: Uuid,
     username: String,
     password_hash: String,
-    tier: i32,
-    is_active: bool,
+    tier: Option<String>,
+    is_active: Option<bool>,
 }
 
 /// Response shape (kept local for convenience)
@@ -44,16 +44,23 @@ pub async fn login(
     Extension(app_state): Extension<AppState>,
     JsonBody(request): JsonBody<LoginRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    // Query Cassandra for user by username
-    let q = "SELECT id, username, password_hash, tier, is_active FROM users WHERE username = ?";
-    let users: Vec<AuthUserRow> = app_state.cassandra
-        .execute_typed(q, (request.username.clone(),), Consistency::All)
+    // Resolve username -> user_id
+    let lookup_q = "SELECT user_id FROM users_by_username WHERE username = ?";
+    let ids: Vec<(Uuid,)> = app_state.cassandra
+        .execute_typed(lookup_q, (request.username.clone(),), Consistency::All)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // no user found
-    let user = users.into_iter().next()
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (user_id,) = ids.into_iter().next().ok_or(StatusCode::UNAUTHORIZED)?;
+
+    // Query Cassandra for user by user_id
+    let q = "SELECT user_id, username, password_hash, tier, is_active FROM users WHERE user_id = ?";
+    let users: Vec<AuthUserRow> = app_state.cassandra
+        .execute_typed(q, (user_id,), Consistency::All)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let user = users.into_iter().next().ok_or(StatusCode::UNAUTHORIZED)?;
 
     // Verify password using your secure function
     let password_valid = verify_password_secure(&request.password, &user.password_hash)
@@ -64,15 +71,15 @@ pub async fn login(
     }
 
     // Generate JWT / tokens
-    let tier = crate::security::auth::UserTier::from_i32(user.tier);
-    let auth_token = generate_jwt_token(user.id, &user.username, tier)
+    let tier = crate::security::auth::UserTier::from_str(user.tier.as_deref().unwrap_or("free"));
+    let auth_token = generate_jwt_token(user.user_id, &user.username, tier)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(json!({
         "success": true,
-        "user_id": user.id,
+        "user_id": user.user_id,
         "username": user.username,
-        "tier": user.tier,
+        "tier": tier_to_i32(&tier),
         "access_token": auth_token.access_token,
         "refresh_token": auth_token.refresh_token,
         "expires_in": auth_token.expires_in,
@@ -106,7 +113,7 @@ pub async fn auth_middleware(
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     // Verify user exists and active
-    let q = "SELECT id, username, password_hash, tier, is_active FROM users WHERE id = ?";
+    let q = "SELECT user_id, username, password_hash, tier, is_active FROM users WHERE user_id = ?";
     let users: Vec<AuthUserRow> = app_state.cassandra
         .execute_typed(q, (user_id,), Consistency::All)
         .await
@@ -115,16 +122,16 @@ pub async fn auth_middleware(
     let user = users.into_iter().next()
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    if !user.is_active {
+    if !user.is_active.unwrap_or(true) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
     // Insert AuthenticatedUser into request extensions
     request.extensions_mut().insert(AuthenticatedUser {
-        user_id: user.id,
+        user_id: user.user_id,
         username: user.username.clone(),
-        tier: user.tier,
-        is_admin: user.tier >= 3,
+        tier: tier_to_i32(&crate::security::auth::UserTier::from_str(user.tier.as_deref().unwrap_or("free"))),
+        is_admin: tier_to_i32(&crate::security::auth::UserTier::from_str(user.tier.as_deref().unwrap_or("free"))) >= 3,
     });
 
     Ok(next.run(request).await)
@@ -146,7 +153,7 @@ pub async fn extract_user_from_token(token: &str, app_state: &AppState) -> Resul
     }
     let user_id = Uuid::parse_str(parts[0]).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let q = "SELECT id, username, password_hash, tier, is_active FROM users WHERE id = ?";
+    let q = "SELECT user_id, username, password_hash, tier, is_active FROM users WHERE user_id = ?";
     let rows: Vec<AuthUserRow> = app_state.cassandra
         .execute_typed(q, (user_id,), Consistency::All)
         .await
@@ -157,12 +164,12 @@ pub async fn extract_user_from_token(token: &str, app_state: &AppState) -> Resul
 
     // Convert to User model
     Ok(User {
-        id: row.id,
+        id: row.user_id,
         username: row.username,
         password_hash: row.password_hash,
         email: None,
-        tier: row.tier,
-        is_active: row.is_active,
+        tier: tier_to_i32(&crate::security::auth::UserTier::from_str(row.tier.as_deref().unwrap_or("free"))),
+        is_active: row.is_active.unwrap_or(true),
         max_active_bots: 0,
         max_active_bots_full: 0,
         amount_tradeable: Decimal::ZERO,
@@ -173,4 +180,15 @@ pub async fn extract_user_from_token(token: &str, app_state: &AppState) -> Resul
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     })
+}
+
+fn tier_to_i32(tier: &crate::security::auth::UserTier) -> i32 {
+    match tier {
+        crate::security::auth::UserTier::Free => 0,
+        crate::security::auth::UserTier::Basic => 1,
+        crate::security::auth::UserTier::Pro => 2,
+        crate::security::auth::UserTier::Advanced => 3,
+        crate::security::auth::UserTier::VIP => 4,
+        crate::security::auth::UserTier::Enterprise => 5,
+    }
 }

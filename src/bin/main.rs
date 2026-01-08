@@ -7,7 +7,6 @@ use axum::{
     Router,
 };
 use dotenv::dotenv;
-use sqlx::PgPool;
 use std::{env, sync::Arc};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
@@ -16,7 +15,6 @@ use tracing_subscriber::fmt;
 
 use crate::{
     api::create_router,
-    database::{create_pool, create_pool_disabled},
     trading::engine::TradingEngine,
     websocket::websocket_handler,
     security::auth::AuthService,
@@ -32,27 +30,6 @@ async fn main() -> Result<()> {
     dotenv().ok();
     
     info!("🚀 Starting Kairos Trading Bot Platform - Fortune's Right Moment");
-
-    // Get database URL
-    let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| "postgresql://localhost/kairos".to_string());
-    let disable_postgres = env::var("DISABLE_POSTGRES")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(true);
-
-    let pool = if disable_postgres {
-        info!("⚠️  DISABLE_POSTGRES set: using lazy Postgres pool (no connection will be opened)");
-        create_pool_disabled(&database_url)?
-    } else {
-        info!("📊 Connecting to PostgreSQL database...");
-        create_pool(&database_url).await
-            .map_err(|e| {
-                error!("Failed to connect to database: {:?}", e);
-                e
-            })?
-    };
-    if !disable_postgres {
-        info!("✅ Database connection established");
-    }
 
     // Optional migrations-only mode for CI/deployment jobs
     let migrations_only = env::var("RUN_MIGRATIONS_ONLY")
@@ -128,7 +105,6 @@ async fn main() -> Result<()> {
         .parse()
         .unwrap_or(false);
     let trading_engine = TradingEngine::new(
-        pool.clone(),
         broadcast_tx.clone(),
         cassandra.clone(),
         bot_cache.clone(),
@@ -139,14 +115,14 @@ async fn main() -> Result<()> {
 
     // Create API router with authentication
     info!("🛣️ Building REST API router (Axum v0.8 path syntax)...");
-    let api_router = create_router(pool.clone(), auth_service.clone(), cassandra.clone());
+    let api_router = create_router(auth_service.clone(), cassandra.clone());
     info!("✅ REST API router ready");
 
     // Create WebSocket route
     info!("📡 Registering WebSocket route at /ws/{{bot_id}}");
     let ws_router = Router::new()
         .route("/ws/{bot_id}", get(websocket_handler))
-        .layer(Extension(pool.clone()))
+        .layer(Extension(cassandra.clone()))
         .layer(Extension(broadcast_tx.clone()));
 
     // Combine routers

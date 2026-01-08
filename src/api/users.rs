@@ -45,7 +45,7 @@ pub async fn create_user(
     }
 
     // Check if username already exists
-    let check_q = "SELECT id FROM users WHERE username = ?";
+    let check_q = "SELECT user_id FROM users_by_username WHERE username = ?";
     let rows = app_state.cassandra
         .execute_rows(check_q, (request.username.clone(),), Consistency::All)
         .await
@@ -68,27 +68,45 @@ pub async fn create_user(
     let now = Utc::now().timestamp_millis();
 
     let insert_q = r#"
-        INSERT INTO users (id, username, password_hash, email, tier, is_active, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO users (user_id, username, password_hash, email, tier, is_active, email_verified, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
     app_state.cassandra
         .execute_rows(
-            insert_q,
-            (
-                user_id,
-                request.username.clone(),
-                password_hash,
-                request.email.clone(),
-                tier,
-                true,
-                now,
-                now,
-            ),
+        insert_q,
+        (
+            user_id,
+            request.username.clone(),
+            password_hash,
+            request.email.clone(),
+            tier_to_label(tier),
+            true,
+            false,
+            now,
+            now,
+        ),
+        Consistency::All,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = app_state.cassandra
+        .execute_rows(
+            "INSERT INTO users_by_username (username, user_id) VALUES (?, ?) IF NOT EXISTS",
+            (request.username.clone(), user_id),
             Consistency::All,
         )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .await;
+    if let Some(email) = request.email.clone() {
+        let _ = app_state.cassandra
+            .execute_rows(
+                "INSERT INTO users_by_email (email, user_id) VALUES (?, ?) IF NOT EXISTS",
+                (email, user_id),
+                Consistency::All,
+            )
+            .await;
+    }
 
     Ok(Json(json!({
         "success": true,
@@ -117,4 +135,16 @@ pub async fn update_current_user(
         "success": true,
         "message": "User update endpoint - to be implemented"
     })))
+}
+
+fn tier_to_label(tier: i32) -> String {
+    match tier {
+        1 => "Basic",
+        2 => "Pro",
+        3 => "Advanced",
+        4 => "VIP",
+        5 => "Enterprise",
+        _ => "Free",
+    }
+    .to_string()
 }

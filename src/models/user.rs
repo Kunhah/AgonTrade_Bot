@@ -1,10 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
 use uuid::Uuid;
 use rust_decimal::Decimal;
 
-#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
     pub username: String,
@@ -38,29 +37,6 @@ pub struct LoginRequest {
 }
 
 impl User {
-    pub async fn reset_user_parameters(&mut self, pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
-        let now = Utc::now();
-        if self.reset_timestamp < now {
-            self.amount_traded = rust_decimal::Decimal::ZERO;
-            self.amount_online_backtests = 0;
-            self.reset_timestamp = now + chrono::Duration::days(30);
-            self.updated_at = now;
-            
-            sqlx::query(
-                "UPDATE users SET amount_traded = $1, amount_online_backtests = $2, \
-                 reset_timestamp = $3, updated_at = $4 WHERE id = $5",
-            )
-            .bind(self.amount_traded)
-            .bind(self.amount_online_backtests)
-            .bind(self.reset_timestamp)
-            .bind(self.updated_at)
-            .bind(self.id)
-            .execute(pool)
-            .await?;
-        }
-        Ok(())
-    }
-    
     pub fn get_tier_limits(&self) -> TierLimits {
         match self.tier {
             0 => TierLimits::free(),
