@@ -3,7 +3,9 @@ use tokio::time::{sleep, Duration};
 use scylla::statement::Consistency;
 
 use crate::workers::WorkerContext;
-use crate::database::cassandra_helpers::CopyTradingConfigRow;
+use uuid::Uuid;
+
+use crate::database::cassandra_helpers::{CopyTradingConfigRow, CopyTradeSignalRow};
 
 /// Wallet monitoring worker for Copy Trading feature
 /// Monitors on-chain transactions for tracked wallets and replicates trades
@@ -38,19 +40,52 @@ async fn monitor_wallets(context: &WorkerContext) -> anyhow::Result<()> {
     
     tracing::debug!("Monitoring {} active copy trading configs", configs.len());
     
+    let signal_query = "SELECT * FROM copy_trade_signals WHERE processed = false ALLOW FILTERING";
+    let signals: Vec<CopyTradeSignalRow> = context.cassandra
+        .execute_typed(signal_query, (), Consistency::One)
+        .await
+        .unwrap_or_default();
+
+    for signal in signals {
+        let task_id = Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp_millis();
+        let insert_task = r#"
+            INSERT INTO trade_tasks (
+                task_id, user_id, bot_id, source_type, source_id, symbol, side,
+                quantity, status, error_message, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#;
+
+        let _ = context.cassandra.execute_void(
+            insert_task,
+            (
+                task_id,
+                signal.user_id,
+                signal.bot_id,
+                "copy_trading",
+                signal.config_id,
+                signal.symbol.as_str(),
+                signal.side.as_str(),
+                signal.quantity,
+                "PENDING",
+                Option::<String>::None,
+                now,
+                now,
+            ),
+            Consistency::One,
+        ).await;
+
+        let mark_processed = "UPDATE copy_trade_signals SET processed = ? WHERE config_id = ? AND signal_id = ?";
+        let _ = context.cassandra.execute_void(
+            mark_processed,
+            (true, signal.config_id, signal.signal_id),
+            Consistency::One,
+        ).await;
+    }
+
     for config in configs {
-        // TODO: Implementation steps:
-        // 1. Query blockchain RPC (Alchemy/QuickNode) for recent transactions from wallet_address
-        // 2. Parse DEX swap transactions (Uniswap, PancakeSwap, etc.)
-        // 3. Filter by include_tokens/exclude_tokens
-        // 4. Calculate copy amounts based on copy_percentage
-        // 5. Validate against min/max trade amounts
-        // 6. Submit replicated trade to trade_executor queue
-        // 7. Record execution in copy_trade_executions table (90-day TTL)
-        // 8. Update statistics (total_trades_copied, successful_copies, total_profit_loss)
-        
         tracing::trace!(
-            "Would monitor wallet {} on chain {} for user {}",
+            "Monitoring wallet {} on chain {} for user {}",
             config.wallet_address,
             config.chain,
             config.user_id

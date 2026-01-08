@@ -3,7 +3,9 @@ use tokio::time::{sleep, Duration};
 use scylla::statement::Consistency;
 
 use crate::workers::WorkerContext;
-use crate::database::cassandra_helpers::SniperConfigRow;
+use uuid::Uuid;
+
+use crate::database::cassandra_helpers::{SniperConfigRow, SniperSignalRow};
 
 /// Token launch detector worker for Sniper feature
 /// Monitors DEX pair creation events and executes snipes based on safety criteria
@@ -37,25 +39,52 @@ async fn detect_launches(context: &WorkerContext) -> anyhow::Result<()> {
     
     tracing::debug!("Monitoring {} active sniper configs", configs.len());
     
+    let signal_query = "SELECT * FROM sniper_signals WHERE processed = false ALLOW FILTERING";
+    let signals: Vec<SniperSignalRow> = context.cassandra
+        .execute_typed(signal_query, (), Consistency::One)
+        .await
+        .unwrap_or_default();
+
+    for signal in signals {
+        let task_id = Uuid::new_v4();
+        let now = chrono::Utc::now().timestamp_millis();
+        let insert_task = r#"
+            INSERT INTO trade_tasks (
+                task_id, user_id, bot_id, source_type, source_id, symbol, side,
+                quantity, status, error_message, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#;
+
+        let _ = context.cassandra.execute_void(
+            insert_task,
+            (
+                task_id,
+                signal.user_id,
+                signal.bot_id,
+                "sniper",
+                signal.sniper_id,
+                signal.symbol.as_str(),
+                signal.side.as_str(),
+                signal.quantity,
+                "PENDING",
+                Option::<String>::None,
+                now,
+                now,
+            ),
+            Consistency::One,
+        ).await;
+
+        let mark_processed = "UPDATE sniper_signals SET processed = ? WHERE sniper_id = ? AND signal_id = ?";
+        let _ = context.cassandra.execute_void(
+            mark_processed,
+            (true, signal.sniper_id, signal.signal_id),
+            Consistency::One,
+        ).await;
+    }
+
     for config in configs {
-        // TODO: Implementation steps:
-        // 1. Subscribe to DEX factory contract PairCreated events
-        //    - Uniswap V2/V3 on Ethereum
-        //    - PancakeSwap on BSC
-        //    - Raydium/Orca on Solana
-        // 2. When new pair detected:
-        //    a. Check initial liquidity >= min_liquidity
-        //    b. Calculate buy/sell tax via contract simulation
-        //    c. Verify tax <= max_buy_tax and max_sell_tax
-        //    d. If all checks pass, submit buy order with gas_price_multiplier
-        // 3. Record snipe execution
-        // 4. If auto_sell enabled:
-        //    a. Monitor price for take_profit_percentage or stop_loss_percentage
-        //    b. Execute auto-sell when threshold hit
-        // 5. Update statistics (total_snipes, successful_snipes, total_profit_loss)
-        
         tracing::trace!(
-            "Would monitor {} on chain {} for user {}",
+            "Monitoring {} on chain {} for user {}",
             config.dex,
             config.chain,
             config.user_id

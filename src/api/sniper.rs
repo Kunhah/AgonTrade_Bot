@@ -3,7 +3,6 @@ use axum::{
     http::StatusCode,
     Extension, Json,
 };
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use chrono::{Utc, DateTime, NaiveDateTime};
 use scylla::statement::Consistency;
@@ -38,10 +37,18 @@ struct InsertSniperParams<'a> {
     max_sell_tax: CqlDecimal,
     min_liquidity: CqlDecimal,
     max_slippage: CqlDecimal,
+    gas_limit: Option<i64>,
+    gas_priority_fee: Option<CqlDecimal>,
+    gas_max_fee: Option<CqlDecimal>,
     gas_price_multiplier: CqlDecimal,
     auto_sell: bool,
     take_profit_percentage: Option<CqlDecimal>,
     stop_loss_percentage: Option<CqlDecimal>,
+    trailing_stop_percentage: Option<CqlDecimal>,
+    max_retries: Option<i32>,
+    retry_delay_ms: Option<i32>,
+    snipe_delay_ms: Option<i32>,
+    max_market_cap: Option<CqlDecimal>,
     total_snipes: i32,
     successful_snipes: i32,
     failed_snipes: i32,
@@ -85,12 +92,28 @@ pub async fn create_sniper_config(
     let min_liquidity = to_cassandra_decimal(&request.min_liquidity).map_err(|_| StatusCode::BAD_REQUEST)?;
     let max_slippage = to_cassandra_decimal(&request.max_slippage).map_err(|_| StatusCode::BAD_REQUEST)?;
     let gas_price_multiplier = to_cassandra_decimal(&request.gas_price_multiplier).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let gas_priority_fee = match request.gas_priority_fee {
+        Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
+    let gas_max_fee = match request.gas_max_fee {
+        Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
 
     let take_profit = match request.take_profit_percentage {
         Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
         None => None,
     };
     let stop_loss = match request.stop_loss_percentage {
+        Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
+    let trailing_stop = match request.trailing_stop_percentage {
+        Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
+        None => None,
+    };
+    let max_market_cap = match request.max_market_cap {
         Some(v) => Some(to_cassandra_decimal(&v).map_err(|_| StatusCode::BAD_REQUEST)?),
         None => None,
     };
@@ -111,10 +134,18 @@ pub async fn create_sniper_config(
         max_sell_tax,
         min_liquidity,
         max_slippage,
+        gas_limit: request.gas_limit,
+        gas_priority_fee,
+        gas_max_fee,
         gas_price_multiplier,
         auto_sell: request.auto_sell,
         take_profit_percentage: take_profit,
         stop_loss_percentage: stop_loss,
+        trailing_stop_percentage: trailing_stop,
+        max_retries: request.max_retries,
+        retry_delay_ms: request.retry_delay_ms,
+        snipe_delay_ms: request.snipe_delay_ms,
+        max_market_cap,
         total_snipes: 0,
         successful_snipes: 0,
         failed_snipes: 0,
@@ -128,10 +159,12 @@ pub async fn create_sniper_config(
         INSERT INTO sniper_configs (
             user_id, sniper_id, bot_id, broker, chain, dex, is_active,
             buy_amount, max_buy_tax, max_sell_tax, min_liquidity, max_slippage,
-            gas_price_multiplier, auto_sell, take_profit_percentage, stop_loss_percentage,
+            gas_limit, gas_priority_fee, gas_max_fee, gas_price_multiplier,
+            auto_sell, take_profit_percentage, stop_loss_percentage, trailing_stop_percentage,
+            max_retries, retry_delay_ms, snipe_delay_ms, max_market_cap,
             total_snipes, successful_snipes, failed_snipes, total_profit_loss,
             last_snipe_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
     app_state.cassandra
@@ -197,6 +230,10 @@ pub async fn list_sniper_configs(
         let min_liquidity = from_cassandra_decimal(typed.min_liquidity).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let max_slippage = from_cassandra_decimal(typed.max_slippage).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let gas_price_multiplier = from_cassandra_decimal(typed.gas_price_multiplier).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let gas_priority_fee = typed.gas_priority_fee.and_then(|v| from_cassandra_decimal(v).ok());
+        let gas_max_fee = typed.gas_max_fee.and_then(|v| from_cassandra_decimal(v).ok());
+        let trailing_stop_percentage = typed.trailing_stop_percentage.and_then(|v| from_cassandra_decimal(v).ok());
+        let max_market_cap = typed.max_market_cap.and_then(|v| from_cassandra_decimal(v).ok());
         let total_profit_loss = from_cassandra_decimal(typed.total_profit_loss).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         let last_snipe_at = typed.last_snipe_at.map(|ms| {
@@ -216,18 +253,18 @@ pub async fn list_sniper_configs(
             max_sell_tax,
             min_liquidity,
             max_slippage,
-            gas_limit: None,
-            gas_priority_fee: None,
-            gas_max_fee: None,
+            gas_limit: typed.gas_limit,
+            gas_priority_fee,
+            gas_max_fee,
             gas_price_multiplier,
             auto_sell: typed.auto_sell,
             take_profit_percentage: typed.take_profit_percentage.and_then(|v| from_cassandra_decimal(v).ok()),
             stop_loss_percentage: typed.stop_loss_percentage.and_then(|v| from_cassandra_decimal(v).ok()),
-            trailing_stop_percentage: None,
-            max_retries: None,
-            retry_delay_ms: None,
-            snipe_delay_ms: None,
-            max_market_cap: None,
+            trailing_stop_percentage,
+            max_retries: typed.max_retries,
+            retry_delay_ms: typed.retry_delay_ms,
+            snipe_delay_ms: typed.snipe_delay_ms,
+            max_market_cap,
             total_snipes: typed.total_snipes,
             successful_snipes: typed.successful_snipes,
             failed_snipes: typed.failed_snipes,
@@ -263,6 +300,10 @@ pub async fn get_sniper_config(
     let min_liquidity = from_cassandra_decimal(typed.min_liquidity).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let max_slippage = from_cassandra_decimal(typed.max_slippage).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let gas_price_multiplier = from_cassandra_decimal(typed.gas_price_multiplier).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let gas_priority_fee = typed.gas_priority_fee.and_then(|v| from_cassandra_decimal(v).ok());
+    let gas_max_fee = typed.gas_max_fee.and_then(|v| from_cassandra_decimal(v).ok());
+    let trailing_stop_percentage = typed.trailing_stop_percentage.and_then(|v| from_cassandra_decimal(v).ok());
+    let max_market_cap = typed.max_market_cap.and_then(|v| from_cassandra_decimal(v).ok());
     let total_profit_loss = from_cassandra_decimal(typed.total_profit_loss).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let last_snipe_at = typed.last_snipe_at.map(|ms| {
@@ -282,18 +323,18 @@ pub async fn get_sniper_config(
         max_sell_tax,
         min_liquidity,
         max_slippage,
-        gas_limit: None,
-        gas_priority_fee: None,
-        gas_max_fee: None,
+        gas_limit: typed.gas_limit,
+        gas_priority_fee,
+        gas_max_fee,
         gas_price_multiplier,
         auto_sell: typed.auto_sell,
         take_profit_percentage: typed.take_profit_percentage.and_then(|v| from_cassandra_decimal(v).ok()),
         stop_loss_percentage: typed.stop_loss_percentage.and_then(|v| from_cassandra_decimal(v).ok()),
-        trailing_stop_percentage: None,
-        max_retries: None,
-        retry_delay_ms: None,
-        snipe_delay_ms: None,
-        max_market_cap: None,
+        trailing_stop_percentage,
+        max_retries: typed.max_retries,
+        retry_delay_ms: typed.retry_delay_ms,
+        snipe_delay_ms: typed.snipe_delay_ms,
+        max_market_cap,
         total_snipes: typed.total_snipes,
         successful_snipes: typed.successful_snipes,
         failed_snipes: typed.failed_snipes,
@@ -387,9 +428,95 @@ pub async fn update_sniper_config(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
+    if let Some(gas_limit) = request.gas_limit {
+        let q = "UPDATE sniper_configs SET gas_limit = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (gas_limit, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(gas_priority_fee) = request.gas_priority_fee {
+        let dec = to_cassandra_decimal(&gas_priority_fee).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET gas_priority_fee = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(gas_max_fee) = request.gas_max_fee {
+        let dec = to_cassandra_decimal(&gas_max_fee).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET gas_max_fee = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
     if let Some(gas_price_multiplier) = request.gas_price_multiplier {
         let dec = to_cassandra_decimal(&gas_price_multiplier).map_err(|_| StatusCode::BAD_REQUEST)?;
         let q = "UPDATE sniper_configs SET gas_price_multiplier = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(take_profit_percentage) = request.take_profit_percentage {
+        let dec = to_cassandra_decimal(&take_profit_percentage).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET take_profit_percentage = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(stop_loss_percentage) = request.stop_loss_percentage {
+        let dec = to_cassandra_decimal(&stop_loss_percentage).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET stop_loss_percentage = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(trailing_stop_percentage) = request.trailing_stop_percentage {
+        let dec = to_cassandra_decimal(&trailing_stop_percentage).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET trailing_stop_percentage = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(max_retries) = request.max_retries {
+        let q = "UPDATE sniper_configs SET max_retries = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (max_retries, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(retry_delay_ms) = request.retry_delay_ms {
+        let q = "UPDATE sniper_configs SET retry_delay_ms = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (retry_delay_ms, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(snipe_delay_ms) = request.snipe_delay_ms {
+        let q = "UPDATE sniper_configs SET snipe_delay_ms = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
+        app_state.cassandra
+            .execute_rows(q, (snipe_delay_ms, now_ms, user_id, sniper_id), Consistency::One)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(max_market_cap) = request.max_market_cap {
+        let dec = to_cassandra_decimal(&max_market_cap).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let q = "UPDATE sniper_configs SET max_market_cap = ?, updated_at = ? WHERE user_id = ? AND sniper_id = ?";
         app_state.cassandra
             .execute_rows(q, (dec, now_ms, user_id, sniper_id), Consistency::One)
             .await

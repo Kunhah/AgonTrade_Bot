@@ -93,7 +93,26 @@ pub struct PortfolioHoldingRow {
     pub total_value_usd: CqlDecimal,
     pub unrealized_pnl: CqlDecimal,
     pub unrealized_pnl_percentage: CqlDecimal,
+    pub realized_pnl: CqlDecimal,
+    pub wallet_address: Option<String>,
+    pub exchange_name: Option<String>,
+    pub protocol_name: Option<String>,
     pub last_synced_at: i64,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
+pub struct PortfolioSourceRow {
+    pub user_id: Uuid,
+    pub source_id: String,
+    pub source_type: String,
+    pub wallet_address: Option<String>,
+    pub exchange_name: Option<String>,
+    pub protocol_name: Option<String>,
+    pub api_key: Option<String>,
+    pub api_secret: Option<String>,
+    pub last_synced_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }
@@ -123,6 +142,48 @@ pub struct CopyTradingConfigRow {
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
+pub struct CopyTradeSignalRow {
+    pub config_id: Uuid,
+    pub signal_id: Uuid,
+    pub user_id: Uuid,
+    pub bot_id: Uuid,
+    pub symbol: String,
+    pub side: String,
+    pub quantity: CqlDecimal,
+    pub created_at: i64,
+    pub processed: bool,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
+pub struct SniperSignalRow {
+    pub sniper_id: Uuid,
+    pub signal_id: Uuid,
+    pub user_id: Uuid,
+    pub bot_id: Uuid,
+    pub symbol: String,
+    pub side: String,
+    pub quantity: CqlDecimal,
+    pub created_at: i64,
+    pub processed: bool,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
+pub struct TradeTaskRow {
+    pub task_id: Uuid,
+    pub user_id: Uuid,
+    pub bot_id: Uuid,
+    pub source_type: String,
+    pub source_id: Uuid,
+    pub symbol: String,
+    pub side: String,
+    pub quantity: CqlDecimal,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
 pub struct SniperConfigRow {
     pub user_id: Uuid,
     pub sniper_id: Uuid,
@@ -136,10 +197,18 @@ pub struct SniperConfigRow {
     pub max_sell_tax: CqlDecimal,
     pub min_liquidity: CqlDecimal,
     pub max_slippage: CqlDecimal,
+    pub gas_limit: Option<i64>,
+    pub gas_priority_fee: Option<CqlDecimal>,
+    pub gas_max_fee: Option<CqlDecimal>,
     pub gas_price_multiplier: CqlDecimal,
     pub auto_sell: bool,
     pub take_profit_percentage: Option<CqlDecimal>,
     pub stop_loss_percentage: Option<CqlDecimal>,
+    pub trailing_stop_percentage: Option<CqlDecimal>,
+    pub max_retries: Option<i32>,
+    pub retry_delay_ms: Option<i32>,
+    pub snipe_delay_ms: Option<i32>,
+    pub max_market_cap: Option<CqlDecimal>,
     pub total_snipes: i32,
     pub successful_snipes: i32,
     pub failed_snipes: i32,

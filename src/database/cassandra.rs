@@ -389,27 +389,28 @@ impl CassandraClient {
             CREATE TABLE IF NOT EXISTS copy_trading_configs (
                 user_id uuid,
                 config_id uuid,
+                bot_id uuid,
+                broker text,
                 wallet_address text,
                 chain text,
-                broker text,
                 is_active boolean,
                 
                 -- Copy parameters
-                copy_buy boolean,
-                copy_sell boolean,
-                min_value_usd decimal,
-                max_value_usd decimal,
                 copy_percentage decimal,
+                max_amount_per_trade decimal,
+                min_amount_per_trade decimal,
+                slippage_tolerance decimal,
                 
                 -- Filters
-                allowed_tokens list<text>,
-                blocked_tokens list<text>,
-                min_liquidity_usd decimal,
+                include_tokens text,
+                exclude_tokens text,
                 
                 -- Statistics
                 total_trades_copied int,
+                successful_copies int,
+                failed_copies int,
                 total_profit_loss decimal,
-                success_rate decimal,
+                last_copied_at timestamp,
                 
                 created_at timestamp,
                 updated_at timestamp,
@@ -481,9 +482,11 @@ impl CassandraClient {
                 failed_executions int,
                 total_invested decimal,
                 average_buy_price decimal,
+                last_error text,
                 
                 created_at timestamp,
                 last_execution_at timestamp,
+                updated_at timestamp,
                 expires_at timestamp,
                 
                 PRIMARY KEY (user_id, strategy_id)
@@ -494,40 +497,47 @@ impl CassandraClient {
             r#"
             CREATE TABLE IF NOT EXISTS sniper_configs (
                 user_id uuid,
-                config_id uuid,
+                sniper_id uuid,
+                bot_id uuid,
+                broker text,
                 chain text,
                 dex text,
                 is_active boolean,
                 
                 -- Snipe parameters
-                min_liquidity_usd decimal,
-                max_liquidity_usd decimal,
-                min_market_cap decimal,
                 max_market_cap decimal,
                 buy_amount decimal,
+                min_liquidity decimal,
+                max_buy_tax decimal,
+                max_sell_tax decimal,
                 max_slippage decimal,
-                
-                -- Safety filters
-                check_honeypot boolean,
-                check_contract_verified boolean,
-                min_holders int,
-                blacklisted_deployers list<text>,
+                gas_limit bigint,
+                gas_priority_fee decimal,
+                gas_max_fee decimal,
+                gas_price_multiplier decimal,
                 
                 -- Auto-sell parameters
+                auto_sell boolean,
                 take_profit_percentage decimal,
                 stop_loss_percentage decimal,
-                auto_sell_after_seconds int,
+                trailing_stop_percentage decimal,
+                
+                -- Behavior parameters
+                max_retries int,
+                retry_delay_ms int,
+                snipe_delay_ms int,
                 
                 -- Statistics
                 total_snipes int,
                 successful_snipes int,
                 failed_snipes int,
                 total_profit_loss decimal,
+                last_snipe_at timestamp,
                 
                 created_at timestamp,
                 updated_at timestamp,
                 
-                PRIMARY KEY (user_id, config_id)
+                PRIMARY KEY (user_id, sniper_id)
             ) WITH comment = 'Sniper configurations for new token launches with safety filters'
             "#,
             
@@ -535,16 +545,18 @@ impl CassandraClient {
             r#"
             CREATE TABLE IF NOT EXISTS portfolio_holdings (
                 user_id uuid,
+                holding_id uuid,
                 source_type text,
                 source_id text,
-                token_symbol text,
                 chain text,
+                symbol text,
+                token_address text,
                 
                 -- Holdings data
                 quantity decimal,
                 average_buy_price decimal,
                 current_price decimal,
-                value_usd decimal,
+                total_value_usd decimal,
                 
                 -- PNL tracking
                 unrealized_pnl decimal,
@@ -557,10 +569,30 @@ impl CassandraClient {
                 protocol_name text,
                 
                 last_synced_at timestamp,
+                created_at timestamp,
                 updated_at timestamp,
                 
-                PRIMARY KEY (user_id, source_type, source_id, token_symbol)
+                PRIMARY KEY (user_id, source_type, source_id, symbol)
             ) WITH comment = 'Portfolio holdings aggregated from CEX, DEX, DeFi with PNL tracking'
+            "#,
+            
+            // Portfolio Sources - track portfolio data sources (wallets, exchanges, protocols)
+            r#"
+            CREATE TABLE IF NOT EXISTS portfolio_sources (
+                user_id uuid,
+                source_id text,
+                source_type text,
+                wallet_address text,
+                exchange_name text,
+                protocol_name text,
+                api_key text,
+                api_secret text,
+                last_synced_at timestamp,
+                created_at timestamp,
+                updated_at timestamp,
+                
+                PRIMARY KEY (user_id, source_id)
+            ) WITH comment = 'Portfolio sources for sync and aggregation'
             "#,
             
             // Copy Trading Execution History
@@ -586,6 +618,62 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (execution_id DESC)
               AND comment = 'Execution history for copy trading'
               AND default_time_to_live = 7776000
+            "#,
+
+            // Copy Trading Signals - ingested wallet trade events to replicate
+            r#"
+            CREATE TABLE IF NOT EXISTS copy_trade_signals (
+                config_id uuid,
+                signal_id uuid,
+                user_id uuid,
+                bot_id uuid,
+                symbol text,
+                side text,
+                quantity decimal,
+                created_at timestamp,
+                processed boolean,
+                
+                PRIMARY KEY (config_id, signal_id)
+            ) WITH CLUSTERING ORDER BY (signal_id DESC)
+              AND comment = 'Incoming copy trading signals for execution'
+            "#,
+
+            // Sniper Signals - ingested launch events to execute
+            r#"
+            CREATE TABLE IF NOT EXISTS sniper_signals (
+                sniper_id uuid,
+                signal_id uuid,
+                user_id uuid,
+                bot_id uuid,
+                symbol text,
+                side text,
+                quantity decimal,
+                created_at timestamp,
+                processed boolean,
+                
+                PRIMARY KEY (sniper_id, signal_id)
+            ) WITH CLUSTERING ORDER BY (signal_id DESC)
+              AND comment = 'Incoming sniper signals for execution'
+            "#,
+
+            // Trade Task Queue - execution queue for workers
+            r#"
+            CREATE TABLE IF NOT EXISTS trade_tasks (
+                task_id uuid,
+                user_id uuid,
+                bot_id uuid,
+                source_type text,
+                source_id uuid,
+                symbol text,
+                side text,
+                quantity decimal,
+                status text,
+                error_message text,
+                created_at timestamp,
+                updated_at timestamp,
+                
+                PRIMARY KEY (task_id)
+            ) WITH comment = 'Trade execution tasks'
             "#,
 
             // Users table - Core user data with QUORUM consistency for security

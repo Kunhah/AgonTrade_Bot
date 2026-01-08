@@ -24,6 +24,9 @@ pub struct UpdateCopyTradingConfig {
     pub copy_percentage: Option<Decimal>,
     pub max_amount_per_trade: Option<Decimal>,
     pub min_amount_per_trade: Option<Decimal>,
+    pub include_tokens: Option<String>,
+    pub exclude_tokens: Option<String>,
+    pub slippage_tolerance: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize)]
