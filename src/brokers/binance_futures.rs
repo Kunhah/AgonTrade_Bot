@@ -283,12 +283,13 @@ impl Broker for BinanceFuturesBroker {
         
         tokio::spawn(async move {
             loop {
-                match connect_with_retry(&ws_url).await {
+                match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
                         println!("✅ Connected to Binance Futures WebSocket: {}", stream_name);
                         let (mut write, mut read) = ws_stream.split();
                         
                         let mut last_ping = tokio::time::Instant::now();
+                        let mut last_send_at = tokio::time::Instant::now() - tokio::time::Duration::from_secs(1);
                         let ping_interval = tokio::time::Duration::from_secs(20);
                         
                         loop {
@@ -314,6 +315,7 @@ impl Broker for BinanceFuturesBroker {
                                             }
                                         }
                                         Some(Ok(Message::Ping(payload))) => {
+                                            binance_wait_for_send_slot(&mut last_send_at).await;
                                             if let Err(e) = write.send(Message::Pong(payload)).await {
                                                 println!("⚠️ Failed to send pong: {}", e);
                                                 break;
@@ -336,6 +338,7 @@ impl Broker for BinanceFuturesBroker {
                                 }
                                 
                                 _ = tokio::time::sleep_until(last_ping + ping_interval) => {
+                                    binance_wait_for_send_slot(&mut last_send_at).await;
                                     if let Err(e) = send_ping(&mut write).await {
                                         println!("⚠️ Failed to send ping: {}", e);
                                         break;

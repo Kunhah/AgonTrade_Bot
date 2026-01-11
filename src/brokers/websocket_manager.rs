@@ -2,10 +2,14 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, WebSocketStream, Ma
 use tokio::net::TcpStream;
 use futures_util::{StreamExt, SinkExt, stream::SplitSink};
 use tokio::sync::broadcast;
+use std::collections::VecDeque;
 use std::time::Duration;
 use serde_json::Value;
 use anyhow::{Result, Context};
 use tracing::{info, warn, error};
+use once_cell::sync::Lazy;
+use tokio::sync::Mutex;
+use tokio::time::{sleep, sleep_until, Instant as TokioInstant};
 
 use crate::brokers::traits::{Kline, BrokerType, WebSocketSignal};
 use uuid::Uuid;
@@ -17,6 +21,13 @@ pub struct WebSocketManager {
     max_retries: u32,
     base_delay_ms: u64,
 }
+
+const BINANCE_MAX_MSGS_PER_SEC: u64 = 5;
+const BINANCE_MAX_CONNECTIONS_PER_5_MIN: usize = 300;
+const BINANCE_CONNECTION_WINDOW: Duration = Duration::from_secs(300);
+
+static BINANCE_CONNECTION_ATTEMPTS: Lazy<Mutex<VecDeque<TokioInstant>>> =
+    Lazy::new(|| Mutex::new(VecDeque::new()));
 
 impl WebSocketManager {
     pub fn new(url: String) -> Self {
@@ -80,6 +91,41 @@ impl WebSocketManager {
     }
 }
 
+pub async fn binance_wait_for_connection_slot() {
+    loop {
+        let mut attempts = BINANCE_CONNECTION_ATTEMPTS.lock().await;
+        let now = TokioInstant::now();
+
+        while let Some(front) = attempts.front() {
+            if now.duration_since(*front) >= BINANCE_CONNECTION_WINDOW {
+                attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if attempts.len() < BINANCE_MAX_CONNECTIONS_PER_5_MIN {
+            attempts.push_back(now);
+            return;
+        }
+
+        let wait_for = BINANCE_CONNECTION_WINDOW
+            .saturating_sub(now.duration_since(*attempts.front().unwrap()));
+        drop(attempts);
+        sleep(wait_for).await;
+    }
+}
+
+pub async fn binance_wait_for_send_slot(last_sent_at: &mut TokioInstant) {
+    let min_interval = Duration::from_millis(1000 / BINANCE_MAX_MSGS_PER_SEC);
+    let next_allowed = *last_sent_at + min_interval;
+    let now = TokioInstant::now();
+    if now < next_allowed {
+        sleep_until(next_allowed).await;
+    }
+    *last_sent_at = TokioInstant::now();
+}
+
 /// Standalone function to connect with retry (used by individual broker implementations)
 pub async fn connect_with_retry(url: &str) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::handshake::client::Response)> {
     let mut retry_count = 0;
@@ -108,6 +154,45 @@ pub async fn connect_with_retry(url: &str) -> Result<(WebSocketStream<MaybeTlsSt
             }
             Err(e) => {
                 error!("WebSocket connection failed after {} attempts: {}", max_retries, e);
+                return Err(e.into());
+            }
+        }
+    }
+}
+
+pub async fn connect_with_retry_binance(
+    url: &str,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::handshake::client::Response)> {
+    let mut retry_count = 0;
+    let max_retries = 5;
+    let base_delay_ms = 1000u64;
+
+    loop {
+        binance_wait_for_connection_slot().await;
+        match connect_async(url).await {
+            Ok(result) => {
+                info!("✅ WebSocket connected to {}", url);
+                return Ok(result);
+            }
+            Err(e) if retry_count < max_retries => {
+                let delay = Duration::from_millis(
+                    std::cmp::min(base_delay_ms * 2_u64.pow(retry_count), 60000),
+                );
+                warn!(
+                    "WebSocket connection failed (attempt {}/{}): {}. Retrying in {:?}",
+                    retry_count + 1,
+                    max_retries,
+                    e,
+                    delay
+                );
+                sleep(delay).await;
+                retry_count += 1;
+            }
+            Err(e) => {
+                error!(
+                    "WebSocket connection failed after {} attempts: {}",
+                    max_retries, e
+                );
                 return Err(e.into());
             }
         }
