@@ -23,8 +23,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY migrations ./migrations
 
-# Build the application in release mode
-RUN cargo build --release --bin main
+# Build the application in release mode (package name is the default binary)
+RUN cargo build --release --bin kairos
 
 # Runtime stage
 FROM ubuntu:24.04
@@ -43,7 +43,7 @@ RUN useradd -r -s /bin/false kairos
 WORKDIR /app
 
 # Copy binary from builder stage
-COPY --from=builder /app/target/release/main /app/kairos
+COPY --from=builder /app/target/release/kairos /app/kairos
 
 # Copy migrations
 COPY --from=builder /app/migrations /app/migrations
