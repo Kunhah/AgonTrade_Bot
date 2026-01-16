@@ -1,5 +1,6 @@
 use rust_decimal::{Decimal, prelude::FromPrimitive};
 use crate::trading::indicators::{TechnicalIndicatorCalculator, IchimokuCloud, Bands, PivotPoints};
+use crate::trading::ml::MlModel;
 use crate::models::TradingBot;
 
 #[derive(Debug, Clone)]
@@ -141,6 +142,7 @@ pub struct EnhancedTradingStrategy {
     pub params: IndicatorParams,
     last_obv: Option<Decimal>,
     last_cmf: Option<Decimal>,
+    ml_model: Option<MlModel>,
 }
 
 impl EnhancedTradingStrategy {
@@ -150,6 +152,7 @@ impl EnhancedTradingStrategy {
             params: IndicatorParams::default(),
             last_obv: None,
             last_cmf: None,
+            ml_model: None,
         }
     }
 
@@ -159,7 +162,12 @@ impl EnhancedTradingStrategy {
             params,
             last_obv: None,
             last_cmf: None,
+            ml_model: None,
         }
+    }
+
+    pub fn set_ml_model(&mut self, model: MlModel) {
+        self.ml_model = Some(model);
     }
 
     pub fn analyze(&mut self, 
@@ -379,6 +387,36 @@ impl EnhancedTradingStrategy {
             if let Some(pattern_signal) = self.calculate_candle_pattern_strategy(current_price) {
                 signal.buy_strength += pattern_signal.0 * indicator_cfg.candles_weight;
                 signal.sell_strength += pattern_signal.1 * indicator_cfg.candles_weight;
+            }
+        }
+
+        if let Some(ml_config) = indicator_cfg.ml_config.as_ref() {
+            if ml_config.enabled {
+                if let Some(model) = &self.ml_model {
+                    if let Some(prediction) =
+                        model.predict_return(&self.calculator, current_price, bot, &indicator_cfg)
+                    {
+                        let threshold = model.prediction_threshold();
+                        let strength_f = (prediction.abs() * 100.0).min(10.0);
+                        if prediction.abs() >= threshold && strength_f > 0.0 {
+                            let strength = Decimal::from_f64(strength_f)
+                                .unwrap_or(Decimal::ZERO)
+                                * ml_config.signal_weight.unwrap_or(Decimal::ONE)
+                                * indicator_cfg.ml_weight;
+                            if prediction > 0.0 {
+                                signal.add_buy_signal(
+                                    strength,
+                                    &format!("ML predicted +{:.2}% move", prediction * 100.0),
+                                );
+                            } else {
+                                signal.add_sell_signal(
+                                    strength,
+                                    &format!("ML predicted {:.2}% move", prediction * 100.0),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -119,6 +119,14 @@ async-graphql = { version = "7.0", features = ["dataloader"] }
 async-graphql-axum = "7.0"
 tokio-stream = { version = "0.1", features = ["sync"] }
 
+# gRPC (internal + gRPC-web for frontend)
+tonic = { version = "0.12.3", features = ["transport"] }
+tonic-web = "0.12.3"
+prost = "0.13.5"
+
+[build-dependencies]
+tonic-build = "0.12.3"
+
 # Solana blockchain integration (TODO: Add for production on-chain swaps)
 # solana-sdk = "2.1"
 # solana-client = "2.1"

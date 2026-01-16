@@ -120,6 +120,9 @@ pub struct TierLimits {
     pub active_dca_strategies: u32,
     pub active_sniper_configs: u32,
     pub portfolio_sources: u32,
+    pub ml_access: u32,
+    pub ml_train: u32,
+    pub ml_predict: u32,
 }
 
 impl TierLimits {
@@ -145,6 +148,9 @@ impl TierLimits {
                 active_dca_strategies: 1,
                 active_sniper_configs: 0,
                 portfolio_sources: 2,
+                ml_access: 0,
+                ml_train: 0,
+                ml_predict: 0,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 3,
@@ -165,6 +171,9 @@ impl TierLimits {
                 active_dca_strategies: 3,
                 active_sniper_configs: 1,
                 portfolio_sources: 5,
+                ml_access: 0,
+                ml_train: 0,
+                ml_predict: 0,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 10,
@@ -185,6 +194,9 @@ impl TierLimits {
                 active_dca_strategies: 10,
                 active_sniper_configs: 3,
                 portfolio_sources: 10,
+                ml_access: 0,
+                ml_train: 0,
+                ml_predict: 0,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 25,
@@ -205,6 +217,9 @@ impl TierLimits {
                 active_dca_strategies: 25,
                 active_sniper_configs: 5,
                 portfolio_sources: 20,
+                ml_access: 0,
+                ml_train: 0,
+                ml_predict: 0,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 50,
@@ -225,6 +240,9 @@ impl TierLimits {
                 active_dca_strategies: 100,
                 active_sniper_configs: 10,
                 portfolio_sources: 50,
+                ml_access: 200,
+                ml_train: 20,
+                ml_predict: 500,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
@@ -245,6 +263,9 @@ impl TierLimits {
                 active_dca_strategies: 999999,
                 active_sniper_configs: 999999,
                 portfolio_sources: 999999,
+                ml_access: 999999,
+                ml_train: 999999,
+                ml_predict: 999999,
             },
         }
     }
@@ -269,6 +290,9 @@ impl TierLimits {
             "active_dca_strategies" => self.active_dca_strategies,
             "active_sniper_configs" => self.active_sniper_configs,
             "portfolio_sources" => self.portfolio_sources,
+            "ml_access" => self.ml_access,
+            "ml_train" => self.ml_train,
+            "ml_predict" => self.ml_predict,
             _ => 0, // Unknown actions have no limit
         }
     }

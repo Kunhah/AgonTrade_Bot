@@ -35,6 +35,7 @@ pub struct IndicatorConfig {
     pub pivot_points_weight: Decimal,
     pub fibonacci_weight: Decimal,
     pub candles_weight: Decimal,
+    pub ml_weight: Decimal,
 
     pub bollinger_stddev: Option<f64>,
     pub macd_fast: Option<usize>,
@@ -65,6 +66,49 @@ pub struct IndicatorConfig {
     pub volume_osc_long: Option<usize>,
     pub cmf_period: Option<usize>,
     pub support_resistance_lookback: Option<usize>,
+    pub ml_config: Option<MlConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MlConfig {
+    pub enabled: bool,
+    pub feature_keys: Vec<String>,
+    pub data_timeframe: Option<String>,
+    pub data_dir: Option<String>,
+    pub horizon: Option<usize>,
+    pub min_samples: Option<usize>,
+    pub epochs: Option<usize>,
+    pub learning_rate: Option<f64>,
+    pub batch_size: Option<usize>,
+    pub l2_regularization: Option<f64>,
+    pub validation_split: Option<f64>,
+    pub early_stop_patience: Option<usize>,
+    pub label_clip: Option<f64>,
+    pub prediction_threshold: Option<Decimal>,
+    pub signal_weight: Option<Decimal>,
+}
+
+impl Default for MlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            feature_keys: Vec::new(),
+            data_timeframe: None,
+            data_dir: None,
+            horizon: None,
+            min_samples: None,
+            epochs: None,
+            learning_rate: None,
+            batch_size: None,
+            l2_regularization: None,
+            validation_split: None,
+            early_stop_patience: None,
+            label_clip: None,
+            prediction_threshold: None,
+            signal_weight: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]

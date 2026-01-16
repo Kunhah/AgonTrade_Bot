@@ -10,6 +10,7 @@ use scylla::statement::Consistency;
 
 use crate::models::{TradingBot, TechnicalIndicatorsWebSocket};
 use crate::trading::strategies::EnhancedTradingStrategy;
+use crate::trading::ml;
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 use crate::trading::bot_distributor::BotDistributor;
 use crate::brokers::traits::{Broker, WebSocketSignal, BrokerType};
@@ -210,11 +211,54 @@ impl TradingEngine {
         }
         
         // Add to active bots and strategies
-        let mut active_bots = self.active_bots.write().await;
-        let mut strategies = self.strategies.write().await;
-        
-        strategies.insert(bot.id, EnhancedTradingStrategy::new());
-        active_bots.insert(bot.id, bot);
+        {
+            let mut active_bots = self.active_bots.write().await;
+            let mut strategies = self.strategies.write().await;
+            
+            strategies.insert(bot.id, EnhancedTradingStrategy::new());
+            active_bots.insert(bot.id, bot.clone());
+        }
+
+        if let Some(indicator_cfg) = bot.indicator_config.clone() {
+            if let Some(ml_config) = indicator_cfg.ml_config.clone() {
+                if ml_config.enabled {
+                    let bot_clone = bot.clone();
+                    let bot_id = bot_clone.id;
+                    let strategies = self.strategies.clone();
+                    tokio::spawn(async move {
+                        let bot_for_training = bot_clone.clone();
+                        let train_result = tokio::task::spawn_blocking(move || {
+                            ml::train_model_for_bot(&bot_for_training, &indicator_cfg, &ml_config)
+                        })
+                        .await;
+
+                        match train_result {
+                            Ok(Ok(model)) => {
+                                let mut strategies = strategies.write().await;
+                                if let Some(strategy) = strategies.get_mut(&bot_id) {
+                                    strategy.set_ml_model(model);
+                                    tracing::info!("✅ ML model trained for bot {}", bot_id);
+                                }
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    "⚠️ ML training failed for bot {}: {}",
+                                    bot_id,
+                                    err
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "⚠️ ML training task failed for bot {}: {}",
+                                    bot_id,
+                                    err
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        }
         
         Ok(())
     }

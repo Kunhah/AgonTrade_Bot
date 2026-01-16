@@ -6,12 +6,14 @@ use axum::{
     routing::get,
     Router,
 };
+use axum::http::Method;
 use dotenv::dotenv;
 use std::{env, sync::Arc};
 use tokio::sync::broadcast;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{Any, CorsLayer};
 use tracing::{info, error};
 use tracing_subscriber::fmt;
+use tonic::transport::Server;
 
 use crate::{
     api::create_router,
@@ -19,6 +21,8 @@ use crate::{
     websocket::websocket_handler,
     security::auth::AuthService,
     database::{cassandra::CassandraClient, RedisClient, BotCacheRedis},
+    grpc,
+    api::AppState,
 };
 
 #[tokio::main]
@@ -131,6 +135,42 @@ async fn main() -> Result<()> {
         .merge(ws_router)
         .layer(CorsLayer::permissive());
 
+    // Start gRPC (with gRPC-web) server on a separate port
+    let grpc_port = env::var("GRPC_PORT")
+        .unwrap_or_else(|_| "5001".to_string())
+        .parse::<u16>()
+        .unwrap_or(5001);
+    let grpc_addr = format!("0.0.0.0:{}", grpc_port)
+        .parse()
+        .expect("Invalid gRPC address");
+    let grpc_state = AppState {
+        auth_service: auth_service.clone(),
+        cassandra: cassandra.clone(),
+    };
+    let grpc_cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::HeaderName::from_static("x-grpc-web"),
+            axum::http::header::HeaderName::from_static("x-user-agent"),
+            axum::http::header::HeaderName::from_static("grpc-timeout"),
+        ])
+        .allow_methods([Method::POST, Method::GET, Method::OPTIONS]);
+    let grpc_service = grpc::grpc_service(grpc_state);
+    tokio::spawn(async move {
+        info!("🧠 gRPC server listening on port {}", grpc_port);
+        if let Err(err) = Server::builder()
+            .accept_http1(true)
+            .layer(grpc_cors)
+            .add_service(tonic_web::enable(grpc_service))
+            .serve(grpc_addr)
+            .await
+        {
+            error!("gRPC server error: {:?}", err);
+        }
+    });
+
     // Get server port
     let port = env::var("PORT")
         .unwrap_or_else(|_| "5000".to_string())
@@ -148,6 +188,7 @@ async fn main() -> Result<()> {
     println!("   API: http://0.0.0.0:{}", port);
     println!("   Health: http://0.0.0.0:{}/health", port);
     println!("   WebSocket: ws://0.0.0.0:{}/ws/<bot_id>", port);
+    println!("   gRPC: http://0.0.0.0:{}", grpc_port);
     println!();
 
     // Start the server

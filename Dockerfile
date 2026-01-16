@@ -18,6 +18,8 @@ WORKDIR /app
 
 # Copy dependency files
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./build.rs
+COPY proto ./proto
 
 # Copy source code
 COPY src ./src
@@ -55,8 +57,8 @@ RUN chown -R kairos:kairos /app
 # Switch to app user
 USER kairos
 
-# Expose port
-EXPOSE 5000
+# Expose ports (REST + gRPC)
+EXPOSE 5000 5001
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
@@ -65,6 +67,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 # Set environment variables
 ENV RUST_LOG=info
 ENV PORT=5000
+ENV GRPC_PORT=5001
 
 # Start the application
 CMD ["./kairos"]

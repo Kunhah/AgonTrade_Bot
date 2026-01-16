@@ -167,6 +167,7 @@ impl CassandraClient {
                 margin_type text,  -- ISOLATED or CROSSED
                 position_side text,  -- BOTH, LONG, SHORT
                 indicator_config text,
+                ml_model text,
                 
                 -- Performance metrics
                 profit decimal,
@@ -809,6 +810,22 @@ impl CassandraClient {
                 return Err(err).context("Failed to add indicator_config column to trading_bots");
             }
             info!("trading_bots.indicator_config column already exists, skipping alter");
+        }
+
+        // Ensure ml_model column exists for storing serialized ML model snapshots.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD ml_model text", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name ml_model because it conflicts")
+                || msg.contains("Column ml_model was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add ml_model column to trading_bots");
+            }
+            info!("trading_bots.ml_model column already exists, skipping alter");
         }
 
         // Create index on id for single-column lookups.

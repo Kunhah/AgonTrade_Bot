@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package kairos.bot;
+
+service BotService {
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc ListBots(ListBotsRequest) returns (ListBotsResponse);
+  rpc StartBot(BotActionRequest) returns (BotActionResponse);
+  rpc StopBot(BotActionRequest) returns (BotActionResponse);
+  rpc ListBrokers(ListBrokersRequest) returns (ListBrokersResponse);
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool ok = 1;
+  string message = 2;
+}
+
+message ListBotsRequest {
+  string user_id = 1;
+  string symbol = 2;
+  bool active_only = 3;
+}
+
+message ListBotsResponse {
+  repeated BotSummary bots = 1;
+}
+
+message BotSummary {
+  string id = 1;
+  string user_id = 2;
+  string name = 3;
+  string broker = 4;
+  string symbol = 5;
+  bool is_active = 6;
+  bool simulation_mode = 7;
+  double profit = 8;
+  int32 total_trades = 9;
+  int32 winning_trades = 10;
+  double win_rate = 11;
+  int64 created_at = 12;
+}
+
+message BotActionRequest {
+  string bot_id = 1;
+}
+
+message BotActionResponse {
+  bool ok = 1;
+  string message = 2;
+}
+
+message ListBrokersRequest {}
+
+message BrokerInfo {
+  string slug = 1;
+  string name = 2;
+  string broker_type = 3;
+  bool supports_futures = 4;
+  bool supports_leverage = 5;
+  uint32 leverage_min = 6;
+  uint32 leverage_max = 7;
+  repeated string required_fields = 8;
+}
+
+message ListBrokersResponse {
+  repeated BrokerInfo brokers = 1;
+}

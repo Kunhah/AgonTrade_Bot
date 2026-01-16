@@ -17,9 +17,10 @@ use scylla::value::CqlDecimal;
 use crate::{
     api::AppState,
     models::{CreateTradingBot, TradingBot, TradingBotSummary, UpdateTradingBot},
-    security::auth::{Claims, TierLimits},
+    security::auth::{Claims, TierLimits, UserTier},
     utils::validation::*,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
+    trading::ml,
 };
 
 #[derive(Deserialize)]
@@ -115,7 +116,306 @@ pub fn available_indicators() -> Vec<IndicatorDescriptor> {
         IndicatorDescriptor { name: "Pivot Points", category: "Market Structure", description: "Classic floor pivots" },
         IndicatorDescriptor { name: "Fibonacci Retracements", category: "Market Structure", description: "Fib retracement levels" },
         IndicatorDescriptor { name: "Candle Patterns", category: "Market Structure", description: "Engulfing, hammer-like patterns" },
+        IndicatorDescriptor { name: "ML", category: "Machine Learning", description: "Trained ML price prediction signal" },
     ]
+}
+
+fn ml_allowed_for_tier(tier: &UserTier) -> bool {
+    matches!(tier, UserTier::VIP | UserTier::Enterprise)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MlPredictRequest {
+    pub model: Option<ml::MlModelSnapshot>,
+    pub current: Option<ml::MlCandleInput>,
+}
+
+#[derive(Debug, DeserializeRow)]
+struct MlModelRow {
+    ml_model: Option<String>,
+}
+
+async fn verify_bot_owner(
+    app_state: &AppState,
+    bot_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), StatusCode> {
+    let select_q = "SELECT user_id, is_active FROM trading_bots WHERE id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let owner_row = match rows.into_iter().next() {
+        Some(r) => r,
+        None => return Err(StatusCode::NOT_FOUND),
+    };
+
+    if owner_row.user_id != user_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    Ok(())
+}
+
+async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
+    let query = r#"
+        SELECT id, user_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+               sensitivity_buy, sensitivity_sell, threshold, quantity,
+               stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+               stop_loss_trailing_start, stop_loss_trailing_end,
+               take_profit_partial, take_profit_lower_half_average, take_profit_last,
+               take_profit_trailing_start, take_profit_trailing_end,
+               ema_short_period, ema_long_period, bollinger_period, signal_period,
+               tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
+               ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+               vwap_exponent, ichimoku_exponent, selling_exponent,
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+        timeframe, leverage, margin_type, position_side,
+        profit, total_trades, winning_trades,
+        instance_id, heartbeat_at, lease_expires_at, last_signal_at,
+        created_at, updated_at, indicator_config
+        FROM trading_bots WHERE id = ?
+    "#;
+
+    let rows: Vec<TradingBotRow> = app_state
+        .cassandra
+        .execute_typed(query, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    let to_dec = |value: CqlDecimal| from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+
+    Ok(TradingBot {
+        id: row.id,
+        user_id: row.user_id,
+        name: row.name,
+        broker: row.broker,
+        symbol: row.symbol,
+        is_active: row.is_active,
+        is_minimal: row.is_minimal,
+        simulation_mode: row.simulation_mode,
+        sensitivity_buy: to_dec(row.sensitivity_buy)?,
+        sensitivity_sell: to_dec(row.sensitivity_sell)?,
+        threshold: to_dec(row.threshold)?,
+        quantity: to_dec(row.quantity)?,
+        stop_loss_partial: to_dec(row.stop_loss_partial)?,
+        stop_loss_lower_half_average: to_dec(row.stop_loss_lower_half_average)?,
+        stop_loss_last: to_dec(row.stop_loss_last)?,
+        stop_loss_trailing_start: to_dec(row.stop_loss_trailing_start)?,
+        stop_loss_trailing_end: to_dec(row.stop_loss_trailing_end)?,
+        take_profit_partial: to_dec(row.take_profit_partial)?,
+        take_profit_lower_half_average: to_dec(row.take_profit_lower_half_average)?,
+        take_profit_last: to_dec(row.take_profit_last)?,
+        take_profit_trailing_start: to_dec(row.take_profit_trailing_start)?,
+        take_profit_trailing_end: to_dec(row.take_profit_trailing_end)?,
+        ema_short_period: row.ema_short_period,
+        ema_long_period: row.ema_long_period,
+        bollinger_period: row.bollinger_period,
+        signal_period: row.signal_period,
+        tenkan_period: row.tenkan_period,
+        kijun_period: row.kijun_period,
+        senkou_span_b_period: row.senkou_span_b_period,
+        chikou_span_period: row.chikou_span_period,
+        ema_exponent: to_dec(row.ema_exponent)?,
+        bollinger_exponent: to_dec(row.bollinger_exponent)?,
+        macd_exponent: to_dec(row.macd_exponent)?,
+        rsi_exponent: to_dec(row.rsi_exponent)?,
+        vwap_exponent: to_dec(row.vwap_exponent)?,
+        ichimoku_exponent: to_dec(row.ichimoku_exponent)?,
+        selling_exponent: to_dec(row.selling_exponent)?,
+        api_key_encrypted: row.api_key_encrypted,
+        secret_key_encrypted: row.secret_key_encrypted,
+        passphrase_encrypted: row.passphrase_encrypted,
+        timeframe: row.timeframe,
+        leverage: row.leverage,
+        margin_type: row.margin_type,
+        position_side: row.position_side,
+        profit: to_dec(row.profit)?,
+        total_trades: row.total_trades,
+        winning_trades: row.winning_trades,
+        instance_id: row.instance_id,
+        heartbeat_at: ts_to_datetime_opt(row.heartbeat_at),
+        lease_expires_at: ts_to_datetime_opt(row.lease_expires_at),
+        last_signal_at: ts_to_datetime_opt(row.last_signal_at),
+        created_at: ts_to_datetime(row.created_at),
+        updated_at: ts_to_datetime(row.updated_at),
+        indicator_config: row.indicator_config.and_then(|cfg| serde_json::from_str(&cfg).ok()),
+    })
+}
+
+async fn load_ml_model_snapshot(
+    app_state: &AppState,
+    bot_id: Uuid,
+) -> Result<Option<ml::MlModelSnapshot>, StatusCode> {
+    let query = "SELECT ml_model FROM trading_bots WHERE id = ?";
+    let rows: Vec<MlModelRow> = app_state
+        .cassandra
+        .execute_typed(query, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let model_json = rows.into_iter().next().and_then(|row| row.ml_model);
+    let snapshot = model_json
+        .and_then(|value| serde_json::from_str::<ml::MlModelSnapshot>(&value).ok());
+    Ok(snapshot)
+}
+
+pub async fn get_ml_features(
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP and Enterprise tiers"
+        })));
+    }
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "min_tier": "vip",
+        "features": ml::ml_supported_feature_keys(),
+        "default_features": ml::ml_default_feature_keys()
+    })))
+}
+
+pub async fn train_ml_model(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP and Enterprise tiers"
+        })));
+    }
+
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_owner(&app_state, bot_id, user_id).await?;
+
+    let bot = load_bot_by_id(&app_state, bot_id).await?;
+    let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
+    let ml_config = match indicator_cfg.ml_config.clone() {
+        Some(cfg) if cfg.enabled => cfg,
+        _ => {
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "error": "ML config is not enabled for this bot"
+            })));
+        }
+    };
+
+    let bot_clone = bot.clone();
+    let indicator_cfg_clone = indicator_cfg.clone();
+    let ml_config_clone = ml_config.clone();
+    let model = tokio::task::spawn_blocking(move || {
+        ml::train_model_for_bot(&bot_clone, &indicator_cfg_clone, &ml_config_clone)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let snapshot = model.to_snapshot();
+    let model_json = serde_json::to_string(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let update_q = "UPDATE trading_bots SET ml_model = ? WHERE id = ?";
+    app_state
+        .cassandra
+        .execute_void(update_q, (model_json, bot_id), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "bot_id": bot_id,
+        "model": snapshot
+    })))
+}
+
+pub async fn predict_ml(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(bot_id): Path<Uuid>,
+    JsonBody(payload): JsonBody<MlPredictRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP and Enterprise tiers"
+        })));
+    }
+
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_owner(&app_state, bot_id, user_id).await?;
+
+    let bot = load_bot_by_id(&app_state, bot_id).await?;
+    let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
+    let ml_config = match indicator_cfg.ml_config.clone() {
+        Some(cfg) if cfg.enabled => cfg,
+        _ => {
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "error": "ML config is not enabled for this bot"
+            })));
+        }
+    };
+
+    let timeframe = ml_config
+        .data_timeframe
+        .as_deref()
+        .unwrap_or(&bot.timeframe);
+    let data_dir = ml_config
+        .data_dir
+        .as_deref()
+        .unwrap_or("past_data");
+    let candles = ml::load_historical_candles(data_dir, timeframe, &bot.symbol)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if candles.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "No historical data available for prediction"
+        })));
+    }
+
+    let (calculator, current) = if let Some(current) = payload.current {
+        (ml::build_calculator_from_candles(&candles), current)
+    } else {
+        let current = candles.last().cloned().ok_or(StatusCode::BAD_REQUEST)?;
+        let history = if candles.len() > 1 {
+            &candles[..candles.len() - 1]
+        } else {
+            &candles[..0]
+        };
+        (ml::build_calculator_from_candles(history), current)
+    };
+
+    let model = if let Some(snapshot) = payload.model {
+        ml::MlModel::from_snapshot(snapshot)
+    } else if let Some(snapshot) = load_ml_model_snapshot(&app_state, bot_id).await? {
+        ml::MlModel::from_snapshot(snapshot)
+    } else {
+        let bot_clone = bot.clone();
+        let indicator_cfg_clone = indicator_cfg.clone();
+        let ml_config_clone = ml_config.clone();
+        tokio::task::spawn_blocking(move || {
+            ml::train_model_for_bot(&bot_clone, &indicator_cfg_clone, &ml_config_clone)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+    };
+
+    let prediction = ml::predict_with_model(&model, &calculator, &current, &bot, &indicator_cfg)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "bot_id": bot_id,
+        "prediction": prediction,
+        "threshold": model.prediction_threshold()
+    })))
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -467,6 +767,19 @@ pub async fn create_bot(
         })));
     }
 
+    let ml_requested = request
+        .indicator_config
+        .as_ref()
+        .and_then(|cfg| cfg.ml_config.as_ref())
+        .map(|cfg| cfg.enabled)
+        .unwrap_or(false);
+    if ml_requested && !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP and Enterprise tiers"
+        })));
+    }
+
     let bot_id = Uuid::new_v4();
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
@@ -709,6 +1022,19 @@ pub async fn update_bot(
                 "limit": tier_limits.active_bots
             })));
         }
+    }
+
+    let ml_requested = update
+        .indicator_config
+        .as_ref()
+        .and_then(|cfg| cfg.ml_config.as_ref())
+        .map(|cfg| cfg.enabled)
+        .unwrap_or(false);
+    if ml_requested && !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP and Enterprise tiers"
+        })));
     }
 
     let now = Utc::now();
