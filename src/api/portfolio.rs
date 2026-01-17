@@ -12,10 +12,47 @@ use scylla::statement::Consistency;
 
 use std::collections::HashMap;
 
-use crate::models::{AddPortfolioSource, PortfolioResponse, PortfolioSummary, PortfolioBySourceType, PortfolioHolding, SyncResponse};
+use crate::models::{
+    AddPortfolioSource,
+    CreateOnChainInvestment,
+    OnChainInvestment,
+    OnChainInvestmentSummary,
+    OnChainInvestmentsByChain,
+    OnChainInvestmentsByProtocol,
+    PortfolioBySourceType,
+    PortfolioHolding,
+    PortfolioResponse,
+    PortfolioSummary,
+    SyncResponse,
+};
 use crate::security::auth::UserInfo;
 use crate::api::AppState;
-use crate::database::cassandra_helpers::{PortfolioHoldingRow, PortfolioSourceRow, from_cassandra_decimal};
+use crate::database::cassandra_helpers::{
+    from_cassandra_decimal,
+    to_cassandra_decimal,
+    PortfolioHoldingRow,
+    PortfolioOnChainInvestmentRow,
+    PortfolioSourceRow,
+};
+
+#[derive(scylla::SerializeRow)]
+struct InsertOnChainInvestmentParams<'a> {
+    user_id: Uuid,
+    investment_id: Uuid,
+    chain: &'a str,
+    protocol_name: &'a str,
+    investment_type: &'a str,
+    asset_symbol: &'a str,
+    token_address: Option<&'a str>,
+    amount: scylla::value::CqlDecimal,
+    amount_usd: scylla::value::CqlDecimal,
+    status: &'a str,
+    wallet_address: Option<&'a str>,
+    tx_hash: Option<&'a str>,
+    notes: Option<&'a str>,
+    created_at: i64,
+    updated_at: Option<i64>,
+}
 
 pub async fn get_portfolio_summary(
     State(app_state): State<AppState>,
@@ -33,6 +70,12 @@ pub async fn get_portfolio_summary(
     let sources_query = "SELECT * FROM portfolio_sources WHERE user_id = ?";
     let sources: Vec<PortfolioSourceRow> = app_state.cassandra
         .execute_typed(sources_query, (user_id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let onchain_query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
+    let onchain_investments: Vec<PortfolioOnChainInvestmentRow> = app_state.cassandra
+        .execute_typed(onchain_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     
@@ -107,6 +150,44 @@ pub async fn get_portfolio_summary(
         });
     }
 
+    let mut onchain_total_usd = Decimal::ZERO;
+    let mut onchain_by_chain: HashMap<String, (Decimal, i32)> = HashMap::new();
+    let mut onchain_by_protocol: HashMap<String, (Decimal, i32)> = HashMap::new();
+
+    for row in &onchain_investments {
+        let amount_usd = from_cassandra_decimal(row.amount_usd)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        onchain_total_usd += amount_usd;
+
+        let chain_entry = onchain_by_chain.entry(row.chain.clone()).or_insert((Decimal::ZERO, 0));
+        chain_entry.0 += amount_usd;
+        chain_entry.1 += 1;
+
+        let protocol_entry = onchain_by_protocol
+            .entry(row.protocol_name.clone())
+            .or_insert((Decimal::ZERO, 0));
+        protocol_entry.0 += amount_usd;
+        protocol_entry.1 += 1;
+    }
+
+    let onchain_by_chain_vec = onchain_by_chain
+        .into_iter()
+        .map(|(chain, (total, count))| OnChainInvestmentsByChain {
+            chain,
+            total_invested_usd: total,
+            investments_count: count,
+        })
+        .collect();
+
+    let onchain_by_protocol_vec = onchain_by_protocol
+        .into_iter()
+        .map(|(protocol_name, (total, count))| OnChainInvestmentsByProtocol {
+            protocol_name,
+            total_invested_usd: total,
+            investments_count: count,
+        })
+        .collect();
+
     holding_models.sort_by(|a, b| b.value_usd.partial_cmp(&a.value_usd).unwrap_or(std::cmp::Ordering::Equal));
     let top_holdings: Vec<PortfolioHolding> = holding_models.into_iter().take(5).collect();
 
@@ -133,6 +214,12 @@ pub async fn get_portfolio_summary(
         sources_count,
         by_source_type,
         top_holdings,
+        on_chain_investments: OnChainInvestmentSummary {
+            total_invested_usd: onchain_total_usd,
+            investments_count: onchain_investments.len() as i32,
+            by_chain: onchain_by_chain_vec,
+            by_protocol: onchain_by_protocol_vec,
+        },
         last_synced_at,
     }))
 }
@@ -214,6 +301,118 @@ pub async fn add_portfolio_source(
         message: format!("Portfolio source '{}' added for user {}", request.source_type, user_id),
         portfolio: None,
     }))
+}
+
+pub async fn add_onchain_investment(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<CreateOnChainInvestment>,
+) -> Result<Json<OnChainInvestment>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let now = Utc::now().timestamp_millis();
+    let investment_id = Uuid::new_v4();
+    let status = request.status.unwrap_or_else(|| "active".to_string());
+
+    let amount = to_cassandra_decimal(&request.amount)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let amount_usd = to_cassandra_decimal(&request.amount_usd)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let insert_q = r#"
+        INSERT INTO portfolio_onchain_investments (
+            user_id, investment_id, chain, protocol_name, investment_type, asset_symbol,
+            token_address, amount, amount_usd, status, wallet_address, tx_hash, notes,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "#;
+
+    let params = InsertOnChainInvestmentParams {
+        user_id,
+        investment_id,
+        chain: request.chain.as_str(),
+        protocol_name: request.protocol_name.as_str(),
+        investment_type: request.investment_type.as_str(),
+        asset_symbol: request.asset_symbol.as_str(),
+        token_address: request.token_address.as_deref(),
+        amount,
+        amount_usd,
+        status: status.as_str(),
+        wallet_address: request.wallet_address.as_deref(),
+        tx_hash: request.tx_hash.as_deref(),
+        notes: request.notes.as_deref(),
+        created_at: now,
+        updated_at: Some(now),
+    };
+
+    app_state.cassandra
+        .execute_void(insert_q, params, Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(OnChainInvestment {
+        user_id,
+        investment_id,
+        chain: request.chain,
+        protocol_name: request.protocol_name,
+        investment_type: request.investment_type,
+        asset_symbol: request.asset_symbol,
+        token_address: request.token_address,
+        amount: request.amount,
+        amount_usd: request.amount_usd,
+        status,
+        wallet_address: request.wallet_address,
+        tx_hash: request.tx_hash,
+        notes: request.notes,
+        created_at: DateTime::<Utc>::from_timestamp_millis(now).unwrap_or_else(Utc::now),
+        updated_at: DateTime::<Utc>::from_timestamp_millis(now).unwrap_or_else(Utc::now),
+    }))
+}
+
+pub async fn list_onchain_investments(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Result<Json<Vec<OnChainInvestment>>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
+    let rows: Vec<PortfolioOnChainInvestmentRow> = app_state.cassandra
+        .execute_typed(query, (user_id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut investments = Vec::with_capacity(rows.len());
+    for row in rows {
+        let amount = from_cassandra_decimal(row.amount)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let amount_usd = from_cassandra_decimal(row.amount_usd)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at)
+            .unwrap_or_else(Utc::now);
+        let updated_at = row.updated_at
+            .and_then(DateTime::<Utc>::from_timestamp_millis)
+            .unwrap_or_else(|| created_at);
+
+        investments.push(OnChainInvestment {
+            user_id: row.user_id,
+            investment_id: row.investment_id,
+            chain: row.chain,
+            protocol_name: row.protocol_name,
+            investment_type: row.investment_type,
+            asset_symbol: row.asset_symbol,
+            token_address: row.token_address,
+            amount,
+            amount_usd,
+            status: row.status,
+            wallet_address: row.wallet_address,
+            tx_hash: row.tx_hash,
+            notes: row.notes,
+            created_at,
+            updated_at,
+        });
+    }
+
+    Ok(Json(investments))
 }
 
 pub async fn list_holdings(

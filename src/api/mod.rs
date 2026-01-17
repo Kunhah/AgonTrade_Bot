@@ -161,6 +161,8 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/portfolio/sync", post(portfolio::sync_portfolio))
         .route("/api/portfolio/sources", post(portfolio::add_portfolio_source))
         .route("/api/portfolio/holdings", get(portfolio::list_holdings))
+        .route("/api/portfolio/onchain/investments", post(portfolio::add_onchain_investment))
+        .route("/api/portfolio/onchain/investments", get(portfolio::list_onchain_investments))
         
         // Copy Trading endpoints with tier-based limits
         .route("/api/copy-trading",

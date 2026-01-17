@@ -118,6 +118,25 @@ pub struct PortfolioSourceRow {
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
+pub struct PortfolioOnChainInvestmentRow {
+    pub user_id: Uuid,
+    pub investment_id: Uuid,
+    pub chain: String,
+    pub protocol_name: String,
+    pub investment_type: String,
+    pub asset_symbol: String,
+    pub token_address: Option<String>,
+    pub amount: CqlDecimal,
+    pub amount_usd: CqlDecimal,
+    pub status: String,
+    pub wallet_address: Option<String>,
+    pub tx_hash: Option<String>,
+    pub notes: Option<String>,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
 pub struct CopyTradingConfigRow {
     pub user_id: Uuid,
     pub config_id: Uuid,

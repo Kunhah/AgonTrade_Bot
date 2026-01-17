@@ -595,6 +595,29 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, source_id)
             ) WITH comment = 'Portfolio sources for sync and aggregation'
             "#,
+
+            // On-chain Investments - user-managed tracking of on-chain positions
+            r#"
+            CREATE TABLE IF NOT EXISTS portfolio_onchain_investments (
+                user_id uuid,
+                investment_id uuid,
+                chain text,
+                protocol_name text,
+                investment_type text,
+                asset_symbol text,
+                token_address text,
+                amount decimal,
+                amount_usd decimal,
+                status text,
+                wallet_address text,
+                tx_hash text,
+                notes text,
+                created_at timestamp,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, investment_id)
+            ) WITH comment = 'On-chain investments for portfolio tracking'
+            "#,
             
             // Copy Trading Execution History
             r#"
@@ -855,6 +878,8 @@ impl CassandraClient {
         info!("   - dca_strategies: Partitioned by user_id (ONE consistency)");
         info!("   - sniper_configs: Partitioned by user_id (ONE consistency)");
         info!("   - portfolio_holdings: Partitioned by user_id/source/token (ONE consistency)");
+        info!("   - portfolio_sources: Partitioned by user_id (ONE consistency)");
+        info!("   - portfolio_onchain_investments: Partitioned by user_id (ONE consistency)");
         info!("   - copy_trade_executions: Partitioned by config_id (90 day TTL, ONE consistency)");
         
         Ok(())
