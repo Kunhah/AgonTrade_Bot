@@ -7,6 +7,7 @@ FROM rust:1.88 as builder
 RUN apt-get update && apt-get install -y \
     libpq-dev \
     pkg-config \
+    protobuf-compiler \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
