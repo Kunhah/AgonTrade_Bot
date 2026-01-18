@@ -155,7 +155,7 @@ pub async fn get_portfolio_summary(
     let mut onchain_by_protocol: HashMap<String, (Decimal, i32)> = HashMap::new();
 
     for row in &onchain_investments {
-        let amount_usd = from_cassandra_decimal(row.amount_usd)
+        let amount_usd = from_cassandra_decimal(row.amount_usd.clone())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         onchain_total_usd += amount_usd;
 
