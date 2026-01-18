@@ -1,5 +1,5 @@
--- Kairos Trading Bot Platform Database Schema
--- Fortune's Right Moment
+-- EpochalQuant Trading Bot Platform Database Schema
+-- Trading bots for a new era
 -- PostgreSQL: User management only (trading data moved to Cassandra)
 
 -- Users table with authentication and tier management

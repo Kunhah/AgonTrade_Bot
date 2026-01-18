@@ -1,5 +1,5 @@
 [package]
-name = "kairos"
+name = "epochalquant"
 version = "0.1.0"
 edition = "2024"
 
@@ -20,7 +20,7 @@ ci = "clippy -- -W clippy::all -W clippy::pedantic"
 fmt-check = "fmt -- --check"
 fix = "clippy --fix --allow-dirty --allow-staged"
 
-# Kairos Trading Bot Platform - Fortune's Right Moment
+# EpochalQuant Trading Bot Platform - Trading bots for a new era
 
 [dependencies]
 # Core async runtime

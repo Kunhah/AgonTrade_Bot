@@ -1,4 +1,4 @@
-# Kairos WebSocket & Cassandra Migration Status
+# EpochalQuant WebSocket & Cassandra Migration Status
 
 ## ✅ COMPLETED (November 7, 2025)
 

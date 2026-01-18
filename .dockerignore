@@ -1,4 +1,4 @@
-# Kairos Trading Bot Platform - Docker ignore file
+# EpochalQuant Trading Bot Platform - Docker ignore file
 
 # Target directory (Rust build artifacts)
 target/

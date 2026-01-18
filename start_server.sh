@@ -1,10 +1,10 @@
 #!/bin/bash
 
-# Kairos Trading Bot Platform Startup Script
-# Fortune's Right Moment
+# EpochalQuant Trading Bot Platform Startup Script
+# Trading bots for a new era
 
-echo "🚀 Starting Kairos Trading Bot Platform"
-echo "   Fortune's Right Moment"
+echo "🚀 Starting EpochalQuant Trading Bot Platform"
+echo "   Trading bots for a new era"
 echo ""
 
 # Check if database URL is set
@@ -14,8 +14,8 @@ if [ -z "$DATABASE_URL" ]; then
 fi
 
 # Require explicit admin credential configuration
-if [ -z "$KAIROS_MASTER_PASSWORD_HASH" ]; then
-    echo "❌ KAIROS_MASTER_PASSWORD_HASH must be set to start the server."
+if [ -z "$EPOCHALQUANT_MASTER_PASSWORD_HASH" ]; then
+    echo "❌ EPOCHALQUANT_MASTER_PASSWORD_HASH must be set to start the server."
     exit 1
 fi
 
@@ -23,7 +23,7 @@ fi
 echo "📊 Database connection configured..."
 
 # Build the application
-echo "🔧 Building Kairos platform..."
+echo "🔧 Building EpochalQuant platform..."
 cargo build --release --bin main
 
 if [ $? -eq 0 ]; then

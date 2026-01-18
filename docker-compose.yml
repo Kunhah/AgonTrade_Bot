@@ -19,7 +19,7 @@ services:
       - MASTER_ENCRYPTION_KEY=${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY not set}
       # Cassandra / ScyllaDB
       - CASSANDRA_NODES=cassandra:9042
-      - CASSANDRA_KEYSPACE=kairos
+      - CASSANDRA_KEYSPACE=epochalquant
       - CASSANDRA_REPLICATION_FACTOR=1
       # Redis / Valkey
       - REDIS_URL=redis://redis:6379
@@ -56,7 +56,7 @@ services:
   cassandra:
     image: cassandra:4.1
     environment:
-      - CASSANDRA_CLUSTER_NAME=KairosCluster
+      - CASSANDRA_CLUSTER_NAME=EpochalQuantCluster
       - MAX_HEAP_SIZE=1G
       - HEAP_NEWSIZE=256M
     ports:

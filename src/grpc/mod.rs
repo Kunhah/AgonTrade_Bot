@@ -9,12 +9,12 @@ use crate::brokers::factory::BrokerFactory;
 use crate::brokers::traits::BrokerType;
 use crate::security::auth::{validate_jwt_token, Claims, TierLimits};
 
-pub mod kairos_bot {
-    tonic::include_proto!("kairos.bot");
+pub mod epochalquant_bot {
+    tonic::include_proto!("epochalquant.bot");
 }
 
-use kairos_bot::bot_service_server::{BotService, BotServiceServer};
-use kairos_bot::{
+use epochalquant_bot::bot_service_server::{BotService, BotServiceServer};
+use epochalquant_bot::{
     BotActionRequest, BotActionResponse, BotSummary, BrokerInfo, HealthRequest, HealthResponse,
     ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,
 };

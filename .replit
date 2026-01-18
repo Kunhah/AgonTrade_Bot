@@ -20,7 +20,7 @@ args = "TradingBot"
 
 [[workflows.workflow.tasks]]
 task = "workflow.run"
-args = "Kairos"
+args = "EpochalQuant"
 
 [[workflows.workflow]]
 name = "TradingBot"
@@ -34,7 +34,7 @@ args = "./start_server.sh"
 outputType = "console"
 
 [[workflows.workflow]]
-name = "Kairos"
+name = "EpochalQuant"
 author = "agent"
 
 [[workflows.workflow.tasks]]

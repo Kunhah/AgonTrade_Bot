@@ -196,8 +196,8 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
 async fn health_check() -> Json<Value> {
     Json(json!({
         "status": "healthy",
-        "service": "Kairos Trading Bot Platform",
-        "motto": "Fortune's Right Moment",
+        "service": "EpochalQuant Trading Bot Platform",
+        "motto": "Trading bots for a new era",
         "timestamp": chrono::Utc::now()
     }))
 }

@@ -290,12 +290,12 @@ impl SubscriptionRoot {
     }
 }
 
-pub type KairosSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
+pub type EpochalQuantSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
 
 pub fn create_schema(
     bot_cache: Arc<BotCacheRedis>,
     broadcast_tx: broadcast::Sender<String>,
-) -> KairosSchema {
+) -> EpochalQuantSchema {
     Schema::build(QueryRoot, MutationRoot, SubscriptionRoot)
         .data(bot_cache)
         .data(broadcast_tx)
@@ -303,7 +303,7 @@ pub fn create_schema(
 }
 
 pub async fn graphql_handler(
-    State(schema): State<KairosSchema>,
+    State(schema): State<EpochalQuantSchema>,
     req: GraphQLRequest,
 ) -> GraphQLResponse {
     schema.execute(req.into_inner()).await.into()
@@ -316,7 +316,7 @@ pub async fn graphql_playground() -> impl IntoResponse {
     ))
 }
 
-pub fn create_graphql_router(schema: KairosSchema) -> Router {
+pub fn create_graphql_router(schema: EpochalQuantSchema) -> Router {
     Router::new()
         .route("/graphql", get(graphql_playground).post(graphql_handler))
         .route_service("/graphql/ws", GraphQLSubscription::new(schema.clone()))

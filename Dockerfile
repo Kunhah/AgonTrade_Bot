@@ -1,5 +1,5 @@
-# Kairos Trading Bot Platform Dockerfile
-# Fortune's Right Moment
+# EpochalQuant Trading Bot Platform Dockerfile
+# Trading bots for a new era
 
 FROM rust:1.88 as builder
 
@@ -28,7 +28,7 @@ COPY migrations ./migrations
 
 # Build the application in release mode
 RUN cargo build --release --bin main \
-    && cp /app/target/release/main /app/kairos
+    && cp /app/target/release/main /app/epochalquant
 
 # Runtime stage
 FROM ubuntu:24.04
@@ -41,22 +41,22 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Create app user
-RUN useradd -r -s /bin/false kairos
+RUN useradd -r -s /bin/false epochalquant
 
 # Create app directory
 WORKDIR /app
 
 # Copy binary from builder stage
-COPY --from=builder /app/kairos /app/kairos
+COPY --from=builder /app/epochalquant /app/epochalquant
 
 # Copy migrations
 COPY migrations /app/migrations
 
 # Set ownership
-RUN chown -R kairos:kairos /app
+RUN chown -R epochalquant:epochalquant /app
 
 # Switch to app user
-USER kairos
+USER epochalquant
 
 # Expose ports (REST + gRPC)
 EXPOSE 5000 5001
@@ -71,4 +71,4 @@ ENV PORT=5000
 ENV GRPC_PORT=5001
 
 # Start the application
-CMD ["./kairos"]
+CMD ["./epochalquant"]

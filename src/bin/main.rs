@@ -1,4 +1,4 @@
-use kairos::*;
+use epochalquant::*;
 
 use anyhow::Result;
 use axum::{
@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
     // Load environment variables
     dotenv().ok();
     
-    info!("🚀 Starting Kairos Trading Bot Platform - Fortune's Right Moment");
+    info!("🚀 Starting EpochalQuant Trading Bot Platform - Trading bots for a new era");
 
     // Optional migrations-only mode for CI/deployment jobs
     let migrations_only = env::var("RUN_MIGRATIONS_ONLY")
@@ -53,7 +53,7 @@ async fn main() -> Result<()> {
     let cassandra_nodes = env::var("CASSANDRA_NODES")
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
     let cassandra_keyspace = env::var("CASSANDRA_KEYSPACE")
-        .unwrap_or_else(|_| "kairos".to_string());
+        .unwrap_or_else(|_| "epochalquant".to_string());
     let cassandra_nodes: Vec<String> = cassandra_nodes
         .split(',')
         .map(|s| s.trim().to_string())
@@ -179,12 +179,12 @@ async fn main() -> Result<()> {
 
     // Start server
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
-    info!("🌐 Kairos API server listening on port {}", port);
+    info!("🌐 EpochalQuant API server listening on port {}", port);
     info!("💡 WebSocket endpoint: ws://localhost:{}/ws/<bot_id>", port);
     info!("📡 API endpoints available at: http://localhost:{}/api/*", port);
     
-    println!("\n🎯 Kairos Trading Platform Ready!");
-    println!("   Fortune's Right Moment");
+    println!("\n🎯 EpochalQuant Trading Platform Ready!");
+    println!("   Trading bots for a new era");
     println!("   API: http://0.0.0.0:{}", port);
     println!("   Health: http://0.0.0.0:{}/health", port);
     println!("   WebSocket: ws://0.0.0.0:{}/ws/<bot_id>", port);

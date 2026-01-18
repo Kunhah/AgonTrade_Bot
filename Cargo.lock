@@ -2796,7 +2796,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kairos"
+name = "epochalquant"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
