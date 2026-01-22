@@ -20,7 +20,7 @@ use crate::{
     trading::engine::TradingEngine,
     websocket::websocket_handler,
     security::auth::AuthService,
-    database::{cassandra::CassandraClient, RedisClient, BotCacheRedis},
+    database::{cassandra::CassandraClient, ValkeyClient, BotCacheValkey},
     grpc,
     api::AppState,
 };
@@ -91,16 +91,16 @@ async fn main() -> Result<()> {
     // Create broadcast channel for WebSocket communication
     let (broadcast_tx, _) = broadcast::channel(1000);
 
-    // Initialize Redis/Valkey client for distributed bot coordination
-    let redis = Arc::new(
-        RedisClient::from_env()
+    // Initialize Valkey client for distributed bot coordination
+    let valkey = Arc::new(
+        ValkeyClient::from_env()
             .await
             .map_err(|e| {
-                error!("Failed to connect to Redis/Valkey: {:?}", e);
+                error!("Failed to connect to Valkey: {:?}", e);
                 e
             })?,
     );
-    let bot_cache = Arc::new(BotCacheRedis::new(redis.clone()));
+    let bot_cache = Arc::new(BotCacheValkey::new(valkey.clone()));
 
     // Initialize trading engine
     info!("🤖 Initializing trading engine...");

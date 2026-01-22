@@ -6,23 +6,23 @@ pub mod trade_executor;
 
 use std::sync::Arc;
 
-use crate::database::{CassandraClient, RedisClient, BotCacheRedis};
+use crate::database::{CassandraClient, ValkeyClient, BotCacheValkey};
 
 pub struct WorkerContext {
     pub cassandra: Arc<CassandraClient>,
-    pub redis: Arc<RedisClient>,
-    pub bot_cache: Arc<BotCacheRedis>,
+    pub valkey: Arc<ValkeyClient>,
+    pub bot_cache: Arc<BotCacheValkey>,
 }
 
 impl WorkerContext {
     pub fn new(
         cassandra: Arc<CassandraClient>,
-        redis: Arc<RedisClient>,
-        bot_cache: Arc<BotCacheRedis>,
+        valkey: Arc<ValkeyClient>,
+        bot_cache: Arc<BotCacheValkey>,
     ) -> Self {
         Self {
             cassandra,
-            redis,
+            valkey,
             bot_cache,
         }
     }

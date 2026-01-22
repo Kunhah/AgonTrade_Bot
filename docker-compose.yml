@@ -21,8 +21,8 @@ services:
       - CASSANDRA_NODES=cassandra:9042
       - CASSANDRA_KEYSPACE=epochalquant
       - CASSANDRA_REPLICATION_FACTOR=1
-      # Redis / Valkey
-      - REDIS_URL=redis://redis:6379
+      # Valkey
+      - VALKEY_URL=redis://valkey:6379
       # Optional feature flags
       - USE_PREDEFINED_BROKER=${USE_PREDEFINED_BROKER:-false}
     depends_on:
@@ -30,7 +30,7 @@ services:
         condition: service_healthy
       cassandra:
         condition: service_healthy
-      redis:
+      valkey:
         condition: service_healthy
     ports:
       - "5000:5000"
@@ -71,7 +71,7 @@ services:
       - cassandra_data:/var/lib/cassandra
     restart: unless-stopped
 
-  redis:
+  valkey:
     image: valkey/valkey:8-alpine
     command: ["valkey-server", "--appendonly", "yes"]
     ports:
@@ -82,10 +82,10 @@ services:
       timeout: 5s
       retries: 5
     volumes:
-      - redis_data:/data
+      - valkey_data:/data
     restart: unless-stopped
 
 volumes:
   postgres_data:
   cassandra_data:
-  redis_data:
+  valkey_data:

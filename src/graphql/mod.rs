@@ -16,7 +16,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 use serde::{Deserialize, Serialize};
 
-use crate::database::BotCacheRedis;
+use crate::database::BotCacheValkey;
 
 #[derive(Clone, SimpleObject, Serialize, Deserialize)]
 pub struct TradingBot {
@@ -101,7 +101,7 @@ pub struct QueryRoot;
 #[Object]
 impl QueryRoot {
     async fn bot(&self, ctx: &Context<'_>, id: ID) -> GqlResult<Option<TradingBot>> {
-        let cache = ctx.data::<Arc<BotCacheRedis>>()?;
+        let cache = ctx.data::<Arc<BotCacheValkey>>()?;
         let bot_id = Uuid::parse_str(&id.to_string())
             .map_err(|_| async_graphql::Error::new("Invalid bot ID"))?;
         
@@ -125,7 +125,7 @@ impl QueryRoot {
     }
     
     async fn user_bots(&self, ctx: &Context<'_>, user_id: ID) -> GqlResult<Vec<TradingBot>> {
-        let cache = ctx.data::<Arc<BotCacheRedis>>()?;
+        let cache = ctx.data::<Arc<BotCacheValkey>>()?;
         let user_uuid = Uuid::parse_str(&user_id.to_string())
             .map_err(|_| async_graphql::Error::new("Invalid user ID"))?;
         
@@ -148,7 +148,7 @@ impl QueryRoot {
     }
     
     async fn active_bots(&self, ctx: &Context<'_>) -> GqlResult<Vec<TradingBot>> {
-        let cache = ctx.data::<Arc<BotCacheRedis>>()?;
+        let cache = ctx.data::<Arc<BotCacheValkey>>()?;
         
         let bots = cache.get_active_bots().await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
@@ -190,7 +190,7 @@ pub struct MutationRoot;
 #[Object]
 impl MutationRoot {
     async fn start_bot(&self, ctx: &Context<'_>, id: ID) -> GqlResult<bool> {
-        let cache = ctx.data::<Arc<BotCacheRedis>>()?;
+        let cache = ctx.data::<Arc<BotCacheValkey>>()?;
         let bot_id = Uuid::parse_str(&id.to_string())
             .map_err(|_| async_graphql::Error::new("Invalid bot ID"))?;
         
@@ -204,7 +204,7 @@ impl MutationRoot {
     }
     
     async fn stop_bot(&self, ctx: &Context<'_>, id: ID) -> GqlResult<bool> {
-        let cache = ctx.data::<Arc<BotCacheRedis>>()?;
+        let cache = ctx.data::<Arc<BotCacheValkey>>()?;
         let bot_id = Uuid::parse_str(&id.to_string())
             .map_err(|_| async_graphql::Error::new("Invalid bot ID"))?;
         
@@ -293,7 +293,7 @@ impl SubscriptionRoot {
 pub type EpochalQuantSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
 
 pub fn create_schema(
-    bot_cache: Arc<BotCacheRedis>,
+    bot_cache: Arc<BotCacheValkey>,
     broadcast_tx: broadcast::Sender<String>,
 ) -> EpochalQuantSchema {
     Schema::build(QueryRoot, MutationRoot, SubscriptionRoot)

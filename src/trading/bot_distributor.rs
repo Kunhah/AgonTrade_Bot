@@ -9,7 +9,7 @@ use uuid::Uuid;
 use tracing::{debug, error, info};
 
 use crate::database::cassandra_helpers::from_cassandra_decimal;
-use crate::database::{BotCacheRedis, CassandraClient};
+use crate::database::{BotCacheValkey, CassandraClient};
 use crate::models::TradingBot;
 use crate::utils::InstanceManager;
 
@@ -84,7 +84,7 @@ struct LeaseRow {
 #[derive(Clone)]
 pub struct BotDistributor {
     cassandra: Arc<CassandraClient>,
-    bot_cache: Arc<BotCacheRedis>,
+    bot_cache: Arc<BotCacheValkey>,
     instance_manager: InstanceManager,
     lease_seconds: u64,
 }
@@ -92,7 +92,7 @@ pub struct BotDistributor {
 impl BotDistributor {
     pub fn new(
         cassandra: Arc<CassandraClient>,
-        bot_cache: Arc<BotCacheRedis>,
+        bot_cache: Arc<BotCacheValkey>,
         instance_manager: InstanceManager,
     ) -> Self {
         Self {
@@ -268,7 +268,7 @@ impl BotDistributor {
 
             let bot_id = row.id;
 
-            // Distributed lock in Redis/Valkey to avoid double-claiming
+            // Distributed lock in Valkey to avoid double-claiming
             let acquired = self
                 .bot_cache
                 .acquire_bot_lock(&bot_id, &instance_id, self.lease_seconds)

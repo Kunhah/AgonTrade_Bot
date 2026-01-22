@@ -7,19 +7,19 @@ use serde::{Serialize, Deserialize};
 use tracing::{info, error, debug};
 use crate::models::TradingBot;
 
-pub type RedisPool = bb8::Pool<RedisConnectionManager>;
+pub type ValkeyPool = bb8::Pool<RedisConnectionManager>;
 
 #[derive(Clone)]
-pub struct RedisClient {
-    pool: RedisPool,
+pub struct ValkeyClient {
+    pool: ValkeyPool,
 }
 
-impl RedisClient {
-    pub async fn new(redis_url: &str) -> Result<Self> {
-        info!("🔌 Connecting to Redis/Valkey: {}", redis_url);
+impl ValkeyClient {
+    pub async fn new(valkey_url: &str) -> Result<Self> {
+        info!("🔌 Connecting to Valkey: {}", valkey_url);
         
-        let manager = RedisConnectionManager::new(redis_url)
-            .context("Failed to create Redis connection manager")?;
+        let manager = RedisConnectionManager::new(valkey_url)
+            .context("Failed to create Valkey connection manager")?;
         
         let pool = bb8::Pool::builder()
             .max_size(20)
@@ -27,26 +27,26 @@ impl RedisClient {
             .connection_timeout(std::time::Duration::from_secs(5))
             .build(manager)
             .await
-            .context("Failed to create Redis connection pool")?;
+            .context("Failed to create Valkey connection pool")?;
         
-        info!("✅ Connected to Redis/Valkey with connection pool");
+        info!("✅ Connected to Valkey with connection pool");
         
         Ok(Self { pool })
     }
     
     pub async fn from_env() -> Result<Self> {
-        let redis_url = std::env::var("REDIS_URL")
+        let valkey_url = std::env::var("VALKEY_URL")
             .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         
-        Self::new(&redis_url).await
+        Self::new(&valkey_url).await
     }
     
-    pub fn pool(&self) -> &RedisPool {
+    pub fn pool(&self) -> &ValkeyPool {
         &self.pool
     }
     
     pub async fn get_conn(&self) -> Result<bb8::PooledConnection<'_, RedisConnectionManager>> {
-        self.pool.get().await.context("Failed to get Redis connection from pool")
+        self.pool.get().await.context("Failed to get Valkey connection from pool")
     }
 }
 
@@ -80,13 +80,13 @@ impl BotState {
 }
 
 #[derive(Clone)]
-pub struct BotCacheRedis {
-    redis: Arc<RedisClient>,
+pub struct BotCacheValkey {
+    valkey: Arc<ValkeyClient>,
 }
 
-impl BotCacheRedis {
-    pub fn new(redis: Arc<RedisClient>) -> Self {
-        Self { redis }
+impl BotCacheValkey {
+    pub fn new(valkey: Arc<ValkeyClient>) -> Self {
+        Self { valkey }
     }
     
     fn bot_key(bot_id: &Uuid) -> String {
@@ -110,7 +110,7 @@ impl BotCacheRedis {
     }
     
     pub async fn set_bot(&self, bot: &BotState) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_key(&bot.bot_id);
         let value = serde_json::to_string(bot)?;
         
@@ -130,12 +130,12 @@ impl BotCacheRedis {
             let _: () = conn.srem(Self::active_bots_key(), bot.bot_id.to_string()).await?;
         }
         
-        debug!("Cached bot {} in Redis (active={})", bot.bot_id, bot.is_active);
+        debug!("Cached bot {} in Valkey (active={})", bot.bot_id, bot.is_active);
         Ok(())
     }
     
     pub async fn get_bot(&self, bot_id: &Uuid) -> Result<Option<BotState>> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_key(bot_id);
         
         let value: Option<String> = conn.get(&key).await?;
@@ -150,18 +150,18 @@ impl BotCacheRedis {
     }
     
     pub async fn delete_bot(&self, bot_id: &Uuid, user_id: &Uuid) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         
         let _: () = conn.del(Self::bot_key(bot_id)).await?;
         let _: () = conn.srem(Self::user_bots_key(user_id), bot_id.to_string()).await?;
         let _: () = conn.srem(Self::active_bots_key(), bot_id.to_string()).await?;
         
-        debug!("Deleted bot {} from Redis cache", bot_id);
+        debug!("Deleted bot {} from Valkey cache", bot_id);
         Ok(())
     }
     
     pub async fn get_user_bots(&self, user_id: &Uuid) -> Result<Vec<BotState>> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::user_bots_key(user_id);
         
         let bot_ids: Vec<String> = conn.smembers(&key).await?;
@@ -179,7 +179,7 @@ impl BotCacheRedis {
     }
     
     pub async fn get_active_bots(&self) -> Result<Vec<BotState>> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         
         let bot_ids: Vec<String> = conn.smembers(Self::active_bots_key()).await?;
         let mut bots = Vec::new();
@@ -198,7 +198,7 @@ impl BotCacheRedis {
     }
     
     pub async fn acquire_bot_lock(&self, bot_id: &Uuid, instance_id: &str, ttl_seconds: u64) -> Result<bool> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_lock_key(bot_id);
         
         let result: Option<String> = redis::cmd("SET")
@@ -219,7 +219,7 @@ impl BotCacheRedis {
     }
     
     pub async fn release_bot_lock(&self, bot_id: &Uuid, instance_id: &str) -> Result<bool> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_lock_key(bot_id);
         
         // Lua script for atomic check-and-delete (prevents race conditions)
@@ -249,7 +249,7 @@ impl BotCacheRedis {
     }
     
     pub async fn extend_bot_lock(&self, bot_id: &Uuid, instance_id: &str, ttl_seconds: u64) -> Result<bool> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_lock_key(bot_id);
         
         let current_holder: Option<String> = conn.get(&key).await?;
@@ -263,7 +263,7 @@ impl BotCacheRedis {
     }
     
     pub async fn update_bot_heartbeat(&self, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_key(bot_id);
         
         // Fetch current bot, update heartbeat field, save back
@@ -293,7 +293,7 @@ impl BotCacheRedis {
             self.set_bot(&bot).await?;
         }
         
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let signal_key = format!("bot:{}:last_signal", bot_id);
         let _: () = conn.set_ex(&signal_key, signal_type, 300).await?;
         
@@ -301,19 +301,19 @@ impl BotCacheRedis {
     }
 
     pub async fn add_instance_bot(&self, instance_id: &str, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let _: () = conn.sadd(Self::instance_bots_key(instance_id), bot_id.to_string()).await?;
         Ok(())
     }
 
     pub async fn remove_instance_bot(&self, instance_id: &str, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let _: () = conn.srem(Self::instance_bots_key(instance_id), bot_id.to_string()).await?;
         Ok(())
     }
 
     pub async fn get_instance_bots(&self, instance_id: &str) -> Result<Vec<Uuid>> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let ids: Vec<String> = conn.smembers(Self::instance_bots_key(instance_id)).await.unwrap_or_default();
         let mut parsed = Vec::new();
         for id_str in ids {
@@ -326,12 +326,12 @@ impl BotCacheRedis {
 }
 
 pub struct SessionCache {
-    redis: Arc<RedisClient>,
+    valkey: Arc<ValkeyClient>,
 }
 
 impl SessionCache {
-    pub fn new(redis: Arc<RedisClient>) -> Self {
-        Self { redis }
+    pub fn new(valkey: Arc<ValkeyClient>) -> Self {
+        Self { valkey }
     }
     
     fn session_key(session_id: &str) -> String {
@@ -343,7 +343,7 @@ impl SessionCache {
     }
     
     pub async fn create_session(&self, user_id: &Uuid, session_id: &str, data: &str, ttl_seconds: u64) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         
         let _: () = conn.set_ex(Self::session_key(session_id), data, ttl_seconds).await?;
         let _: () = conn.sadd(Self::user_sessions_key(user_id), session_id).await?;
@@ -352,19 +352,19 @@ impl SessionCache {
     }
     
     pub async fn get_session(&self, session_id: &str) -> Result<Option<String>> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let value: Option<String> = conn.get(Self::session_key(session_id)).await?;
         Ok(value)
     }
     
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let _: () = conn.del(Self::session_key(session_id)).await?;
         Ok(())
     }
     
     pub async fn delete_user_sessions(&self, user_id: &Uuid) -> Result<()> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let key = Self::user_sessions_key(user_id);
         
         let session_ids: Vec<String> = conn.smembers(&key).await?;
@@ -380,12 +380,12 @@ impl SessionCache {
 }
 
 pub struct RateLimitCache {
-    redis: Arc<RedisClient>,
+    valkey: Arc<ValkeyClient>,
 }
 
 impl RateLimitCache {
-    pub fn new(redis: Arc<RedisClient>) -> Self {
-        Self { redis }
+    pub fn new(valkey: Arc<ValkeyClient>) -> Self {
+        Self { valkey }
     }
     
     fn rate_limit_key(user_id: &Uuid, action: &str, window: i64) -> String {
@@ -393,7 +393,7 @@ impl RateLimitCache {
     }
     
     pub async fn check_and_increment(&self, user_id: &Uuid, action: &str, limit: u64, window_seconds: u64) -> Result<(bool, u64)> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let now = chrono::Utc::now().timestamp();
         let window = now / (window_seconds as i64);
         let key = Self::rate_limit_key(user_id, action, window);
@@ -411,7 +411,7 @@ impl RateLimitCache {
     }
     
     pub async fn get_current_count(&self, user_id: &Uuid, action: &str, window_seconds: u64) -> Result<u64> {
-        let mut conn = self.redis.get_conn().await?;
+        let mut conn = self.valkey.get_conn().await?;
         let now = chrono::Utc::now().timestamp();
         let window = now / (window_seconds as i64);
         let key = Self::rate_limit_key(user_id, action, window);
@@ -427,8 +427,8 @@ mod tests {
     
     #[tokio::test]
     #[ignore]
-    async fn test_redis_connection() {
-        let client = RedisClient::from_env().await;
+    async fn test_valkey_connection() {
+        let client = ValkeyClient::from_env().await;
         assert!(client.is_ok());
     }
 }

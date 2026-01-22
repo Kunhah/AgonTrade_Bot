@@ -109,7 +109,7 @@ ethers-signers = "2.0"
 
 num-bigint = "0.4.6"
 
-# Redis/Valkey for caching and bot state management
+# Valkey for caching and bot state management
 bb8-redis = "0.17"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 bb8 = "0.8"

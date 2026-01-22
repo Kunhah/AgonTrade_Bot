@@ -1,9 +1,9 @@
 pub mod cassandra;
 pub mod cassandra_helpers;
-pub mod redis;
+pub mod valkey;
 
 pub use cassandra::CassandraClient;
-pub use redis::{RedisClient, BotCacheRedis, SessionCache, RateLimitCache, BotState};
+pub use valkey::{ValkeyClient, BotCacheValkey, SessionCache, RateLimitCache, BotState};
 
 use anyhow::Result;
 use sqlx::{postgres::PgPoolOptions, PgPool};

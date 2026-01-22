@@ -589,8 +589,8 @@ Enterprise: Unlimited sources, unlimited history
 
 ### Infrastructure
 
-- **Message Queue**: Redis/RabbitMQ for event processing
-- **Caching**: Redis for price caching, rate limiting
+- **Message Queue**: Valkey/RabbitMQ for event processing
+- **Caching**: Valkey for price caching, rate limiting
 - **Background Jobs**: Tokio tasks for schedulers and monitors
 
 ---

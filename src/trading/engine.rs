@@ -23,7 +23,7 @@ use crate::brokers::coinex::CoinExBroker;
 use crate::brokers::pancakeswap::PancakeSwapBroker;
 use crate::brokers::sushiswap::SushiSwapBroker;
 use crate::utils::InstanceManager;
-use crate::database::{BotCacheRedis, CassandraClient};
+use crate::database::{BotCacheValkey, CassandraClient};
 
 // Broker instance identifier
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -52,14 +52,14 @@ pub struct TradingEngine {
     pub use_predefined: bool,
     pub bot_distributor: BotDistributor,
     pub instance_manager: InstanceManager,
-    pub bot_cache: Arc<BotCacheRedis>,
+    pub bot_cache: Arc<BotCacheValkey>,
 }
 
 impl TradingEngine {
     pub fn new(
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
-        bot_cache: Arc<BotCacheRedis>,
+        bot_cache: Arc<BotCacheValkey>,
         use_predefined: bool,
     ) -> Result<Self> {
         let (websocket_tx, websocket_rx) = broadcast::channel(1000);
@@ -86,7 +86,7 @@ impl TradingEngine {
     pub fn new_simple(
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
-        bot_cache: Arc<BotCacheRedis>,
+        bot_cache: Arc<BotCacheValkey>,
     ) -> Result<Self> {
         Self::new(broadcast_tx, cassandra, bot_cache, true)
     }
@@ -95,7 +95,7 @@ impl TradingEngine {
     pub fn new_advanced(
         broadcast_tx: broadcast::Sender<String>,
         cassandra: Arc<CassandraClient>,
-        bot_cache: Arc<BotCacheRedis>,
+        bot_cache: Arc<BotCacheValkey>,
     ) -> Result<Self> {
         Self::new(broadcast_tx, cassandra, bot_cache, false)
     }

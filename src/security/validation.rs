@@ -184,9 +184,9 @@ pub fn validate_trading_params(
 
 /// Rate limiting helper - check if action is allowed
 pub fn check_rate_limit(user_id: &str, action: &str, max_requests: u32, window_seconds: u64) -> Result<bool> {
-    // This would integrate with Redis or in-memory store
+    // This would integrate with Valkey or in-memory store
     // For now, returning true (allowing all requests)
-    // TODO: Implement proper rate limiting with Redis
+    // TODO: Implement proper rate limiting with Valkey
     Ok(true)
 }
 

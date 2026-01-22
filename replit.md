@@ -1,6 +1,6 @@
 # Overview
 
-"EpochalQuant" is a production-ready cryptocurrency trading bot platform designed for high performance and scalability. It supports multiple major brokers (Binance Spot/Futures, Coinbase, Kraken), features horizontal scaling through a **Cassandra-only** database architecture (RF=3, QUORUM consistency), and includes a robust 6-tier JWT authentication system. The platform uses **Redis/Valkey** for bot state caching and **GraphQL** for real-time data updates.
+"EpochalQuant" is a production-ready cryptocurrency trading bot platform designed for high performance and scalability. It supports multiple major brokers (Binance Spot/Futures, Coinbase, Kraken), features horizontal scaling through a **Cassandra-only** database architecture (RF=3, QUORUM consistency), and includes a robust 6-tier JWT authentication system. The platform uses **Valkey** for bot state caching and **GraphQL** for real-time data updates.
 
 Key capabilities include:
 - Multi-broker support with real-time data.
@@ -31,11 +31,11 @@ Preferred communication style: Simple, everyday language.
 - **Order Execution**: REST API integration for order placement and account management
 - **Data Processing**: Real-time price analysis and trading signal generation
 
-## Instance Coordination (December 2025 - Redis Migration)
+## Instance Coordination (December 2025 - Valkey Migration)
 - **DELETED**: Python TCP coordination server (`coord_server.rs`, `bot_distributor.rs`)
-- **REPLACED**: Redis/Valkey distributed locks for bot instance coordination
+- **REPLACED**: Valkey distributed locks for bot instance coordination
 - **Lock Pattern**: `SET lock:bot:{id} {instance_id} NX EX {ttl}` for single-runner semantics
-- **Heartbeat**: Bot heartbeats stored in Redis with automatic expiry
+- **Heartbeat**: Bot heartbeats stored in Valkey with automatic expiry
 
 ## Backtesting Framework
 - **Historical Data**: CSV-based historical data processing for strategy validation and risk assessment.
@@ -58,7 +58,7 @@ Preferred communication style: Simple, everyday language.
     - Full migration to Cassandra pending in `src/api/` handlers
     - Migration priority: auth.rs, users.rs, trading_bots.rs
 
-## Redis/Valkey Cache Layer (December 2025 Addition)
+## Valkey Cache Layer (December 2025 Addition)
 - **Purpose**: Bot state caching, session management, distributed locks, rate limiting
 - **Key Schemas**:
     - `bot:{bot_id}` - Bot state JSON with 1-hour TTL
