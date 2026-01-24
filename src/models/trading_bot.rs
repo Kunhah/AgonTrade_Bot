@@ -115,6 +115,8 @@ impl Default for MlConfig {
 pub struct TradingBot {
     pub id: Uuid,
     pub user_id: Uuid,
+    pub org_id: Option<Uuid>,
+    pub strategy_id: Option<Uuid>,
     pub name: String,
     pub broker: String,
     pub symbol: String,
@@ -241,6 +243,9 @@ pub struct CreateTradingBot {
     pub api_key: Option<String>,
     pub secret_key: Option<String>,
     pub passphrase: Option<String>, // For Coinbase
+    pub credential_id: Option<Uuid>,
+    pub strategy_id: Option<Uuid>,
+    pub org_id: Option<Uuid>,
     
     // Futures trading parameters
     pub leverage: Option<i32>,
@@ -262,6 +267,9 @@ pub struct UpdateTradingBot {
     pub api_key: Option<String>,
     pub secret_key: Option<String>,
     pub passphrase: Option<String>,
+    pub credential_id: Option<Uuid>,
+    pub strategy_id: Option<Uuid>,
+    pub org_id: Option<Uuid>,
     pub leverage: Option<i32>,
     pub margin_type: Option<String>,
     pub indicator_config: Option<IndicatorConfig>,

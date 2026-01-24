@@ -14,6 +14,14 @@ pub struct CassandraClient {
     session: Arc<Session>,
 }
 
+impl Clone for CassandraClient {
+    fn clone(&self) -> Self {
+        Self {
+            session: Arc::clone(&self.session),
+        }
+    }
+}
+
 impl CassandraClient {
     pub async fn new(nodes: Vec<String>, keyspace: &str) -> Result<Self> {
         info!("🔌 Connecting to Cassandra cluster: {:?}", nodes);
@@ -794,6 +802,245 @@ impl CassandraClient {
                 updated_at timestamp
             ) WITH comment = 'Tier-based rate limits and feature access'
             "#,
+
+            // Credential vault - encrypted exchange API keys per user
+            r#"
+            CREATE TABLE IF NOT EXISTS credential_vault (
+                user_id uuid,
+                credential_id uuid,
+                broker text,
+                label text,
+                api_key_encrypted text,
+                secret_key_encrypted text,
+                passphrase_encrypted text,
+                is_active boolean,
+                created_at timestamp,
+                updated_at timestamp,
+                rotated_at timestamp,
+                PRIMARY KEY (user_id, credential_id)
+            ) WITH CLUSTERING ORDER BY (credential_id DESC)
+              AND comment = 'Encrypted exchange credentials vault'
+            "#,
+
+            // Org credential vault - encrypted exchange API keys per org
+            r#"
+            CREATE TABLE IF NOT EXISTS org_credential_vault (
+                org_id uuid,
+                credential_id uuid,
+                broker text,
+                label text,
+                api_key_encrypted text,
+                secret_key_encrypted text,
+                passphrase_encrypted text,
+                is_active boolean,
+                created_at timestamp,
+                updated_at timestamp,
+                rotated_at timestamp,
+                PRIMARY KEY (org_id, credential_id)
+            ) WITH CLUSTERING ORDER BY (credential_id DESC)
+              AND comment = 'Encrypted exchange credentials vault (org scoped)'
+            "#,
+
+            // Credential access audit trail
+            r#"
+            CREATE TABLE IF NOT EXISTS credential_access_log (
+                user_id uuid,
+                credential_id uuid,
+                access_id uuid,
+                actor_id uuid,
+                action text,
+                ip_address text,
+                user_agent text,
+                created_at timestamp,
+                PRIMARY KEY ((user_id, credential_id), access_id)
+            ) WITH CLUSTERING ORDER BY (access_id DESC)
+              AND comment = 'Audit trail for credential usage'
+            "#,
+
+            // Org credential access audit trail
+            r#"
+            CREATE TABLE IF NOT EXISTS org_credential_access_log (
+                org_id uuid,
+                credential_id uuid,
+                access_id uuid,
+                actor_id uuid,
+                action text,
+                ip_address text,
+                user_agent text,
+                created_at timestamp,
+                PRIMARY KEY ((org_id, credential_id), access_id)
+            ) WITH CLUSTERING ORDER BY (access_id DESC)
+              AND comment = 'Audit trail for org credential usage'
+            "#,
+
+            // Risk limits per user/bot/strategy scope
+            r#"
+            CREATE TABLE IF NOT EXISTS risk_limits (
+                user_id uuid,
+                scope_type text,   -- user, bot, strategy
+                scope_id uuid,     -- user_id/bot_id/strategy_id
+                max_position_size decimal,
+                max_daily_loss decimal,
+                max_notional_per_order decimal,
+                max_daily_notional decimal,
+                max_open_orders int,
+                max_leverage int,
+                allowed_margin_types list<text>,
+                kill_switch boolean,
+                is_paused boolean,
+                updated_at timestamp,
+                PRIMARY KEY ((user_id), scope_type, scope_id)
+            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
+              AND comment = 'Risk limits and kill switches per scope'
+            "#,
+
+            // Risk limits per org scope
+            r#"
+            CREATE TABLE IF NOT EXISTS org_risk_limits (
+                org_id uuid,
+                scope_type text,   -- org, bot, strategy
+                scope_id uuid,     -- org_id/bot_id/strategy_id
+                max_position_size decimal,
+                max_daily_loss decimal,
+                max_notional_per_order decimal,
+                max_daily_notional decimal,
+                max_open_orders int,
+                max_leverage int,
+                allowed_margin_types list<text>,
+                kill_switch boolean,
+                is_paused boolean,
+                updated_at timestamp,
+                PRIMARY KEY ((org_id), scope_type, scope_id)
+            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
+              AND comment = 'Org-level risk limits and kill switches'
+            "#,
+
+            // Risk daily metrics for loss/exposure tracking
+            r#"
+            CREATE TABLE IF NOT EXISTS risk_daily_metrics (
+                user_id uuid,
+                date text,         -- YYYY-MM-DD in UTC
+                scope_type text,   -- user, bot, strategy
+                scope_id uuid,
+                realized_pnl double,
+                notional_traded double,
+                updated_at timestamp,
+                PRIMARY KEY ((user_id, date), scope_type, scope_id)
+            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
+              AND comment = 'Daily risk metrics for loss and exposure'
+            "#,
+
+            // Org-level daily risk metrics
+            r#"
+            CREATE TABLE IF NOT EXISTS org_risk_daily_metrics (
+                org_id uuid,
+                date text,         -- YYYY-MM-DD in UTC
+                scope_type text,   -- org, bot, strategy
+                scope_id uuid,
+                realized_pnl double,
+                notional_traded double,
+                updated_at timestamp,
+                PRIMARY KEY ((org_id, date), scope_type, scope_id)
+            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
+              AND comment = 'Org daily risk metrics for loss and exposure'
+            "#,
+
+            // Order lifecycle events for compliance/audit
+            r#"
+            CREATE TABLE IF NOT EXISTS order_lifecycle_events (
+                user_id uuid,
+                order_id text,
+                event_id uuid,
+                status text,
+                reason text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY ((user_id, order_id), event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Order lifecycle event log'
+            "#,
+
+            // Org order lifecycle events for compliance/audit
+            r#"
+            CREATE TABLE IF NOT EXISTS org_order_lifecycle_events (
+                org_id uuid,
+                order_id text,
+                event_id uuid,
+                status text,
+                reason text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY ((org_id, order_id), event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Org order lifecycle event log'
+            "#,
+
+            // Immutable audit events
+            r#"
+            CREATE TABLE IF NOT EXISTS audit_events (
+                user_id uuid,
+                event_id uuid,
+                actor_id uuid,
+                action text,
+                resource text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY (user_id, event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Immutable audit log'
+            "#,
+
+            // Org immutable audit events
+            r#"
+            CREATE TABLE IF NOT EXISTS org_audit_events (
+                org_id uuid,
+                event_id uuid,
+                actor_id uuid,
+                action text,
+                resource text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY (org_id, event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Immutable audit log (org scoped)'
+            "#,
+
+            // Organizations
+            r#"
+            CREATE TABLE IF NOT EXISTS organizations (
+                org_id uuid PRIMARY KEY,
+                name text,
+                status text,
+                created_at timestamp,
+                updated_at timestamp
+            ) WITH comment = 'Organizations / tenants'
+            "#,
+
+            // Org memberships
+            r#"
+            CREATE TABLE IF NOT EXISTS org_memberships (
+                org_id uuid,
+                user_id uuid,
+                role text,
+                status text,
+                created_at timestamp,
+                updated_at timestamp,
+                PRIMARY KEY (org_id, user_id)
+            ) WITH comment = 'Org membership with RBAC roles'
+            "#,
+
+            // Org memberships by user
+            r#"
+            CREATE TABLE IF NOT EXISTS org_memberships_by_user (
+                user_id uuid,
+                org_id uuid,
+                role text,
+                status text,
+                created_at timestamp,
+                updated_at timestamp,
+                PRIMARY KEY (user_id, org_id)
+            ) WITH comment = 'Org memberships indexed by user'
+            "#,
         ];
         
         for query in schema_queries {
@@ -849,6 +1096,54 @@ impl CassandraClient {
                 return Err(err).context("Failed to add ml_model column to trading_bots");
             }
             info!("trading_bots.ml_model column already exists, skipping alter");
+        }
+
+        // Ensure credential_id column exists for vault-based credentials.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD credential_id uuid", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name credential_id because it conflicts")
+                || msg.contains("Column credential_id was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add credential_id column to trading_bots");
+            }
+            info!("trading_bots.credential_id column already exists, skipping alter");
+        }
+
+        // Ensure strategy_id column exists for per-strategy risk controls.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD strategy_id uuid", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name strategy_id because it conflicts")
+                || msg.contains("Column strategy_id was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add strategy_id column to trading_bots");
+            }
+            info!("trading_bots.strategy_id column already exists, skipping alter");
+        }
+
+        // Ensure org_id column exists for multi-tenant scoping.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD org_id uuid", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name org_id because it conflicts")
+                || msg.contains("Column org_id was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add org_id column to trading_bots");
+            }
+            info!("trading_bots.org_id column already exists, skipping alter");
         }
 
         // Create index on id for single-column lookups.

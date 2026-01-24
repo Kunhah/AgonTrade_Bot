@@ -99,6 +99,72 @@ pub struct UserInfo {
     pub last_reset: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OrgRole {
+    Admin,
+    Trader,
+    Viewer,
+}
+
+impl OrgRole {
+    pub fn from_str(value: &str) -> Self {
+        match value.trim().to_lowercase().as_str() {
+            "admin" => OrgRole::Admin,
+            "trader" => OrgRole::Trader,
+            _ => OrgRole::Viewer,
+        }
+    }
+
+    pub fn meets(&self, required: OrgRole) -> bool {
+        use OrgRole::*;
+        match (self, required) {
+            (Admin, _) => true,
+            (Trader, Trader | Viewer) => true,
+            (Viewer, Viewer) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(DeserializeRow)]
+struct OrgMembershipRow {
+    role: String,
+    status: Option<String>,
+}
+
+pub async fn get_org_role(
+    cassandra: &CassandraClient,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<OrgRole>> {
+    let query = "SELECT role, status FROM org_memberships WHERE org_id = ? AND user_id = ?";
+    let rows: Vec<OrgMembershipRow> = cassandra
+        .execute_typed(query, (org_id, user_id), Consistency::One)
+        .await?;
+    if let Some(row) = rows.into_iter().next() {
+        if let Some(status) = row.status.as_ref() {
+            if status.eq_ignore_ascii_case("suspended") {
+                return Ok(None);
+            }
+        }
+        return Ok(Some(OrgRole::from_str(&row.role)));
+    }
+    Ok(None)
+}
+
+pub async fn require_org_role(
+    cassandra: &CassandraClient,
+    org_id: Uuid,
+    user_id: Uuid,
+    required: OrgRole,
+) -> Result<()> {
+    let role = get_org_role(cassandra, org_id, user_id).await?;
+    match role {
+        Some(role) if role.meets(required) => Ok(()),
+        _ => Err(anyhow!("Forbidden: org role insufficient")),
+    }
+}
+
 /// Tier-based limits for different actions (easily configurable)
 #[derive(Debug, Clone)]
 pub struct TierLimits {

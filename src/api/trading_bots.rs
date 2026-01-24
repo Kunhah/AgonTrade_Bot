@@ -17,7 +17,8 @@ use scylla::value::CqlDecimal;
 use crate::{
     api::AppState,
     models::{CreateTradingBot, TradingBot, TradingBotSummary, UpdateTradingBot},
-    security::auth::{Claims, TierLimits, UserTier},
+    security::auth::{Claims, TierLimits, UserTier, OrgRole, require_org_role},
+    security::crypto::encrypt_api_key,
     utils::validation::*,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     trading::ml,
@@ -43,6 +44,7 @@ struct CountRow {
 struct BotOwnerRow {
     user_id: Uuid,
     is_active: bool,
+    org_id: Option<Uuid>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -140,7 +142,7 @@ async fn verify_bot_owner(
     bot_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), StatusCode> {
-    let select_q = "SELECT user_id, is_active FROM trading_bots WHERE id = ?";
+    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)
@@ -156,12 +158,36 @@ async fn verify_bot_owner(
         return Err(StatusCode::FORBIDDEN);
     }
 
+    if let Some(org_id) = owner_row.org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+
+    if let Some(org_id) = update.org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Admin)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+
+    if let Some(org_id) = owner_row.org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+
+    if let Some(org_id) = owner_row.org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+
     Ok(())
 }
 
 async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
     let query = r#"
-        SELECT id, user_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
@@ -191,6 +217,8 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
     Ok(TradingBot {
         id: row.id,
         user_id: row.user_id,
+        strategy_id: row.strategy_id,
+        org_id: row.org_id,
         name: row.name,
         broker: row.broker,
         symbol: row.symbol,
@@ -422,6 +450,8 @@ pub async fn predict_ml(
 struct TradingBotRow {
     id: Uuid,
     user_id: Uuid,
+    strategy_id: Option<Uuid>,
+    org_id: Option<Uuid>,
     name: String,
     broker: String,
     symbol: String,
@@ -493,6 +523,8 @@ struct InsertTradingBotParams<'a> {
     id: Uuid,
     user_id: Uuid,
     bot_id: Uuid,
+    strategy_id: Option<Uuid>,
+    org_id: Option<Uuid>,
     name: &'a str,
     broker: &'a str,
     symbol: &'a str,
@@ -532,6 +564,10 @@ struct InsertTradingBotParams<'a> {
     vwap_exponent: CqlDecimal,
     ichimoku_exponent: CqlDecimal,
     selling_exponent: CqlDecimal,
+    api_key_encrypted: Option<String>,
+    secret_key_encrypted: Option<String>,
+    passphrase_encrypted: Option<String>,
+    credential_id: Option<Uuid>,
 
     timeframe: &'a str,
     leverage: Option<i32>,
@@ -558,6 +594,12 @@ struct UpdateTradingBotParams {
     threshold: Option<CqlDecimal>,
     quantity: Option<CqlDecimal>,
     stop_loss_partial: Option<CqlDecimal>,
+    api_key_encrypted: Option<String>,
+    secret_key_encrypted: Option<String>,
+    passphrase_encrypted: Option<String>,
+    credential_id: Option<Uuid>,
+    strategy_id: Option<Uuid>,
+    org_id: Option<Uuid>,
     indicator_config: Option<String>,
     updated_at: i64,
     id: Uuid,
@@ -721,6 +763,11 @@ pub async fn create_bot(
     JsonBody(request): JsonBody<CreateTradingBot>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if let Some(org_id) = request.org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
     let tier_limits = TierLimits::for_tier(&claims.tier);
     let limit = tier_limits.active_bots as i32;
 
@@ -786,9 +833,31 @@ pub async fn create_bot(
     let indicator_config_json = request.indicator_config.as_ref()
         .and_then(|cfg| serde_json::to_string(cfg).ok());
 
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if request.credential_id.is_some() {
+        (None, None, None)
+    } else if request.api_key.is_some() || request.secret_key.is_some() {
+        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let api_key = request.api_key.clone().unwrap_or_default();
+        let secret_key = request.secret_key.clone().unwrap_or_default();
+        let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let passphrase_encrypted = request
+            .passphrase
+            .as_ref()
+            .map(|p| encrypt_api_key(p, &master_key))
+            .transpose()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (Some(api_key_encrypted), Some(secret_key_encrypted), passphrase_encrypted)
+    } else {
+        (None, None, None)
+    };
+
     let insert_q = r#"
         INSERT INTO trading_bots (
-            id, user_id, bot_id, name, broker, symbol, is_minimal, simulation_mode,
+            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, is_minimal, simulation_mode,
             sensitivity_buy, sensitivity_sell, threshold, quantity,
             stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
             stop_loss_trailing_start, stop_loss_trailing_end,
@@ -798,16 +867,19 @@ pub async fn create_bot(
             tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
             ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
             vwap_exponent, ichimoku_exponent, selling_exponent,
+            api_key_encrypted, secret_key_encrypted, passphrase_encrypted, credential_id,
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
             created_at, updated_at, isVolumeBased, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
     "#;
 
     let params = InsertTradingBotParams {
         id: bot_id,
         user_id,
         bot_id,
+        strategy_id: request.strategy_id,
+        org_id: request.org_id,
         name: request.name.as_str(),
         broker: request.broker.as_str(),
         symbol: request.symbol.as_str(),
@@ -845,6 +917,10 @@ pub async fn create_bot(
         vwap_exponent: to_cassandra_decimal(&request.vwap_exponent.unwrap_or(Decimal::new(3, 0))).unwrap(),
         ichimoku_exponent: to_cassandra_decimal(&request.ichimoku_exponent.unwrap_or(Decimal::new(15, 1))).unwrap(),
         selling_exponent: to_cassandra_decimal(&request.selling_exponent.unwrap_or(Decimal::new(25, 1))).unwrap(),
+        api_key_encrypted,
+        secret_key_encrypted,
+        passphrase_encrypted,
+        credential_id: request.credential_id,
 
         timeframe: request.timeframe.as_deref().unwrap_or("1m"),
         leverage: request.leverage,
@@ -882,7 +958,7 @@ pub async fn get_bot(
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<TradingBot>, StatusCode> {
     let query = r#"
-        SELECT id, user_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
@@ -912,6 +988,8 @@ pub async fn get_bot(
     let bot = TradingBot {
         id: row.id,
         user_id: row.user_id,
+        strategy_id: row.strategy_id,
+        org_id: row.org_id,
         name: row.name,
         broker: row.broker,
         symbol: row.symbol,
@@ -980,7 +1058,7 @@ pub async fn update_bot(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let select_q = "SELECT user_id, is_active FROM trading_bots WHERE id = ?";
+    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)
@@ -1039,6 +1117,27 @@ pub async fn update_bot(
 
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if update.credential_id.is_some() {
+        (None, None, None)
+    } else if update.api_key.is_some() || update.secret_key.is_some() {
+        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let api_key = update.api_key.clone().unwrap_or_default();
+        let secret_key = update.secret_key.clone().unwrap_or_default();
+        let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let passphrase_encrypted = update
+            .passphrase
+            .as_ref()
+            .map(|p| encrypt_api_key(p, &master_key))
+            .transpose()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (Some(api_key_encrypted), Some(secret_key_encrypted), passphrase_encrypted)
+    } else {
+        (None, None, None)
+    };
     let params = UpdateTradingBotParams {
         name: update.name.clone(),
         is_active: update.is_active,
@@ -1047,6 +1146,12 @@ pub async fn update_bot(
         threshold: update.threshold.and_then(|v| to_cassandra_decimal(&v).ok()),
         quantity: update.quantity.and_then(|v| to_cassandra_decimal(&v).ok()),
         stop_loss_partial: update.stop_loss_partial.and_then(|v| to_cassandra_decimal(&v).ok()),
+        api_key_encrypted,
+        secret_key_encrypted,
+        passphrase_encrypted,
+        credential_id: update.credential_id,
+        strategy_id: update.strategy_id,
+        org_id: update.org_id,
         updated_at: now_ms,
         id: bot_id,
         indicator_config: update.indicator_config.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok()),
@@ -1061,6 +1166,12 @@ pub async fn update_bot(
             threshold = COALESCE(?, threshold),
             quantity = COALESCE(?, quantity),
             stop_loss_partial = COALESCE(?, stop_loss_partial),
+            api_key_encrypted = COALESCE(?, api_key_encrypted),
+            secret_key_encrypted = COALESCE(?, secret_key_encrypted),
+            passphrase_encrypted = COALESCE(?, passphrase_encrypted),
+            credential_id = COALESCE(?, credential_id),
+            strategy_id = COALESCE(?, strategy_id),
+            org_id = COALESCE(?, org_id),
             indicator_config = COALESCE(?, indicator_config),
             updated_at = ?
         WHERE id = ?
@@ -1083,8 +1194,26 @@ pub async fn update_bot(
 //
 pub async fn delete_bot(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let select_q = "SELECT user_id, org_id FROM trading_bots WHERE id = ?";
+    let rows: Vec<(Uuid, Option<Uuid>)> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (owner_id, org_id) = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner_id != user_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(org_id) = org_id {
+        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Admin)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+    }
+
     let query = "DELETE FROM trading_bots WHERE id = ?";
 
     app_state
@@ -1109,7 +1238,7 @@ pub async fn start_bot(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let select_q = "SELECT user_id, is_active FROM trading_bots WHERE id = ?";
+    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)

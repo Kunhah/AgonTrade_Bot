@@ -13,6 +13,11 @@ pub mod dca;
 pub mod portfolio;
 pub mod copy_trading;
 pub mod sniper;
+pub mod credentials;
+pub mod risk;
+pub mod reports;
+pub mod audit;
+pub mod orgs;
 
 use axum::{
     http::StatusCode,
@@ -110,6 +115,30 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
             post(trading::sell_order)
                 .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("sell_trade"))))
         .route("/api/trading/history/{bot_id}", get(trading::get_trading_history))
+
+        // Credential vault endpoints
+        .route("/api/credentials", post(credentials::create_credential))
+        .route("/api/credentials", get(credentials::list_credentials))
+        .route("/api/credentials/{id}/rotate", post(credentials::rotate_credential))
+        .route("/api/credentials/{id}", delete(credentials::revoke_credential))
+
+        // Risk management endpoints
+        .route("/api/risk/limits", post(risk::upsert_risk_limits))
+        .route("/api/risk/limits", get(risk::get_risk_limits))
+
+        // Reporting & audit endpoints
+        .route("/api/reports/trades", get(reports::export_trades_json))
+        .route("/api/reports/trades.csv", get(reports::export_trades_csv))
+        .route("/api/audit/events", get(audit::list_audit_events))
+        .route("/api/orders/{order_id}/lifecycle", get(audit::get_order_lifecycle))
+
+        // Organization endpoints
+        .route("/api/orgs", post(orgs::create_org))
+        .route("/api/orgs", get(orgs::list_orgs))
+        .route("/api/orgs/{org_id}/members", get(orgs::list_members))
+        .route("/api/orgs/{org_id}/members", post(orgs::add_member))
+        .route("/api/orgs/{org_id}/members/{member_id}", put(orgs::update_member))
+        .route("/api/orgs/{org_id}/members/{member_id}", delete(orgs::remove_member))
         
         // Monte Carlo simulation endpoints with tier-based limits
         .route("/api/monte-carlo", 

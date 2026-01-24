@@ -25,8 +25,11 @@ use crate::brokers::{
 };
 use crate::security::auth::UserInfo;
 use crate::security::crypto::decrypt_api_key;
+use crate::security::vault::VaultService;
 use crate::api::AppState;
 use crate::database::cassandra_helpers::{to_cassandra_decimal, from_cassandra_decimal};
+use crate::risk::{RiskDecision, RiskService};
+use crate::observability::OrderLifecycleService;
 
 /// Typed representation of a trading_bots row (used by both buy & sell)
 #[derive(Debug, DeserializeRow)]
@@ -40,6 +43,11 @@ struct BotRow {
     secret_key_encrypted: Option<String>,
     passphrase_encrypted: Option<String>,
     user_id: Uuid,
+    credential_id: Option<Uuid>,
+    strategy_id: Option<Uuid>,
+    leverage: Option<i32>,
+    margin_type: Option<String>,
+    org_id: Option<Uuid>,
 }
 
 /// Typed representation for metrics row (from bot_performance_metrics)
@@ -82,6 +90,40 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "onchain" => Some(BrokerType::OnChain),
         _ => None,
     }
+}
+
+async fn load_bot_credentials(
+    cassandra: Arc<crate::database::cassandra::CassandraClient>,
+    bot: &BotRow,
+) -> Result<(String, String, Option<String>), AxumStatusCode> {
+    if let Some(credential_id) = bot.credential_id {
+        let vault = VaultService::new(cassandra.clone());
+        let creds = vault
+            .load_credentials(bot.user_id, bot.org_id, credential_id, Some(bot.user_id))
+            .await
+            .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok((creds.api_key, creds.secret_key, creds.passphrase));
+    }
+
+    let master_key = env::var("MASTER_ENCRYPTION_KEY")
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let api_key = bot
+        .api_key_encrypted
+        .as_ref()
+        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
+        .ok_or(AxumStatusCode::BAD_REQUEST)?;
+    let secret_key = bot
+        .secret_key_encrypted
+        .as_ref()
+        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
+        .ok_or(AxumStatusCode::BAD_REQUEST)?;
+    let passphrase = bot
+        .passphrase_encrypted
+        .as_ref()
+        .and_then(|enc| decrypt_api_key(enc, &master_key).ok());
+
+    Ok((api_key, secret_key, passphrase))
 }
 
 fn decimal_from_bps(bps: i64) -> Decimal {
@@ -140,7 +182,8 @@ pub async fn buy_order(
     // Fetch bot from Cassandra using execute_typed
     let select_bot_q = r#"
         SELECT id, symbol, simulation_mode, is_active, broker,
-               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id, credential_id,
+               strategy_id, leverage, margin_type, org_id
         FROM trading_bots WHERE id = ?
     "#;
 
@@ -189,10 +232,6 @@ pub async fn buy_order(
         }
     };
 
-    let api_key_encrypted = bot_row.api_key_encrypted.clone();
-    let secret_key_encrypted = bot_row.secret_key_encrypted.clone();
-    let passphrase_encrypted = bot_row.passphrase_encrypted.clone();
-
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
@@ -202,20 +241,7 @@ pub async fn buy_order(
         let (api_key, secret_key, passphrase) = if matches!(broker_type, BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain) {
             (String::new(), String::new(), None)
         } else {
-            let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-                .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-
-            let api_key = api_key_encrypted
-                .and_then(|enc| decrypt_api_key(&enc, &master_key).ok())
-                .ok_or(AxumStatusCode::BAD_REQUEST)?;
-
-            let secret_key = secret_key_encrypted
-                .and_then(|enc| decrypt_api_key(&enc, &master_key).ok())
-                .ok_or(AxumStatusCode::BAD_REQUEST)?;
-
-            let passphrase = passphrase_encrypted
-                .and_then(|enc| decrypt_api_key(&enc, &master_key).ok());
-            (api_key, secret_key, passphrase)
+            load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
         };
 
         let broker_config = BrokerConfig {
@@ -238,6 +264,38 @@ pub async fn buy_order(
 
         match BrokerFactory::create_broker(broker_config) {
             Ok(broker) => {
+                let market_data = broker
+                    .get_market_data(&symbol)
+                    .await
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+                let notional = request.quantity * market_data.price;
+                let risk_service = RiskService::new(app_state.cassandra.clone());
+                match risk_service
+                    .check_pre_trade(
+                        bot_row.org_id,
+                        bot_row.user_id,
+                        Some(bot_row.id),
+                        bot_row.strategy_id,
+                        request.quantity,
+                        Some(notional),
+                        bot_row.leverage,
+                        bot_row.margin_type.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?
+                {
+                    RiskDecision::Allow => {}
+                    RiskDecision::Deny { reason } => {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message: format!("Risk check failed: {}", reason),
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                }
+
                 let order_request = OrderRequest {
                     symbol: symbol.clone(),
                     side: OrderSide::Buy,
@@ -253,8 +311,30 @@ pub async fn buy_order(
                     Ok(order_response) => {
                         executed_price = order_response.price;
                         executed_quantity = order_response.filled_quantity;
+                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let _ = lifecycle
+                            .record_event(
+                                bot_row.user_id,
+                                bot_row.org_id,
+                                &order_response.id,
+                                &format!("{:?}", order_response.status).to_lowercase(),
+                                None,
+                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
+                            )
+                            .await;
                     }
                     Err(e) => {
+                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let _ = lifecycle
+                            .record_event(
+                                bot_row.user_id,
+                                bot_row.org_id,
+                                "unknown",
+                                "rejected",
+                                Some(&e.to_string()),
+                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
+                            )
+                            .await;
                         return Ok(Json(TradeOrderResponse {
                             success: false,
                             message: format!("Failed to execute buy order: {}", e),
@@ -314,6 +394,19 @@ pub async fn buy_order(
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let risk_service = RiskService::new(app_state.cassandra.clone());
+    let _ = risk_service
+        .record_daily_trade(bot_row.org_id, bot_row.user_id, "user", bot_row.user_id, total_amount, Decimal::ZERO)
+        .await;
+    let _ = risk_service
+        .record_daily_trade(bot_row.org_id, bot_row.user_id, "bot", bot_row.id, total_amount, Decimal::ZERO)
+        .await;
+    if let Some(strategy_id) = bot_row.strategy_id {
+        let _ = risk_service
+            .record_daily_trade(bot_row.org_id, bot_row.user_id, "strategy", strategy_id, total_amount, Decimal::ZERO)
+            .await;
+    }
+
     // Increment counters
     let inc_counters_q = r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1 WHERE bot_id = ?"#;
     app_state.cassandra
@@ -364,7 +457,8 @@ pub async fn sell_order(
     // Fetch bot using execute_typed
     let select_bot_q = r#"
         SELECT id, symbol, simulation_mode, is_active, broker,
-               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id, credential_id,
+               strategy_id, leverage, margin_type, org_id
         FROM trading_bots WHERE id = ?
     "#;
 
@@ -410,10 +504,6 @@ pub async fn sell_order(
         })),
     };
 
-    let api_key_encrypted = bot_row.api_key_encrypted.clone();
-    let secret_key_encrypted = bot_row.secret_key_encrypted.clone();
-    let passphrase_encrypted = bot_row.passphrase_encrypted.clone();
-
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
@@ -423,11 +513,7 @@ pub async fn sell_order(
         let (api_key, secret_key, passphrase) = if matches!(broker_type, BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain) {
             (String::new(), String::new(), None)
         } else {
-            let master_key = std::env::var("MASTER_ENCRYPTION_KEY").map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-            let api_key = api_key_encrypted.and_then(|enc| decrypt_api_key(&enc, &master_key).ok()).ok_or(AxumStatusCode::BAD_REQUEST)?;
-            let secret_key = secret_key_encrypted.and_then(|enc| decrypt_api_key(&enc, &master_key).ok()).ok_or(AxumStatusCode::BAD_REQUEST)?;
-            let passphrase = passphrase_encrypted.and_then(|enc| decrypt_api_key(&enc, &master_key).ok());
-            (api_key, secret_key, passphrase)
+            load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
         };
 
         let broker_config = BrokerConfig { broker_type: broker_type.clone(), api_key, secret_key, passphrase, is_testnet: false };
@@ -443,6 +529,38 @@ pub async fn sell_order(
 
         match BrokerFactory::create_broker(broker_config) {
             Ok(broker) => {
+                let market_data = broker
+                    .get_market_data(&symbol)
+                    .await
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+                let notional = request.quantity * market_data.price;
+                let risk_service = RiskService::new(app_state.cassandra.clone());
+                match risk_service
+                    .check_pre_trade(
+                        bot_row.org_id,
+                        bot_row.user_id,
+                        Some(bot_row.id),
+                        bot_row.strategy_id,
+                        request.quantity,
+                        Some(notional),
+                        bot_row.leverage,
+                        bot_row.margin_type.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?
+                {
+                    RiskDecision::Allow => {}
+                    RiskDecision::Deny { reason } => {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message: format!("Risk check failed: {}", reason),
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                }
+
                 let order_request = OrderRequest {
                     symbol: symbol.clone(),
                     side: OrderSide::Sell,
@@ -457,14 +575,38 @@ pub async fn sell_order(
                     Ok(order_response) => {
                         executed_price = order_response.price;
                         executed_quantity = order_response.filled_quantity;
+                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let _ = lifecycle
+                            .record_event(
+                                bot_row.user_id,
+                                bot_row.org_id,
+                                &order_response.id,
+                                &format!("{:?}", order_response.status).to_lowercase(),
+                                None,
+                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
+                            )
+                            .await;
                     },
-                    Err(e) => return Ok(Json(TradeOrderResponse {
-                        success: false,
-                        message: format!("Failed to execute sell order: {}", e),
-                        trade_id: None,
-                        executed_price: None,
-                        executed_quantity: None,
-                    })),
+                    Err(e) => {
+                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let _ = lifecycle
+                            .record_event(
+                                bot_row.user_id,
+                                bot_row.org_id,
+                                "unknown",
+                                "rejected",
+                                Some(&e.to_string()),
+                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
+                            )
+                            .await;
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message: format!("Failed to execute sell order: {}", e),
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
                 }
             },
             Err(e) => return Ok(Json(TradeOrderResponse {
@@ -538,6 +680,19 @@ pub async fn sell_order(
         )
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let risk_service = RiskService::new(app_state.cassandra.clone());
+    let _ = risk_service
+        .record_daily_trade(bot_row.org_id, bot_row.user_id, "user", bot_row.user_id, total_amount, profit_loss)
+        .await;
+    let _ = risk_service
+        .record_daily_trade(bot_row.org_id, bot_row.user_id, "bot", bot_row.id, total_amount, profit_loss)
+        .await;
+    if let Some(strategy_id) = bot_row.strategy_id {
+        let _ = risk_service
+            .record_daily_trade(bot_row.org_id, bot_row.user_id, "strategy", strategy_id, total_amount, profit_loss)
+            .await;
+    }
 
     // Update counters
     let is_winning_trade = profit_loss > Decimal::ZERO;

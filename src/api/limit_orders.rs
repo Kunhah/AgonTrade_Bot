@@ -15,6 +15,7 @@ use crate::models::{CreateLimitOrder, UpdateLimitOrder, LimitOrderResponse};
 use crate::security::auth::UserInfo;
 use crate::api::AppState;
 use crate::database::cassandra_helpers::{LimitOrderRow, to_cassandra_decimal, from_cassandra_decimal};
+use crate::risk::{RiskDecision, RiskService};
 
 #[derive(scylla::SerializeRow)]
 struct InsertLimitOrderParams<'a> {
@@ -40,6 +41,10 @@ struct InsertLimitOrderParams<'a> {
 #[derive(DeserializeRow)]
 struct BotOwnerRow {
     broker: String,
+    strategy_id: Option<Uuid>,
+    leverage: Option<i32>,
+    margin_type: Option<String>,
+    org_id: Option<Uuid>,
 }
 
 pub async fn create_limit_order(
@@ -52,7 +57,7 @@ pub async fn create_limit_order(
         .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     // Verify bot belongs to user
-    let check_q = "SELECT broker FROM trading_bots WHERE user_id = ? AND bot_id = ?";
+    let check_q = "SELECT broker, strategy_id, leverage, margin_type, org_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
     let rows: Vec<BotOwnerRow> = app_state.cassandra
         .execute_typed(check_q, (user_id, request.bot_id), Consistency::One)
         .await
@@ -90,6 +95,33 @@ pub async fn create_limit_order(
         .map(|d| to_cassandra_decimal(&d))
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let notional = request.trigger_price.map(|price| price * request.quantity);
+    let risk_service = RiskService::new(app_state.cassandra.clone());
+    match risk_service
+        .check_pre_trade(
+            bot.org_id,
+            user_id,
+            Some(request.bot_id),
+            bot.strategy_id,
+            request.quantity,
+            notional,
+            bot.leverage,
+            bot.margin_type.as_deref(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        RiskDecision::Allow => {}
+        RiskDecision::Deny { reason } => {
+            return Ok(Json(LimitOrderResponse {
+                success: false,
+                message: format!("Risk check failed: {}", reason),
+                order_id: None,
+                status: Some("rejected".to_string()),
+            }));
+        }
+    }
 
     // Build params struct
     let params = InsertLimitOrderParams {

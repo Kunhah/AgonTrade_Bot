@@ -19,6 +19,8 @@ const DEFAULT_LEASE_SECONDS: u64 = 120;
 struct TradingBotRow {
     id: Uuid,
     user_id: Uuid,
+    strategy_id: Option<Uuid>,
+    org_id: Option<Uuid>,
     name: String,
     broker: String,
     symbol: String,
@@ -116,6 +118,8 @@ impl BotDistributor {
         Ok(TradingBot {
             id: row.id,
             user_id: row.user_id,
+            strategy_id: row.strategy_id,
+            org_id: row.org_id,
             name: row.name,
             broker: row.broker,
             symbol: row.symbol,
@@ -222,7 +226,7 @@ impl BotDistributor {
     pub async fn claim_available_bots(&self) -> Result<Vec<TradingBot>> {
         info!("🤝 Claiming available bots for instance {}", self.instance_manager.get_instance_id());
         let query = r#"
-            SELECT id, user_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+            SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
                    sensitivity_buy, sensitivity_sell, threshold, quantity,
                    stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                    stop_loss_trailing_start, stop_loss_trailing_end,
@@ -230,18 +234,18 @@ impl BotDistributor {
                    take_profit_trailing_start, take_profit_trailing_end,
                    ema_short_period, ema_long_period, bollinger_period, signal_period,
                    tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
-                   ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
-                   vwap_exponent, ichimoku_exponent, selling_exponent,
-                   api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-                   timeframe, leverage, margin_type, position_side,
-                   profit, total_trades, winning_trades,
-                   instance_id,
-                   toUnixTimestamp(heartbeat_at) AS heartbeat_at,
-                   toUnixTimestamp(lease_expires_at) AS lease_expires_at,
-                   toUnixTimestamp(last_signal_at) AS last_signal_at,
-                   toUnixTimestamp(created_at) AS created_at,
-                   toUnixTimestamp(updated_at) AS updated_at,
-                   indicator_config
+            ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+            vwap_exponent, ichimoku_exponent, selling_exponent,
+            api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+            timeframe, leverage, margin_type, position_side,
+            profit, total_trades, winning_trades,
+            instance_id,
+            toUnixTimestamp(heartbeat_at) AS heartbeat_at,
+            toUnixTimestamp(lease_expires_at) AS lease_expires_at,
+            toUnixTimestamp(last_signal_at) AS last_signal_at,
+            toUnixTimestamp(created_at) AS created_at,
+            toUnixTimestamp(updated_at) AS updated_at,
+            indicator_config
             FROM trading_bots
             WHERE is_active = true
             ALLOW FILTERING
