@@ -4,10 +4,12 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::{ToPrimitive, FromPrimitive};
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
+use scylla::value::CqlDecimal;
 use uuid::Uuid;
 use serde::{Serialize, Deserialize};
 
 use crate::database::CassandraClient;
+use crate::database::cassandra_helpers::{to_cassandra_decimal, from_cassandra_decimal};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RiskLimits {
@@ -30,10 +32,10 @@ pub enum RiskDecision {
 
 #[derive(Debug, Clone, DeserializeRow)]
 struct RiskLimitRow {
-    pub max_position_size: Option<Decimal>,
-    pub max_daily_loss: Option<Decimal>,
-    pub max_notional_per_order: Option<Decimal>,
-    pub max_daily_notional: Option<Decimal>,
+    pub max_position_size: Option<CqlDecimal>,
+    pub max_daily_loss: Option<CqlDecimal>,
+    pub max_notional_per_order: Option<CqlDecimal>,
+    pub max_daily_notional: Option<CqlDecimal>,
     pub max_open_orders: Option<i32>,
     pub max_leverage: Option<i32>,
     pub allowed_margin_types: Option<Vec<String>>,
@@ -376,12 +378,12 @@ impl RiskService {
                 query,
                 (
                     user_id,
-                    date,
+                    date.clone(),
                     scope_type,
                     scope_id,
                     next_pnl.to_f64().unwrap_or(0.0),
                     next_notional.to_f64().unwrap_or(0.0),
-                    Utc::now(),
+                    Utc::now().timestamp_millis(),
                 ),
                 Consistency::Quorum,
             )
@@ -397,12 +399,12 @@ impl RiskService {
                     org_query,
                     (
                         org_id,
-                        date,
+                        date.clone(),
                         scope_type,
                         scope_id,
                         next_pnl.to_f64().unwrap_or(0.0),
                         next_notional.to_f64().unwrap_or(0.0),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -428,6 +430,19 @@ impl RiskService {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#;
 
+        let max_position_size = limits.max_position_size.as_ref().map(to_cassandra_decimal).transpose()?;
+        let max_daily_loss = limits.max_daily_loss.as_ref().map(to_cassandra_decimal).transpose()?;
+        let max_notional_per_order = limits
+            .max_notional_per_order
+            .as_ref()
+            .map(to_cassandra_decimal)
+            .transpose()?;
+        let max_daily_notional = limits
+            .max_daily_notional
+            .as_ref()
+            .map(to_cassandra_decimal)
+            .transpose()?;
+
         self.cassandra
             .execute_void(
                 query,
@@ -435,16 +450,16 @@ impl RiskService {
                     user_id,
                     scope_type,
                     scope_id,
-                    limits.max_position_size,
-                    limits.max_daily_loss,
-                    limits.max_notional_per_order,
-                    limits.max_daily_notional,
+                    max_position_size,
+                    max_daily_loss,
+                    max_notional_per_order,
+                    max_daily_notional,
                     limits.max_open_orders,
                     limits.max_leverage,
                     limits.allowed_margin_types,
                     limits.kill_switch,
                     limits.is_paused,
-                    Utc::now(),
+                    Utc::now().timestamp_millis(),
                 ),
                 Consistency::Quorum,
             )
@@ -469,6 +484,19 @@ impl RiskService {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#;
 
+        let max_position_size = limits.max_position_size.as_ref().map(to_cassandra_decimal).transpose()?;
+        let max_daily_loss = limits.max_daily_loss.as_ref().map(to_cassandra_decimal).transpose()?;
+        let max_notional_per_order = limits
+            .max_notional_per_order
+            .as_ref()
+            .map(to_cassandra_decimal)
+            .transpose()?;
+        let max_daily_notional = limits
+            .max_daily_notional
+            .as_ref()
+            .map(to_cassandra_decimal)
+            .transpose()?;
+
         self.cassandra
             .execute_void(
                 query,
@@ -476,16 +504,16 @@ impl RiskService {
                     org_id,
                     scope_type,
                     scope_id,
-                    limits.max_position_size,
-                    limits.max_daily_loss,
-                    limits.max_notional_per_order,
-                    limits.max_daily_notional,
+                    max_position_size,
+                    max_daily_loss,
+                    max_notional_per_order,
+                    max_daily_notional,
                     limits.max_open_orders,
                     limits.max_leverage,
                     limits.allowed_margin_types,
                     limits.kill_switch,
                     limits.is_paused,
-                    Utc::now(),
+                    Utc::now().timestamp_millis(),
                 ),
                 Consistency::Quorum,
             )
@@ -518,10 +546,16 @@ impl RiskService {
 
         if let Some(row) = rows.into_iter().next() {
             Ok(RiskLimits {
-                max_position_size: row.max_position_size,
-                max_daily_loss: row.max_daily_loss,
-                max_notional_per_order: row.max_notional_per_order,
-                max_daily_notional: row.max_daily_notional,
+                max_position_size: row.max_position_size.map(from_cassandra_decimal).transpose()?,
+                max_daily_loss: row.max_daily_loss.map(from_cassandra_decimal).transpose()?,
+                max_notional_per_order: row
+                    .max_notional_per_order
+                    .map(from_cassandra_decimal)
+                    .transpose()?,
+                max_daily_notional: row
+                    .max_daily_notional
+                    .map(from_cassandra_decimal)
+                    .transpose()?,
                 max_open_orders: row.max_open_orders,
                 max_leverage: row.max_leverage,
                 allowed_margin_types: row.allowed_margin_types,
@@ -549,10 +583,16 @@ impl RiskService {
 
         if let Some(row) = rows.into_iter().next() {
             Ok(RiskLimits {
-                max_position_size: row.max_position_size,
-                max_daily_loss: row.max_daily_loss,
-                max_notional_per_order: row.max_notional_per_order,
-                max_daily_notional: row.max_daily_notional,
+                max_position_size: row.max_position_size.map(from_cassandra_decimal).transpose()?,
+                max_daily_loss: row.max_daily_loss.map(from_cassandra_decimal).transpose()?,
+                max_notional_per_order: row
+                    .max_notional_per_order
+                    .map(from_cassandra_decimal)
+                    .transpose()?,
+                max_daily_notional: row
+                    .max_daily_notional
+                    .map(from_cassandra_decimal)
+                    .transpose()?,
                 max_open_orders: row.max_open_orders,
                 max_leverage: row.max_leverage,
                 allowed_margin_types: row.allowed_margin_types,
@@ -696,7 +736,11 @@ impl RiskService {
         "#;
 
         self.cassandra
-            .execute_void(query, (Utc::now(), user_id, scope_type, scope_id), Consistency::Quorum)
+            .execute_void(
+                query,
+                (Utc::now().timestamp_millis(), user_id, scope_type, scope_id),
+                Consistency::Quorum,
+            )
             .await?;
 
         Ok(())
@@ -710,7 +754,11 @@ impl RiskService {
         "#;
 
         self.cassandra
-            .execute_void(query, (Utc::now(), org_id, scope_type, scope_id), Consistency::Quorum)
+            .execute_void(
+                query,
+                (Utc::now().timestamp_millis(), org_id, scope_type, scope_id),
+                Consistency::Quorum,
+            )
             .await?;
 
         Ok(())

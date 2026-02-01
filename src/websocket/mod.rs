@@ -1,7 +1,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Extension, Path,
+        Extension, Path, Query,
     },
     response::Response,
 };
@@ -14,6 +14,11 @@ use std::sync::Arc;
 
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
 use crate::database::CassandraClient;
+
+#[derive(serde::Deserialize)]
+pub struct WsConnectParams {
+    external: Option<bool>,
+}
 
 #[derive(DeserializeRow)]
 struct BotRow {
@@ -30,7 +35,14 @@ pub async fn websocket_handler(
     Extension(cassandra): Extension<Arc<CassandraClient>>,
     Extension(tx): Extension<BroadcastTx>,
     Path(bot_id): Path<Uuid>,
+    Query(params): Query<WsConnectParams>,
 ) -> Response {
+    if params.external != Some(true) {
+        return Response::builder()
+            .status(axum::http::StatusCode::FORBIDDEN)
+            .body(axum::body::Body::from("websocket not enabled"))
+            .unwrap();
+    }
     ws.on_upgrade(move |socket| websocket_connection(socket, cassandra, tx, bot_id))
 }
 

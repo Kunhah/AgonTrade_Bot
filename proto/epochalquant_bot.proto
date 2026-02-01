@@ -8,6 +8,8 @@ service BotService {
   rpc StartBot(BotActionRequest) returns (BotActionResponse);
   rpc StopBot(BotActionRequest) returns (BotActionResponse);
   rpc ListBrokers(ListBrokersRequest) returns (ListBrokersResponse);
+  rpc GetDashboardSnapshot(DashboardSnapshotRequest) returns (DashboardSnapshotResponse);
+  rpc StreamBotEvents(BotStreamRequest) returns (stream BotStreamEvent);
 }
 
 message HealthRequest {}
@@ -66,4 +68,32 @@ message BrokerInfo {
 
 message ListBrokersResponse {
   repeated BrokerInfo brokers = 1;
+}
+
+message DashboardSnapshotRequest {}
+
+message DashboardStats {
+  int32 total_bots = 1;
+  int32 active_bots = 2;
+  double total_profit = 3;
+  double win_rate = 4;
+  int32 total_trades = 5;
+  int32 winning_trades = 6;
+}
+
+message DashboardSnapshotResponse {
+  repeated BotSummary bots = 1;
+  repeated BrokerInfo brokers = 2;
+  DashboardStats stats = 3;
+}
+
+message BotStreamRequest {
+  string bot_id = 1;
+  bool include_welcome = 2;
+}
+
+message BotStreamEvent {
+  string bot_id = 1;
+  string json = 2;
+  int64 timestamp = 3;
 }

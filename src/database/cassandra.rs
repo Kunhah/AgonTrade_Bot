@@ -1041,6 +1041,22 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, org_id)
             ) WITH comment = 'Org memberships indexed by user'
             "#,
+
+            // Business access requests (enterprise intake)
+            r#"
+            CREATE TABLE IF NOT EXISTS business_requests (
+                request_id uuid PRIMARY KEY,
+                org_name text,
+                contact_name text,
+                contact_email text,
+                contact_role text,
+                deployment text,
+                volume_estimate text,
+                notes text,
+                status text,
+                created_at timestamp
+            ) WITH comment = 'Enterprise access requests from landing page'
+            "#,
         ];
         
         for query in schema_queries {

@@ -24,7 +24,7 @@ struct AuditRow {
     action: String,
     resource: String,
     metadata: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: i64,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -33,7 +33,7 @@ struct OrderEventRow {
     status: String,
     reason: Option<String>,
     metadata: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: i64,
 }
 
 pub async fn list_audit_events(

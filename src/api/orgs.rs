@@ -62,7 +62,7 @@ pub async fn create_org(
 ) -> Result<Json<OrgResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let org_id = Uuid::new_v4();
-    let now = Utc::now();
+    let now = Utc::now().timestamp_millis();
 
     let insert_org = r#"
         INSERT INTO organizations (org_id, name, status, created_at, updated_at)
@@ -195,7 +195,7 @@ pub async fn add_member(
         return Err(StatusCode::BAD_REQUEST);
     };
 
-    let now = Utc::now();
+    let now = Utc::now().timestamp_millis();
     let insert_member = r#"
         INSERT INTO org_memberships (org_id, user_id, role, status, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -240,7 +240,7 @@ pub async fn update_member(
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
 
-    let now = Utc::now();
+    let now = Utc::now().timestamp_millis();
     let query = r#"
         UPDATE org_memberships SET role = ?, updated_at = ?
         WHERE org_id = ? AND user_id = ?

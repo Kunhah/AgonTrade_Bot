@@ -6,7 +6,7 @@ use axum::{
     routing::get,
     Router,
 };
-use axum::http::Method;
+use axum::http::{HeaderValue, Method};
 use dotenv::dotenv;
 use std::{env, sync::Arc};
 use tokio::sync::broadcast;
@@ -147,17 +147,8 @@ async fn main() -> Result<()> {
         auth_service: auth_service.clone(),
         cassandra: cassandra.clone(),
     };
-    let grpc_cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_headers([
-            axum::http::header::AUTHORIZATION,
-            axum::http::header::CONTENT_TYPE,
-            axum::http::header::HeaderName::from_static("x-grpc-web"),
-            axum::http::header::HeaderName::from_static("x-user-agent"),
-            axum::http::header::HeaderName::from_static("grpc-timeout"),
-        ])
-        .allow_methods([Method::POST, Method::GET, Method::OPTIONS]);
-    let grpc_service = grpc::grpc_service(grpc_state);
+    let grpc_cors = build_grpc_cors();
+    let grpc_service = grpc::grpc_service(grpc_state, broadcast_tx.clone());
     tokio::spawn(async move {
         info!("🧠 gRPC server listening on port {}", grpc_port);
         if let Err(err) = Server::builder()
@@ -195,4 +186,50 @@ async fn main() -> Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+fn build_grpc_cors() -> CorsLayer {
+    let allowed_origins_env = env::var("ALLOWED_ORIGINS")
+        .unwrap_or_else(|_| "http://localhost:3000,http://127.0.0.1:3000".to_string());
+
+    let origin_strs: Vec<&str> = allowed_origins_env
+        .split(',')
+        .map(|origin| origin.trim())
+        .filter(|origin| !origin.is_empty())
+        .collect();
+
+    if origin_strs.iter().any(|origin| *origin == "*") {
+        return CorsLayer::new()
+            .allow_origin(Any)
+            .allow_headers([
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::HeaderName::from_static("x-grpc-web"),
+                axum::http::header::HeaderName::from_static("x-user-agent"),
+                axum::http::header::HeaderName::from_static("grpc-timeout"),
+            ])
+            .allow_methods([Method::POST, Method::GET, Method::OPTIONS]);
+    }
+
+    let origins: Vec<HeaderValue> = origin_strs
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect();
+
+    if origins.is_empty() {
+        CorsLayer::permissive()
+    } else {
+        CorsLayer::new()
+            .allow_origin(origins)
+            .allow_headers([
+                axum::http::header::AUTHORIZATION,
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::HeaderName::from_static("x-grpc-web"),
+                axum::http::header::HeaderName::from_static("x-user-agent"),
+                axum::http::header::HeaderName::from_static("grpc-timeout"),
+                axum::http::header::HeaderName::from_static("cookie"),
+            ])
+            .allow_methods([Method::POST, Method::GET, Method::OPTIONS])
+            .allow_credentials(true)
+    }
 }

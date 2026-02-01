@@ -18,6 +18,7 @@ pub mod risk;
 pub mod reports;
 pub mod audit;
 pub mod orgs;
+pub mod business;
 
 use axum::{
     http::StatusCode,
@@ -54,6 +55,9 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/fees", get(public_trading::get_fee_info))
         .route("/api/tiers", get(free_tier::get_all_tiers_info))
         .route("/api/tiers/free", get(free_tier::get_free_tier_info))
+
+        // Business access request intake
+        .route("/api/business/request", post(business::submit_business_request))
         
         // Public market data (no auth required)
         .route("/api/public/tokens", get(public_trading::get_supported_tokens))

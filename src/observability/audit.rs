@@ -39,7 +39,7 @@ impl AuditService {
                         action,
                         resource,
                         metadata.to_string(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -60,7 +60,7 @@ impl AuditService {
                         action,
                         resource,
                         metadata.to_string(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -105,7 +105,7 @@ impl OrderLifecycleService {
                         status,
                         reason,
                         metadata.to_string(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -126,7 +126,7 @@ impl OrderLifecycleService {
                         status,
                         reason,
                         metadata.to_string(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )

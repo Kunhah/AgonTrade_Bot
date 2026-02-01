@@ -164,24 +164,6 @@ async fn verify_bot_owner(
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
 
-    if let Some(org_id) = update.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Admin)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
-    }
-
-    if let Some(org_id) = owner_row.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
-    }
-
-    if let Some(org_id) = owner_row.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
-    }
-
     Ok(())
 }
 

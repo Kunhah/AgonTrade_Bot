@@ -2,6 +2,9 @@ use chrono::Utc;
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
 use tonic::{Request, Response, Status};
+use tokio_stream::{Stream, StreamExt};
+use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -15,35 +18,43 @@ pub mod epochalquant_bot {
 
 use epochalquant_bot::bot_service_server::{BotService, BotServiceServer};
 use epochalquant_bot::{
-    BotActionRequest, BotActionResponse, BotSummary, BrokerInfo, HealthRequest, HealthResponse,
-    ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,
+    BotActionRequest, BotActionResponse, BotSummary, BotStreamEvent, BotStreamRequest, BrokerInfo,
+    DashboardSnapshotRequest, DashboardSnapshotResponse, DashboardStats, HealthRequest,
+    HealthResponse, ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,
 };
 
 #[derive(Clone)]
 pub struct BotGrpcService {
     app_state: AppState,
+    broadcast_tx: broadcast::Sender<String>,
 }
 
 impl BotGrpcService {
-    pub fn new(app_state: AppState) -> Self {
-        Self { app_state }
+    pub fn new(app_state: AppState, broadcast_tx: broadcast::Sender<String>) -> Self {
+        Self { app_state, broadcast_tx }
     }
 
-    fn extract_bearer(metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
-        let raw = metadata
-            .get("authorization")
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| Status::unauthenticated("authorization metadata missing"))?;
-
-        let token = raw.strip_prefix("Bearer ").unwrap_or(raw);
-        if token.is_empty() {
-            return Err(Status::unauthenticated("authorization token missing"));
+    fn extract_token(metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
+        if let Some(raw) = metadata.get("authorization").and_then(|value| value.to_str().ok()) {
+            let token = raw.strip_prefix("Bearer ").unwrap_or(raw);
+            if !token.is_empty() {
+                return Ok(token.to_string());
+            }
         }
-        Ok(token.to_string())
+
+        if let Some(cookie) = metadata.get("cookie").and_then(|value| value.to_str().ok()) {
+            if let Some(token) = extract_cookie_value(cookie, "access_token") {
+                if !token.is_empty() {
+                    return Ok(token.to_string());
+                }
+            }
+        }
+
+        Err(Status::unauthenticated("authorization token missing"))
     }
 
     async fn authenticate(&self, req: &Request<impl Send>) -> Result<Claims, Status> {
-        let token = Self::extract_bearer(req.metadata())?;
+        let token = Self::extract_token(req.metadata())?;
         let claims = validate_jwt_token(&token)
             .map_err(|e| Status::unauthenticated(format!("invalid token: {e}")))?;
         let user = self.app_state.auth_service.get_user(&claims.sub).await;
@@ -52,6 +63,87 @@ impl BotGrpcService {
         }
         Ok(claims)
     }
+
+    async fn fetch_bots_for_user(
+        &self,
+        user_id: Uuid,
+        payload: &ListBotsRequest,
+    ) -> Result<Vec<BotSummary>, Status> {
+        let mut query = String::from(
+            "SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE user_id = ?",
+        );
+
+        let has_symbol = !payload.symbol.is_empty();
+        if has_symbol {
+            query.push_str(" AND symbol = ?");
+        }
+        if payload.active_only {
+            query.push_str(" AND is_active = true");
+        }
+        query.push_str(" ALLOW FILTERING");
+
+        let rows: Vec<TradingBotSummaryRow> = if has_symbol {
+            self
+                .app_state
+                .cassandra
+                .execute_typed(&query, (user_id, payload.symbol.clone()), Consistency::One)
+                .await
+                .map_err(|_| Status::internal("failed to query bots"))?
+        } else {
+            self.app_state
+                .cassandra
+                .execute_typed(&query, (user_id,), Consistency::One)
+                .await
+                .map_err(|_| Status::internal("failed to query bots"))?
+        };
+
+        Ok(rows
+            .into_iter()
+            .map(|row| BotSummary {
+                id: row.id.to_string(),
+                user_id: row.user_id.to_string(),
+                name: row.name,
+                broker: row.broker,
+                symbol: row.symbol,
+                is_active: row.is_active,
+                simulation_mode: false,
+                profit: 0.0,
+                total_trades: 0,
+                winning_trades: 0,
+                win_rate: 0.0,
+                created_at: row.created_at,
+            })
+            .collect())
+    }
+
+    fn compute_stats(bots: &[BotSummary]) -> DashboardStats {
+        let total_bots = bots.len() as i32;
+        let active_bots = bots.iter().filter(|b| b.is_active).count() as i32;
+        let total_profit: f64 = bots.iter().map(|b| b.profit).sum();
+        let total_trades: i32 = bots.iter().map(|b| b.total_trades).sum();
+        let winning_trades: i32 = bots.iter().map(|b| b.winning_trades).sum();
+        let win_rate = if total_trades > 0 {
+            (winning_trades as f64 / total_trades as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        DashboardStats {
+            total_bots,
+            active_bots,
+            total_profit,
+            win_rate,
+            total_trades,
+            winning_trades,
+        }
+    }
+}
+
+fn extract_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    cookie_header
+        .split(';')
+        .map(|part| part.trim())
+        .find_map(|part| part.strip_prefix(&format!("{name}=")))
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -78,6 +170,9 @@ struct CountRow {
 
 #[tonic::async_trait]
 impl BotService for BotGrpcService {
+    type StreamBotEventsStream =
+        std::pin::Pin<Box<dyn Stream<Item = Result<BotStreamEvent, Status>> + Send + 'static>>;
+
     async fn health(&self, _req: Request<HealthRequest>) -> Result<Response<HealthResponse>, Status> {
         Ok(Response::new(HealthResponse {
             ok: true,
@@ -95,51 +190,7 @@ impl BotService for BotGrpcService {
             return Err(Status::permission_denied("user_id mismatch"));
         }
 
-        let mut query = String::from(
-            "SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE user_id = ?",
-        );
-
-        let has_symbol = !payload.symbol.is_empty();
-        if has_symbol {
-            query.push_str(" AND symbol = ?");
-        }
-        if payload.active_only {
-            query.push_str(" AND is_active = true");
-        }
-        query.push_str(" ALLOW FILTERING");
-
-        let rows: Vec<TradingBotSummaryRow> = if has_symbol {
-            self
-                .app_state
-                .cassandra
-                .execute_typed(&query, (user_id, payload.symbol), Consistency::One)
-                .await
-                .map_err(|_| Status::internal("failed to query bots"))?
-        } else {
-            self.app_state
-                .cassandra
-                .execute_typed(&query, (user_id,), Consistency::One)
-                .await
-                .map_err(|_| Status::internal("failed to query bots"))?
-        };
-
-        let bots = rows
-            .into_iter()
-            .map(|row| BotSummary {
-                id: row.id.to_string(),
-                user_id: row.user_id.to_string(),
-                name: row.name,
-                broker: row.broker,
-                symbol: row.symbol,
-                is_active: row.is_active,
-                simulation_mode: false,
-                profit: 0.0,
-                total_trades: 0,
-                winning_trades: 0,
-                win_rate: 0.0,
-                created_at: row.created_at,
-            })
-            .collect();
+        let bots = self.fetch_bots_for_user(user_id, &payload).await?;
 
         Ok(Response::new(ListBotsResponse { bots }))
     }
@@ -238,86 +289,198 @@ impl BotService for BotGrpcService {
     ) -> Result<Response<ListBrokersResponse>, Status> {
         self.authenticate(&req).await?;
 
-        let brokers = BrokerFactory::get_supported_brokers()
-            .into_iter()
-            .map(|broker_type| {
-                let (name, slug, required_fields) = match &broker_type {
-                    BrokerType::BinanceSpot => (
-                        "Binance Spot".to_string(),
-                        "binance_spot".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::BinanceFutures => (
-                        "Binance Futures".to_string(),
-                        "binance_futures".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::Coinbase => (
-                        "Coinbase Pro".to_string(),
-                        "coinbase".to_string(),
-                        vec![
-                            "api_key".to_string(),
-                            "secret_key".to_string(),
-                            "passphrase".to_string(),
-                        ],
-                    ),
-                    BrokerType::Kraken => (
-                        "Kraken".to_string(),
-                        "kraken".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::KrakenFutures => (
-                        "Kraken Futures".to_string(),
-                        "kraken_futures".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::KuCoin => (
-                        "KuCoin".to_string(),
-                        "kucoin".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::CoinEx => (
-                        "CoinEx".to_string(),
-                        "coinex".to_string(),
-                        vec!["api_key".to_string(), "secret_key".to_string()],
-                    ),
-                    BrokerType::PancakeSwap => (
-                        "PancakeSwap".to_string(),
-                        "pancakeswap".to_string(),
-                        vec![],
-                    ),
-                    BrokerType::SushiSwap => (
-                        "SushiSwap".to_string(),
-                        "sushiswap".to_string(),
-                        vec![],
-                    ),
-                    BrokerType::OnChain => (
-                        "On-Chain DEX".to_string(),
-                        "onchain".to_string(),
-                        vec!["wallet_address".to_string(), "private_key".to_string()],
-                    ),
-                };
-
-                let leverage_limits = BrokerFactory::get_leverage_limits(&broker_type)
-                    .unwrap_or((0, 0));
-
-                BrokerInfo {
-                    broker_type: slug.clone(),
-                    slug,
-                    name,
-                    supports_futures: BrokerFactory::supports_futures(&broker_type),
-                    supports_leverage: BrokerFactory::supports_leverage(&broker_type),
-                    leverage_min: leverage_limits.0,
-                    leverage_max: leverage_limits.1,
-                    required_fields,
-                }
-            })
-            .collect();
+        let brokers = build_brokers();
 
         Ok(Response::new(ListBrokersResponse { brokers }))
     }
+
+    async fn get_dashboard_snapshot(
+        &self,
+        req: Request<DashboardSnapshotRequest>,
+    ) -> Result<Response<DashboardSnapshotResponse>, Status> {
+        let claims = self.authenticate(&req).await?;
+        let user_id = Uuid::parse_str(&claims.sub)
+            .map_err(|_| Status::unauthenticated("invalid user id"))?;
+
+        let bots = self
+            .fetch_bots_for_user(
+                user_id,
+                &ListBotsRequest {
+                    user_id: claims.sub,
+                    symbol: String::new(),
+                    active_only: false,
+                },
+            )
+            .await?;
+        let stats = Self::compute_stats(&bots);
+        let brokers = build_brokers();
+
+        Ok(Response::new(DashboardSnapshotResponse {
+            bots,
+            brokers,
+            stats: Some(stats),
+        }))
+    }
+
+    async fn stream_bot_events(
+        &self,
+        req: Request<BotStreamRequest>,
+    ) -> Result<Response<Self::StreamBotEventsStream>, Status> {
+        let claims = self.authenticate(&req).await?;
+        let bot_id = Uuid::parse_str(&req.get_ref().bot_id)
+            .map_err(|_| Status::invalid_argument("invalid bot id"))?;
+        let user_id = Uuid::parse_str(&claims.sub)
+            .map_err(|_| Status::unauthenticated("invalid user id"))?;
+
+        let select_q = "SELECT user_id, is_active FROM trading_bots WHERE id = ?";
+        let rows: Vec<BotOwnerRow> = self
+            .app_state
+            .cassandra
+            .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+            .await
+            .map_err(|_| Status::internal("failed to load bot"))?;
+        let owner = rows.into_iter().next().ok_or_else(|| Status::not_found("bot not found"))?;
+        if owner.user_id != user_id {
+            return Err(Status::permission_denied("bot does not belong to user"));
+        }
+
+        let include_welcome = req.get_ref().include_welcome;
+        let bot_id_string = bot_id.to_string();
+        let stream_bot_id = bot_id_string.clone();
+        let mut rx = self.broadcast_tx.subscribe();
+
+        let welcome = if include_welcome {
+            Some(serde_json::json!({
+                "type": "welcome",
+                "bot_id": bot_id,
+                "timestamp": chrono::Utc::now(),
+            })
+            .to_string())
+        } else {
+            None
+        };
+
+        let stream = BroadcastStream::new(rx).filter_map(move |msg| {
+            let bot_id_string = stream_bot_id.clone();
+            match msg {
+                Ok(raw) => {
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if value
+                            .get("bot_id")
+                            .and_then(|v| v.as_str())
+                            .map(|id| id == bot_id_string)
+                            .unwrap_or(false)
+                        {
+                            let timestamp = chrono::Utc::now().timestamp_millis();
+                            return Some(Ok(BotStreamEvent {
+                                bot_id: bot_id_string.clone(),
+                                json: raw,
+                                timestamp,
+                            }));
+                        }
+                    }
+                    None
+                }
+                Err(_) => None,
+            }
+        });
+
+        let stream_with_welcome: Self::StreamBotEventsStream = if let Some(welcome_json) = welcome {
+            let welcome_event = BotStreamEvent {
+                bot_id: bot_id_string,
+                json: welcome_json,
+                timestamp: chrono::Utc::now().timestamp_millis(),
+            };
+            let welcome_stream = tokio_stream::once(Ok(welcome_event));
+            Box::pin(welcome_stream.chain(stream))
+        } else {
+            Box::pin(stream)
+        };
+
+        Ok(Response::new(stream_with_welcome))
+    }
 }
 
-pub fn grpc_service(app_state: AppState) -> BotServiceServer<BotGrpcService> {
-    BotServiceServer::new(BotGrpcService::new(app_state))
+pub fn grpc_service(
+    app_state: AppState,
+    broadcast_tx: broadcast::Sender<String>,
+) -> BotServiceServer<BotGrpcService> {
+    BotServiceServer::new(BotGrpcService::new(app_state, broadcast_tx))
+}
+
+fn build_brokers() -> Vec<BrokerInfo> {
+    BrokerFactory::get_supported_brokers()
+        .into_iter()
+        .map(|broker_type| {
+            let (name, slug, required_fields) = match &broker_type {
+                BrokerType::BinanceSpot => (
+                    "Binance Spot".to_string(),
+                    "binance_spot".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::BinanceFutures => (
+                    "Binance Futures".to_string(),
+                    "binance_futures".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::Coinbase => (
+                    "Coinbase Pro".to_string(),
+                    "coinbase".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
+                BrokerType::Kraken => (
+                    "Kraken".to_string(),
+                    "kraken".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::KrakenFutures => (
+                    "Kraken Futures".to_string(),
+                    "kraken_futures".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::KuCoin => (
+                    "KuCoin".to_string(),
+                    "kucoin".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::CoinEx => (
+                    "CoinEx".to_string(),
+                    "coinex".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::PancakeSwap => (
+                    "PancakeSwap".to_string(),
+                    "pancakeswap".to_string(),
+                    vec![],
+                ),
+                BrokerType::SushiSwap => (
+                    "SushiSwap".to_string(),
+                    "sushiswap".to_string(),
+                    vec![],
+                ),
+                BrokerType::OnChain => (
+                    "On-Chain DEX".to_string(),
+                    "onchain".to_string(),
+                    vec!["wallet_address".to_string(), "private_key".to_string()],
+                ),
+            };
+
+            let leverage_limits = BrokerFactory::get_leverage_limits(&broker_type).unwrap_or((0, 0));
+
+            BrokerInfo {
+                broker_type: slug.clone(),
+                slug,
+                name,
+                supports_futures: BrokerFactory::supports_futures(&broker_type),
+                supports_leverage: BrokerFactory::supports_leverage(&broker_type),
+                leverage_min: leverage_limits.0,
+                leverage_max: leverage_limits.1,
+                required_fields,
+            }
+        })
+        .collect()
 }

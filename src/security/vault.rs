@@ -113,8 +113,8 @@ impl VaultService {
                         secret_key_encrypted,
                         passphrase_encrypted,
                         true,
-                        Utc::now(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -155,8 +155,8 @@ impl VaultService {
                         secret_key_encrypted,
                         passphrase_encrypted,
                         true,
-                        Utc::now(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
+                        Utc::now().timestamp_millis(),
                     ),
                     Consistency::Quorum,
                 )
@@ -266,8 +266,8 @@ impl VaultService {
                         api_key_encrypted,
                         secret_key_encrypted,
                         passphrase_encrypted,
-                        Utc::now(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
+                        Utc::now().timestamp_millis(),
                         org_id,
                         credential_id,
                     ),
@@ -300,8 +300,8 @@ impl VaultService {
                         api_key_encrypted,
                         secret_key_encrypted,
                         passphrase_encrypted,
-                        Utc::now(),
-                        Utc::now(),
+                        Utc::now().timestamp_millis(),
+                        Utc::now().timestamp_millis(),
                         user_id,
                         credential_id,
                     ),
@@ -338,7 +338,11 @@ impl VaultService {
                 WHERE org_id = ? AND credential_id = ?
             "#;
             self.cassandra
-                .execute_void(query, (Utc::now(), org_id, credential_id), Consistency::Quorum)
+                .execute_void(
+                    query,
+                    (Utc::now().timestamp_millis(), org_id, credential_id),
+                    Consistency::Quorum,
+                )
                 .await?;
 
             self.audit
@@ -358,7 +362,11 @@ impl VaultService {
                 WHERE user_id = ? AND credential_id = ?
             "#;
             self.cassandra
-                .execute_void(query, (Utc::now(), user_id, credential_id), Consistency::Quorum)
+                .execute_void(
+                    query,
+                    (Utc::now().timestamp_millis(), user_id, credential_id),
+                    Consistency::Quorum,
+                )
                 .await?;
 
             self.audit
@@ -394,7 +402,14 @@ impl VaultService {
             self.cassandra
                 .execute_void(
                     query,
-                    (org_id, credential_id, Uuid::new_v4(), actor_id, action, Utc::now()),
+                    (
+                        org_id,
+                        credential_id,
+                        Uuid::new_v4(),
+                        actor_id,
+                        action,
+                        Utc::now().timestamp_millis(),
+                    ),
                     Consistency::Quorum,
                 )
                 .await?;
@@ -408,7 +423,14 @@ impl VaultService {
             self.cassandra
                 .execute_void(
                     query,
-                    (user_id, credential_id, Uuid::new_v4(), actor_id, action, Utc::now()),
+                    (
+                        user_id,
+                        credential_id,
+                        Uuid::new_v4(),
+                        actor_id,
+                        action,
+                        Utc::now().timestamp_millis(),
+                    ),
                     Consistency::Quorum,
                 )
                 .await?;
