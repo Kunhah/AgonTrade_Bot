@@ -115,6 +115,8 @@ impl CassandraClient {
                 name text,
                 broker text,
                 symbol text,
+                watchlist list<text>,
+                only_best_signal boolean,
                 timeframe text,
                 is_active boolean,
                 is_minimal boolean,
@@ -1160,6 +1162,38 @@ impl CassandraClient {
                 return Err(err).context("Failed to add org_id column to trading_bots");
             }
             info!("trading_bots.org_id column already exists, skipping alter");
+        }
+
+        // Ensure watchlist column exists for multi-symbol selection.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD watchlist list<text>", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name watchlist because it conflicts")
+                || msg.contains("Column watchlist was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add watchlist column to trading_bots");
+            }
+            info!("trading_bots.watchlist column already exists, skipping alter");
+        }
+
+        // Ensure only_best_signal column exists for multi-symbol filtering.
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD only_best_signal boolean", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("Invalid column name only_best_signal because it conflicts")
+                || msg.contains("Column only_best_signal was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add only_best_signal column to trading_bots");
+            }
+            info!("trading_bots.only_best_signal column already exists, skipping alter");
         }
 
         // Create index on id for single-column lookups.

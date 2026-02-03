@@ -24,6 +24,8 @@ struct TradingBotRow {
     name: String,
     broker: String,
     symbol: String,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: Option<bool>,
     is_active: bool,
     is_minimal: bool,
     simulation_mode: bool,
@@ -123,6 +125,8 @@ impl BotDistributor {
             name: row.name,
             broker: row.broker,
             symbol: row.symbol,
+            watchlist: row.watchlist,
+            only_best_signal: row.only_best_signal.unwrap_or(false),
             is_active: row.is_active,
             is_minimal: row.is_minimal,
             simulation_mode: row.simulation_mode,
@@ -226,7 +230,7 @@ impl BotDistributor {
     pub async fn claim_available_bots(&self) -> Result<Vec<TradingBot>> {
         info!("🤝 Claiming available bots for instance {}", self.instance_manager.get_instance_id());
         let query = r#"
-            SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+            SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
                    sensitivity_buy, sensitivity_sell, threshold, quantity,
                    stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                    stop_loss_trailing_start, stop_loss_trailing_end,

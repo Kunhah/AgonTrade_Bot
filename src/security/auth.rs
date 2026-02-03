@@ -559,8 +559,7 @@ impl AuthService {
 }
 /// Generate secure JWT tokens
 pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Result<AuthToken> {
-    let jwt_secret = env::var("JWT_SECRET")
-        .map_err(|_| anyhow!("JWT_SECRET environment variable not set"))?;
+    let jwt_secret = read_access_secret()?;
     
     let now = Utc::now();
     let exp = now + Duration::hours(1); // 1 hour expiry
@@ -605,8 +604,7 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
 
 /// Validate and decode JWT token
 pub fn validate_jwt_token(token: &str) -> Result<Claims> {
-    let jwt_secret = env::var("JWT_SECRET")
-        .map_err(|_| anyhow!("JWT_SECRET environment variable not set"))?;
+    let jwt_secret = read_access_secret()?;
     
     let decoding_key = DecodingKey::from_secret(jwt_secret.as_ref());
     let validation = Validation::new(Algorithm::HS256);
@@ -621,6 +619,16 @@ pub fn validate_jwt_token(token: &str) -> Result<Claims> {
     }
     
     Ok(token_data.claims)
+}
+
+fn read_access_secret() -> Result<String> {
+    let value = env::var("JWT_ACCESS_SECRET")
+        .or_else(|_| env::var("JWT_SECRET"))
+        .map_err(|_| anyhow!("JWT_ACCESS_SECRET environment variable not set"))?;
+    if value.trim().len() < 32 {
+        return Err(anyhow!("JWT_ACCESS_SECRET must be at least 32 characters"));
+    }
+    Ok(value)
 }
 
 /// JWT Authentication middleware - validates JWT in header and checks user exists

@@ -16,6 +16,7 @@ services:
       - PGDATABASE=${POSTGRES_DB:?POSTGRES_DB not set}
       # Auth/Secrets (override in Dockploy)
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET not set}
+      - JWT_ACCESS_SECRET=${JWT_ACCESS_SECRET:-}
       - MASTER_ENCRYPTION_KEY=${MASTER_ENCRYPTION_KEY:?MASTER_ENCRYPTION_KEY not set}
       # Cassandra / ScyllaDB
       - CASSANDRA_NODES=cassandra:9042

@@ -33,6 +33,12 @@ pub struct BrokerInstanceKey {
     pub timeframe: String,
 }
 
+#[derive(Hash, Eq, PartialEq, Clone, Debug)]
+pub struct BotSymbolKey {
+    pub bot_id: Uuid,
+    pub symbol: String,
+}
+
 // Shared broker instance that can serve multiple bots
 pub struct SharedBrokerInstance {
     pub key: BrokerInstanceKey,
@@ -43,8 +49,9 @@ pub struct SharedBrokerInstance {
 
 pub struct TradingEngine {
     pub broadcast_tx: broadcast::Sender<String>,
-    pub strategies: Arc<RwLock<HashMap<Uuid, EnhancedTradingStrategy>>>,
-    pub calculators: Arc<RwLock<HashMap<Uuid, TechnicalIndicatorCalculator>>>,
+    pub strategies: Arc<RwLock<HashMap<BotSymbolKey, EnhancedTradingStrategy>>>,
+    pub calculators: Arc<RwLock<HashMap<BotSymbolKey, TechnicalIndicatorCalculator>>>,
+    pub signal_scores: Arc<RwLock<HashMap<BotSymbolKey, Decimal>>>,
     pub active_bots: Arc<RwLock<HashMap<Uuid, TradingBot>>>,
     pub broker_instances: Arc<RwLock<HashMap<BrokerInstanceKey, SharedBrokerInstance>>>,
     pub websocket_rx: broadcast::Receiver<WebSocketSignal>,
@@ -71,6 +78,7 @@ impl TradingEngine {
             broadcast_tx,
             strategies: Arc::new(RwLock::new(HashMap::new())),
             calculators: Arc::new(RwLock::new(HashMap::new())),
+            signal_scores: Arc::new(RwLock::new(HashMap::new())),
             active_bots: Arc::new(RwLock::new(HashMap::new())),
             broker_instances: Arc::new(RwLock::new(HashMap::new())),
             websocket_rx,
@@ -160,62 +168,71 @@ impl TradingEngine {
             bot.timeframe.clone() // Advanced engine uses bot's custom timeframe
         };
 
-        // Create broker instance key
-        let broker_key = BrokerInstanceKey {
-            broker_type: self.parse_broker_type(&bot.broker),
-            symbol: bot.symbol.clone(),
-            timeframe: timeframe.clone(),
-        };
+        let symbols = self.symbols_for_bot(&bot);
+        let broker_type = self.parse_broker_type(&bot.broker);
 
-        // Check if broker instance already exists
-        let mut broker_instances = self.broker_instances.write().await;
-        let broker_exists = broker_instances.contains_key(&broker_key);
-
-        if broker_exists {
-            // Add bot to existing broker instance
-            if let Some(instance) = broker_instances.get_mut(&broker_key) {
-                instance.bot_ids.push(bot.id);
-                println!("Bot {} added to existing broker instance {:?}", bot.name, broker_key);
-            }
-        } else {
-            // Create new broker instance
-            let broker = self.create_broker_for_bot(&bot)?;
-            let instance = SharedBrokerInstance {
-                key: broker_key.clone(),
-                broker,
-                bot_ids: vec![bot.id],
-                websocket_started: false,
+        for symbol in symbols {
+            // Create broker instance key
+            let broker_key = BrokerInstanceKey {
+                broker_type: broker_type.clone(),
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
             };
-            broker_instances.insert(broker_key.clone(), instance);
-            println!("Created new broker instance {:?} for bot {}", broker_key, bot.name);
-        }
 
-        // Start WebSocket if not already started
-        if let Some(instance) = broker_instances.get_mut(&broker_key) {
-            if !instance.websocket_started {
-                instance.broker.start_kline_websocket(
-                    &broker_key.symbol,
-                    &timeframe,
-                    bot.id, // Use any bot ID for the WebSocket, signals will be sent to all bots
-                    self.websocket_tx.clone(),
-                ).await.map_err(|e| anyhow::anyhow!("{}", e))?;
-                instance.websocket_started = true;
-                println!("Started WebSocket for broker instance {:?}", broker_key);
+            // Check if broker instance already exists
+            let mut broker_instances = self.broker_instances.write().await;
+            let broker_exists = broker_instances.contains_key(&broker_key);
+
+            if broker_exists {
+                // Add bot to existing broker instance
+                if let Some(instance) = broker_instances.get_mut(&broker_key) {
+                    instance.bot_ids.push(bot.id);
+                    println!("Bot {} added to existing broker instance {:?}", bot.name, broker_key);
+                }
+            } else {
+                // Create new broker instance
+                let broker = self.create_broker_for_bot(&bot)?;
+                let instance = SharedBrokerInstance {
+                    key: broker_key.clone(),
+                    broker,
+                    bot_ids: vec![bot.id],
+                    websocket_started: false,
+                };
+                broker_instances.insert(broker_key.clone(), instance);
+                println!("Created new broker instance {:?} for bot {}", broker_key, bot.name);
             }
-        }
 
-        // Initialize calculator with historical data
-        if let Ok(calculator) = self.initialize_calculator_for_bot(&bot, &timeframe).await {
-            let mut calculators = self.calculators.write().await;
-            calculators.insert(bot.id, calculator);
+            // Start WebSocket if not already started
+            if let Some(instance) = broker_instances.get_mut(&broker_key) {
+                if !instance.websocket_started {
+                    instance.broker.start_kline_websocket(
+                        &broker_key.symbol,
+                        &timeframe,
+                        bot.id, // Use any bot ID for the WebSocket, signals will be sent to all bots
+                        self.websocket_tx.clone(),
+                    ).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+                    instance.websocket_started = true;
+                    println!("Started WebSocket for broker instance {:?}", broker_key);
+                }
+            }
+
+            // Initialize calculator with historical data per symbol
+            if let Ok(calculator) = self.initialize_calculator_for_bot(&bot, &symbol, &timeframe).await {
+                let mut calculators = self.calculators.write().await;
+                let key = BotSymbolKey { bot_id: bot.id, symbol: symbol.clone() };
+                calculators.insert(key, calculator);
+            }
         }
         
         // Add to active bots and strategies
         {
             let mut active_bots = self.active_bots.write().await;
             let mut strategies = self.strategies.write().await;
-            
-            strategies.insert(bot.id, EnhancedTradingStrategy::new());
+
+            for symbol in self.symbols_for_bot(&bot) {
+                let key = BotSymbolKey { bot_id: bot.id, symbol };
+                strategies.insert(key, EnhancedTradingStrategy::new());
+            }
             active_bots.insert(bot.id, bot.clone());
         }
 
@@ -235,10 +252,12 @@ impl TradingEngine {
                         match train_result {
                             Ok(Ok(model)) => {
                                 let mut strategies = strategies.write().await;
-                                if let Some(strategy) = strategies.get_mut(&bot_id) {
-                                    strategy.set_ml_model(model);
-                                    tracing::info!("✅ ML model trained for bot {}", bot_id);
+                                for (key, strategy) in strategies.iter_mut() {
+                                    if key.bot_id == bot_id {
+                                        strategy.set_ml_model(model.clone());
+                                    }
                                 }
+                                tracing::info!("✅ ML model trained for bot {}", bot_id);
                             }
                             Ok(Err(err)) => {
                                 tracing::warn!(
@@ -294,24 +313,26 @@ impl TradingEngine {
             } else {
                 bot.timeframe.clone()
             };
+            let broker_type = self.parse_broker_type(&bot.broker);
+            for symbol in self.symbols_for_bot(&bot) {
+                let broker_key = BrokerInstanceKey {
+                    broker_type: broker_type.clone(),
+                    symbol,
+                    timeframe: timeframe.clone(),
+                };
 
-            let broker_key = BrokerInstanceKey {
-                broker_type: self.parse_broker_type(&bot.broker),
-                symbol: bot.symbol.clone(),
-                timeframe,
-            };
-
-            let mut broker_instances = self.broker_instances.write().await;
-            
-            // Remove bot from broker instance
-            if let Some(instance) = broker_instances.get_mut(&broker_key) {
-                instance.bot_ids.retain(|&id| id != bot_id);
+                let mut broker_instances = self.broker_instances.write().await;
                 
-                // If no more bots using this instance, remove it and stop WebSocket
-                if instance.bot_ids.is_empty() {
-                    instance.broker.stop_kline_websocket(bot_id).await.map_err(|e| anyhow::anyhow!("{}", e))?;
-                    broker_instances.remove(&broker_key);
-                    println!("Removed broker instance {:?} - no more bots using it", broker_key);
+                // Remove bot from broker instance
+                if let Some(instance) = broker_instances.get_mut(&broker_key) {
+                    instance.bot_ids.retain(|&id| id != bot_id);
+                    
+                    // If no more bots using this instance, remove it and stop WebSocket
+                    if instance.bot_ids.is_empty() {
+                        instance.broker.stop_kline_websocket(bot_id).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+                        broker_instances.remove(&broker_key);
+                        println!("Removed broker instance {:?} - no more bots using it", broker_key);
+                    }
                 }
             }
         }
@@ -319,19 +340,42 @@ impl TradingEngine {
         // Remove from other collections
         let mut strategies = self.strategies.write().await;
         let mut calculators = self.calculators.write().await;
-        
-        strategies.remove(&bot_id);
-        calculators.remove(&bot_id);
+        let mut signal_scores = self.signal_scores.write().await;
+
+        strategies.retain(|key, _| key.bot_id != bot_id);
+        calculators.retain(|key, _| key.bot_id != bot_id);
+        signal_scores.retain(|key, _| key.bot_id != bot_id);
         
         println!("Removed bot {}", bot_id);
         Ok(())
     }
 
-    async fn initialize_calculator_for_bot(&self, bot: &TradingBot, timeframe: &str) -> Result<TechnicalIndicatorCalculator> {
+    fn symbols_for_bot(&self, bot: &TradingBot) -> Vec<String> {
+        let mut symbols: Vec<String> = Vec::new();
+        if bot.only_best_signal {
+            if let Some(list) = bot.watchlist.clone() {
+                for symbol in list {
+                    if !symbols.contains(&symbol) {
+                        symbols.push(symbol);
+                    }
+                }
+            }
+        }
+
+        if symbols.is_empty() {
+            symbols.push(bot.symbol.clone());
+        } else if !symbols.contains(&bot.symbol) {
+            symbols.insert(0, bot.symbol.clone());
+        }
+
+        symbols
+    }
+
+    async fn initialize_calculator_for_bot(&self, bot: &TradingBot, symbol: &str, timeframe: &str) -> Result<TechnicalIndicatorCalculator> {
         let broker = self.create_broker_for_bot(bot)?;
         
         // Get historical data to initialize calculator
-        let klines = broker.get_klines(&bot.symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+        let klines = broker.get_klines(symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
         
         let mut calculator = TechnicalIndicatorCalculator::default();
         for kline in klines {
@@ -432,11 +476,15 @@ impl TradingEngine {
                 None => return Ok(()), // Bot no longer active
             }
         };
+        let key = BotSymbolKey {
+            bot_id,
+            symbol: signal.symbol.clone(),
+        };
 
         // Update calculator with new kline data
         {
             let mut calculators = self.calculators.write().await;
-            if let Some(calculator) = calculators.get_mut(&bot_id) {
+            if let Some(calculator) = calculators.get_mut(&key) {
                 calculator.add_price_data(signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low);
             }
         }
@@ -445,7 +493,7 @@ impl TradingEngine {
         let trading_signal = {
             let mut strategies = self.strategies.write().await;
             
-            if let Some(strategy) = strategies.get_mut(&bot_id) {
+            if let Some(strategy) = strategies.get_mut(&key) {
                 Some(strategy.analyze(&bot, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low))
             } else {
                 None
@@ -455,8 +503,10 @@ impl TradingEngine {
         // Execute trade if signal is strong enough
         if let Some(trading_signal) = trading_signal {
             let strategies = self.strategies.read().await;
-            if let Some(strategy) = strategies.get(&bot_id) {
-                if strategy.should_execute_trade(&trading_signal, &bot) {
+            if let Some(strategy) = strategies.get(&key) {
+                if self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
+                    && strategy.should_execute_trade(&trading_signal, &bot)
+                {
                     self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
                 }
             }
@@ -464,8 +514,8 @@ impl TradingEngine {
 
         // Broadcast technical indicators
         let mut calculators = self.calculators.write().await;
-        if let Some(calculator) = calculators.get_mut(&bot_id) {
-            self.broadcast_technical_indicators(&bot, calculator, signal.kline.close).await?;
+        if let Some(calculator) = calculators.get_mut(&key) {
+            self.broadcast_technical_indicators(&bot, &signal.symbol, calculator, signal.kline.close).await?;
         }
 
         Ok(())
@@ -487,10 +537,52 @@ impl TradingEngine {
         Ok(())
     }
 
-    async fn broadcast_technical_indicators(&self, bot: &TradingBot, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Result<()> {
+    async fn should_execute_for_symbol(
+        &self,
+        bot: &TradingBot,
+        symbol: &str,
+        signal: &crate::trading::strategies::TradingSignal,
+    ) -> bool {
+        if !bot.only_best_signal {
+            return true;
+        }
+
+        let is_buy = matches!(
+            signal.recommendation.as_str(),
+            "BUY" | "STRONG_BUY" | "WEAK_BUY"
+        );
+        if !is_buy {
+            return true;
+        }
+
+        let score = signal.confidence;
+        let key = BotSymbolKey {
+            bot_id: bot.id,
+            symbol: symbol.to_string(),
+        };
+        let mut scores = self.signal_scores.write().await;
+        scores.insert(key.clone(), score);
+
+        let mut best = score;
+        for sym in self.symbols_for_bot(bot) {
+            let check_key = BotSymbolKey {
+                bot_id: bot.id,
+                symbol: sym,
+            };
+            if let Some(value) = scores.get(&check_key) {
+                if *value > best {
+                    best = *value;
+                }
+            }
+        }
+
+        score >= best
+    }
+
+    async fn broadcast_technical_indicators(&self, bot: &TradingBot, symbol: &str, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Result<()> {
         let indicators = TechnicalIndicatorsWebSocket {
             bot_id: bot.id,
-            symbol: bot.symbol.clone(),
+            symbol: symbol.to_string(),
             timestamp: chrono::Utc::now(),
             price: current_price,
             volume: calculator.volumes.back().copied().unwrap_or(Decimal::from(1000)),
@@ -540,6 +632,7 @@ impl Clone for TradingEngine {
             broadcast_tx: self.broadcast_tx.clone(),
             strategies: Arc::clone(&self.strategies),
             calculators: Arc::clone(&self.calculators),
+            signal_scores: Arc::clone(&self.signal_scores),
             active_bots: Arc::clone(&self.active_bots),
             broker_instances: Arc::clone(&self.broker_instances),
             websocket_rx: self.websocket_tx.subscribe(),

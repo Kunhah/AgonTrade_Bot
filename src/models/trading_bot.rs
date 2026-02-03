@@ -120,6 +120,8 @@ pub struct TradingBot {
     pub name: String,
     pub broker: String,
     pub symbol: String,
+    pub watchlist: Option<Vec<String>>,
+    pub only_best_signal: bool,
     pub is_active: bool,
     pub is_minimal: bool,
     pub simulation_mode: bool,
@@ -197,6 +199,8 @@ pub struct CreateTradingBot {
     pub name: String,
     pub broker: String,
     pub symbol: String,
+    pub watchlist: Option<Vec<String>>,
+    pub only_best_signal: Option<bool>,
     pub is_minimal: Option<bool>,
     pub simulation_mode: Option<bool>,
     
@@ -273,6 +277,8 @@ pub struct UpdateTradingBot {
     pub leverage: Option<i32>,
     pub margin_type: Option<String>,
     pub indicator_config: Option<IndicatorConfig>,
+    pub watchlist: Option<Vec<String>>,
+    pub only_best_signal: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

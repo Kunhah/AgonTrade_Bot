@@ -45,6 +45,9 @@ struct BotOwnerRow {
     user_id: Uuid,
     is_active: bool,
     org_id: Option<Uuid>,
+    symbol: String,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: Option<bool>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -142,7 +145,7 @@ async fn verify_bot_owner(
     bot_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), StatusCode> {
-    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
+    let select_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)
@@ -169,7 +172,7 @@ async fn verify_bot_owner(
 
 async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
     let query = r#"
-        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
@@ -204,6 +207,8 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         name: row.name,
         broker: row.broker,
         symbol: row.symbol,
+        watchlist: row.watchlist,
+        only_best_signal: row.only_best_signal.unwrap_or(false),
         is_active: row.is_active,
         is_minimal: row.is_minimal,
         simulation_mode: row.simulation_mode,
@@ -437,6 +442,8 @@ struct TradingBotRow {
     name: String,
     broker: String,
     symbol: String,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: Option<bool>,
     is_active: bool,
     is_minimal: bool,
     simulation_mode: bool,
@@ -495,6 +502,38 @@ fn ts_to_datetime(ms: i64) -> DateTime<Utc> {
 fn ts_to_datetime_opt(ms: Option<i64>) -> Option<DateTime<Utc>> {
     ms.and_then(|value| DateTime::from_timestamp_millis(value))
 }
+
+fn normalize_watchlist(
+    primary_symbol: &str,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: bool,
+) -> Result<Option<Vec<String>>, StatusCode> {
+    let primary = primary_symbol.trim().to_uppercase();
+    let mut symbols: Vec<String> = watchlist
+        .unwrap_or_default()
+        .into_iter()
+        .map(|symbol| symbol.trim().to_uppercase())
+        .filter(|symbol| !symbol.is_empty())
+        .collect();
+
+    if symbols.is_empty() {
+        if only_best_signal {
+            symbols.push(primary.clone());
+        } else {
+            return Ok(None);
+        }
+    } else if only_best_signal && !symbols.contains(&primary) {
+        symbols.insert(0, primary.clone());
+    }
+
+    for symbol in &symbols {
+        if !validate_symbol(symbol) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+
+    Ok(Some(symbols))
+}
 //
 // --- Structs used as serialize-row params for scylla.execute_rows
 //
@@ -510,6 +549,8 @@ struct InsertTradingBotParams<'a> {
     name: &'a str,
     broker: &'a str,
     symbol: &'a str,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: bool,
     is_minimal: bool,
     simulation_mode: bool,
 
@@ -583,6 +624,8 @@ struct UpdateTradingBotParams {
     strategy_id: Option<Uuid>,
     org_id: Option<Uuid>,
     indicator_config: Option<String>,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: Option<bool>,
     updated_at: i64,
     id: Uuid,
 }
@@ -796,6 +839,10 @@ pub async fn create_bot(
         })));
     }
 
+    let only_best_signal = request.only_best_signal.unwrap_or(false);
+    let watchlist = normalize_watchlist(&request.symbol, request.watchlist.clone(), only_best_signal)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
     let ml_requested = request
         .indicator_config
         .as_ref()
@@ -839,7 +886,7 @@ pub async fn create_bot(
 
     let insert_q = r#"
         INSERT INTO trading_bots (
-            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, is_minimal, simulation_mode,
+            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
             sensitivity_buy, sensitivity_sell, threshold, quantity,
             stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
             stop_loss_trailing_start, stop_loss_trailing_end,
@@ -853,7 +900,7 @@ pub async fn create_bot(
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
             created_at, updated_at, isVolumeBased, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
     "#;
 
     let params = InsertTradingBotParams {
@@ -865,6 +912,8 @@ pub async fn create_bot(
         name: request.name.as_str(),
         broker: request.broker.as_str(),
         symbol: request.symbol.as_str(),
+        watchlist,
+        only_best_signal,
         is_minimal: request.is_minimal.unwrap_or(true),
         simulation_mode: request.simulation_mode.unwrap_or(true),
         sensitivity_buy: to_cassandra_decimal(&request.sensitivity_buy.unwrap_or(Decimal::ONE)).unwrap(),
@@ -1097,6 +1146,17 @@ pub async fn update_bot(
         })));
     }
 
+    let target_only_best = update
+        .only_best_signal
+        .unwrap_or(owner_row.only_best_signal.unwrap_or(false));
+    let watchlist_update = if update.watchlist.is_some() || update.only_best_signal.is_some() {
+        let base_list = update.watchlist.clone().or_else(|| owner_row.watchlist.clone());
+        normalize_watchlist(&owner_row.symbol, base_list, target_only_best)
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        None
+    };
+
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
     let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if update.credential_id.is_some() {
@@ -1137,6 +1197,8 @@ pub async fn update_bot(
         updated_at: now_ms,
         id: bot_id,
         indicator_config: update.indicator_config.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok()),
+        watchlist: watchlist_update,
+        only_best_signal: update.only_best_signal,
     };
 
     let update_q = r#"
@@ -1155,6 +1217,8 @@ pub async fn update_bot(
             strategy_id = COALESCE(?, strategy_id),
             org_id = COALESCE(?, org_id),
             indicator_config = COALESCE(?, indicator_config),
+            watchlist = COALESCE(?, watchlist),
+            only_best_signal = COALESCE(?, only_best_signal),
             updated_at = ?
         WHERE id = ?
     "#;

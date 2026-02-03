@@ -11,7 +11,7 @@ use rust_decimal::prelude::ToPrimitive;
 use crate::models::{IndicatorConfig, MlConfig, TradingBot};
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MlModel {
     weights: Vec<f64>,
     bias: f64,
