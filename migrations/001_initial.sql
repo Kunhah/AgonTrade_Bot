@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS users (
     tier INTEGER NOT NULL DEFAULT 0, -- 0: Free, 1: Basic, 2: Pro, 3: Advanced, 4: VIP, 5: Enterprise
     max_active_bots INTEGER NOT NULL DEFAULT 1,
     max_active_bots_full INTEGER NOT NULL DEFAULT 0,
-    amount_tradeable DECIMAL(15,2) NOT NULL DEFAULT 2000.00,
+    amount_tradeable DECIMAL(15,2) NOT NULL DEFAULT 1000.00,
     amount_traded DECIMAL(15,2) NOT NULL DEFAULT 0.00,
     max_online_backtests INTEGER NOT NULL DEFAULT 0,
     amount_online_backtests INTEGER NOT NULL DEFAULT 0,
