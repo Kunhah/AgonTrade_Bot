@@ -989,7 +989,7 @@ pub async fn get_bot(
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<TradingBot>, StatusCode> {
     let query = r#"
-        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, is_active, is_minimal, simulation_mode,
+        SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
@@ -1024,6 +1024,8 @@ pub async fn get_bot(
         name: row.name,
         broker: row.broker,
         symbol: row.symbol,
+        watchlist: row.watchlist,
+        only_best_signal: row.only_best_signal.unwrap_or(false),
         is_active: row.is_active,
         is_minimal: row.is_minimal,
         simulation_mode: row.simulation_mode,
