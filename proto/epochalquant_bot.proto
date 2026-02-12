@@ -10,6 +10,7 @@ service BotService {
   rpc ListBrokers(ListBrokersRequest) returns (ListBrokersResponse);
   rpc GetDashboardSnapshot(DashboardSnapshotRequest) returns (DashboardSnapshotResponse);
   rpc StreamBotEvents(BotStreamRequest) returns (stream BotStreamEvent);
+  rpc Proxy(ProxyRequest) returns (ProxyResponse);
 }
 
 message HealthRequest {}
@@ -96,4 +97,17 @@ message BotStreamEvent {
   string bot_id = 1;
   string json = 2;
   int64 timestamp = 3;
+}
+
+message ProxyRequest {
+  string method = 1;
+  string path = 2;
+  bytes body = 3;
+  map<string, string> headers = 4;
+}
+
+message ProxyResponse {
+  uint32 status = 1;
+  bytes body = 2;
+  string content_type = 3;
 }

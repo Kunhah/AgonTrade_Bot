@@ -13,3 +13,4 @@ pub mod grpc;
 pub mod core;
 pub mod risk;
 pub mod observability;
+pub mod portfolio;

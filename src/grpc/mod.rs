@@ -1,4 +1,5 @@
 use chrono::Utc;
+use reqwest::Client;
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
 use tonic::{Request, Response, Status};
@@ -21,17 +22,31 @@ use epochalquant_bot::{
     BotActionRequest, BotActionResponse, BotSummary, BotStreamEvent, BotStreamRequest, BrokerInfo,
     DashboardSnapshotRequest, DashboardSnapshotResponse, DashboardStats, HealthRequest,
     HealthResponse, ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,
+    ProxyRequest, ProxyResponse,
 };
 
 #[derive(Clone)]
 pub struct BotGrpcService {
     app_state: AppState,
     broadcast_tx: broadcast::Sender<String>,
+    http_client: Client,
+    http_base_url: String,
 }
 
 impl BotGrpcService {
     pub fn new(app_state: AppState, broadcast_tx: broadcast::Sender<String>) -> Self {
-        Self { app_state, broadcast_tx }
+        let port = std::env::var("PORT")
+            .unwrap_or_else(|_| "5000".to_string())
+            .parse::<u16>()
+            .unwrap_or(5000);
+        let http_base_url = std::env::var("GRPC_HTTP_PROXY_BASE_URL")
+            .unwrap_or_else(|_| format!("http://127.0.0.1:{port}"));
+        Self {
+            app_state,
+            broadcast_tx,
+            http_client: Client::new(),
+            http_base_url,
+        }
     }
 
     fn extract_token(metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
@@ -398,6 +413,68 @@ impl BotService for BotGrpcService {
         };
 
         Ok(Response::new(stream_with_welcome))
+    }
+
+    async fn proxy(&self, req: Request<ProxyRequest>) -> Result<Response<ProxyResponse>, Status> {
+        let metadata = req.metadata().clone();
+        let payload = req.into_inner();
+
+        let method = match payload.method.trim().to_uppercase().as_str() {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            _ => return Err(Status::invalid_argument("unsupported method")),
+        };
+
+        if payload.path.is_empty() || !payload.path.starts_with('/') || payload.path.contains("..") {
+            return Err(Status::invalid_argument("invalid path"));
+        }
+
+        let url = format!("{}{}", self.http_base_url.trim_end_matches('/'), payload.path);
+        let mut builder = self.http_client.request(method, url);
+
+        if let Some(auth) = metadata
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+        {
+            builder = builder.header("authorization", auth);
+        }
+        if let Some(cookie) = metadata.get("cookie").and_then(|value| value.to_str().ok()) {
+            builder = builder.header("cookie", cookie);
+        }
+
+        for (k, v) in payload.headers {
+            builder = builder.header(k, v);
+        }
+
+        if !payload.body.is_empty() {
+            builder = builder.body(payload.body);
+        }
+
+        let response = builder
+            .send()
+            .await
+            .map_err(|e| Status::unavailable(e.to_string()))?;
+
+        let status = response.status().as_u16() as u32;
+        let headers = response.headers().clone();
+        let content_type = headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .to_vec();
+
+        Ok(Response::new(ProxyResponse {
+            status,
+            body,
+            content_type,
+        }))
     }
 }
 

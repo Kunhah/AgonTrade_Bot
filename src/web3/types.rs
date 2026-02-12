@@ -8,8 +8,10 @@ pub enum DEX {
     UniswapV2 = 0,
     UniswapV3 = 1,
     SushiSwap = 2,
-    PancakeSwap = 3,
-    Curve = 4,
+    QuickSwap = 3,
+    PancakeSwap = 4,
+    Curve = 5,
+    Balancer = 6,
 }
 
 impl From<DEX> for u8 {

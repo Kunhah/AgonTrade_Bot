@@ -8,6 +8,7 @@ pub mod evm_swaps;
 pub mod public_trading;
 pub mod free_tier;
 pub mod monte_carlo;
+pub mod backtest;
 pub mod limit_orders;
 pub mod dca;
 pub mod portfolio;
@@ -19,13 +20,12 @@ pub mod reports;
 pub mod audit;
 pub mod orgs;
 pub mod business;
+pub mod product_api;
 
 use axum::{
-    http::StatusCode,
     response::Json,
     routing::{get, post, put, delete},
     Router,
-    extract::{Extension, State},
     middleware,
 };
 use serde_json::{json, Value};
@@ -55,6 +55,7 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/fees", get(public_trading::get_fee_info))
         .route("/api/tiers", get(free_tier::get_all_tiers_info))
         .route("/api/tiers/free", get(free_tier::get_free_tier_info))
+        .route("/api/products/catalog", get(product_api::list_products))
 
         // Business access request intake
         .route("/api/business/request", post(business::submit_business_request))
@@ -151,6 +152,13 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/monte-carlo/{id}", get(monte_carlo::get_simulation))
         .route("/api/monte-carlo/bot/{bot_id}", get(monte_carlo::list_bot_simulations))
         
+        // Backtest endpoints with tier-based limits
+        .route("/api/backtests", 
+            post(backtest::create_backtest)
+                .route_layer(middleware::from_fn_with_state(auth_service.clone(), create_rate_limit_middleware("backtests"))))
+        .route("/api/backtests/{id}", get(backtest::get_backtest))
+        .route("/api/backtests/bot/{bot_id}", get(backtest::list_bot_backtests))
+        
         // Broker endpoints with market data limits
         .route("/api/brokers", get(broker_endpoints::get_supported_brokers))
         .route("/api/brokers/symbols", get(broker_endpoints::get_broker_symbols))
@@ -214,14 +222,115 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/sniper/{id}", get(sniper::get_sniper_config))
         .route("/api/sniper/{id}", put(sniper::update_sniper_config))
         .route("/api/sniper/{id}", delete(sniper::delete_sniper_config))
+
+        // Productized API sales controls (wallet + API keys)
+        .route("/api/products/keys", post(product_api::create_api_key))
+        .route("/api/products/credits", get(product_api::get_credit_wallet))
+        .route("/api/products/credits/purchase", post(product_api::purchase_credits))
         
         // Apply JWT authentication middleware to all protected routes
         .route_layer(middleware::from_fn_with_state(auth_service.clone(), jwt_auth_middleware));
+
+    // Dedicated product access routes:
+    // - JWT bearer token => full product workflow access (no credits charged)
+    // - API key (x-api-key / Authorization: ApiKey) => shared wallet credits charged
+    let product_credit_routes = Router::new()
+        .route("/api/products/dex/evm/quote",
+            post(evm_swaps::get_swap_quote)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_DEX_AGGREGATOR,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/dex/solana/quote",
+            post(solana_swaps::get_swap_quote)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_DEX_AGGREGATOR,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/portfolio/summary",
+            get(portfolio::get_portfolio_summary)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_PORTFOLIO,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/portfolio/sync",
+            post(portfolio::sync_portfolio)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_PORTFOLIO,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/monte-carlo",
+            post(monte_carlo::create_simulation)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/monte-carlo/{id}",
+            get(monte_carlo::get_simulation)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/monte-carlo/bot/{bot_id}",
+            get(monte_carlo::list_bot_simulations)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/backtests",
+            post(backtest::create_backtest)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/backtests/{id}",
+            get(backtest::get_backtest)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )))
+        .route("/api/products/research/backtests/bot/{bot_id}",
+            get(backtest::list_bot_backtests)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    product_api::create_product_access_middleware(
+                        product_api::PRODUCT_RESEARCH,
+                        product_api::DEFAULT_CREDITS_PER_CALL,
+                    ),
+                )));
     
     // Combine public and protected routes
     Router::new()
         .merge(public_routes)
         .merge(protected_routes)
+        .merge(product_credit_routes)
         .with_state(app_state)
         .layer(CorsLayer::permissive())
 }

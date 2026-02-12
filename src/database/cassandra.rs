@@ -593,6 +593,7 @@ impl CassandraClient {
                 user_id uuid,
                 source_id text,
                 source_type text,
+                chain text,
                 wallet_address text,
                 exchange_name text,
                 protocol_name text,
@@ -614,10 +615,19 @@ impl CassandraClient {
                 chain text,
                 protocol_name text,
                 investment_type text,
+                protocol_position_id text,
                 asset_symbol text,
                 token_address text,
                 amount decimal,
                 amount_usd decimal,
+                current_value_usd decimal,
+                rewards_earned_usd decimal,
+                estimated_apy decimal,
+                collateral_usd decimal,
+                debt_usd decimal,
+                liquidation_threshold decimal,
+                liquidation_price_usd decimal,
+                health_factor decimal,
                 status text,
                 wallet_address text,
                 tx_hash text,
@@ -777,6 +787,47 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, key_id)
             ) WITH CLUSTERING ORDER BY (key_id DESC)
               AND comment = 'User API keys for programmatic access'
+            "#,
+
+            // API product key reverse lookup (hash -> owner and permissions)
+            r#"
+            CREATE TABLE IF NOT EXISTS api_product_keys_by_hash (
+                key_hash text PRIMARY KEY,
+                user_id uuid,
+                key_id uuid,
+                key_name text,
+                permissions list<text>,
+                is_active boolean,
+                created_at timestamp,
+                last_used_at timestamp
+            ) WITH comment = 'Reverse lookup for API product keys by hashed key value'
+            "#,
+
+            // Shared credit wallet across all productized API endpoints
+            r#"
+            CREATE TABLE IF NOT EXISTS user_api_credit_wallet (
+                user_id uuid PRIMARY KEY,
+                available_credits int,
+                used_credits int,
+                updated_at timestamp
+            ) WITH comment = 'Shared API credit wallet per user across all products'
+            "#,
+
+            // Product API usage audit trail
+            r#"
+            CREATE TABLE IF NOT EXISTS api_product_usage (
+                user_id uuid,
+                usage_date text,
+                usage_id uuid,
+                product_id text,
+                route text,
+                credits_spent int,
+                auth_mode text,
+                api_key_id uuid,
+                created_at timestamp,
+                PRIMARY KEY ((user_id, usage_date), usage_id)
+            ) WITH CLUSTERING ORDER BY (usage_id DESC)
+              AND comment = 'Usage log for productized API calls and credit charges'
             "#,
             
             // Rate limiting - track API usage per user
@@ -1196,6 +1247,9 @@ impl CassandraClient {
             info!("trading_bots.only_best_signal column already exists, skipping alter");
         }
 
+        self.ensure_portfolio_onchain_columns().await?;
+        self.ensure_portfolio_source_columns().await?;
+
         // Create index on id for single-column lookups.
         if let Err(err) = self
             .session
@@ -1227,6 +1281,60 @@ impl CassandraClient {
         info!("   - portfolio_onchain_investments: Partitioned by user_id (ONE consistency)");
         info!("   - copy_trade_executions: Partitioned by config_id (90 day TTL, ONE consistency)");
         
+        Ok(())
+    }
+
+    async fn ensure_portfolio_onchain_columns(&self) -> Result<()> {
+        let alters = [
+            ("protocol_position_id", "text"),
+            ("current_value_usd", "decimal"),
+            ("rewards_earned_usd", "decimal"),
+            ("estimated_apy", "decimal"),
+            ("collateral_usd", "decimal"),
+            ("debt_usd", "decimal"),
+            ("liquidation_threshold", "decimal"),
+            ("liquidation_price_usd", "decimal"),
+            ("health_factor", "decimal"),
+        ];
+
+        for (column, column_type) in alters {
+            let query = format!(
+                "ALTER TABLE portfolio_onchain_investments ADD {column} {column_type}"
+            );
+            if let Err(err) = self.session.query_unpaged(query, &[]).await {
+                let msg = err.to_string();
+                let already_exists = msg.contains("already exists")
+                    || msg.contains("conflicts")
+                    || msg.contains("was already defined");
+                if !already_exists {
+                    return Err(err).context(format!(
+                        "Failed to add {column} column to portfolio_onchain_investments"
+                    ));
+                }
+                info!(
+                    "portfolio_onchain_investments.{} column already exists, skipping alter",
+                    column
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_portfolio_source_columns(&self) -> Result<()> {
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE portfolio_sources ADD chain text", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("conflicts")
+                || msg.contains("was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add chain column to portfolio_sources");
+            }
+            info!("portfolio_sources.chain column already exists, skipping alter");
+        }
         Ok(())
     }
     

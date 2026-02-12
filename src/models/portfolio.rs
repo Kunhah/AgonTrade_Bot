@@ -32,6 +32,7 @@ pub struct PortfolioHolding {
 pub struct AddPortfolioSource {
     pub source_type: String,
     pub source_id: String,
+    pub chain: Option<String>,
     
     pub wallet_address: Option<String>,
     pub exchange_name: Option<String>,
@@ -46,14 +47,37 @@ pub struct CreateOnChainInvestment {
     pub chain: String,
     pub protocol_name: String,
     pub investment_type: String,
+    pub protocol_position_id: Option<String>,
     pub asset_symbol: String,
     pub token_address: Option<String>,
     pub amount: Decimal,
     pub amount_usd: Decimal,
+    pub current_value_usd: Option<Decimal>,
+    pub rewards_earned_usd: Option<Decimal>,
+    pub estimated_apy: Option<Decimal>,
+    pub collateral_usd: Option<Decimal>,
+    pub debt_usd: Option<Decimal>,
+    pub liquidation_threshold: Option<Decimal>,
+    pub liquidation_price_usd: Option<Decimal>,
+    pub health_factor: Option<Decimal>,
     pub status: Option<String>,
     pub wallet_address: Option<String>,
     pub tx_hash: Option<String>,
     pub notes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OnChainInvestmentMetrics {
+    pub net_value_usd: Decimal,
+    pub yield_usd: Decimal,
+    pub yield_percentage: Decimal,
+    pub current_ltv_percentage: Option<Decimal>,
+    pub liquidation_distance_percentage: Option<Decimal>,
+    pub liquidation_proximity_percentage: Option<Decimal>,
+    pub leverage_ratio: Option<Decimal>,
+    pub risk_score: Decimal,
+    pub risk_level: String,
+    pub is_near_liquidation: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,10 +87,20 @@ pub struct OnChainInvestment {
     pub chain: String,
     pub protocol_name: String,
     pub investment_type: String,
+    pub protocol_position_id: Option<String>,
     pub asset_symbol: String,
     pub token_address: Option<String>,
     pub amount: Decimal,
     pub amount_usd: Decimal,
+    pub current_value_usd: Decimal,
+    pub rewards_earned_usd: Decimal,
+    pub estimated_apy: Option<Decimal>,
+    pub collateral_usd: Option<Decimal>,
+    pub debt_usd: Option<Decimal>,
+    pub liquidation_threshold: Option<Decimal>,
+    pub liquidation_price_usd: Option<Decimal>,
+    pub health_factor: Option<Decimal>,
+    pub metrics: OnChainInvestmentMetrics,
     pub status: String,
     pub wallet_address: Option<String>,
     pub tx_hash: Option<String>,
@@ -86,15 +120,44 @@ pub struct OnChainInvestmentsByChain {
 pub struct OnChainInvestmentsByProtocol {
     pub protocol_name: String,
     pub total_invested_usd: Decimal,
+    pub total_current_value_usd: Decimal,
+    pub total_yield_usd: Decimal,
+    pub average_risk_score: Decimal,
+    pub near_liquidation_positions: i32,
     pub investments_count: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OnChainInvestmentsByType {
+    pub investment_type: String,
+    pub total_invested_usd: Decimal,
+    pub total_current_value_usd: Decimal,
+    pub total_yield_usd: Decimal,
+    pub investments_count: i32,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OnChainInvestmentRiskSummary {
+    pub average_risk_score: Decimal,
+    pub high_risk_positions: i32,
+    pub near_liquidation_positions: i32,
+    pub total_collateral_usd: Decimal,
+    pub total_debt_usd: Decimal,
+    pub weighted_average_apy: Decimal,
 }
 
 #[derive(Debug, Serialize)]
 pub struct OnChainInvestmentSummary {
     pub total_invested_usd: Decimal,
+    pub total_current_value_usd: Decimal,
+    pub total_rewards_earned_usd: Decimal,
+    pub total_yield_usd: Decimal,
+    pub total_yield_percentage: Decimal,
     pub investments_count: i32,
+    pub risk: OnChainInvestmentRiskSummary,
     pub by_chain: Vec<OnChainInvestmentsByChain>,
     pub by_protocol: Vec<OnChainInvestmentsByProtocol>,
+    pub by_investment_type: Vec<OnChainInvestmentsByType>,
 }
 
 #[derive(Debug, Serialize)]

@@ -1,13 +1,23 @@
 use axum::{
-    extract::{Extension, Path},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
+use chrono::{DateTime, Utc};
+use rand::Rng;
+use rust_decimal::{prelude::FromPrimitive, prelude::ToPrimitive, Decimal};
+use scylla::{statement::Consistency, value::CqlDecimal, DeserializeRow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::models::User;
+use crate::{
+    api::AppState,
+    brokers::{factory::BrokerConfig, BrokerFactory, BrokerType},
+    database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
+    security::auth::UserInfo,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSimulationRequest {
@@ -31,53 +41,366 @@ pub struct SimulationResponse {
     pub win_rate: f64,
     pub sharpe_ratio: Option<f64>,
     pub parameters: Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: DateTime<Utc>,
 }
 
-/// Create a new Monte Carlo simulation
+#[derive(Debug, DeserializeRow)]
+struct MonteCarloRow {
+    simulation_id: Uuid,
+    bot_id: Uuid,
+    simulation_name: String,
+    iterations: i32,
+    initial_balance: CqlDecimal,
+    final_balance_avg: CqlDecimal,
+    final_balance_std: CqlDecimal,
+    max_drawdown: CqlDecimal,
+    win_rate: CqlDecimal,
+    sharpe_ratio: Option<CqlDecimal>,
+    parameters: Option<String>,
+    created_at: i64,
+}
+
 pub async fn create_simulation(
-    Extension(user): Extension<User>,
-    Json(request): Json<CreateSimulationRequest>,
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<CreateSimulationRequest>,
 ) -> Result<Json<SimulationResponse>, StatusCode> {
-    // JWT middleware already validated authentication
-    
-    // TODO: Run Monte Carlo simulation and store results in Cassandra
-    // For now, return a mock response
-    
+    if request.initial_balance <= 0.0 || request.iterations == 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let steps = request
+        .parameters
+        .get("horizon_steps")
+        .and_then(Value::as_u64)
+        .map(|v| v.max(2).min(2000) as usize)
+        .unwrap_or(252);
+
+    let mut mu = request
+        .parameters
+        .get("mu")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0005);
+    let mut sigma = request
+        .parameters
+        .get("sigma")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.02)
+        .abs();
+
+    if request
+        .parameters
+        .get("use_historical_calibration")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let broker_type = parse_broker_type(
+            request
+                .parameters
+                .get("broker_type")
+                .and_then(Value::as_str)
+                .unwrap_or("binance_spot"),
+        )
+        .ok_or(StatusCode::BAD_REQUEST)?;
+        let symbol = request
+            .parameters
+            .get("symbol")
+            .and_then(Value::as_str)
+            .unwrap_or("BTCUSDT");
+        let interval = request
+            .parameters
+            .get("interval")
+            .and_then(Value::as_str)
+            .unwrap_or("1h");
+        let limit = request
+            .parameters
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(1000) as u32)
+            .unwrap_or(500);
+
+        let broker = BrokerFactory::create_broker(BrokerConfig {
+            broker_type,
+            api_key: "public_data".to_string(),
+            secret_key: "public_data".to_string(),
+            passphrase: Some("public_data".to_string()),
+            is_testnet: false,
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let klines = broker
+            .get_klines(symbol, interval, Some(limit))
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+        let closes: Vec<f64> = klines
+            .iter()
+            .map(|k| k.close.to_f64().unwrap_or(0.0))
+            .filter(|v| *v > 0.0)
+            .collect();
+
+        let returns = compute_returns(&closes);
+        if returns.len() >= 10 {
+            let (hist_mu, hist_sigma) = mean_std(&returns);
+            mu = hist_mu;
+            sigma = hist_sigma.abs();
+        }
+    }
+
+    if sigma <= 0.0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let (final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio) =
+        run_monte_carlo(request.initial_balance, request.iterations as usize, steps, mu, sigma)
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let simulation_id = Uuid::new_v4();
+    let created_at = Utc::now().timestamp_millis();
+    let parameters_text = serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    app_state
+        .cassandra
+        .execute_void(
+            "INSERT INTO monte_carlo_simulations (user_id, bot_id, simulation_id, simulation_name, iterations, initial_balance, final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, parameters, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                request.bot_id,
+                simulation_id,
+                request.simulation_name.clone(),
+                request.iterations as i32,
+                dec_to_cql(request.initial_balance)?,
+                dec_to_cql(final_balance_avg)?,
+                dec_to_cql(final_balance_std)?,
+                dec_to_cql(max_drawdown)?,
+                dec_to_cql(win_rate)?,
+                sharpe_ratio.map(dec_to_cql).transpose()?,
+                parameters_text,
+                created_at,
+            ),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     Ok(Json(SimulationResponse {
-        id: Uuid::new_v4(),
+        id: simulation_id,
         bot_id: request.bot_id,
         simulation_name: request.simulation_name,
         iterations: request.iterations,
         initial_balance: request.initial_balance,
-        final_balance_avg: request.initial_balance * 1.15,
-        final_balance_std: request.initial_balance * 0.05,
-        max_drawdown: 0.12,
-        win_rate: 0.65,
-        sharpe_ratio: Some(1.8),
+        final_balance_avg,
+        final_balance_std,
+        max_drawdown,
+        win_rate,
+        sharpe_ratio,
         parameters: request.parameters,
-        created_at: chrono::Utc::now(),
+        created_at: datetime_from_ms(created_at),
     }))
 }
 
-/// Get a specific simulation by ID
 pub async fn get_simulation(
+    State(app_state): State<AppState>,
     Path(id): Path<Uuid>,
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<SimulationResponse>, StatusCode> {
-    // JWT middleware already validated authentication
-    
-    // TODO: Query Cassandra for simulation data
-    Err(StatusCode::NOT_FOUND)
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let rows: Vec<MonteCarloRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT simulation_id, bot_id, simulation_name, iterations, initial_balance, final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, parameters, created_at FROM monte_carlo_simulations WHERE user_id = ? ALLOW FILTERING",
+            (user_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let row = rows.into_iter().find(|r| r.simulation_id == id).ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(monte_row_to_response(row)?))
 }
 
-/// List all simulations for a specific bot
 pub async fn list_bot_simulations(
+    State(app_state): State<AppState>,
     Path(bot_id): Path<Uuid>,
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<SimulationResponse>>, StatusCode> {
-    // JWT middleware already validated authentication
-    
-    // TODO: Query Cassandra for all simulations for this bot
-    Ok(Json(vec![]))
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let rows: Vec<MonteCarloRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT simulation_id, bot_id, simulation_name, iterations, initial_balance, final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, parameters, created_at FROM monte_carlo_simulations WHERE user_id = ? AND bot_id = ?",
+            (user_id, bot_id),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(monte_row_to_response(row)?);
+    }
+    Ok(Json(out))
+}
+
+fn parse_broker_type(value: &str) -> Option<BrokerType> {
+    match value.trim().to_lowercase().as_str() {
+        "binance_spot" => Some(BrokerType::BinanceSpot),
+        "binance_futures" => Some(BrokerType::BinanceFutures),
+        "coinbase" => Some(BrokerType::Coinbase),
+        "kraken" => Some(BrokerType::Kraken),
+        "kucoin" => Some(BrokerType::KuCoin),
+        "coinex" => Some(BrokerType::CoinEx),
+        "pancakeswap" => Some(BrokerType::PancakeSwap),
+        "sushiswap" => Some(BrokerType::SushiSwap),
+        _ => None,
+    }
+}
+
+fn datetime_from_ms(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
+}
+
+fn dec_to_cql(value: f64) -> Result<CqlDecimal, StatusCode> {
+    let d = Decimal::from_f64(value).ok_or(StatusCode::BAD_REQUEST)?;
+    to_cassandra_decimal(&d).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn cql_to_f64(value: CqlDecimal) -> Result<f64, StatusCode> {
+    let d = from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    d.to_f64().ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn monte_row_to_response(row: MonteCarloRow) -> Result<SimulationResponse, StatusCode> {
+    let parameters: Value = row
+        .parameters
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or(Value::Null);
+
+    Ok(SimulationResponse {
+        id: row.simulation_id,
+        bot_id: row.bot_id,
+        simulation_name: row.simulation_name,
+        iterations: row.iterations.max(0) as u32,
+        initial_balance: cql_to_f64(row.initial_balance)?,
+        final_balance_avg: cql_to_f64(row.final_balance_avg)?,
+        final_balance_std: cql_to_f64(row.final_balance_std)?,
+        max_drawdown: cql_to_f64(row.max_drawdown)?,
+        win_rate: cql_to_f64(row.win_rate)?,
+        sharpe_ratio: row.sharpe_ratio.map(cql_to_f64).transpose()?,
+        parameters,
+        created_at: datetime_from_ms(row.created_at),
+    })
+}
+
+fn compute_returns(closes: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(closes.len().saturating_sub(1));
+    for i in 1..closes.len() {
+        if closes[i - 1] > 0.0 {
+            out.push((closes[i] / closes[i - 1]) - 1.0);
+        }
+    }
+    out
+}
+
+fn mean_std(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    if values.len() < 2 {
+        return (mean, 0.0);
+    }
+    let variance = values
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (values.len() as f64 - 1.0);
+    (mean, variance.sqrt())
+}
+
+fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
+    let u1 = rng.random::<f64>().clamp(1e-12, 1.0);
+    let u2 = rng.random::<f64>();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+fn run_monte_carlo(
+    initial_balance: f64,
+    iterations: usize,
+    steps: usize,
+    mu: f64,
+    sigma: f64,
+) -> Option<(f64, f64, f64, f64, Option<f64>)> {
+    if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
+        return None;
+    }
+
+    let mut rng = rand::rng();
+    let mut finals = Vec::with_capacity(iterations);
+    let mut max_drawdowns = Vec::with_capacity(iterations);
+
+    for _ in 0..iterations {
+        let mut balance = initial_balance;
+        let mut peak = initial_balance;
+        let mut worst_dd = 0.0_f64;
+
+        for _ in 0..steps {
+            let z = standard_normal(&mut rng);
+            let r = mu + sigma * z;
+            balance *= (1.0 + r).max(0.000001);
+
+            peak = peak.max(balance);
+            if peak > 0.0 {
+                worst_dd = worst_dd.max((peak - balance) / peak);
+            }
+        }
+
+        finals.push(balance);
+        max_drawdowns.push(worst_dd);
+    }
+
+    let final_avg = finals.iter().sum::<f64>() / finals.len() as f64;
+    let final_std = if finals.len() > 1 {
+        let var = finals
+            .iter()
+            .map(|v| {
+                let d = v - final_avg;
+                d * d
+            })
+            .sum::<f64>()
+            / (finals.len() as f64 - 1.0);
+        var.sqrt()
+    } else {
+        0.0
+    };
+
+    let max_drawdown = max_drawdowns
+        .into_iter()
+        .fold(0.0_f64, f64::max);
+
+    let win_count = finals.iter().filter(|v| **v > initial_balance).count();
+    let win_rate = win_count as f64 / finals.len() as f64;
+
+    let returns: Vec<f64> = finals
+        .iter()
+        .map(|v| (v / initial_balance) - 1.0)
+        .collect();
+    let (ret_mean, ret_std) = mean_std(&returns);
+    let sharpe_ratio = if ret_std > 0.0 {
+        Some((ret_mean / ret_std) * (steps as f64).sqrt())
+    } else {
+        None
+    };
+
+    Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio))
 }
