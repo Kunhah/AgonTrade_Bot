@@ -72,6 +72,10 @@ impl UserTier {
     }
 }
 
+pub fn is_admin_tier(tier: &UserTier) -> bool {
+    matches!(tier, UserTier::Advanced | UserTier::VIP | UserTier::Enterprise)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,      // Subject (user ID)

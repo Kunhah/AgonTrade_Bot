@@ -18,7 +18,7 @@ use crate::models::{User, LoginRequest};
 use crate::security::auth::{generate_jwt_token, validate_jwt_token, extract_bearer_token};
 use crate::security::crypto::verify_password_secure;
 use crate::security::validation::validate_password_strength;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 
 #[derive(Debug, DeserializeRow)]
 struct AuthUserRow {
@@ -74,6 +74,15 @@ pub async fn login(
     let tier = crate::security::auth::UserTier::from_str(user.tier.as_deref().unwrap_or("free"));
     let auth_token = generate_jwt_token(user.user_id, &user.username, tier)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user.user_id,
+        None,
+        user.tier.clone(),
+        "login",
+    )
+    .await;
 
     Ok(Json(json!({
         "success": true,

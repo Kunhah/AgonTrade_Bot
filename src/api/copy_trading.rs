@@ -11,7 +11,7 @@ use scylla::statement::Consistency;
 
 use crate::models::copy_trading::{CreateCopyTradingConfig, UpdateCopyTradingConfig, CopyTradingConfigResponse};
 use crate::security::auth::UserInfo;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{CopyTradingConfigRow, to_cassandra_decimal, from_cassandra_decimal};
 
 #[derive(DeserializeRow)]
@@ -109,6 +109,15 @@ pub async fn create_copy_trading_config(
         .execute_void(query, params, Consistency::Quorum)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "copy_trading_created",
+    )
+    .await;
     
     Ok(Json(CopyTradingConfigResponse {
         config_id,

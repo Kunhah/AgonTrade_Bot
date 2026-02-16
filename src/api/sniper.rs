@@ -12,7 +12,7 @@ use rust_decimal::Decimal;
 
 use crate::models::sniper::{CreateSniperConfig, UpdateSniperConfig, SniperConfigResponse};
 use crate::security::auth::UserInfo;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{
     SniperConfigRow, to_cassandra_decimal, from_cassandra_decimal,
 };
@@ -171,6 +171,15 @@ pub async fn create_sniper_config(
         .execute_rows(insert_q, params, Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "sniper_created",
+    )
+    .await;
 
     // Response object (convert decimals back to user-visible Decimal types if needed; here we reuse request values)
     let created = SniperConfigResponse {

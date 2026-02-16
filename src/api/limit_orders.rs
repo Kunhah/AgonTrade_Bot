@@ -13,7 +13,7 @@ use scylla::value::CqlDecimal;
 
 use crate::models::{CreateLimitOrder, UpdateLimitOrder, LimitOrderResponse};
 use crate::security::auth::UserInfo;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{LimitOrderRow, to_cassandra_decimal, from_cassandra_decimal};
 use crate::risk::{RiskDecision, RiskService};
 
@@ -157,6 +157,15 @@ pub async fn create_limit_order(
         .execute_void(insert_q, params, Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "limit_order_created",
+    )
+    .await;
 
     Ok(Json(LimitOrderResponse {
         success: true,

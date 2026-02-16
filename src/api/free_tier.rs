@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{Extension, State},
     http::StatusCode,
     response::Json,
 };
@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::AppState;
+use super::{lead_scoring, AppState};
+use crate::security::auth::{TierLimits, UserInfo, UserTier};
 
 #[derive(Debug, Serialize)]
 pub struct FreeTierLimits {
@@ -146,6 +147,19 @@ pub async fn register_free_tier(
     Json(request): Json<FreeTierRegisterRequest>,
 ) -> Result<Json<FreeTierRegisterResponse>, StatusCode> {
     let user_id = Uuid::new_v4();
+
+    lead_scoring::track_email_event_best_effort(
+        &state,
+        request.email.clone(),
+        "newsletter_subscribed",
+    )
+    .await;
+    lead_scoring::track_email_event_best_effort(
+        &state,
+        request.email.clone(),
+        "free_tier_enrolled",
+    )
+    .await;
     
     Ok(Json(FreeTierRegisterResponse {
         user_id: user_id.to_string(),
@@ -158,17 +172,77 @@ pub async fn register_free_tier(
 
 pub async fn get_free_tier_usage(
     State(state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
 ) -> Json<Value> {
+    let user_id = match Uuid::parse_str(&user.id) {
+        Ok(id) => id,
+        Err(_) => {
+            return Json(json!({
+                "error": "Invalid user id in token"
+            }));
+        }
+    };
+
+    let tier = user.tier;
+    let limits = TierLimits::for_tier(&tier);
+    let today = chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string();
+
+    let usage_rows: Vec<(String, i32)> = state
+        .cassandra
+        .execute_typed(
+            "SELECT action, usage_count FROM user_usage WHERE user_id = ? AND usage_date = ?",
+            (user_id, today.clone()),
+            scylla::statement::Consistency::One,
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut usage_map: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
+    for (action, count) in usage_rows {
+        usage_map.insert(action, count.max(0));
+    }
+
+    lead_scoring::track_user_event_best_effort(
+        &state,
+        user_id,
+        None,
+        Some(tier_label(&tier).to_string()),
+        "usage_snapshot",
+    )
+    .await;
+
+    let tier_name = tier_label(&tier);
+    let resets_at = chrono::Utc::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt + chrono::Duration::days(1))
+        .map(|dt| format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
+        .unwrap_or_else(|| "unknown".to_string());
+
     Json(json!({
-        "tier": "Free",
+        "tier": tier_name,
+        "usage_date": today,
         "usage": {
-            "active_bots": { "used": 0, "limit": 1 },
-            "api_calls_today": { "used": 0, "limit": 50 },
-            "backtests_today": { "used": 0, "limit": 2 },
-            "copy_trading_wallets": { "used": 0, "limit": 0 },
-            "limit_orders": { "used": 0, "limit": 1 },
-            "dca_strategies": { "used": 0, "limit": 1 }
+            "active_bots": { "used": usage_map.get("active_bots").copied().unwrap_or(0), "limit": limits.active_bots as i32 },
+            "api_calls_today": { "used": usage_map.get("api_calls_per_day").copied().unwrap_or(0), "limit": limits.api_calls_per_day as i32 },
+            "backtests_today": { "used": usage_map.get("backtests").copied().unwrap_or(0), "limit": limits.backtests as i32 },
+            "copy_trading_wallets": { "used": usage_map.get("copy_trading_wallets").copied().unwrap_or(0), "limit": limits.copy_trading_wallets as i32 },
+            "limit_orders": { "used": usage_map.get("active_limit_orders").copied().unwrap_or(0), "limit": limits.active_limit_orders as i32 },
+            "dca_strategies": { "used": usage_map.get("active_dca_strategies").copied().unwrap_or(0), "limit": limits.active_dca_strategies as i32 },
+            "sniper_configs": { "used": usage_map.get("active_sniper_configs").copied().unwrap_or(0), "limit": limits.active_sniper_configs as i32 },
+            "trading_calls": { "used": usage_map.get("buy_trade").copied().unwrap_or(0) + usage_map.get("sell_trade").copied().unwrap_or(0), "limit": limits.trading_calls_per_day as i32 }
         },
-        "resets_at": "2025-12-13T00:00:00Z"
+        "resets_at": resets_at
     }))
+}
+
+fn tier_label(tier: &UserTier) -> &'static str {
+    match tier {
+        UserTier::Free => "Free",
+        UserTier::Basic => "Basic",
+        UserTier::Pro => "Pro",
+        UserTier::Advanced => "Advanced",
+        UserTier::VIP => "VIP",
+        UserTier::Enterprise => "Enterprise",
+    }
 }

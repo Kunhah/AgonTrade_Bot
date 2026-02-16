@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     api::AppState,
+    api::lead_scoring,
     brokers::{factory::BrokerConfig, BrokerFactory, BrokerType, Kline},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     security::auth::UserInfo,
@@ -221,6 +222,15 @@ pub async fn create_backtest(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "backtest_created",
+    )
+    .await;
 
     Ok(Json(BacktestResponse {
         id: backtest_id,

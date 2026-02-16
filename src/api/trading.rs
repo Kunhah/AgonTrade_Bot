@@ -26,7 +26,7 @@ use crate::brokers::{
 use crate::security::auth::UserInfo;
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{to_cassandra_decimal, from_cassandra_decimal};
 use crate::risk::{RiskDecision, RiskService};
 use crate::observability::OrderLifecycleService;
@@ -414,6 +414,15 @@ pub async fn buy_order(
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        bot_row.user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "trade_executed",
+    )
+    .await;
+
     Ok(Json(TradeOrderResponse {
         success: true,
         message: if simulation_mode {
@@ -733,6 +742,15 @@ pub async fn sell_order(
             .await
             .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
     }
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        bot_row.user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "trade_executed",
+    )
+    .await;
 
     Ok(Json(TradeOrderResponse {
         success: true,

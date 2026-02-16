@@ -196,6 +196,8 @@ pub struct TradingBot {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateTradingBot {
+    // Admin-only override. Non-admin requests must not set this.
+    pub target_user_id: Option<Uuid>,
     pub name: String,
     pub broker: String,
     pub symbol: String,

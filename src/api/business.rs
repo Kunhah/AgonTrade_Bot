@@ -2,7 +2,7 @@ use axum::{extract::State, http::StatusCode, response::Json, Json as JsonBody};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct BusinessRequestPayload {
@@ -61,7 +61,7 @@ pub async fn submit_business_request(
                 request_id,
                 org_name,
                 normalize_optional(payload.contact_name),
-                contact_email,
+                contact_email.clone(),
                 normalize_optional(payload.contact_role),
                 normalize_optional(payload.deployment),
                 normalize_optional(payload.volume_estimate),
@@ -73,6 +73,13 @@ pub async fn submit_business_request(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_email_event_best_effort(
+        &app_state,
+        contact_email.clone(),
+        "business_request_submitted",
+    )
+    .await;
 
     Ok(Json(BusinessRequestResponse {
         success: true,

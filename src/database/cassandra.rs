@@ -1110,6 +1110,128 @@ impl CassandraClient {
                 created_at timestamp
             ) WITH comment = 'Enterprise access requests from landing page'
             "#,
+
+            // Daily user usage counters per action (used by rate limits and lead scoring)
+            r#"
+            CREATE TABLE IF NOT EXISTS user_usage (
+                user_id uuid,
+                usage_date text,  -- YYYY-MM-DD
+                action text,
+                usage_count int,
+                updated_at timestamp,
+                PRIMARY KEY ((user_id, usage_date), action)
+            ) WITH comment = 'Per-user daily action counters'
+            "#,
+
+            // Lead profile for registered users (score snapshot + engagement counters)
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_user_metrics (
+                user_id uuid PRIMARY KEY,
+                email text,
+                tier text,
+                newsletter_subscribed boolean,
+                account_created_at timestamp,
+                first_login_at timestamp,
+                last_login_at timestamp,
+                login_count int,
+                free_tier_enrolled boolean,
+                free_trial_started boolean,
+                free_trial_started_at timestamp,
+                pricing_page_views int,
+                business_requests int,
+                bots_created int,
+                backtests_created int,
+                monte_carlo_runs int,
+                limit_orders_created int,
+                dca_strategies_created int,
+                copy_trading_configs_created int,
+                sniper_configs_created int,
+                trades_executed int,
+                api_actions_30d int,
+                last_activity_at timestamp,
+                lead_score int,
+                lead_bucket text,
+                updated_at timestamp
+            ) WITH comment = 'Lead profile and score for registered users'
+            "#,
+
+            // Bucketed score index for seller targeting (registered users)
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_user_scores_by_bucket (
+                lead_bucket text,
+                lead_score int,
+                user_id uuid,
+                email text,
+                tier text,
+                last_activity_at timestamp,
+                updated_at timestamp,
+                PRIMARY KEY ((lead_bucket), lead_score, user_id)
+            ) WITH CLUSTERING ORDER BY (lead_score DESC, user_id ASC)
+              AND comment = 'Lead score index by bucket for seller targeting'
+            "#,
+
+            // Event stream for registered user lead activity
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_events_by_user (
+                user_id uuid,
+                event_date text,  -- YYYY-MM-DD
+                event_id uuid,
+                event_type text,
+                source text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY ((user_id, event_date), event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Lead events for registered users'
+            "#,
+
+            // Lead profile for email-only prospects (newsletter/pre-signup)
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_email_metrics (
+                email text PRIMARY KEY,
+                newsletter_subscribed boolean,
+                newsletter_subscribed_at timestamp,
+                free_trial_started boolean,
+                free_trial_started_at timestamp,
+                pricing_page_views int,
+                business_requests int,
+                last_activity_at timestamp,
+                lead_score int,
+                lead_bucket text,
+                updated_at timestamp
+            ) WITH comment = 'Lead profile and score for email-only prospects'
+            "#,
+
+            // Bucketed score index for email-only prospects
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_email_scores_by_bucket (
+                lead_bucket text,
+                lead_score int,
+                email text,
+                last_activity_at timestamp,
+                newsletter_subscribed boolean,
+                free_trial_started boolean,
+                business_requests int,
+                updated_at timestamp,
+                PRIMARY KEY ((lead_bucket), lead_score, email)
+            ) WITH CLUSTERING ORDER BY (lead_score DESC, email ASC)
+              AND comment = 'Lead score index by bucket for email-only prospects'
+            "#,
+
+            // Event stream for email-only prospect activity
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_events_by_email (
+                email text,
+                event_date text,  -- YYYY-MM-DD
+                event_id uuid,
+                event_type text,
+                source text,
+                metadata text,
+                created_at timestamp,
+                PRIMARY KEY ((email, event_date), event_id)
+            ) WITH CLUSTERING ORDER BY (event_id DESC)
+              AND comment = 'Lead events for email-only prospects'
+            "#,
         ];
         
         for query in schema_queries {

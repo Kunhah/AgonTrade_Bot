@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     api::AppState,
+    api::lead_scoring,
     security::auth::{extract_bearer_token, validate_jwt_token, AuthService, Claims},
 };
 
@@ -143,6 +144,15 @@ pub async fn purchase_credits(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", claims.tier).to_lowercase()),
+        "custom_engagement",
+    )
+    .await;
+
     Ok(Json(json!({
         "success": true,
         "purchased_credits": request.credits,
@@ -213,6 +223,15 @@ pub async fn create_api_key(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     ensure_wallet_exists(&app_state.auth_service, user_id).await?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", claims.tier).to_lowercase()),
+        "custom_engagement",
+    )
+    .await;
 
     Ok(Json(json!({
         "success": true,

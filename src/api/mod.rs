@@ -21,6 +21,7 @@ pub mod audit;
 pub mod orgs;
 pub mod business;
 pub mod product_api;
+pub mod lead_scoring;
 
 use axum::{
     response::Json,
@@ -59,6 +60,7 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
 
         // Business access request intake
         .route("/api/business/request", post(business::submit_business_request))
+        .route("/api/leads/events", post(lead_scoring::record_lead_event))
         
         // Public market data (no auth required)
         .route("/api/public/tokens", get(public_trading::get_supported_tokens))
@@ -85,6 +87,9 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         .route("/api/users", post(users::create_user))
         .route("/api/users/me", get(users::get_current_user))
         .route("/api/users/me", put(users::update_current_user))
+        .route("/api/admin/users", get(users::admin_list_users))
+        .route("/api/admin/users/{id}", get(users::admin_get_user))
+        .route("/api/admin/users/{id}", put(users::admin_update_user))
         
         // Trading bot endpoints with tier-based limits
         .route("/api/bots", 
@@ -178,6 +183,8 @@ pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::datab
         
         // Free tier usage tracking
         .route("/api/tier/usage", get(free_tier::get_free_tier_usage))
+        .route("/api/leads/me", get(lead_scoring::get_my_lead_score))
+        .route("/api/leads/top", get(lead_scoring::list_hot_leads))
         
         // Limit Orders endpoints with tier-based limits
         .route("/api/limit-orders",

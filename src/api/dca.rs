@@ -14,7 +14,7 @@ use scylla::DeserializeRow;
 
 use crate::models::{CreateDCAStrategy, UpdateDCAStrategy, DCAStrategyResponse};
 use crate::security::auth::UserInfo;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{
     DCAStrategyRow, to_cassandra_decimal, from_cassandra_decimal,
 };
@@ -123,6 +123,15 @@ pub async fn create_dca_strategy(
         .execute_void(insert_q, params, Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", user.tier).to_lowercase()),
+        "dca_created",
+    )
+    .await;
 
     Ok(Json(DCAStrategyResponse {
         success: true,

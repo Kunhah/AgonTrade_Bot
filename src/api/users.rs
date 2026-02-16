@@ -1,19 +1,58 @@
 use axum::{
-    extract::{Extension, Path},
+    extract::{Extension, Path, Query},
     http::StatusCode,
     response::Json,
     Json as JsonBody,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use chrono::Utc;
 
 use scylla::statement::Consistency;
+use scylla::DeserializeRow;
 
 use crate::models::{User, CreateUser};
 use crate::security::crypto::hash_password_secure;
 use crate::utils::validation::*;
-use crate::api::AppState;
+use crate::api::{lead_scoring, AppState};
+use crate::security::auth::{Claims, is_admin_tier};
+
+#[derive(Debug, Deserialize)]
+pub struct AdminListUsersQuery {
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminUpdateUserRequest {
+    pub tier: Option<String>,
+    pub is_active: Option<bool>,
+    pub email_verified: Option<bool>,
+}
+
+#[derive(Debug, DeserializeRow, Serialize)]
+pub struct AdminUserSummary {
+    pub user_id: Uuid,
+    pub username: Option<String>,
+    pub email: Option<String>,
+    pub tier: Option<String>,
+    pub is_active: Option<bool>,
+    pub email_verified: Option<bool>,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+fn normalize_tier_label(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "free" => Some("Free"),
+        "basic" => Some("Basic"),
+        "pro" => Some("Pro"),
+        "advanced" => Some("Advanced"),
+        "vip" => Some("VIP"),
+        "enterprise" => Some("Enterprise"),
+        _ => None,
+    }
+}
 
 /// Create user (migrated from Postgres/SQLx to Cassandra)
 pub async fn create_user(
@@ -65,6 +104,7 @@ pub async fn create_user(
     // Create user
     let user_id = Uuid::new_v4();
     let tier = request.tier.unwrap_or(0);
+    let tier_label = tier_to_label(tier);
     let now = Utc::now().timestamp_millis();
 
     let insert_q = r#"
@@ -80,7 +120,7 @@ pub async fn create_user(
             request.username.clone(),
             password_hash,
             request.email.clone(),
-            tier_to_label(tier),
+            tier_label.clone(),
             true,
             false,
             now,
@@ -108,6 +148,25 @@ pub async fn create_user(
             .await;
     }
 
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        request.email.clone(),
+        Some(tier_label.clone()),
+        "account_created",
+    )
+    .await;
+    if tier == 0 {
+        lead_scoring::track_user_event_best_effort(
+            &app_state,
+            user_id,
+            request.email.clone(),
+            Some(tier_label),
+            "free_tier_enrolled",
+        )
+        .await;
+    }
+
     Ok(Json(json!({
         "success": true,
         "user_id": user_id,
@@ -119,10 +178,14 @@ pub async fn create_user(
 /// Placeholder: get current user (should be wired to AuthenticatedUser from middleware)
 pub async fn get_current_user(
     Extension(_app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
     Ok(Json(json!({
         "success": true,
-        "message": "User endpoint - implement token-based authentication"
+        "user_id": user_id,
+        "username": claims.username,
+        "tier": format!("{:?}", claims.tier).to_lowercase(),
     })))
 }
 
@@ -132,8 +195,110 @@ pub async fn update_current_user(
     JsonBody(_update_data): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     Ok(Json(json!({
+        "success": false,
+        "error": "Direct user profile updates are disabled on this endpoint",
+        "message": "Tier changes are only allowed via checkout confirmation or admin action"
+    })))
+}
+
+pub async fn admin_list_users(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Query(query): Query<AdminListUsersQuery>,
+) -> Result<Json<Vec<AdminUserSummary>>, StatusCode> {
+    if !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let statement = format!(
+        "SELECT user_id, username, email, tier, is_active, email_verified, created_at, updated_at FROM users LIMIT {}",
+        limit
+    );
+    let users: Vec<AdminUserSummary> = app_state
+        .cassandra
+        .execute_typed(&statement, (), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(users))
+}
+
+pub async fn admin_get_user(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<AdminUserSummary>, StatusCode> {
+    if !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let users: Vec<AdminUserSummary> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id, username, email, tier, is_active, email_verified, created_at, updated_at FROM users WHERE user_id = ?",
+            (user_id,),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let user = users.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(user))
+}
+
+pub async fn admin_update_user(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(user_id): Path<Uuid>,
+    JsonBody(payload): JsonBody<AdminUpdateUserRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let now = Utc::now().timestamp_millis();
+
+    if let Some(tier_raw) = payload.tier.as_deref() {
+        let tier = normalize_tier_label(tier_raw).ok_or(StatusCode::BAD_REQUEST)?;
+        app_state
+            .cassandra
+            .execute_rows(
+                "UPDATE users SET tier = ?, updated_at = ? WHERE user_id = ?",
+                (tier.to_string(), now, user_id),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(is_active) = payload.is_active {
+        app_state
+            .cassandra
+            .execute_rows(
+                "UPDATE users SET is_active = ?, updated_at = ? WHERE user_id = ?",
+                (is_active, now, user_id),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    if let Some(email_verified) = payload.email_verified {
+        app_state
+            .cassandra
+            .execute_rows(
+                "UPDATE users SET email_verified = ?, updated_at = ? WHERE user_id = ?",
+                (email_verified, now, user_id),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    Ok(Json(json!({
         "success": true,
-        "message": "User update endpoint - to be implemented"
+        "message": "User updated successfully"
     })))
 }
 

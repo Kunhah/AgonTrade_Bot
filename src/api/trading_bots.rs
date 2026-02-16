@@ -16,8 +16,9 @@ use scylla::value::CqlDecimal;
 
 use crate::{
     api::AppState,
+    api::lead_scoring,
     models::{CreateTradingBot, TradingBot, TradingBotSummary, UpdateTradingBot},
-    security::auth::{Claims, TierLimits, UserTier, OrgRole, require_org_role},
+    security::auth::{Claims, TierLimits, UserTier, OrgRole, require_org_role, is_admin_tier},
     security::crypto::encrypt_api_key,
     utils::validation::*,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
@@ -52,6 +53,7 @@ struct BotOwnerRow {
 
 #[derive(Debug, DeserializeRow)]
 struct BotInfoRow {
+    user_id: Uuid,
     name: String,
     symbol: String,
     is_active: bool,
@@ -639,12 +641,21 @@ pub async fn list_indicators() -> Result<Json<Vec<IndicatorDescriptor>>, StatusC
 
 pub async fn list_bots(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     Query(params): Query<ListBotsQuery>,
 ) -> Result<Json<Vec<TradingBotSummary>>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let is_admin = is_admin_tier(&claims.tier);
+    let effective_user_id = if is_admin {
+        params.user_id
+    } else {
+        Some(params.user_id.unwrap_or(requester_id))
+    };
+
     let mut query = String::from("SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE");
     let mut clauses: Vec<String> = Vec::new();
 
-    if params.user_id.is_some() {
+    if effective_user_id.is_some() {
         clauses.push(" user_id = ?".into());
     }
     if params.symbol.is_some() {
@@ -690,7 +701,7 @@ pub async fn list_bots(
         query.push_str(&clauses.join(""));
         query.push_str(" ALLOW FILTERING");
 
-        match (params.user_id, params.symbol) {
+        match (effective_user_id, params.symbol) {
             (Some(user_id), Some(symbol)) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
                     .cassandra
@@ -787,9 +798,19 @@ pub async fn create_bot(
     Extension(claims): Extension<Claims>,
     JsonBody(request): JsonBody<CreateTradingBot>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let user_id = match request.target_user_id {
+        Some(target_user_id) => {
+            if !is_admin_tier(&claims.tier) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            target_user_id
+        }
+        None => requester_id,
+    };
+
     if let Some(org_id) = request.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+        require_org_role(&app_state.cassandra, org_id, requester_id, OrgRole::Trader)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
@@ -974,6 +995,15 @@ pub async fn create_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    lead_scoring::track_user_event_best_effort(
+        &app_state,
+        user_id,
+        None,
+        Some(format!("{:?}", claims.tier).to_lowercase()),
+        "bot_created",
+    )
+    .await;
+
     Ok(Json(serde_json::json!({
         "success": true,
         "bot_id": bot_id,
@@ -986,6 +1016,7 @@ pub async fn create_bot(
 //
 pub async fn get_bot(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<TradingBot>, StatusCode> {
     let query = r#"
@@ -1014,6 +1045,10 @@ pub async fn get_bot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if row.user_id != requester_id && !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let to_dec = |value: CqlDecimal| from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
 
     let bot = TradingBot {
@@ -1103,7 +1138,7 @@ pub async fn update_bot(
         None => return Err(StatusCode::NOT_FOUND),
     };
 
-    if owner_row.user_id != user_id {
+    if owner_row.user_id != user_id && !is_admin_tier(&claims.tier) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1253,7 +1288,7 @@ pub async fn delete_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (owner_id, org_id) = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner_id != user_id {
+    if owner_id != user_id && !is_admin_tier(&claims.tier) {
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(org_id) = org_id {
@@ -1298,7 +1333,7 @@ pub async fn start_bot(
         None => return Err(StatusCode::NOT_FOUND),
     };
 
-    if owner_row.user_id != user_id {
+    if owner_row.user_id != user_id && !is_admin_tier(&claims.tier) {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1349,8 +1384,20 @@ pub async fn start_bot(
 //
 pub async fn stop_bot(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let owner_rows: Vec<(Uuid,)> = app_state
+        .cassandra
+        .execute_typed("SELECT user_id FROM trading_bots WHERE id = ?", (bot_id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (owner_id,) = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner_id != requester_id && !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let update_q = "UPDATE trading_bots SET is_active = false, updated_at = ? WHERE id = ?";
     let now_ts = Utc::now().timestamp_millis();
     app_state
@@ -1370,9 +1417,11 @@ pub async fn stop_bot(
 //
 pub async fn get_bot_performance(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let bot_q = "SELECT name, symbol, is_active, simulation_mode, created_at, updated_at FROM trading_bots WHERE id = ?";
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let bot_q = "SELECT user_id, name, symbol, is_active, simulation_mode, created_at, updated_at FROM trading_bots WHERE id = ?";
     let rows: Vec<BotInfoRow> = app_state
         .cassandra
         .execute_typed(bot_q, (bot_id,), Consistency::Quorum)
@@ -1383,6 +1432,9 @@ pub async fn get_bot_performance(
         Some(r) => r,
         None => return Err(StatusCode::NOT_FOUND),
     };
+    if bot_info.user_id != requester_id && !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     let counters_q = "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
     let counter_rows: Vec<CountersRow> = app_state
