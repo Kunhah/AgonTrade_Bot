@@ -35,9 +35,8 @@ pub async fn submit_business_request(
     }
 
     let request_id = Uuid::new_v4();
-    let now = chrono::Utc::now().timestamp_millis();
-
-    let insert_query = r#"
+    sqlx::query(
+        r#"
         INSERT INTO business_requests (
             request_id,
             org_name,
@@ -49,28 +48,18 @@ pub async fn submit_business_request(
             notes,
             status,
             created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    "#;
-
-    let status = "new";
-    app_state
-        .cassandra
-        .execute_void(
-            insert_query,
-            (
-                request_id,
-                org_name,
-                normalize_optional(payload.contact_name),
-                contact_email.clone(),
-                normalize_optional(payload.contact_role),
-                normalize_optional(payload.deployment),
-                normalize_optional(payload.volume_estimate),
-                normalize_optional(payload.notes),
-                status,
-                now,
-            ),
-            scylla::statement::Consistency::Quorum,
-        )
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'new', NOW())
+        "#,
+    )
+        .bind(request_id)
+        .bind(org_name)
+        .bind(normalize_optional(payload.contact_name))
+        .bind(contact_email.clone())
+        .bind(normalize_optional(payload.contact_role))
+        .bind(normalize_optional(payload.deployment))
+        .bind(normalize_optional(payload.volume_estimate))
+        .bind(normalize_optional(payload.notes))
+        .execute(&app_state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

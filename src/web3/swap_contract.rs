@@ -45,7 +45,8 @@ impl SwapContract {
     /// Execute a batch swap on-chain
     pub async fn batch_swap(&self, swaps: Vec<Swap>) -> Result<SwapResult> {
         // Convert Rust types to contract types
-        let swap_structs: Vec<(Address, Vec<(Address, Address, u8, Bytes)>, U256)> = swaps
+        // PayTypes.Swap tuple order in Solidity is: (swapSteps, sender, amount)
+        let swap_structs: Vec<(Vec<(Address, Address, u8, Bytes)>, Address, U256)> = swaps
             .into_iter()
             .map(|swap| {
                 let steps: Vec<(Address, Address, u8, Bytes)> = swap.swap_steps
@@ -57,7 +58,7 @@ impl SwapContract {
                         Bytes::from(step.data),
                     ))
                     .collect();
-                (swap.sender, steps, swap.amount)
+                (steps, swap.sender, swap.amount)
             })
             .collect();
         
@@ -138,7 +139,6 @@ impl SwapContract {
                         "name": "swaps",
                         "type": "tuple[]",
                         "components": [
-                            {"name": "sender", "type": "address"},
                             {
                                 "name": "swapSteps",
                                 "type": "tuple[]",
@@ -149,6 +149,7 @@ impl SwapContract {
                                     {"name": "data", "type": "bytes"}
                                 ]
                             },
+                            {"name": "sender", "type": "address"},
                             {"name": "amount", "type": "uint256"}
                         ]
                     }
@@ -183,5 +184,44 @@ impl SwapContract {
             }
         ]
         "#).expect("Invalid ERC20 ABI")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SwapContract;
+    use ethers::abi::ParamType;
+
+    #[test]
+    fn batch_swap_abi_matches_paytypes_swap_layout() {
+        let abi = SwapContract::get_swap_contract_abi();
+        let batch_swap = abi.function("BatchSwap").expect("BatchSwap function should exist");
+        assert_eq!(batch_swap.inputs.len(), 1, "BatchSwap should have one input");
+
+        let swaps_type = &batch_swap.inputs[0].kind;
+        let ParamType::Array(swap_item_type) = swaps_type else {
+            panic!("BatchSwap input must be an array of Swap structs");
+        };
+
+        let ParamType::Tuple(swap_components) = swap_item_type.as_ref() else {
+            panic!("Swap item must be a tuple");
+        };
+        assert_eq!(swap_components.len(), 3, "Swap must have 3 components");
+
+        // PayTypes.Swap order must be: swapSteps, sender, amount
+        let ParamType::Array(step_item_type) = &swap_components[0] else {
+            panic!("Swap[0] must be swapSteps[]");
+        };
+        let ParamType::Tuple(step_components) = step_item_type.as_ref() else {
+            panic!("swapSteps item must be a tuple");
+        };
+        assert_eq!(step_components.len(), 4, "SwapStep must have 4 components");
+        assert!(matches!(step_components[0], ParamType::Address), "SwapStep.tokenIn must be address");
+        assert!(matches!(step_components[1], ParamType::Address), "SwapStep.tokenOut must be address");
+        assert!(matches!(step_components[2], ParamType::Uint(8)), "SwapStep.dex must be uint8");
+        assert!(matches!(step_components[3], ParamType::Bytes), "SwapStep.data must be bytes");
+
+        assert!(matches!(swap_components[1], ParamType::Address), "Swap.sender must be address");
+        assert!(matches!(swap_components[2], ParamType::Uint(256)), "Swap.amount must be uint256");
     }
 }

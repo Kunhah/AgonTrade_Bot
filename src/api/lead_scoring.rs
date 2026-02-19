@@ -4,10 +4,11 @@ use axum::{
     response::Json,
     Json as JsonBody,
 };
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use scylla::{statement::Consistency, DeserializeRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::Row;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -130,18 +131,6 @@ struct LeadEmailScoreIndexRow {
     newsletter_subscribed: Option<bool>,
     free_trial_started: Option<bool>,
     business_requests: Option<i32>,
-}
-
-#[derive(Debug, DeserializeRow)]
-struct TierOnlyRow {
-    tier: Option<String>,
-    email: Option<String>,
-}
-
-#[derive(Debug, DeserializeRow)]
-struct UsageCountRow {
-    action: String,
-    usage_count: i32,
 }
 
 pub async fn record_lead_event(
@@ -433,17 +422,33 @@ async fn fetch_user_identity(
     app_state: &AppState,
     user_id: Uuid,
 ) -> Result<Option<(Option<String>, Option<String>)>, StatusCode> {
-    let rows: Vec<TierOnlyRow> = app_state
-        .cassandra
-        .execute_typed(
-            "SELECT tier, email FROM users WHERE user_id = ?",
-            (user_id,),
-            Consistency::One,
-        )
+    let row = sqlx::query(
+        r#"
+        SELECT
+            CASE tier
+                WHEN 1 THEN 'basic'
+                WHEN 2 THEN 'pro'
+                WHEN 3 THEN 'advanced'
+                WHEN 4 THEN 'vip'
+                WHEN 5 THEN 'enterprise'
+                ELSE 'free'
+            END AS tier,
+            email
+        FROM users
+        WHERE id = $1
+        "#,
+    )
+        .bind(user_id)
+        .fetch_optional(&app_state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    Ok(rows.into_iter().next().map(|row| (row.tier, row.email)))
+    Ok(row.map(|r| {
+        (
+            r.try_get::<Option<String>, _>("tier").unwrap_or(None),
+            r.try_get::<Option<String>, _>("email").unwrap_or(None),
+        )
+    }))
 }
 
 async fn apply_user_event(
@@ -820,27 +825,20 @@ async fn load_email_profile(app_state: &AppState, email: String) -> Result<Optio
 }
 
 async fn sum_api_actions_last_30d(app_state: &AppState, user_id: Uuid) -> Result<i32, StatusCode> {
-    let mut total = 0_i32;
-    for day_offset in 0..30 {
-        let date_key = (Utc::now() - Duration::days(day_offset))
-            .date_naive()
-            .format("%Y-%m-%d")
-            .to_string();
-        let rows: Vec<UsageCountRow> = app_state
-            .cassandra
-            .execute_typed(
-                "SELECT action, usage_count FROM user_usage WHERE user_id = ? AND usage_date = ?",
-                (user_id, date_key),
-                Consistency::One,
-            )
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        for row in rows {
-            let _ = row.action;
-            total = total.saturating_add(row.usage_count.max(0));
-        }
-    }
-    Ok(total)
+    let total = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COALESCE(SUM(usage_count), 0)::BIGINT
+        FROM user_usage
+        WHERE user_id = $1
+          AND usage_date >= (CURRENT_DATE - INTERVAL '29 days')::DATE
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok((total as i32).max(0))
 }
 
 async fn log_lead_user_event(

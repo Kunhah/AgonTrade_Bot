@@ -32,8 +32,8 @@ pub struct SwapStep {
 /// Represents a complete swap transaction
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Swap {
-    pub sender: Address,
     pub swap_steps: Vec<SwapStep>,
+    pub sender: Address,
     pub amount: U256,
 }
 

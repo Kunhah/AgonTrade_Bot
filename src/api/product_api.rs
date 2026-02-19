@@ -8,9 +8,9 @@ use axum::{
 };
 use chrono::Utc;
 use rand::RngCore;
-use scylla::{DeserializeRow, statement::Consistency};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::FromRow;
 use sha2::{Digest, Sha256};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
@@ -38,24 +38,18 @@ pub struct PurchaseCreditsRequest {
     pub credits: i32,
 }
 
-#[derive(Debug, DeserializeRow)]
+#[derive(Debug, FromRow)]
 struct ProductKeyRow {
     user_id: Uuid,
     key_id: Uuid,
-    permissions: Option<Vec<String>>,
-    is_active: Option<bool>,
+    permissions: Vec<String>,
+    is_active: bool,
 }
 
-#[derive(Debug, DeserializeRow)]
+#[derive(Debug, FromRow)]
 struct CreditWalletRow {
-    available_credits: Option<i32>,
-    used_credits: Option<i32>,
-}
-
-#[derive(Debug, DeserializeRow)]
-struct AppliedRow {
-    #[scylla(rename = "[applied]")]
-    applied: bool,
+    available_credits: i32,
+    used_credits: i32,
 }
 
 pub async fn list_products() -> Json<Value> {
@@ -135,12 +129,13 @@ pub async fn purchase_credits(
 
     let (available, used) = fetch_wallet(&app_state.auth_service, user_id).await?;
     let updated = available.saturating_add(request.credits);
-    let now = Utc::now().timestamp_millis();
-
-    let q = "UPDATE user_api_credit_wallet SET available_credits = ?, used_credits = ?, updated_at = ? WHERE user_id = ?";
-    app_state
-        .cassandra
-        .execute_void(q, (updated, used, now, user_id), Consistency::Quorum)
+    sqlx::query(
+        "UPDATE user_api_credit_wallet SET available_credits = $1, used_credits = $2, updated_at = NOW() WHERE user_id = $3",
+    )
+        .bind(updated)
+        .bind(used)
+        .bind(user_id)
+        .execute(&app_state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -181,44 +176,18 @@ pub async fn create_api_key(
     let key_id = Uuid::new_v4();
     let raw_key = generate_raw_api_key();
     let key_hash = hash_key(&raw_key);
-    let now = Utc::now().timestamp_millis();
-
-    app_state
-        .cassandra
-        .execute_void(
-            "INSERT INTO user_api_keys (user_id, key_id, key_hash, key_name, permissions, is_active, last_used_at, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                user_id,
-                key_id,
-                key_hash.clone(),
-                name.to_string(),
-                permissions.clone(),
-                true,
-                Option::<i64>::None,
-                now,
-                Option::<i64>::None,
-            ),
-            Consistency::Quorum,
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    app_state
-        .cassandra
-        .execute_void(
-            "INSERT INTO api_product_keys_by_hash (key_hash, user_id, key_id, key_name, permissions, is_active, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                key_hash,
-                user_id,
-                key_id,
-                name.to_string(),
-                permissions.clone(),
-                true,
-                now,
-                Option::<i64>::None,
-            ),
-            Consistency::Quorum,
-        )
+    sqlx::query(
+        r#"
+        INSERT INTO user_api_keys (user_id, key_id, key_hash, key_name, permissions, is_active, last_used_at, created_at, expires_at)
+        VALUES ($1, $2, $3, $4, $5, TRUE, NULL, NOW(), NULL)
+        "#,
+    )
+        .bind(user_id)
+        .bind(key_id)
+        .bind(key_hash)
+        .bind(name)
+        .bind(permissions.clone())
+        .execute(&app_state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -303,7 +272,7 @@ pub fn create_product_access_middleware(
                 }
             };
 
-            if !key.is_active.unwrap_or(true) {
+            if !key.is_active {
                 return Ok(Json(json!({
                     "error": "API key inactive",
                     "message": "This API key has been disabled"
@@ -311,7 +280,7 @@ pub fn create_product_access_middleware(
                 .into_response());
             }
 
-            if !permission_allows(key.permissions.as_ref(), product_id) {
+            if !permission_allows(&key.permissions, product_id) {
                 return Ok(Json(json!({
                     "error": "Permission denied",
                     "message": format!("API key is not allowed to access product '{}'", product_id),
@@ -384,22 +353,18 @@ fn extract_api_key(request: &Request) -> Option<String> {
 }
 
 async fn resolve_product_key(auth_service: &AuthService, key_hash: &str) -> Result<Option<ProductKeyRow>, StatusCode> {
-    let rows: Vec<ProductKeyRow> = auth_service
-        .cassandra
-        .execute_typed(
-            "SELECT user_id, key_id, permissions, is_active FROM api_product_keys_by_hash WHERE key_hash = ?",
-            (key_hash.to_string(),),
-            Consistency::Quorum,
-        )
+    let row = sqlx::query_as::<_, ProductKeyRow>(
+        "SELECT user_id, key_id, permissions, is_active FROM user_api_keys WHERE key_hash = $1",
+    )
+        .bind(key_hash)
+        .fetch_optional(&auth_service.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(rows.into_iter().next())
+    Ok(row)
 }
 
-fn permission_allows(permissions: Option<&Vec<String>>, product_id: &str) -> bool {
-    let Some(perms) = permissions else {
-        return false;
-    };
+fn permission_allows(permissions: &[String], product_id: &str) -> bool {
+    let perms = permissions;
     perms.iter().any(|p| p == "*" || p == product_id)
 }
 
@@ -444,32 +409,31 @@ fn hash_key(raw_key: &str) -> String {
 }
 
 async fn ensure_wallet_exists(auth_service: &AuthService, user_id: Uuid) -> Result<(), StatusCode> {
-    let q = "INSERT INTO user_api_credit_wallet (user_id, available_credits, used_credits, updated_at) VALUES (?, ?, ?, ?) IF NOT EXISTS";
-    let now = Utc::now().timestamp_millis();
-    auth_service
-        .cassandra
-        .execute_void(q, (user_id, 0_i32, 0_i32, now), Consistency::Quorum)
+    sqlx::query(
+        r#"
+        INSERT INTO user_api_credit_wallet (user_id, available_credits, used_credits, updated_at)
+        VALUES ($1, 0, 0, NOW())
+        ON CONFLICT (user_id) DO NOTHING
+        "#,
+    )
+        .bind(user_id)
+        .execute(&auth_service.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(())
 }
 
 async fn fetch_wallet(auth_service: &AuthService, user_id: Uuid) -> Result<(i32, i32), StatusCode> {
-    let rows: Vec<CreditWalletRow> = auth_service
-        .cassandra
-        .execute_typed(
-            "SELECT available_credits, used_credits FROM user_api_credit_wallet WHERE user_id = ?",
-            (user_id,),
-            Consistency::Quorum,
-        )
+    let row = sqlx::query_as::<_, CreditWalletRow>(
+        "SELECT available_credits, used_credits FROM user_api_credit_wallet WHERE user_id = $1",
+    )
+        .bind(user_id)
+        .fetch_optional(&auth_service.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if let Some(row) = rows.into_iter().next() {
-        Ok((
-            row.available_credits.unwrap_or(0),
-            row.used_credits.unwrap_or(0),
-        ))
+    if let Some(row) = row {
+        Ok((row.available_credits, row.used_credits))
     } else {
         Ok((0, 0))
     }
@@ -488,51 +452,60 @@ async fn charge_credits(
     }
 
     ensure_wallet_exists(auth_service, user_id).await?;
+    let mut tx = auth_service
+        .pg_pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    for _ in 0..3 {
-        let (available, used) = fetch_wallet(auth_service, user_id).await?;
-        if available < credits {
-            return Ok(false);
-        }
+    let wallet = sqlx::query_as::<_, CreditWalletRow>(
+        "SELECT available_credits, used_credits FROM user_api_credit_wallet WHERE user_id = $1 FOR UPDATE",
+    )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let new_available = available - credits;
-        let new_used = used.saturating_add(credits);
-        let now = Utc::now().timestamp_millis();
+    let Some(wallet) = wallet else {
+        return Ok(false);
+    };
 
-        let result: Vec<AppliedRow> = auth_service
-            .cassandra
-            .execute_typed(
-                "UPDATE user_api_credit_wallet SET available_credits = ?, used_credits = ?, updated_at = ? WHERE user_id = ? IF available_credits = ? AND used_credits = ?",
-                (new_available, new_used, now, user_id, available, used),
-                Consistency::Quorum,
-            )
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        let applied = result.into_iter().next().map(|r| r.applied).unwrap_or(false);
-        if applied {
-            let usage_date = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-            let _ = auth_service
-                .cassandra
-                .execute_void(
-                    "INSERT INTO api_product_usage (user_id, usage_date, usage_id, product_id, route, credits_spent, auth_mode, api_key_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        user_id,
-                        usage_date,
-                        Uuid::new_v4(),
-                        product_id.to_string(),
-                        route.to_string(),
-                        credits,
-                        "api_key".to_string(),
-                        api_key_id,
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::One,
-                )
-                .await;
-            return Ok(true);
-        }
+    if wallet.available_credits < credits {
+        return Ok(false);
     }
 
-    Ok(false)
+    let new_available = wallet.available_credits - credits;
+    let new_used = wallet.used_credits.saturating_add(credits);
+    sqlx::query(
+        "UPDATE user_api_credit_wallet SET available_credits = $1, used_credits = $2, updated_at = NOW() WHERE user_id = $3",
+    )
+        .bind(new_available)
+        .bind(new_used)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO api_product_usage (usage_id, user_id, usage_date, product_id, route, credits_spent, auth_mode, api_key_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+        "#,
+    )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(Utc::now().date_naive())
+        .bind(product_id)
+        .bind(route)
+        .bind(credits)
+        .bind("api_key")
+        .bind(api_key_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(true)
 }

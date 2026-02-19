@@ -1,12 +1,9 @@
 use anyhow::{anyhow, Result};
-use chrono::Utc;
-use scylla::statement::Consistency;
-use scylla::DeserializeRow;
+use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::database::CassandraClient;
-use crate::security::crypto::{decrypt_api_key, encrypt_api_key};
 use crate::observability::AuditService;
+use crate::security::crypto::{decrypt_api_key, encrypt_api_key};
 
 #[derive(Debug, Clone)]
 pub struct VaultCredentials {
@@ -15,7 +12,7 @@ pub struct VaultCredentials {
     pub passphrase: Option<String>,
 }
 
-#[derive(Debug, Clone, DeserializeRow)]
+#[derive(Debug, Clone, FromRow)]
 struct VaultRow {
     pub broker: String,
     pub label: String,
@@ -26,14 +23,18 @@ struct VaultRow {
 }
 
 pub struct VaultService {
-    cassandra: std::sync::Arc<CassandraClient>,
+    pg_pool: PgPool,
     audit: AuditService,
 }
 
 impl VaultService {
-    pub fn new(cassandra: std::sync::Arc<CassandraClient>) -> Self {
-        let audit = AuditService::new(cassandra.clone());
-        Self { cassandra, audit }
+    pub fn new() -> Self {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        let pg_pool = crate::database::create_pool_disabled(&database_url)
+            .expect("Failed to initialize Postgres pool for VaultService");
+        let audit = AuditService::new();
+        Self { pg_pool, audit }
     }
 
     pub async fn list_credentials(
@@ -41,13 +42,7 @@ impl VaultService {
         user_id: Uuid,
         org_id: Option<Uuid>,
     ) -> Result<Vec<(Uuid, String, String, bool)>> {
-        let query = if org_id.is_some() {
-            "SELECT credential_id, broker, label, is_active FROM org_credential_vault WHERE org_id = ?"
-        } else {
-            "SELECT credential_id, broker, label, is_active FROM credential_vault WHERE user_id = ?"
-        };
-
-        #[derive(DeserializeRow)]
+        #[derive(FromRow)]
         struct ListRow {
             credential_id: Uuid,
             broker: String,
@@ -56,13 +51,19 @@ impl VaultService {
         }
 
         let rows: Vec<ListRow> = if let Some(org_id) = org_id {
-            self.cassandra
-                .execute_typed(query, (org_id,), Consistency::One)
-                .await?
+            sqlx::query_as::<_, ListRow>(
+                "SELECT credential_id, broker, label, is_active FROM org_credential_vault WHERE org_id = $1 ORDER BY created_at DESC",
+            )
+            .bind(org_id)
+            .fetch_all(&self.pg_pool)
+            .await?
         } else {
-            self.cassandra
-                .execute_typed(query, (user_id,), Consistency::One)
-                .await?
+            sqlx::query_as::<_, ListRow>(
+                "SELECT credential_id, broker, label, is_active FROM credential_vault WHERE user_id = $1 ORDER BY created_at DESC",
+            )
+            .bind(user_id)
+            .fetch_all(&self.pg_pool)
+            .await?
         };
 
         Ok(rows
@@ -93,32 +94,24 @@ impl VaultService {
             .transpose()?;
 
         if let Some(org_id) = org_id {
-            let query = r#"
+            sqlx::query(
+                r#"
                 INSERT INTO org_credential_vault (
                     org_id, credential_id, broker, label,
                     api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
                     is_active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        org_id,
-                        credential_id,
-                        broker,
-                        label,
-                        api_key_encrypted,
-                        secret_key_encrypted,
-                        passphrase_encrypted,
-                        true,
-                        Utc::now().timestamp_millis(),
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NOW(), NOW())
+                "#,
+            )
+            .bind(org_id)
+            .bind(credential_id)
+            .bind(broker)
+            .bind(label)
+            .bind(api_key_encrypted)
+            .bind(secret_key_encrypted)
+            .bind(passphrase_encrypted)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -135,32 +128,24 @@ impl VaultService {
                 )
                 .await?;
         } else {
-            let query = r#"
+            sqlx::query(
+                r#"
                 INSERT INTO credential_vault (
                     user_id, credential_id, broker, label,
                     api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
                     is_active, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        user_id,
-                        credential_id,
-                        broker,
-                        label,
-                        api_key_encrypted,
-                        secret_key_encrypted,
-                        passphrase_encrypted,
-                        true,
-                        Utc::now().timestamp_millis(),
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NOW(), NOW())
+                "#,
+            )
+            .bind(user_id)
+            .bind(credential_id)
+            .bind(broker)
+            .bind(label)
+            .bind(api_key_encrypted)
+            .bind(secret_key_encrypted)
+            .bind(passphrase_encrypted)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -189,26 +174,35 @@ impl VaultService {
         actor_id: Option<Uuid>,
     ) -> Result<VaultCredentials> {
         let rows: Vec<VaultRow> = if let Some(org_id) = org_id {
-            let query = r#"
+            sqlx::query_as::<_, VaultRow>(
+                r#"
                 SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active
                 FROM org_credential_vault
-                WHERE org_id = ? AND credential_id = ?
-            "#;
-            self.cassandra
-                .execute_typed(query, (org_id, credential_id), Consistency::One)
-                .await?
+                WHERE org_id = $1 AND credential_id = $2
+                "#,
+            )
+            .bind(org_id)
+            .bind(credential_id)
+            .fetch_all(&self.pg_pool)
+            .await?
         } else {
-            let query = r#"
+            sqlx::query_as::<_, VaultRow>(
+                r#"
                 SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active
                 FROM credential_vault
-                WHERE user_id = ? AND credential_id = ?
-            "#;
-            self.cassandra
-                .execute_typed(query, (user_id, credential_id), Consistency::One)
-                .await?
+                WHERE user_id = $1 AND credential_id = $2
+                "#,
+            )
+            .bind(user_id)
+            .bind(credential_id)
+            .fetch_all(&self.pg_pool)
+            .await?
         };
 
-        let row = rows.into_iter().next().ok_or_else(|| anyhow!("Credential not found"))?;
+        let row = rows
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("Credential not found"))?;
         if !row.is_active {
             return Err(anyhow!("Credential is inactive"));
         }
@@ -223,7 +217,8 @@ impl VaultService {
             None => None,
         };
 
-        self.record_access(user_id, org_id, credential_id, actor_id, "load").await?;
+        self.record_access(user_id, org_id, credential_id, actor_id, "load")
+            .await?;
 
         Ok(VaultCredentials {
             api_key,
@@ -252,28 +247,21 @@ impl VaultService {
             .transpose()?;
 
         if let Some(org_id) = org_id {
-            let query = r#"
+            sqlx::query(
+                r#"
                 UPDATE org_credential_vault
-                SET api_key_encrypted = ?, secret_key_encrypted = ?, passphrase_encrypted = ?,
-                    updated_at = ?, rotated_at = ?
-                WHERE org_id = ? AND credential_id = ?
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        api_key_encrypted,
-                        secret_key_encrypted,
-                        passphrase_encrypted,
-                        Utc::now().timestamp_millis(),
-                        Utc::now().timestamp_millis(),
-                        org_id,
-                        credential_id,
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                SET api_key_encrypted = $1, secret_key_encrypted = $2, passphrase_encrypted = $3,
+                    updated_at = NOW(), rotated_at = NOW()
+                WHERE org_id = $4 AND credential_id = $5
+                "#,
+            )
+            .bind(api_key_encrypted)
+            .bind(secret_key_encrypted)
+            .bind(passphrase_encrypted)
+            .bind(org_id)
+            .bind(credential_id)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -286,28 +274,21 @@ impl VaultService {
                 )
                 .await?;
         } else {
-            let query = r#"
+            sqlx::query(
+                r#"
                 UPDATE credential_vault
-                SET api_key_encrypted = ?, secret_key_encrypted = ?, passphrase_encrypted = ?,
-                    updated_at = ?, rotated_at = ?
-                WHERE user_id = ? AND credential_id = ?
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        api_key_encrypted,
-                        secret_key_encrypted,
-                        passphrase_encrypted,
-                        Utc::now().timestamp_millis(),
-                        Utc::now().timestamp_millis(),
-                        user_id,
-                        credential_id,
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                SET api_key_encrypted = $1, secret_key_encrypted = $2, passphrase_encrypted = $3,
+                    updated_at = NOW(), rotated_at = NOW()
+                WHERE user_id = $4 AND credential_id = $5
+                "#,
+            )
+            .bind(api_key_encrypted)
+            .bind(secret_key_encrypted)
+            .bind(passphrase_encrypted)
+            .bind(user_id)
+            .bind(credential_id)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -332,18 +313,13 @@ impl VaultService {
         actor_id: Option<Uuid>,
     ) -> Result<()> {
         if let Some(org_id) = org_id {
-            let query = r#"
-                UPDATE org_credential_vault
-                SET is_active = false, updated_at = ?
-                WHERE org_id = ? AND credential_id = ?
-            "#;
-            self.cassandra
-                .execute_void(
-                    query,
-                    (Utc::now().timestamp_millis(), org_id, credential_id),
-                    Consistency::Quorum,
-                )
-                .await?;
+            sqlx::query(
+                "UPDATE org_credential_vault SET is_active = false, updated_at = NOW() WHERE org_id = $1 AND credential_id = $2",
+            )
+            .bind(org_id)
+            .bind(credential_id)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -356,18 +332,13 @@ impl VaultService {
                 )
                 .await?;
         } else {
-            let query = r#"
-                UPDATE credential_vault
-                SET is_active = false, updated_at = ?
-                WHERE user_id = ? AND credential_id = ?
-            "#;
-            self.cassandra
-                .execute_void(
-                    query,
-                    (Utc::now().timestamp_millis(), user_id, credential_id),
-                    Consistency::Quorum,
-                )
-                .await?;
+            sqlx::query(
+                "UPDATE credential_vault SET is_active = false, updated_at = NOW() WHERE user_id = $1 AND credential_id = $2",
+            )
+            .bind(user_id)
+            .bind(credential_id)
+            .execute(&self.pg_pool)
+            .await?;
 
             self.audit
                 .record_event(
@@ -393,47 +364,35 @@ impl VaultService {
         action: &str,
     ) -> Result<()> {
         if let Some(org_id) = org_id {
-            let query = r#"
+            sqlx::query(
+                r#"
                 INSERT INTO org_credential_access_log (
                     org_id, credential_id, access_id, actor_id, action, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        org_id,
-                        credential_id,
-                        Uuid::new_v4(),
-                        actor_id,
-                        action,
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                ) VALUES ($1, $2, $3, $4, $5, NOW())
+                "#,
+            )
+            .bind(org_id)
+            .bind(credential_id)
+            .bind(Uuid::new_v4())
+            .bind(actor_id)
+            .bind(action)
+            .execute(&self.pg_pool)
+            .await?;
         } else {
-            let query = r#"
+            sqlx::query(
+                r#"
                 INSERT INTO credential_access_log (
                     user_id, credential_id, access_id, actor_id, action, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-            "#;
-
-            self.cassandra
-                .execute_void(
-                    query,
-                    (
-                        user_id,
-                        credential_id,
-                        Uuid::new_v4(),
-                        actor_id,
-                        action,
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                ) VALUES ($1, $2, $3, $4, $5, NOW())
+                "#,
+            )
+            .bind(user_id)
+            .bind(credential_id)
+            .bind(Uuid::new_v4())
+            .bind(actor_id)
+            .bind(action)
+            .execute(&self.pg_pool)
+            .await?;
         }
 
         Ok(())

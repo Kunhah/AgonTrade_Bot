@@ -60,7 +60,7 @@ async fn load_credentials(
     }
 
     if let Some(credential_id) = bot.credential_id {
-        let vault = VaultService::new(std::sync::Arc::new(cassandra.clone()));
+        let vault = VaultService::new();
         let creds = vault
             .load_credentials(user_id, bot.org_id, credential_id, None)
             .await?;
@@ -145,7 +145,7 @@ pub async fn execute_market_order(
     {
         RiskDecision::Allow => {}
         RiskDecision::Deny { reason } => {
-            let lifecycle = OrderLifecycleService::new(std::sync::Arc::new(cassandra.clone()));
+            let lifecycle = OrderLifecycleService::new();
             let _ = lifecycle
                 .record_event(
                     user_id,
@@ -161,7 +161,7 @@ pub async fn execute_market_order(
     }
 
     if bot.simulation_mode {
-        let lifecycle = OrderLifecycleService::new(std::sync::Arc::new(cassandra.clone()));
+        let lifecycle = OrderLifecycleService::new();
         let _ = lifecycle
             .record_event(
                 user_id,
@@ -200,7 +200,7 @@ pub async fn execute_market_order(
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
 
-    let lifecycle = OrderLifecycleService::new(std::sync::Arc::new(cassandra.clone()));
+    let lifecycle = OrderLifecycleService::new();
     let _ = lifecycle
         .record_event(
             user_id,

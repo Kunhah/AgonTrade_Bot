@@ -3,13 +3,13 @@ use axum::{
     http::StatusCode,
     response::Json,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use scylla::statement::Consistency;
-use scylla::DeserializeRow;
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{UserInfo, OrgRole, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {
@@ -17,23 +17,23 @@ pub struct AuditQuery {
     pub org_id: Option<Uuid>,
 }
 
-#[derive(Debug, DeserializeRow)]
+#[derive(Debug, FromRow)]
 struct AuditRow {
     event_id: Uuid,
     actor_id: Option<Uuid>,
     action: String,
     resource: String,
-    metadata: String,
-    created_at: i64,
+    metadata: serde_json::Value,
+    created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, DeserializeRow)]
+#[derive(Debug, FromRow)]
 struct OrderEventRow {
     event_id: Uuid,
     status: String,
     reason: Option<String>,
-    metadata: String,
-    created_at: i64,
+    metadata: serde_json::Value,
+    created_at: DateTime<Utc>,
 }
 
 pub async fn list_audit_events(
@@ -44,40 +44,49 @@ pub async fn list_audit_events(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let limit = params.limit.unwrap_or(200).min(2000);
     let rows: Vec<AuditRow> = if let Some(org_id) = params.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Viewer)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
-        let query = r#"
+        sqlx::query_as::<_, AuditRow>(
+            r#"
             SELECT event_id, actor_id, action, resource, metadata, created_at
-            FROM org_audit_events WHERE org_id = ? LIMIT ?
-        "#;
-        app_state
-            .cassandra
-            .execute_typed(query, (org_id, limit), Consistency::One)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            FROM org_audit_events
+            WHERE org_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(org_id)
+        .bind(limit)
+        .fetch_all(&app_state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     } else {
-        let query = r#"
+        sqlx::query_as::<_, AuditRow>(
+            r#"
             SELECT event_id, actor_id, action, resource, metadata, created_at
-            FROM audit_events WHERE user_id = ? LIMIT ?
-        "#;
-        app_state
-            .cassandra
-            .execute_typed(query, (user_id, limit), Consistency::One)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            FROM audit_events
+            WHERE user_id = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(user_id)
+        .bind(limit)
+        .fetch_all(&app_state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
 
     let payload = rows
         .into_iter()
         .map(|row| {
-            let metadata = serde_json::from_str(&row.metadata).unwrap_or_else(|_| serde_json::json!({}));
             serde_json::json!({
                 "event_id": row.event_id,
                 "actor_id": row.actor_id,
                 "action": row.action,
                 "resource": row.resource,
-                "metadata": metadata,
+                "metadata": row.metadata,
                 "created_at": row.created_at,
             })
         })
@@ -94,39 +103,46 @@ pub async fn get_order_lifecycle(
 ) -> Result<Json<Vec<serde_json::Value>>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let rows: Vec<OrderEventRow> = if let Some(org_id) = params.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Viewer)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
-        let query = r#"
+        sqlx::query_as::<_, OrderEventRow>(
+            r#"
             SELECT event_id, status, reason, metadata, created_at
-            FROM org_order_lifecycle_events WHERE org_id = ? AND order_id = ?
-        "#;
-        app_state
-            .cassandra
-            .execute_typed(query, (org_id, order_id.as_str()), Consistency::One)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            FROM org_order_lifecycle_events
+            WHERE org_id = $1 AND order_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(org_id)
+        .bind(order_id.as_str())
+        .fetch_all(&app_state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     } else {
-        let query = r#"
+        sqlx::query_as::<_, OrderEventRow>(
+            r#"
             SELECT event_id, status, reason, metadata, created_at
-            FROM order_lifecycle_events WHERE user_id = ? AND order_id = ?
-        "#;
-        app_state
-            .cassandra
-            .execute_typed(query, (user_id, order_id.as_str()), Consistency::One)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            FROM order_lifecycle_events
+            WHERE user_id = $1 AND order_id = $2
+            ORDER BY created_at DESC
+            "#,
+        )
+        .bind(user_id)
+        .bind(order_id.as_str())
+        .fetch_all(&app_state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
 
     let payload = rows
         .into_iter()
         .map(|row| {
-            let metadata = serde_json::from_str(&row.metadata).unwrap_or_else(|_| serde_json::json!({}));
             serde_json::json!({
                 "event_id": row.event_id,
                 "status": row.status,
                 "reason": row.reason,
-                "metadata": metadata,
+                "metadata": row.metadata,
                 "created_at": row.created_at,
             })
         })

@@ -4,8 +4,9 @@ use axum::{
     response::Json,
     Json as JsonBody,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use uuid::Uuid;
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -15,7 +16,6 @@ use std::env;
 
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
-use chrono::Utc;
 
 use crate::models::{CreateTradeOrder, TradeOrderResponse, TradingHistory};
 use crate::utils::validation::*;
@@ -27,7 +27,7 @@ use crate::security::auth::UserInfo;
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
 use crate::api::{lead_scoring, AppState};
-use crate::database::cassandra_helpers::{to_cassandra_decimal, from_cassandra_decimal};
+use crate::database::cassandra_helpers::to_cassandra_decimal;
 use crate::risk::{RiskDecision, RiskService};
 use crate::observability::OrderLifecycleService;
 
@@ -58,17 +58,16 @@ struct MetricsRow {
     total_profit_loss: Option<String>,
 }
 
-/// Typed representation for history row
 #[derive(Debug, DeserializeRow)]
-struct HistoryRow {
-    id: Uuid,
+struct CassandraTradingHistoryRow {
     bot_id: Uuid,
+    timestamp: i64,
+    trade_id: Uuid,
     order_type: String,
     quantity: String,
     price: String,
     total_amount: String,
-    profit_loss: String,
-    timestamp: i64,
+    profit_loss: Option<String>,
 }
 
 // Default fee/slippage assumptions (BPS = basis points)
@@ -97,7 +96,7 @@ async fn load_bot_credentials(
     bot: &BotRow,
 ) -> Result<(String, String, Option<String>), AxumStatusCode> {
     if let Some(credential_id) = bot.credential_id {
-        let vault = VaultService::new(cassandra.clone());
+        let vault = VaultService::new();
         let creds = vault
             .load_credentials(bot.user_id, bot.org_id, credential_id, Some(bot.user_id))
             .await
@@ -311,7 +310,7 @@ pub async fn buy_order(
                     Ok(order_response) => {
                         executed_price = order_response.price;
                         executed_quantity = order_response.filled_quantity;
-                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let lifecycle = OrderLifecycleService::new();
                         let _ = lifecycle
                             .record_event(
                                 bot_row.user_id,
@@ -324,7 +323,7 @@ pub async fn buy_order(
                             .await;
                     }
                     Err(e) => {
-                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let lifecycle = OrderLifecycleService::new();
                         let _ = lifecycle
                             .record_event(
                                 bot_row.user_id,
@@ -364,30 +363,22 @@ pub async fn buy_order(
 
     let total_amount = executed_quantity * executed_price;
 
-    // Insert trading history (use decimals converted via helper)
     let insert_trade_q = r#"
-        INSERT INTO trading_history (id, bot_id, order_type, quantity, price, total_amount, profit_loss, timestamp)
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     "#;
-
-    let qty_dec = to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let price_dec = to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let total_dec = to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let profit_dec = to_cassandra_decimal(&Decimal::ZERO).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let now_ms = Utc::now().timestamp_millis();
-
     app_state.cassandra
         .execute_rows(
             insert_trade_q,
             (
-                trade_id,
                 request.bot_id,
+                Utc::now().timestamp_millis(),
+                trade_id,
                 "BUY",
-                qty_dec,
-                price_dec,
-                total_dec,
-                profit_dec,
-                now_ms,
+                to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&Decimal::ZERO).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
         )
@@ -584,7 +575,7 @@ pub async fn sell_order(
                     Ok(order_response) => {
                         executed_price = order_response.price;
                         executed_quantity = order_response.filled_quantity;
-                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let lifecycle = OrderLifecycleService::new();
                         let _ = lifecycle
                             .record_event(
                                 bot_row.user_id,
@@ -597,7 +588,7 @@ pub async fn sell_order(
                             .await;
                     },
                     Err(e) => {
-                        let lifecycle = OrderLifecycleService::new(app_state.cassandra.clone());
+                        let lifecycle = OrderLifecycleService::new();
                         let _ = lifecycle
                             .record_event(
                                 bot_row.user_id,
@@ -660,30 +651,22 @@ pub async fn sell_order(
     let slippage_cost = total_amount * slippage_rate;
     let profit_loss = gross_profit_loss - fee_cost - slippage_cost;
 
-    // Insert trading history
     let insert_trade_q = r#"
-        INSERT INTO trading_history (id, bot_id, order_type, quantity, price, total_amount, profit_loss, timestamp)
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     "#;
-
-    let qty_dec = to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let price_dec = to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let total_dec = to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let profit_dec = to_cassandra_decimal(&profit_loss).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let now_ms = Utc::now().timestamp_millis();
-
     app_state.cassandra
         .execute_rows(
             insert_trade_q,
             (
-                trade_id,
                 request.bot_id,
+                Utc::now().timestamp_millis(),
+                trade_id,
                 "SELL",
-                qty_dec,
-                price_dec,
-                total_dec,
-                profit_dec,
-                now_ms,
+                to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&profit_loss).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
         )
@@ -777,29 +760,33 @@ pub async fn get_trading_history(
 ) -> Result<Json<Vec<TradingHistory>>, AxumStatusCode> {
     let limit = params.limit.unwrap_or(100).min(1000);
 
-    let select_q = r#"
-        SELECT id, bot_id, order_type, quantity, price, total_amount, profit_loss, timestamp
-        FROM trading_history WHERE bot_id = ? LIMIT ?
+    let query = r#"
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss
+        FROM trading_history
+        WHERE bot_id = ? LIMIT ?
     "#;
-
-    let rows: Vec<HistoryRow> = app_state.cassandra
-        .execute_typed(select_q, (bot_id, limit), Consistency::Quorum)
+    let rows: Vec<CassandraTradingHistoryRow> = app_state
+        .cassandra
+        .execute_typed(query, (bot_id, limit), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let history: Vec<TradingHistory> = rows.into_iter().map(|r| {
-        TradingHistory {
-            id: r.id,
-            bot_id: r.bot_id,
-            order_type: r.order_type,
-            quantity: Decimal::from_str(&r.quantity).unwrap_or(Decimal::ZERO),
-            price: Decimal::from_str(&r.price).unwrap_or(Decimal::ZERO),
-            total_amount: Decimal::from_str(&r.total_amount).unwrap_or(Decimal::ZERO),
-            profit_loss: Some(Decimal::from_str(&r.profit_loss).unwrap_or(Decimal::ZERO)),
-            timestamp: chrono::DateTime::<Utc>::from_timestamp_millis(r.timestamp)
-                .unwrap_or_else(|| Utc::now()),
-        }
-    }).collect();
+    let history = rows
+        .into_iter()
+        .map(|row| TradingHistory {
+            id: row.trade_id,
+            bot_id: row.bot_id,
+            order_type: row.order_type,
+            quantity: Decimal::from_str(&row.quantity).unwrap_or(Decimal::ZERO),
+            price: Decimal::from_str(&row.price).unwrap_or(Decimal::ZERO),
+            total_amount: Decimal::from_str(&row.total_amount).unwrap_or(Decimal::ZERO),
+            profit_loss: row
+                .profit_loss
+                .as_deref()
+                .and_then(|v| Decimal::from_str(v).ok()),
+            timestamp: DateTime::from_timestamp_millis(row.timestamp).unwrap_or_else(Utc::now),
+        })
+        .collect();
 
     Ok(Json(history))
 }

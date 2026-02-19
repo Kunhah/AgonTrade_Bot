@@ -164,7 +164,7 @@ async fn verify_bot_owner(
     }
 
     if let Some(org_id) = owner_row.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Trader)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Trader)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
@@ -652,6 +652,40 @@ pub async fn list_bots(
         Some(params.user_id.unwrap_or(requester_id))
     };
 
+    // Fast path: active-bot listing is frequently requested and can be served from Valkey.
+    if params.active_only.unwrap_or(false) && params.symbol.is_none() {
+        let cached = if let Some(user_id) = effective_user_id {
+            app_state.bot_cache.get_user_bots(&user_id).await
+        } else {
+            app_state.bot_cache.get_active_bots().await
+        };
+
+        if let Ok(mut bots) = cached {
+            bots.retain(|b| b.is_active);
+            let summaries = bots
+                .into_iter()
+                .map(|b| TradingBotSummary {
+                    id: b.bot_id,
+                    user_id: b.user_id,
+                    name: b.name,
+                    broker: b.broker,
+                    symbol: b.symbol,
+                    is_active: b.is_active,
+                    simulation_mode: false,
+                    profit: Decimal::ZERO,
+                    total_trades: 0,
+                    winning_trades: 0,
+                    win_rate: 0.0,
+                    created_at: b
+                        .created_at
+                        .map(ts_to_datetime)
+                        .unwrap_or_else(Utc::now),
+                })
+                .collect();
+            return Ok(Json(summaries));
+        }
+    }
+
     let mut query = String::from("SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE");
     let mut clauses: Vec<String> = Vec::new();
 
@@ -810,7 +844,7 @@ pub async fn create_bot(
     };
 
     if let Some(org_id) = request.org_id {
-        require_org_role(&app_state.cassandra, org_id, requester_id, OrgRole::Trader)
+        require_org_role(&app_state.pg_pool, org_id, requester_id, OrgRole::Trader)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
@@ -1292,7 +1326,7 @@ pub async fn delete_bot(
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(org_id) = org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Admin)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }

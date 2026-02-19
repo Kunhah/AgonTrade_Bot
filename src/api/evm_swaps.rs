@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 use rust_decimal::Decimal;
 
-use crate::models::User;
+use crate::api::AppState;
+use crate::security::auth::UserInfo;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -229,16 +230,62 @@ pub async fn get_supported_chains() -> Json<Value> {
 }
 
 pub async fn get_user_swap_history(
-    Extension(user): Extension<User>,
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<Value>>, StatusCode> {
-    Ok(Json(vec![]))
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let rows = sqlx::query_as::<_, (Uuid, String, String, i32, chrono::DateTime<chrono::Utc>)>(
+        r#"
+        SELECT usage_id, product_id, route, credits_spent, created_at
+        FROM api_product_usage
+        WHERE user_id = $1
+          AND (route LIKE '/api/evm/%' OR route LIKE '/api/products/dex/evm/%')
+        ORDER BY created_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let payload = rows
+        .into_iter()
+        .map(|(usage_id, product_id, route, credits_spent, created_at)| {
+            json!({
+                "usage_id": usage_id,
+                "product_id": product_id,
+                "route": route,
+                "credits_spent": credits_spent,
+                "timestamp": created_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(payload))
 }
 
 pub async fn get_user_analytics(
-    Extension(user): Extension<User>,
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let row = sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT COUNT(*)::BIGINT AS total_swaps, COALESCE(SUM(credits_spent), 0)::BIGINT AS total_credits
+        FROM api_product_usage
+        WHERE user_id = $1
+          AND (route LIKE '/api/evm/%' OR route LIKE '/api/products/dex/evm/%')
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     Ok(Json(json!({
-        "total_swaps": 0,
+        "total_swaps": row.0,
+        "total_product_credits_spent": row.1,
         "total_volume_usd": "0.00",
         "chains_used": [],
         "favorite_dex": null,

@@ -1,15 +1,12 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
+use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::{ToPrimitive, FromPrimitive};
-use scylla::statement::Consistency;
-use scylla::DeserializeRow;
-use scylla::value::CqlDecimal;
+use serde::{Deserialize, Serialize};
+use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
-use serde::{Serialize, Deserialize};
 
 use crate::database::CassandraClient;
-use crate::database::cassandra_helpers::{to_cassandra_decimal, from_cassandra_decimal};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RiskLimits {
@@ -30,12 +27,12 @@ pub enum RiskDecision {
     Deny { reason: String },
 }
 
-#[derive(Debug, Clone, DeserializeRow)]
+#[derive(Debug, Clone, FromRow)]
 struct RiskLimitRow {
-    pub max_position_size: Option<CqlDecimal>,
-    pub max_daily_loss: Option<CqlDecimal>,
-    pub max_notional_per_order: Option<CqlDecimal>,
-    pub max_daily_notional: Option<CqlDecimal>,
+    pub max_position_size: Option<Decimal>,
+    pub max_daily_loss: Option<Decimal>,
+    pub max_notional_per_order: Option<Decimal>,
+    pub max_daily_notional: Option<Decimal>,
     pub max_open_orders: Option<i32>,
     pub max_leverage: Option<i32>,
     pub allowed_margin_types: Option<Vec<String>>,
@@ -43,19 +40,24 @@ struct RiskLimitRow {
     pub is_paused: Option<bool>,
 }
 
-#[derive(Debug, Clone, DeserializeRow)]
+#[derive(Debug, Clone, FromRow)]
 struct RiskDailyRow {
-    pub realized_pnl: Option<f64>,
-    pub notional_traded: Option<f64>,
+    pub realized_pnl: Option<Decimal>,
+    pub notional_traded: Option<Decimal>,
 }
 
 pub struct RiskService {
     cassandra: std::sync::Arc<CassandraClient>,
+    pg_pool: PgPool,
 }
 
 impl RiskService {
     pub fn new(cassandra: std::sync::Arc<CassandraClient>) -> Self {
-        Self { cassandra }
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        let pg_pool = crate::database::create_pool_disabled(&database_url)
+            .expect("Failed to initialize Postgres pool for RiskService");
+        Self { cassandra, pg_pool }
     }
 
     pub async fn check_pre_trade(
@@ -78,7 +80,9 @@ impl RiskService {
             _ => RiskLimits::default(),
         };
         let org_strategy = match (org_id, strategy_id) {
-            (Some(org_id), Some(strategy_id)) => self.load_org_limits(org_id, "strategy", strategy_id).await?,
+            (Some(org_id), Some(strategy_id)) => {
+                self.load_org_limits(org_id, "strategy", strategy_id).await?
+            }
             _ => RiskLimits::default(),
         };
 
@@ -125,9 +129,7 @@ impl RiskService {
 
         if let Some(allowed) = effective.allowed_margin_types.as_ref() {
             if let Some(margin) = margin_type {
-                let allowed_match = allowed
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(margin));
+                let allowed_match = allowed.iter().any(|m| m.eq_ignore_ascii_case(margin));
                 if !allowed_match {
                     return Ok(RiskDecision::Deny {
                         reason: format!("Margin type {} is not permitted", margin),
@@ -139,7 +141,10 @@ impl RiskService {
         if let Some(max_position_size) = effective.max_position_size {
             if quantity > max_position_size {
                 return Ok(RiskDecision::Deny {
-                    reason: format!("Order quantity {} exceeds limit {}", quantity, max_position_size),
+                    reason: format!(
+                        "Order quantity {} exceeds limit {}",
+                        quantity, max_position_size
+                    ),
                 });
             }
         }
@@ -148,7 +153,10 @@ impl RiskService {
             if let Some(notional_val) = notional {
                 if notional_val > max_notional {
                     return Ok(RiskDecision::Deny {
-                        reason: format!("Order notional {} exceeds limit {}", notional_val, max_notional),
+                        reason: format!(
+                            "Order notional {} exceeds limit {}",
+                            notional_val, max_notional
+                        ),
                     });
                 }
             }
@@ -250,7 +258,10 @@ impl RiskService {
                         if loss <= -limit {
                             self.set_org_kill_switch(org_id, "bot", bot_id).await.ok();
                             return Ok(RiskDecision::Deny {
-                                reason: format!("Org bot daily loss {} exceeds limit {}", loss, limit),
+                                reason: format!(
+                                    "Org bot daily loss {} exceeds limit {}",
+                                    loss, limit
+                                ),
                             });
                         }
                     }
@@ -278,11 +289,17 @@ impl RiskService {
 
         if let Some(strategy_id) = strategy_id {
             if let Some(limit) = strategy_limits.max_daily_loss {
-                if let Some(loss) = self.current_daily_pnl(user_id, "strategy", strategy_id).await? {
+                if let Some(loss) = self
+                    .current_daily_pnl(user_id, "strategy", strategy_id)
+                    .await?
+                {
                     if loss <= -limit {
                         self.set_kill_switch(user_id, "strategy", strategy_id).await.ok();
                         return Ok(RiskDecision::Deny {
-                            reason: format!("Strategy daily loss {} exceeds limit {}", loss, limit),
+                            reason: format!(
+                                "Strategy daily loss {} exceeds limit {}",
+                                loss, limit
+                            ),
                         });
                     }
                 }
@@ -307,11 +324,19 @@ impl RiskService {
             }
             if let Some(org_id) = org_id {
                 if let Some(limit) = org_strategy.max_daily_loss {
-                    if let Some(loss) = self.current_org_daily_pnl(org_id, "strategy", strategy_id).await? {
+                    if let Some(loss) = self
+                        .current_org_daily_pnl(org_id, "strategy", strategy_id)
+                        .await?
+                    {
                         if loss <= -limit {
-                            self.set_org_kill_switch(org_id, "strategy", strategy_id).await.ok();
+                            self.set_org_kill_switch(org_id, "strategy", strategy_id)
+                                .await
+                                .ok();
                             return Ok(RiskDecision::Deny {
-                                reason: format!("Org strategy daily loss {} exceeds limit {}", loss, limit),
+                                reason: format!(
+                                    "Org strategy daily loss {} exceeds limit {}",
+                                    loss, limit
+                                ),
                             });
                         }
                     }
@@ -323,7 +348,9 @@ impl RiskService {
                             .await?
                             .unwrap_or(Decimal::ZERO);
                         if current + notional_val > max_daily_notional {
-                            self.set_org_kill_switch(org_id, "strategy", strategy_id).await.ok();
+                            self.set_org_kill_switch(org_id, "strategy", strategy_id)
+                                .await
+                                .ok();
                             return Ok(RiskDecision::Deny {
                                 reason: format!(
                                     "Org strategy daily notional {} exceeds limit {}",
@@ -360,55 +387,48 @@ impl RiskService {
         notional: Decimal,
         realized_pnl: Decimal,
     ) -> Result<()> {
-        let date = Utc::now().format("%Y-%m-%d").to_string();
-        let existing = self
-            .current_daily_metrics(user_id, scope_type, scope_id, &date)
-            .await?
-            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
-        let next_pnl = existing.0 + realized_pnl;
-        let next_notional = existing.1 + notional;
+        let date = Utc::now().date_naive();
 
-        let query = r#"
+        sqlx::query(
+            r#"
             INSERT INTO risk_daily_metrics (user_id, date, scope_type, scope_id, realized_pnl, notional_traded, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        "#;
-
-        self.cassandra
-            .execute_void(
-                query,
-                (
-                    user_id,
-                    date.clone(),
-                    scope_type,
-                    scope_id,
-                    next_pnl.to_f64().unwrap_or(0.0),
-                    next_notional.to_f64().unwrap_or(0.0),
-                    Utc::now().timestamp_millis(),
-                ),
-                Consistency::Quorum,
-            )
-            .await?;
+            VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            ON CONFLICT (user_id, date, scope_type, scope_id)
+            DO UPDATE SET
+                realized_pnl = risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl,
+                notional_traded = risk_daily_metrics.notional_traded + EXCLUDED.notional_traded,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(realized_pnl)
+        .bind(notional)
+        .execute(&self.pg_pool)
+        .await?;
 
         if let Some(org_id) = org_id {
-            let org_query = r#"
+            sqlx::query(
+                r#"
                 INSERT INTO org_risk_daily_metrics (org_id, date, scope_type, scope_id, realized_pnl, notional_traded, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            "#;
-            self.cassandra
-                .execute_void(
-                    org_query,
-                    (
-                        org_id,
-                        date.clone(),
-                        scope_type,
-                        scope_id,
-                        next_pnl.to_f64().unwrap_or(0.0),
-                        next_notional.to_f64().unwrap_or(0.0),
-                        Utc::now().timestamp_millis(),
-                    ),
-                    Consistency::Quorum,
-                )
-                .await?;
+                VALUES ($1, $2, $3, $4, $5, $6, NOW())
+                ON CONFLICT (org_id, date, scope_type, scope_id)
+                DO UPDATE SET
+                    realized_pnl = org_risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl,
+                    notional_traded = org_risk_daily_metrics.notional_traded + EXCLUDED.notional_traded,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(org_id)
+            .bind(date)
+            .bind(scope_type)
+            .bind(scope_id)
+            .bind(realized_pnl)
+            .bind(notional)
+            .execute(&self.pg_pool)
+            .await?;
         }
 
         Ok(())
@@ -421,49 +441,42 @@ impl RiskService {
         scope_id: Uuid,
         limits: RiskLimits,
     ) -> Result<()> {
-        let query = r#"
+        sqlx::query(
+            r#"
             INSERT INTO risk_limits (
                 user_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                 kill_switch, is_paused, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#;
-
-        let max_position_size = limits.max_position_size.as_ref().map(to_cassandra_decimal).transpose()?;
-        let max_daily_loss = limits.max_daily_loss.as_ref().map(to_cassandra_decimal).transpose()?;
-        let max_notional_per_order = limits
-            .max_notional_per_order
-            .as_ref()
-            .map(to_cassandra_decimal)
-            .transpose()?;
-        let max_daily_notional = limits
-            .max_daily_notional
-            .as_ref()
-            .map(to_cassandra_decimal)
-            .transpose()?;
-
-        self.cassandra
-            .execute_void(
-                query,
-                (
-                    user_id,
-                    scope_type,
-                    scope_id,
-                    max_position_size,
-                    max_daily_loss,
-                    max_notional_per_order,
-                    max_daily_notional,
-                    limits.max_open_orders,
-                    limits.max_leverage,
-                    limits.allowed_margin_types,
-                    limits.kill_switch,
-                    limits.is_paused,
-                    Utc::now().timestamp_millis(),
-                ),
-                Consistency::Quorum,
-            )
-            .await?;
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+            ON CONFLICT (user_id, scope_type, scope_id)
+            DO UPDATE SET
+                max_position_size = EXCLUDED.max_position_size,
+                max_daily_loss = EXCLUDED.max_daily_loss,
+                max_notional_per_order = EXCLUDED.max_notional_per_order,
+                max_daily_notional = EXCLUDED.max_daily_notional,
+                max_open_orders = EXCLUDED.max_open_orders,
+                max_leverage = EXCLUDED.max_leverage,
+                allowed_margin_types = EXCLUDED.allowed_margin_types,
+                kill_switch = EXCLUDED.kill_switch,
+                is_paused = EXCLUDED.is_paused,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(user_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(limits.max_position_size)
+        .bind(limits.max_daily_loss)
+        .bind(limits.max_notional_per_order)
+        .bind(limits.max_daily_notional)
+        .bind(limits.max_open_orders)
+        .bind(limits.max_leverage)
+        .bind(limits.allowed_margin_types)
+        .bind(limits.kill_switch)
+        .bind(limits.is_paused)
+        .execute(&self.pg_pool)
+        .await?;
 
         Ok(())
     }
@@ -475,49 +488,42 @@ impl RiskService {
         scope_id: Uuid,
         limits: RiskLimits,
     ) -> Result<()> {
-        let query = r#"
+        sqlx::query(
+            r#"
             INSERT INTO org_risk_limits (
                 org_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                 kill_switch, is_paused, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#;
-
-        let max_position_size = limits.max_position_size.as_ref().map(to_cassandra_decimal).transpose()?;
-        let max_daily_loss = limits.max_daily_loss.as_ref().map(to_cassandra_decimal).transpose()?;
-        let max_notional_per_order = limits
-            .max_notional_per_order
-            .as_ref()
-            .map(to_cassandra_decimal)
-            .transpose()?;
-        let max_daily_notional = limits
-            .max_daily_notional
-            .as_ref()
-            .map(to_cassandra_decimal)
-            .transpose()?;
-
-        self.cassandra
-            .execute_void(
-                query,
-                (
-                    org_id,
-                    scope_type,
-                    scope_id,
-                    max_position_size,
-                    max_daily_loss,
-                    max_notional_per_order,
-                    max_daily_notional,
-                    limits.max_open_orders,
-                    limits.max_leverage,
-                    limits.allowed_margin_types,
-                    limits.kill_switch,
-                    limits.is_paused,
-                    Utc::now().timestamp_millis(),
-                ),
-                Consistency::Quorum,
-            )
-            .await?;
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+            ON CONFLICT (org_id, scope_type, scope_id)
+            DO UPDATE SET
+                max_position_size = EXCLUDED.max_position_size,
+                max_daily_loss = EXCLUDED.max_daily_loss,
+                max_notional_per_order = EXCLUDED.max_notional_per_order,
+                max_daily_notional = EXCLUDED.max_daily_notional,
+                max_open_orders = EXCLUDED.max_open_orders,
+                max_leverage = EXCLUDED.max_leverage,
+                allowed_margin_types = EXCLUDED.allowed_margin_types,
+                kill_switch = EXCLUDED.kill_switch,
+                is_paused = EXCLUDED.is_paused,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(org_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(limits.max_position_size)
+        .bind(limits.max_daily_loss)
+        .bind(limits.max_notional_per_order)
+        .bind(limits.max_daily_notional)
+        .bind(limits.max_open_orders)
+        .bind(limits.max_leverage)
+        .bind(limits.allowed_margin_types)
+        .bind(limits.kill_switch)
+        .bind(limits.is_paused)
+        .execute(&self.pg_pool)
+        .await?;
 
         Ok(())
     }
@@ -526,124 +532,113 @@ impl RiskService {
         self.load_limits(user_id, scope_type, scope_id).await
     }
 
-    pub async fn get_org_limits(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
+    pub async fn get_org_limits(
+        &self,
+        org_id: Uuid,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> Result<RiskLimits> {
         self.load_org_limits(org_id, scope_type, scope_id).await
     }
 
     async fn load_limits(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
-        let query = r#"
+        let row = sqlx::query_as::<_, RiskLimitRow>(
+            r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                    kill_switch, is_paused
             FROM risk_limits
-            WHERE user_id = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3
+            "#,
+        )
+        .bind(user_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskLimitRow> = self
-            .cassandra
-            .execute_typed(query, (user_id, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            Ok(RiskLimits {
-                max_position_size: row.max_position_size.map(from_cassandra_decimal).transpose()?,
-                max_daily_loss: row.max_daily_loss.map(from_cassandra_decimal).transpose()?,
-                max_notional_per_order: row
-                    .max_notional_per_order
-                    .map(from_cassandra_decimal)
-                    .transpose()?,
-                max_daily_notional: row
-                    .max_daily_notional
-                    .map(from_cassandra_decimal)
-                    .transpose()?,
-                max_open_orders: row.max_open_orders,
-                max_leverage: row.max_leverage,
-                allowed_margin_types: row.allowed_margin_types,
-                kill_switch: row.kill_switch,
-                is_paused: row.is_paused,
+        Ok(row
+            .map(|r| RiskLimits {
+                max_position_size: r.max_position_size,
+                max_daily_loss: r.max_daily_loss,
+                max_notional_per_order: r.max_notional_per_order,
+                max_daily_notional: r.max_daily_notional,
+                max_open_orders: r.max_open_orders,
+                max_leverage: r.max_leverage,
+                allowed_margin_types: r.allowed_margin_types,
+                kill_switch: r.kill_switch,
+                is_paused: r.is_paused,
             })
-        } else {
-            Ok(RiskLimits::default())
-        }
+            .unwrap_or_default())
     }
 
     async fn load_org_limits(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
-        let query = r#"
+        let row = sqlx::query_as::<_, RiskLimitRow>(
+            r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                    kill_switch, is_paused
             FROM org_risk_limits
-            WHERE org_id = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3
+            "#,
+        )
+        .bind(org_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskLimitRow> = self
-            .cassandra
-            .execute_typed(query, (org_id, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            Ok(RiskLimits {
-                max_position_size: row.max_position_size.map(from_cassandra_decimal).transpose()?,
-                max_daily_loss: row.max_daily_loss.map(from_cassandra_decimal).transpose()?,
-                max_notional_per_order: row
-                    .max_notional_per_order
-                    .map(from_cassandra_decimal)
-                    .transpose()?,
-                max_daily_notional: row
-                    .max_daily_notional
-                    .map(from_cassandra_decimal)
-                    .transpose()?,
-                max_open_orders: row.max_open_orders,
-                max_leverage: row.max_leverage,
-                allowed_margin_types: row.allowed_margin_types,
-                kill_switch: row.kill_switch,
-                is_paused: row.is_paused,
+        Ok(row
+            .map(|r| RiskLimits {
+                max_position_size: r.max_position_size,
+                max_daily_loss: r.max_daily_loss,
+                max_notional_per_order: r.max_notional_per_order,
+                max_daily_notional: r.max_daily_notional,
+                max_open_orders: r.max_open_orders,
+                max_leverage: r.max_leverage,
+                allowed_margin_types: r.allowed_margin_types,
+                kill_switch: r.kill_switch,
+                is_paused: r.is_paused,
             })
-        } else {
-            Ok(RiskLimits::default())
-        }
+            .unwrap_or_default())
     }
 
     async fn current_daily_pnl(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<Option<Decimal>> {
-        let date = Utc::now().format("%Y-%m-%d").to_string();
-        let query = r#"
+        let date = Utc::now().date_naive();
+        let row = sqlx::query_as::<_, RiskDailyRow>(
+            r#"
             SELECT realized_pnl, notional_traded
             FROM risk_daily_metrics
-            WHERE user_id = ? AND date = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE user_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskDailyRow> = self
-            .cassandra
-            .execute_typed(query, (user_id, date, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            let pnl = row.realized_pnl.unwrap_or(0.0);
-            Ok(Some(Decimal::from_f64(pnl).ok_or_else(|| anyhow!("Invalid pnl value"))?))
-        } else {
-            Ok(None)
-        }
+        Ok(row.and_then(|r| r.realized_pnl))
     }
 
     async fn current_org_daily_pnl(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<Option<Decimal>> {
-        let date = Utc::now().format("%Y-%m-%d").to_string();
-        let query = r#"
+        let date = Utc::now().date_naive();
+        let row = sqlx::query_as::<_, RiskDailyRow>(
+            r#"
             SELECT realized_pnl, notional_traded
             FROM org_risk_daily_metrics
-            WHERE org_id = ? AND date = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE org_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4
+            "#,
+        )
+        .bind(org_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskDailyRow> = self
-            .cassandra
-            .execute_typed(query, (org_id, date, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            let pnl = row.realized_pnl.unwrap_or(0.0);
-            Ok(Some(Decimal::from_f64(pnl).ok_or_else(|| anyhow!("Invalid pnl value"))?))
-        } else {
-            Ok(None)
-        }
+        Ok(row.and_then(|r| r.realized_pnl))
     }
 
     async fn current_daily_notional(
@@ -652,24 +647,22 @@ impl RiskService {
         scope_type: &str,
         scope_id: Uuid,
     ) -> Result<Option<Decimal>> {
-        let date = Utc::now().format("%Y-%m-%d").to_string();
-        let query = r#"
+        let date = Utc::now().date_naive();
+        let row = sqlx::query_as::<_, RiskDailyRow>(
+            r#"
             SELECT realized_pnl, notional_traded
             FROM risk_daily_metrics
-            WHERE user_id = ? AND date = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE user_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskDailyRow> = self
-            .cassandra
-            .execute_typed(query, (user_id, date, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            let notional = row.notional_traded.unwrap_or(0.0);
-            Ok(Some(Decimal::from_f64(notional).ok_or_else(|| anyhow!("Invalid notional value"))?))
-        } else {
-            Ok(None)
-        }
+        Ok(row.and_then(|r| r.notional_traded))
     }
 
     async fn current_org_daily_notional(
@@ -678,103 +671,60 @@ impl RiskService {
         scope_type: &str,
         scope_id: Uuid,
     ) -> Result<Option<Decimal>> {
-        let date = Utc::now().format("%Y-%m-%d").to_string();
-        let query = r#"
+        let date = Utc::now().date_naive();
+        let row = sqlx::query_as::<_, RiskDailyRow>(
+            r#"
             SELECT realized_pnl, notional_traded
             FROM org_risk_daily_metrics
-            WHERE org_id = ? AND date = ? AND scope_type = ? AND scope_id = ?
-        "#;
+            WHERE org_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4
+            "#,
+        )
+        .bind(org_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
 
-        let rows: Vec<RiskDailyRow> = self
-            .cassandra
-            .execute_typed(query, (org_id, date, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            let notional = row.notional_traded.unwrap_or(0.0);
-            Ok(Some(Decimal::from_f64(notional).ok_or_else(|| anyhow!("Invalid notional value"))?))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn current_daily_metrics(
-        &self,
-        user_id: Uuid,
-        scope_type: &str,
-        scope_id: Uuid,
-        date: &str,
-    ) -> Result<Option<(Decimal, Decimal)>> {
-        let query = r#"
-            SELECT realized_pnl, notional_traded
-            FROM risk_daily_metrics
-            WHERE user_id = ? AND date = ? AND scope_type = ? AND scope_id = ?
-        "#;
-
-        let rows: Vec<RiskDailyRow> = self
-            .cassandra
-            .execute_typed(query, (user_id, date, scope_type, scope_id), Consistency::One)
-            .await?;
-
-        if let Some(row) = rows.into_iter().next() {
-            let pnl = row.realized_pnl.unwrap_or(0.0);
-            let notional = row.notional_traded.unwrap_or(0.0);
-            Ok(Some((
-                Decimal::from_f64(pnl).ok_or_else(|| anyhow!("Invalid pnl value"))?,
-                Decimal::from_f64(notional).ok_or_else(|| anyhow!("Invalid notional value"))?,
-            )))
-        } else {
-            Ok(None)
-        }
+        Ok(row.and_then(|r| r.notional_traded))
     }
 
     async fn set_kill_switch(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
-        let query = r#"
-            UPDATE risk_limits
-            SET kill_switch = true, updated_at = ?
-            WHERE user_id = ? AND scope_type = ? AND scope_id = ?
-        "#;
-
-        self.cassandra
-            .execute_void(
-                query,
-                (Utc::now().timestamp_millis(), user_id, scope_type, scope_id),
-                Consistency::Quorum,
-            )
-            .await?;
+        sqlx::query(
+            "UPDATE risk_limits SET kill_switch = true, updated_at = NOW() WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3",
+        )
+        .bind(user_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .execute(&self.pg_pool)
+        .await?;
 
         Ok(())
     }
 
     async fn set_org_kill_switch(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
-        let query = r#"
-            UPDATE org_risk_limits
-            SET kill_switch = true, updated_at = ?
-            WHERE org_id = ? AND scope_type = ? AND scope_id = ?
-        "#;
-
-        self.cassandra
-            .execute_void(
-                query,
-                (Utc::now().timestamp_millis(), org_id, scope_type, scope_id),
-                Consistency::Quorum,
-            )
-            .await?;
+        sqlx::query(
+            "UPDATE org_risk_limits SET kill_switch = true, updated_at = NOW() WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3",
+        )
+        .bind(org_id)
+        .bind(scope_type)
+        .bind(scope_id)
+        .execute(&self.pg_pool)
+        .await?;
 
         Ok(())
     }
 
     async fn count_active_limit_orders(&self, user_id: Uuid, bot_id: Uuid) -> Result<i32> {
-        let query = r#"
-            SELECT order_id FROM limit_orders WHERE user_id = ? AND bot_id = ? AND is_active = true ALLOW FILTERING
-        "#;
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::BIGINT FROM limit_orders WHERE user_id = $1 AND bot_id = $2 AND is_active = TRUE",
+        )
+        .bind(user_id)
+        .bind(bot_id)
+        .fetch_one(&self.pg_pool)
+        .await?;
 
-        let rows = self
-            .cassandra
-            .execute_rows(query, (user_id, bot_id), Consistency::One)
-            .await?;
-
-        Ok(rows.len() as i32)
+        Ok(count as i32)
     }
 }
 
@@ -836,9 +786,7 @@ fn intersect_lists(limits: &[&RiskLimits]) -> Option<Vec<String>> {
         });
 
     let first = iter.next()?;
-    let intersection = iter.fold(first, |acc, set| {
-        acc.intersection(&set).cloned().collect()
-    });
+    let intersection = iter.fold(first, |acc, set| acc.intersection(&set).cloned().collect());
 
     Some(intersection.into_iter().collect())
 }

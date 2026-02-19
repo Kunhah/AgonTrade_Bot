@@ -39,8 +39,23 @@ async fn main() -> Result<()> {
     let migrations_only = env::var("RUN_MIGRATIONS_ONLY")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    // Initialize Postgres for auth/admin/payment/history domains.
+    let database_url = env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+    let pg_pool = crate::database::create_pool(&database_url)
+        .await
+        .map_err(|e| {
+            error!("Failed to connect to Postgres: {:?}", e);
+            e
+        })?;
+    crate::database::initialize_postgres_schema(&pg_pool)
+        .await
+        .map_err(|e| {
+            error!("Failed to initialize Postgres schema: {:?}", e);
+            e
+        })?;
     if migrations_only {
-        info!("✅ Migrations applied, exiting due to RUN_MIGRATIONS_ONLY");
+        info!("✅ Postgres schema initialized, exiting due to RUN_MIGRATIONS_ONLY");
         return Ok(());
     }
 
@@ -70,8 +85,22 @@ async fn main() -> Result<()> {
             })?,
     );
 
-    let auth_service = Arc::new(AuthService::new(jwt_secret, cassandra.clone()));
-    info!("🔐 Authentication service initialized with database-backed usage tracking");
+    // Initialize Valkey client for distributed bot coordination
+    let valkey = Arc::new(
+        ValkeyClient::from_env()
+            .await
+            .map_err(|e| {
+                error!("Failed to connect to Valkey: {:?}", e);
+                e
+            })?,
+    );
+    let auth_service = Arc::new(AuthService::new(
+        jwt_secret,
+        cassandra.clone(),
+        pg_pool.clone(),
+        valkey.clone(),
+    ));
+    info!("🔐 Authentication service initialized with Valkey-backed rate limiting");
 
     // Optional cleanup: counters don't support TTL, so allow resetting them on startup.
     let reset_counters = env::var("RESET_COUNTERS_ON_START")
@@ -91,15 +120,6 @@ async fn main() -> Result<()> {
     // Create broadcast channel for WebSocket communication
     let (broadcast_tx, _) = broadcast::channel(1000);
 
-    // Initialize Valkey client for distributed bot coordination
-    let valkey = Arc::new(
-        ValkeyClient::from_env()
-            .await
-            .map_err(|e| {
-                error!("Failed to connect to Valkey: {:?}", e);
-                e
-            })?,
-    );
     let bot_cache = Arc::new(BotCacheValkey::new(valkey.clone()));
 
     // Initialize trading engine
@@ -119,7 +139,12 @@ async fn main() -> Result<()> {
 
     // Create API router with authentication
     info!("🛣️ Building REST API router (Axum v0.8 path syntax)...");
-    let api_router = create_router(auth_service.clone(), cassandra.clone());
+    let api_router = create_router(
+        auth_service.clone(),
+        cassandra.clone(),
+        pg_pool.clone(),
+        bot_cache.clone(),
+    );
     info!("✅ REST API router ready");
 
     // Create WebSocket route
@@ -146,6 +171,8 @@ async fn main() -> Result<()> {
     let grpc_state = AppState {
         auth_service: auth_service.clone(),
         cassandra: cassandra.clone(),
+        pg_pool: pg_pool.clone(),
+        bot_cache: bot_cache.clone(),
     };
     let grpc_cors = build_grpc_cors();
     let grpc_service = grpc::grpc_service(grpc_state, broadcast_tx.clone());

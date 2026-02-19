@@ -135,7 +135,7 @@ async fn verify_bot_owner(
         if bot_org != Some(org_id) {
             return Err(StatusCode::FORBIDDEN);
         }
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Viewer)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }

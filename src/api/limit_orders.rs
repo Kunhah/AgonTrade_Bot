@@ -4,41 +4,18 @@ use axum::{
     response::Json,
     Json as JsonBody,
 };
+use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use uuid::Uuid;
-use chrono::Utc;
-use scylla::statement::Consistency;
 use scylla::DeserializeRow;
-use scylla::value::CqlDecimal;
+use sqlx::FromRow;
+use uuid::Uuid;
 
-use crate::models::{CreateLimitOrder, UpdateLimitOrder, LimitOrderResponse};
-use crate::security::auth::UserInfo;
 use crate::api::{lead_scoring, AppState};
-use crate::database::cassandra_helpers::{LimitOrderRow, to_cassandra_decimal, from_cassandra_decimal};
+use crate::models::{CreateLimitOrder, LimitOrderResponse, UpdateLimitOrder};
 use crate::risk::{RiskDecision, RiskService};
+use crate::security::auth::UserInfo;
 
-#[derive(scylla::SerializeRow)]
-struct InsertLimitOrderParams<'a> {
-    user_id: Uuid,
-    order_id: Uuid,
-    bot_id: Uuid,
-    broker: &'a str,
-    symbol: &'a str,
-    order_type: &'a str,
-    is_active: bool,
-    trigger_type: &'a str,
-    trigger_price: Option<CqlDecimal>,
-    trigger_percentage: Option<CqlDecimal>,
-    trigger_market_cap: Option<CqlDecimal>,
-    side: &'a str,
-    quantity: CqlDecimal,
-    max_slippage: CqlDecimal,
-    status: &'a str,
-    created_at: i64,
-    expires_at: Option<i64>,
-}
-
-#[derive(DeserializeRow)]
+#[derive(Debug, DeserializeRow)]
 struct BotOwnerRow {
     broker: String,
     strategy_id: Option<Uuid>,
@@ -47,54 +24,43 @@ struct BotOwnerRow {
     org_id: Option<Uuid>,
 }
 
+#[derive(Debug, FromRow)]
+struct LimitOrderRow {
+    order_id: Uuid,
+    bot_id: Uuid,
+    broker: String,
+    symbol: String,
+    side: String,
+    trigger_type: String,
+    trigger_price: Option<rust_decimal::Decimal>,
+    trigger_percentage: Option<rust_decimal::Decimal>,
+    trigger_market_cap: Option<rust_decimal::Decimal>,
+    quantity: rust_decimal::Decimal,
+    max_slippage: rust_decimal::Decimal,
+    status: String,
+    is_active: bool,
+    created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+}
+
 pub async fn create_limit_order(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
     JsonBody(request): JsonBody<CreateLimitOrder>,
 ) -> Result<Json<LimitOrderResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    let user_id = Uuid::parse_str(&user.id)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    // Verify bot belongs to user
-    let check_q = "SELECT broker, strategy_id, leverage, margin_type, org_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
-    let rows: Vec<BotOwnerRow> = app_state.cassandra
-        .execute_typed(check_q, (user_id, request.bot_id), Consistency::One)
+    let check_q =
+        "SELECT broker, strategy_id, leverage, margin_type, org_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(check_q, (user_id, request.bot_id), scylla::statement::Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
-    let bot = rows.into_iter().next()
-        .ok_or(StatusCode::NOT_FOUND)?;
 
-    // Extract broker
-    let broker: String = bot.broker;
+    let bot = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
 
-    // Generate IDs and timestamps
     let order_id = Uuid::new_v4();
-    let now = Utc::now();
-    let timestamp = now.timestamp() * 1000;
-
-    // Convert decimals
-    let quantity = to_cassandra_decimal(&request.quantity)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let max_slippage = to_cassandra_decimal(&request.max_slippage)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let trigger_price = request.trigger_price
-        .map(|d| to_cassandra_decimal(&d))
-        .transpose()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let trigger_percentage = request.trigger_percentage
-        .map(|d| to_cassandra_decimal(&d))
-        .transpose()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-
-    let trigger_market_cap = request.trigger_market_cap
-        .map(|d| to_cassandra_decimal(&d))
-        .transpose()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let notional = request.trigger_price.map(|price| price * request.quantity);
     let risk_service = RiskService::new(app_state.cassandra.clone());
@@ -123,40 +89,36 @@ pub async fn create_limit_order(
         }
     }
 
-    // Build params struct
-    let params = InsertLimitOrderParams {
-        user_id,
-        order_id,
-        bot_id: request.bot_id,
-        broker: broker.as_str(),
-        symbol: request.symbol.as_str(),
-        order_type: request.trigger_type.as_str(),
-        is_active: true,
-        trigger_type: request.trigger_type.as_str(),
-        trigger_price,
-        trigger_percentage,
-        trigger_market_cap,
-        side: request.side.as_str(),
-        quantity,
-        max_slippage,
-        status: "pending",
-        created_at: timestamp,
-        expires_at: request.expires_at.map(|dt| dt.timestamp() * 1000),
-    };
-
-    // Insert query
-    let insert_q = r#"
+    sqlx::query(
+        r#"
         INSERT INTO limit_orders (
-            user_id, order_id, bot_id, broker, symbol, order_type, is_active,
+            order_id, user_id, bot_id, broker, symbol, order_type, is_active,
             trigger_type, trigger_price, trigger_percentage, trigger_market_cap,
-            side, quantity, max_slippage, status, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    "#;
-
-    app_state.cassandra
-        .execute_void(insert_q, params, Consistency::One)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            side, quantity, max_slippage, status, created_at, updated_at, expires_at
+        ) VALUES (
+            $1, $2, $3, $4, $5, $6, TRUE,
+            $7, $8, $9, $10,
+            $11, $12, $13, 'pending', NOW(), NOW(), $14
+        )
+        "#,
+    )
+    .bind(order_id)
+    .bind(user_id)
+    .bind(request.bot_id)
+    .bind(bot.broker)
+    .bind(&request.symbol)
+    .bind("limit")
+    .bind(&request.trigger_type)
+    .bind(request.trigger_price)
+    .bind(request.trigger_percentage)
+    .bind(request.trigger_market_cap)
+    .bind(&request.side)
+    .bind(request.quantity)
+    .bind(request.max_slippage)
+    .bind(request.expires_at)
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
@@ -180,21 +142,25 @@ pub async fn list_limit_orders(
     Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<Value>>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
-    // Query only user's orders - user_id is partition key, no ALLOW FILTERING needed
-    let query = "SELECT * FROM limit_orders WHERE user_id = ?";
-    
-    let rows: Vec<LimitOrderRow> = app_state.cassandra.execute_typed(query, (user_id,), Consistency::One)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
-    let orders: Vec<Value> = rows.into_iter()
+
+    let rows = sqlx::query_as::<_, LimitOrderRow>(
+        r#"
+        SELECT order_id, bot_id, broker, symbol, side, trigger_type,
+               trigger_price, trigger_percentage, trigger_market_cap,
+               quantity, max_slippage, status, is_active, created_at, expires_at
+        FROM limit_orders
+        WHERE user_id = $1
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let orders = rows
+        .into_iter()
         .map(|row| {
-            let quantity = from_cassandra_decimal(row.quantity).ok();
-            let max_slippage = from_cassandra_decimal(row.max_slippage).ok();
-            let trigger_price = row.trigger_price
-                .and_then(|d| from_cassandra_decimal(d).ok());
-            
             json!({
                 "order_id": row.order_id,
                 "bot_id": row.bot_id,
@@ -202,9 +168,11 @@ pub async fn list_limit_orders(
                 "symbol": row.symbol,
                 "side": row.side,
                 "trigger_type": row.trigger_type,
-                "trigger_price": trigger_price,
-                "quantity": quantity,
-                "max_slippage": max_slippage,
+                "trigger_price": row.trigger_price,
+                "trigger_percentage": row.trigger_percentage,
+                "trigger_market_cap": row.trigger_market_cap,
+                "quantity": row.quantity,
+                "max_slippage": row.max_slippage,
                 "status": row.status,
                 "is_active": row.is_active,
                 "created_at": row.created_at,
@@ -212,7 +180,7 @@ pub async fn list_limit_orders(
             })
         })
         .collect();
-    
+
     Ok(Json(orders))
 }
 
@@ -222,34 +190,39 @@ pub async fn get_limit_order(
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<Value>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
-    // SECURITY: Query with both partition key (user_id) AND clustering key (order_id)
-    let query = "SELECT * FROM limit_orders WHERE user_id = ? AND order_id = ?";
-    
-    let rows: Vec<LimitOrderRow> = app_state.cassandra.execute_typed(query, (user_id, order_id), Consistency::One)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
-    let order_row = rows.into_iter().next()
-        .ok_or(StatusCode::NOT_FOUND)?;
-    
-    let quantity = from_cassandra_decimal(order_row.quantity)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let max_slippage = from_cassandra_decimal(order_row.max_slippage)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+
+    let row = sqlx::query_as::<_, LimitOrderRow>(
+        r#"
+        SELECT order_id, bot_id, broker, symbol, side, trigger_type,
+               trigger_price, trigger_percentage, trigger_market_cap,
+               quantity, max_slippage, status, is_active, created_at, expires_at
+        FROM limit_orders
+        WHERE user_id = $1 AND order_id = $2
+        "#,
+    )
+    .bind(user_id)
+    .bind(order_id)
+    .fetch_optional(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+
     Ok(Json(json!({
-        "order_id": order_row.order_id,
-        "bot_id": order_row.bot_id,
-        "broker": order_row.broker,
-        "symbol": order_row.symbol,
-        "side": order_row.side,
-        "trigger_type": order_row.trigger_type,
-        "quantity": quantity,
-        "max_slippage": max_slippage,
-        "status": order_row.status,
-        "is_active": order_row.is_active,
-        "created_at": order_row.created_at,
+        "order_id": row.order_id,
+        "bot_id": row.bot_id,
+        "broker": row.broker,
+        "symbol": row.symbol,
+        "side": row.side,
+        "trigger_type": row.trigger_type,
+        "trigger_price": row.trigger_price,
+        "trigger_percentage": row.trigger_percentage,
+        "trigger_market_cap": row.trigger_market_cap,
+        "quantity": row.quantity,
+        "max_slippage": row.max_slippage,
+        "status": row.status,
+        "is_active": row.is_active,
+        "created_at": row.created_at,
+        "expires_at": row.expires_at,
     })))
 }
 
@@ -260,44 +233,49 @@ pub async fn update_limit_order(
     JsonBody(request): JsonBody<UpdateLimitOrder>,
 ) -> Result<Json<LimitOrderResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
-    // First verify order belongs to user
-    let check_query = "SELECT order_id FROM limit_orders WHERE user_id = ? AND order_id = ?";
-    let check_result = app_state.cassandra.execute_rows(check_query, (user_id, order_id), Consistency::One)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
-    if check_result.is_empty() {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    
-    // Build dynamic UPDATE query based on provided fields
-    let mut updates = vec![];
-    let mut values: Vec<String> = vec![];
-    
-    if let Some(is_active) = request.is_active {
-        updates.push("is_active = ?");
-        values.push(is_active.to_string());
-    }
-    
-    if updates.is_empty() {
+
+    if request.is_active.is_none()
+        && request.trigger_price.is_none()
+        && request.trigger_percentage.is_none()
+        && request.trigger_market_cap.is_none()
+        && request.quantity.is_none()
+        && request.max_slippage.is_none()
+        && request.expires_at.is_none()
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    
-    let update_query = format!(
-        "UPDATE limit_orders SET {}, updated_at = ? WHERE user_id = ? AND order_id = ?",
-        updates.join(", ")
-    );
-    
-    let now = Utc::now().timestamp() * 1000;
-    
-    // For now, simplified update - in production would handle all UpdateLimitOrder fields
-    if let Some(is_active) = request.is_active {
-        app_state.cassandra.execute_rows(&update_query, (is_active, now, user_id, order_id), Consistency::One)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE limit_orders
+        SET is_active = COALESCE($1, is_active),
+            trigger_price = COALESCE($2, trigger_price),
+            trigger_percentage = COALESCE($3, trigger_percentage),
+            trigger_market_cap = COALESCE($4, trigger_market_cap),
+            quantity = COALESCE($5, quantity),
+            max_slippage = COALESCE($6, max_slippage),
+            expires_at = COALESCE($7, expires_at),
+            updated_at = NOW()
+        WHERE user_id = $8 AND order_id = $9
+        "#,
+    )
+    .bind(request.is_active)
+    .bind(request.trigger_price)
+    .bind(request.trigger_percentage)
+    .bind(request.trigger_market_cap)
+    .bind(request.quantity)
+    .bind(request.max_slippage)
+    .bind(request.expires_at)
+    .bind(user_id)
+    .bind(order_id)
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if updated.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
     }
-    
+
     Ok(Json(LimitOrderResponse {
         success: true,
         message: "Limit order updated successfully".to_string(),
@@ -312,14 +290,18 @@ pub async fn delete_limit_order(
     Path(order_id): Path<Uuid>,
 ) -> Result<Json<LimitOrderResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
-    // SECURITY: Delete with both partition key (user_id) AND clustering key (order_id)
-    let query = "DELETE FROM limit_orders WHERE user_id = ? AND order_id = ?";
-    
-    app_state.cassandra.execute_rows(query, (user_id, order_id), Consistency::One)
+
+    let deleted = sqlx::query("DELETE FROM limit_orders WHERE user_id = $1 AND order_id = $2")
+        .bind(user_id)
+        .bind(order_id)
+        .execute(&app_state.pg_pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+
+    if deleted.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
     Ok(Json(LimitOrderResponse {
         success: true,
         message: "Limit order deleted successfully".to_string(),

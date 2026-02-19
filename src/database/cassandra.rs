@@ -1,23 +1,26 @@
 use anyhow::{Context, Result};
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
+use scylla::statement::prepared::PreparedStatement;
 use scylla::statement::Consistency;
-use scylla::statement::Statement;
 use scylla::serialize::row::SerializeRow;
 use scylla::value::Row;
-use scylla::response::query_result::QueryResult;
 use scylla::deserialize::row::DeserializeRow;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tracing::{info, error};
+use tokio::sync::RwLock;
+use tracing::{info, warn};
 
 pub struct CassandraClient {
     session: Arc<Session>,
+    prepared_cache: Arc<RwLock<HashMap<String, PreparedStatement>>>,
 }
 
 impl Clone for CassandraClient {
     fn clone(&self) -> Self {
         Self {
             session: Arc::clone(&self.session),
+            prepared_cache: Arc::clone(&self.prepared_cache),
         }
     }
 }
@@ -41,6 +44,7 @@ impl CassandraClient {
         
         let client = CassandraClient {
             session: Arc::new(session),
+            prepared_cache: Arc::new(RwLock::new(HashMap::new())),
         };
         
         client.initialize_keyspace(keyspace).await?;
@@ -102,6 +106,12 @@ impl CassandraClient {
     
     async fn initialize_schema(&self) -> Result<()> {
         info!("📊 Initializing Cassandra schema for trading data and analytics");
+
+        // Legacy cleanup: limit_orders is canonical in Postgres.
+        self.session
+            .query_unpaged("DROP TABLE IF EXISTS limit_orders", &[])
+            .await
+            .context("Failed dropping legacy Cassandra limit_orders table")?;
         
         let schema_queries = vec![
             // Trading bots table - partitioned by user_id for efficient user queries
@@ -193,7 +203,7 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (bot_id ASC)
               AND comment = 'Trading bots configuration and performance data - QUORUM consistency'
             "#,
-            
+
             // Trading history table - time-series data partitioned by bot_id
             r#"
             CREATE TABLE IF NOT EXISTS trading_history (
@@ -211,7 +221,7 @@ impl CassandraClient {
               AND comment = 'Time-series trading history for analytical queries'
               AND default_time_to_live = 7776000
             "#,
-
+            
             r#"
             CREATE TABLE IF NOT EXISTS bot_performance_counters (
             bot_id uuid PRIMARY KEY,
@@ -428,43 +438,6 @@ impl CassandraClient {
                 
                 PRIMARY KEY (user_id, config_id)
             ) WITH comment = 'Copy trading wallet configurations with filters and stats'
-            "#,
-            
-            // Limit Orders - trigger-based automated trading
-            r#"
-            CREATE TABLE IF NOT EXISTS limit_orders (
-                user_id uuid,
-                order_id uuid,
-                bot_id uuid,
-                broker text,
-                symbol text,
-                order_type text,
-                is_active boolean,
-                
-                -- Trigger conditions
-                trigger_type text,
-                trigger_price decimal,
-                trigger_percentage decimal,
-                trigger_market_cap decimal,
-                
-                -- Order parameters
-                side text,
-                quantity decimal,
-                max_slippage decimal,
-                
-                -- Execution tracking
-                status text,
-                triggered_at timestamp,
-                executed_at timestamp,
-                executed_price decimal,
-                executed_quantity decimal,
-                
-                created_at timestamp,
-                expires_at timestamp,
-                
-                PRIMARY KEY (user_id, order_id)
-            ) WITH CLUSTERING ORDER BY (order_id DESC)
-              AND comment = 'Limit orders with price/percentage/market-cap triggers'
             "#,
             
             // DCA Strategies - dollar-cost averaging schedules
@@ -720,409 +693,6 @@ impl CassandraClient {
             ) WITH comment = 'Trade execution tasks'
             "#,
 
-            // Users table - Core user data with QUORUM consistency for security
-            r#"
-            CREATE TABLE IF NOT EXISTS users (
-                user_id uuid PRIMARY KEY,
-                username text,
-                email text,
-                password_hash text,
-                tier text,
-                is_active boolean,
-                email_verified boolean,
-                two_factor_enabled boolean,
-                two_factor_secret text,
-                created_at timestamp,
-                updated_at timestamp,
-                last_login_at timestamp
-            ) WITH comment = 'User accounts - QUORUM consistency for auth operations'
-            "#,
-            
-            // Users by email - for login lookups
-            r#"
-            CREATE TABLE IF NOT EXISTS users_by_email (
-                email text PRIMARY KEY,
-                user_id uuid
-            ) WITH comment = 'Email to user_id lookup for login'
-            "#,
-            
-            // Users by username - for username uniqueness checks
-            r#"
-            CREATE TABLE IF NOT EXISTS users_by_username (
-                username text PRIMARY KEY,
-                user_id uuid
-            ) WITH comment = 'Username to user_id lookup for uniqueness'
-            "#,
-            
-            // Auth tokens table - JWT refresh tokens with TTL
-            r#"
-            CREATE TABLE IF NOT EXISTS auth_tokens (
-                user_id uuid,
-                token_id uuid,
-                token_hash text,
-                device_info text,
-                ip_address text,
-                is_revoked boolean,
-                created_at timestamp,
-                expires_at timestamp,
-                last_used_at timestamp,
-                PRIMARY KEY (user_id, token_id)
-            ) WITH CLUSTERING ORDER BY (token_id DESC)
-              AND default_time_to_live = 2592000
-              AND comment = 'JWT refresh tokens with 30-day TTL'
-            "#,
-            
-            // User API keys - for programmatic access
-            r#"
-            CREATE TABLE IF NOT EXISTS user_api_keys (
-                user_id uuid,
-                key_id uuid,
-                key_hash text,
-                key_name text,
-                permissions list<text>,
-                is_active boolean,
-                last_used_at timestamp,
-                created_at timestamp,
-                expires_at timestamp,
-                PRIMARY KEY (user_id, key_id)
-            ) WITH CLUSTERING ORDER BY (key_id DESC)
-              AND comment = 'User API keys for programmatic access'
-            "#,
-
-            // API product key reverse lookup (hash -> owner and permissions)
-            r#"
-            CREATE TABLE IF NOT EXISTS api_product_keys_by_hash (
-                key_hash text PRIMARY KEY,
-                user_id uuid,
-                key_id uuid,
-                key_name text,
-                permissions list<text>,
-                is_active boolean,
-                created_at timestamp,
-                last_used_at timestamp
-            ) WITH comment = 'Reverse lookup for API product keys by hashed key value'
-            "#,
-
-            // Shared credit wallet across all productized API endpoints
-            r#"
-            CREATE TABLE IF NOT EXISTS user_api_credit_wallet (
-                user_id uuid PRIMARY KEY,
-                available_credits int,
-                used_credits int,
-                updated_at timestamp
-            ) WITH comment = 'Shared API credit wallet per user across all products'
-            "#,
-
-            // Product API usage audit trail
-            r#"
-            CREATE TABLE IF NOT EXISTS api_product_usage (
-                user_id uuid,
-                usage_date text,
-                usage_id uuid,
-                product_id text,
-                route text,
-                credits_spent int,
-                auth_mode text,
-                api_key_id uuid,
-                created_at timestamp,
-                PRIMARY KEY ((user_id, usage_date), usage_id)
-            ) WITH CLUSTERING ORDER BY (usage_id DESC)
-              AND comment = 'Usage log for productized API calls and credit charges'
-            "#,
-            
-            // Rate limiting - track API usage per user
-            r#"
-            CREATE TABLE IF NOT EXISTS rate_limit_counters (
-                user_id uuid,
-                action text,
-                window_start timestamp,
-                count counter,
-                PRIMARY KEY ((user_id, action), window_start)
-            ) WITH CLUSTERING ORDER BY (window_start DESC)
-              AND comment = 'Rate limiting counters with 24-hour TTL'
-            "#,
-            //AND default_time_to_live = 86400
-            
-            // User tier configurations - cached tier limits
-            r#"
-            CREATE TABLE IF NOT EXISTS user_tier_limits (
-                tier text PRIMARY KEY,
-                max_bots int,
-                max_api_calls_per_minute int,
-                max_trades_per_day int,
-                features_enabled list<text>,
-                created_at timestamp,
-                updated_at timestamp
-            ) WITH comment = 'Tier-based rate limits and feature access'
-            "#,
-
-            // Credential vault - encrypted exchange API keys per user
-            r#"
-            CREATE TABLE IF NOT EXISTS credential_vault (
-                user_id uuid,
-                credential_id uuid,
-                broker text,
-                label text,
-                api_key_encrypted text,
-                secret_key_encrypted text,
-                passphrase_encrypted text,
-                is_active boolean,
-                created_at timestamp,
-                updated_at timestamp,
-                rotated_at timestamp,
-                PRIMARY KEY (user_id, credential_id)
-            ) WITH CLUSTERING ORDER BY (credential_id DESC)
-              AND comment = 'Encrypted exchange credentials vault'
-            "#,
-
-            // Org credential vault - encrypted exchange API keys per org
-            r#"
-            CREATE TABLE IF NOT EXISTS org_credential_vault (
-                org_id uuid,
-                credential_id uuid,
-                broker text,
-                label text,
-                api_key_encrypted text,
-                secret_key_encrypted text,
-                passphrase_encrypted text,
-                is_active boolean,
-                created_at timestamp,
-                updated_at timestamp,
-                rotated_at timestamp,
-                PRIMARY KEY (org_id, credential_id)
-            ) WITH CLUSTERING ORDER BY (credential_id DESC)
-              AND comment = 'Encrypted exchange credentials vault (org scoped)'
-            "#,
-
-            // Credential access audit trail
-            r#"
-            CREATE TABLE IF NOT EXISTS credential_access_log (
-                user_id uuid,
-                credential_id uuid,
-                access_id uuid,
-                actor_id uuid,
-                action text,
-                ip_address text,
-                user_agent text,
-                created_at timestamp,
-                PRIMARY KEY ((user_id, credential_id), access_id)
-            ) WITH CLUSTERING ORDER BY (access_id DESC)
-              AND comment = 'Audit trail for credential usage'
-            "#,
-
-            // Org credential access audit trail
-            r#"
-            CREATE TABLE IF NOT EXISTS org_credential_access_log (
-                org_id uuid,
-                credential_id uuid,
-                access_id uuid,
-                actor_id uuid,
-                action text,
-                ip_address text,
-                user_agent text,
-                created_at timestamp,
-                PRIMARY KEY ((org_id, credential_id), access_id)
-            ) WITH CLUSTERING ORDER BY (access_id DESC)
-              AND comment = 'Audit trail for org credential usage'
-            "#,
-
-            // Risk limits per user/bot/strategy scope
-            r#"
-            CREATE TABLE IF NOT EXISTS risk_limits (
-                user_id uuid,
-                scope_type text,   -- user, bot, strategy
-                scope_id uuid,     -- user_id/bot_id/strategy_id
-                max_position_size decimal,
-                max_daily_loss decimal,
-                max_notional_per_order decimal,
-                max_daily_notional decimal,
-                max_open_orders int,
-                max_leverage int,
-                allowed_margin_types list<text>,
-                kill_switch boolean,
-                is_paused boolean,
-                updated_at timestamp,
-                PRIMARY KEY ((user_id), scope_type, scope_id)
-            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
-              AND comment = 'Risk limits and kill switches per scope'
-            "#,
-
-            // Risk limits per org scope
-            r#"
-            CREATE TABLE IF NOT EXISTS org_risk_limits (
-                org_id uuid,
-                scope_type text,   -- org, bot, strategy
-                scope_id uuid,     -- org_id/bot_id/strategy_id
-                max_position_size decimal,
-                max_daily_loss decimal,
-                max_notional_per_order decimal,
-                max_daily_notional decimal,
-                max_open_orders int,
-                max_leverage int,
-                allowed_margin_types list<text>,
-                kill_switch boolean,
-                is_paused boolean,
-                updated_at timestamp,
-                PRIMARY KEY ((org_id), scope_type, scope_id)
-            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
-              AND comment = 'Org-level risk limits and kill switches'
-            "#,
-
-            // Risk daily metrics for loss/exposure tracking
-            r#"
-            CREATE TABLE IF NOT EXISTS risk_daily_metrics (
-                user_id uuid,
-                date text,         -- YYYY-MM-DD in UTC
-                scope_type text,   -- user, bot, strategy
-                scope_id uuid,
-                realized_pnl double,
-                notional_traded double,
-                updated_at timestamp,
-                PRIMARY KEY ((user_id, date), scope_type, scope_id)
-            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
-              AND comment = 'Daily risk metrics for loss and exposure'
-            "#,
-
-            // Org-level daily risk metrics
-            r#"
-            CREATE TABLE IF NOT EXISTS org_risk_daily_metrics (
-                org_id uuid,
-                date text,         -- YYYY-MM-DD in UTC
-                scope_type text,   -- org, bot, strategy
-                scope_id uuid,
-                realized_pnl double,
-                notional_traded double,
-                updated_at timestamp,
-                PRIMARY KEY ((org_id, date), scope_type, scope_id)
-            ) WITH CLUSTERING ORDER BY (scope_type ASC, scope_id ASC)
-              AND comment = 'Org daily risk metrics for loss and exposure'
-            "#,
-
-            // Order lifecycle events for compliance/audit
-            r#"
-            CREATE TABLE IF NOT EXISTS order_lifecycle_events (
-                user_id uuid,
-                order_id text,
-                event_id uuid,
-                status text,
-                reason text,
-                metadata text,
-                created_at timestamp,
-                PRIMARY KEY ((user_id, order_id), event_id)
-            ) WITH CLUSTERING ORDER BY (event_id DESC)
-              AND comment = 'Order lifecycle event log'
-            "#,
-
-            // Org order lifecycle events for compliance/audit
-            r#"
-            CREATE TABLE IF NOT EXISTS org_order_lifecycle_events (
-                org_id uuid,
-                order_id text,
-                event_id uuid,
-                status text,
-                reason text,
-                metadata text,
-                created_at timestamp,
-                PRIMARY KEY ((org_id, order_id), event_id)
-            ) WITH CLUSTERING ORDER BY (event_id DESC)
-              AND comment = 'Org order lifecycle event log'
-            "#,
-
-            // Immutable audit events
-            r#"
-            CREATE TABLE IF NOT EXISTS audit_events (
-                user_id uuid,
-                event_id uuid,
-                actor_id uuid,
-                action text,
-                resource text,
-                metadata text,
-                created_at timestamp,
-                PRIMARY KEY (user_id, event_id)
-            ) WITH CLUSTERING ORDER BY (event_id DESC)
-              AND comment = 'Immutable audit log'
-            "#,
-
-            // Org immutable audit events
-            r#"
-            CREATE TABLE IF NOT EXISTS org_audit_events (
-                org_id uuid,
-                event_id uuid,
-                actor_id uuid,
-                action text,
-                resource text,
-                metadata text,
-                created_at timestamp,
-                PRIMARY KEY (org_id, event_id)
-            ) WITH CLUSTERING ORDER BY (event_id DESC)
-              AND comment = 'Immutable audit log (org scoped)'
-            "#,
-
-            // Organizations
-            r#"
-            CREATE TABLE IF NOT EXISTS organizations (
-                org_id uuid PRIMARY KEY,
-                name text,
-                status text,
-                created_at timestamp,
-                updated_at timestamp
-            ) WITH comment = 'Organizations / tenants'
-            "#,
-
-            // Org memberships
-            r#"
-            CREATE TABLE IF NOT EXISTS org_memberships (
-                org_id uuid,
-                user_id uuid,
-                role text,
-                status text,
-                created_at timestamp,
-                updated_at timestamp,
-                PRIMARY KEY (org_id, user_id)
-            ) WITH comment = 'Org membership with RBAC roles'
-            "#,
-
-            // Org memberships by user
-            r#"
-            CREATE TABLE IF NOT EXISTS org_memberships_by_user (
-                user_id uuid,
-                org_id uuid,
-                role text,
-                status text,
-                created_at timestamp,
-                updated_at timestamp,
-                PRIMARY KEY (user_id, org_id)
-            ) WITH comment = 'Org memberships indexed by user'
-            "#,
-
-            // Business access requests (enterprise intake)
-            r#"
-            CREATE TABLE IF NOT EXISTS business_requests (
-                request_id uuid PRIMARY KEY,
-                org_name text,
-                contact_name text,
-                contact_email text,
-                contact_role text,
-                deployment text,
-                volume_estimate text,
-                notes text,
-                status text,
-                created_at timestamp
-            ) WITH comment = 'Enterprise access requests from landing page'
-            "#,
-
-            // Daily user usage counters per action (used by rate limits and lead scoring)
-            r#"
-            CREATE TABLE IF NOT EXISTS user_usage (
-                user_id uuid,
-                usage_date text,  -- YYYY-MM-DD
-                action text,
-                usage_count int,
-                updated_at timestamp,
-                PRIMARY KEY ((user_id, usage_date), action)
-            ) WITH comment = 'Per-user daily action counters'
-            "#,
-
             // Lead profile for registered users (score snapshot + engagement counters)
             r#"
             CREATE TABLE IF NOT EXISTS lead_user_metrics (
@@ -1371,6 +941,7 @@ impl CassandraClient {
 
         self.ensure_portfolio_onchain_columns().await?;
         self.ensure_portfolio_source_columns().await?;
+        self.optimize_table_options().await?;
 
         // Create index on id for single-column lookups.
         if let Err(err) = self
@@ -1395,7 +966,6 @@ impl CassandraClient {
         info!("   - user_monthly_analytics: Partitioned by user_id (ONE consistency)");
         info!("   - bot_daily_performance: Partitioned by bot_id (1 year TTL, ONE consistency)");
         info!("   - copy_trading_configs: Partitioned by user_id (ONE consistency)");
-        info!("   - limit_orders: Partitioned by user_id (ONE consistency)");
         info!("   - dca_strategies: Partitioned by user_id (ONE consistency)");
         info!("   - sniper_configs: Partitioned by user_id (ONE consistency)");
         info!("   - portfolio_holdings: Partitioned by user_id/source/token (ONE consistency)");
@@ -1403,6 +973,26 @@ impl CassandraClient {
         info!("   - portfolio_onchain_investments: Partitioned by user_id (ONE consistency)");
         info!("   - copy_trade_executions: Partitioned by config_id (90 day TTL, ONE consistency)");
         
+        Ok(())
+    }
+
+    async fn optimize_table_options(&self) -> Result<()> {
+        // Apply compaction options that fit append-heavy time-series/event tables.
+        // This is best-effort to keep startup resilient across mixed cluster configs.
+        let alters = [
+            "ALTER TABLE trading_history WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'} AND gc_grace_seconds = 86400",
+            "ALTER TABLE technical_indicators WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'} AND gc_grace_seconds = 86400",
+            "ALTER TABLE bot_daily_performance WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'} AND gc_grace_seconds = 86400",
+            "ALTER TABLE copy_trade_executions WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'} AND gc_grace_seconds = 86400",
+            "ALTER TABLE lead_events_by_user WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'}",
+            "ALTER TABLE lead_events_by_email WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'}",
+        ];
+
+        for alter in alters {
+            if let Err(err) = self.session.query_unpaged(alter, &[]).await {
+                warn!("Skipping Cassandra table option optimization '{}': {}", alter, err);
+            }
+        }
         Ok(())
     }
 
@@ -1464,17 +1054,43 @@ impl CassandraClient {
         Arc::clone(&self.session)
     }
 
+    async fn prepared_statement(
+        &self,
+        query: &str,
+        consistency: Consistency,
+    ) -> Result<PreparedStatement> {
+        if let Some(existing) = self.prepared_cache.read().await.get(query).cloned() {
+            let mut prepared = existing;
+            prepared.set_consistency(consistency);
+            return Ok(prepared);
+        }
+
+        let prepared = self
+            .session
+            .prepare(query)
+            .await
+            .context("Failed preparing Cassandra statement")?;
+
+        self.prepared_cache
+            .write()
+            .await
+            .insert(query.to_string(), prepared.clone());
+
+        let mut configured = prepared;
+        configured.set_consistency(consistency);
+        Ok(configured)
+    }
+
     pub async fn execute_void(
         &self,
         query: &str,
         params: impl SerializeRow,
         consistency: Consistency,
     ) -> Result<()> {
-        let mut stmt = Statement::new(query);
-        stmt.set_consistency(consistency);
+        let prepared = self.prepared_statement(query, consistency).await?;
 
         self.session
-            .query_unpaged(stmt, params)
+            .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra write query")?;
 
@@ -1487,13 +1103,11 @@ impl CassandraClient {
         params: impl SerializeRow,
         consistency: Consistency,
     ) -> Result<Vec<Row>> {
-
-        let mut stmt = Statement::new(query);
-        stmt.set_consistency(consistency);
+        let prepared = self.prepared_statement(query, consistency).await?;
 
         // First get QueryResult
         let qr = self.session
-            .query_unpaged(stmt, params)
+            .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra query")?;
 
@@ -1522,11 +1136,10 @@ impl CassandraClient {
     where
         T: for<'r> DeserializeRow<'r, 'r>,
     {
-        let mut stmt = Statement::new(query);
-        stmt.set_consistency(consistency);
+        let prepared = self.prepared_statement(query, consistency).await?;
 
         let qr = self.session
-            .query_unpaged(stmt, params)
+            .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra query")?;
 

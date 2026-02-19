@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Extension, Path, Query},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
 };
@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::models::User;
+use crate::api::AppState;
+use crate::security::auth::UserInfo;
 
 // Swap request/response types
 #[derive(Debug, Deserialize)]
@@ -104,25 +105,64 @@ pub async fn get_transaction_status(
 /// Get user's swap history (AUTHENTICATED - requires JWT)
 /// Authenticated users get access to their historical swaps and analytics
 pub async fn get_user_swap_history(
-    Extension(user): Extension<User>,
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<Value>>, StatusCode> {
-    // JWT middleware already validated authentication
-    
-    // TODO: Query Cassandra for user's swap history
-    // For now, return empty array
-    Ok(Json(vec![]))
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let rows = sqlx::query_as::<_, (Uuid, String, String, i32, chrono::DateTime<chrono::Utc>)>(
+        r#"
+        SELECT usage_id, product_id, route, credits_spent, created_at
+        FROM api_product_usage
+        WHERE user_id = $1
+          AND (route LIKE '/api/solana/%' OR route LIKE '/api/products/dex/solana/%')
+        ORDER BY created_at DESC
+        LIMIT 200
+        "#,
+    )
+    .bind(user_id)
+    .fetch_all(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let payload = rows
+        .into_iter()
+        .map(|(usage_id, product_id, route, credits_spent, created_at)| {
+            json!({
+                "usage_id": usage_id,
+                "product_id": product_id,
+                "route": route,
+                "credits_spent": credits_spent,
+                "timestamp": created_at,
+            })
+        })
+        .collect();
+
+    Ok(Json(payload))
 }
 
 /// Get user's swap analytics (AUTHENTICATED - requires JWT)
 /// Provides profitability metrics, volume stats, token preferences
 pub async fn get_user_analytics(
-    Extension(user): Extension<User>,
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Value>, StatusCode> {
-    // JWT middleware already validated authentication
-    
-    // TODO: Calculate analytics from Cassandra data
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let row = sqlx::query_as::<_, (i64, i64)>(
+        r#"
+        SELECT COUNT(*)::BIGINT AS total_swaps, COALESCE(SUM(credits_spent), 0)::BIGINT AS total_credits
+        FROM api_product_usage
+        WHERE user_id = $1
+          AND (route LIKE '/api/solana/%' OR route LIKE '/api/products/dex/solana/%')
+        "#,
+    )
+    .bind(user_id)
+    .fetch_one(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     Ok(Json(json!({
-        "total_swaps": 0,
+        "total_swaps": row.0,
+        "total_product_credits_spent": row.1,
         "total_volume_usd": "0.00",
         "total_profit_usd": "0.00",
         "average_price_impact": 0.0,

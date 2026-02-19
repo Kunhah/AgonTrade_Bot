@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     response::Json,
 };
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -185,17 +186,26 @@ pub async fn get_free_tier_usage(
 
     let tier = user.tier;
     let limits = TierLimits::for_tier(&tier);
-    let today = chrono::Utc::now().date_naive().format("%Y-%m-%d").to_string();
+    let today_date = chrono::Utc::now().date_naive();
+    let today = today_date.format("%Y-%m-%d").to_string();
+    let cache_key = format!("usage:snapshot:{}:{}", user_id, today);
 
-    let usage_rows: Vec<(String, i32)> = state
-        .cassandra
-        .execute_typed(
-            "SELECT action, usage_count FROM user_usage WHERE user_id = ? AND usage_date = ?",
-            (user_id, today.clone()),
-            scylla::statement::Consistency::One,
-        )
-        .await
-        .unwrap_or_default();
+    if let Ok(mut conn) = state.auth_service.valkey.get_conn().await {
+        if let Ok(Some(cached)) = conn.get::<_, Option<String>>(&cache_key).await {
+            if let Ok(payload) = serde_json::from_str::<Value>(&cached) {
+                return Json(payload);
+            }
+        }
+    }
+
+    let usage_rows = sqlx::query_as::<_, (String, i32)>(
+        "SELECT action, usage_count FROM user_usage WHERE user_id = $1 AND usage_date = $2",
+    )
+    .bind(user_id)
+    .bind(today_date)
+    .fetch_all(&state.pg_pool)
+    .await
+    .unwrap_or_default();
 
     let mut usage_map: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
     for (action, count) in usage_rows {
@@ -219,7 +229,7 @@ pub async fn get_free_tier_usage(
         .map(|dt| format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
         .unwrap_or_else(|| "unknown".to_string());
 
-    Json(json!({
+    let payload = json!({
         "tier": tier_name,
         "usage_date": today,
         "usage": {
@@ -233,7 +243,15 @@ pub async fn get_free_tier_usage(
             "trading_calls": { "used": usage_map.get("buy_trade").copied().unwrap_or(0) + usage_map.get("sell_trade").copied().unwrap_or(0), "limit": limits.trading_calls_per_day as i32 }
         },
         "resets_at": resets_at
-    }))
+    });
+
+    if let Ok(mut conn) = state.auth_service.valkey.get_conn().await {
+        let _: redis::RedisResult<()> = conn
+            .set_ex(&cache_key, payload.to_string(), 15_u64)
+            .await;
+    }
+
+    Json(payload)
 }
 
 fn tier_label(tier: &UserTier) -> &'static str {

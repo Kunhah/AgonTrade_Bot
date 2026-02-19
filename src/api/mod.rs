@@ -33,17 +33,28 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use crate::security::auth::{AuthService, jwt_auth_middleware, create_rate_limit_middleware};
+use sqlx::PgPool;
+use crate::database::BotCacheValkey;
 
 #[derive(Clone)]
 pub struct AppState {
     pub auth_service: Arc<AuthService>,
     pub cassandra: Arc<crate::database::cassandra::CassandraClient>,
+    pub pg_pool: PgPool,
+    pub bot_cache: Arc<BotCacheValkey>,
 }
 
-pub fn create_router(auth_service: Arc<AuthService>, cassandra: Arc<crate::database::cassandra::CassandraClient>) -> Router {
+pub fn create_router(
+    auth_service: Arc<AuthService>,
+    cassandra: Arc<crate::database::cassandra::CassandraClient>,
+    pg_pool: PgPool,
+    bot_cache: Arc<BotCacheValkey>,
+) -> Router {
     let app_state = AppState {
         auth_service: auth_service.clone(),
         cassandra,
+        pg_pool,
+        bot_cache,
     };
     // Create public routes (no authentication required)
     // These endpoints collect 0.97% fee on-chain via smart contract

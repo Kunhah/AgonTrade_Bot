@@ -59,7 +59,7 @@ pub async fn upsert_risk_limits(
     };
 
     if let Some(org_id) = request.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Admin)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
         service
@@ -84,7 +84,7 @@ pub async fn get_risk_limits(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let service = RiskService::new(app_state.cassandra.clone());
     let limits = if let Some(org_id) = request.org_id {
-        require_org_role(&app_state.cassandra, org_id, user_id, OrgRole::Viewer)
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
         service

@@ -5,6 +5,7 @@ use uuid::Uuid;
 use anyhow::{Result, anyhow};
 use std::env;
 use std::collections::HashMap;
+use redis::AsyncCommands;
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, StatusCode},
@@ -14,27 +15,12 @@ use axum::{
 };
 use serde_json::json;
 use scylla::statement::Consistency;
+use sqlx::PgPool;
+use sqlx::Row;
 
 use crate::database::cassandra::CassandraClient;
+use crate::database::{RateLimitCache, SessionCache, ValkeyClient};
 use std::sync::Arc;
-use scylla::DeserializeRow;
-
-#[derive(DeserializeRow)]
-struct TierRow {
-    tier: Option<String>,
-}
-
-#[derive(DeserializeRow)]
-struct UsageRow {
-    action: String,
-    usage_count: i32,
-}
-
-#[derive(DeserializeRow)]
-struct AppliedRow {
-    #[scylla(rename = "[applied]")]
-    applied: bool,
-}
 
 /// User subscription tiers with different limits
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -130,39 +116,36 @@ impl OrgRole {
     }
 }
 
-#[derive(DeserializeRow)]
-struct OrgMembershipRow {
-    role: String,
-    status: Option<String>,
-}
-
 pub async fn get_org_role(
-    cassandra: &CassandraClient,
+    pg_pool: &PgPool,
     org_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<OrgRole>> {
-    let query = "SELECT role, status FROM org_memberships WHERE org_id = ? AND user_id = ?";
-    let rows: Vec<OrgMembershipRow> = cassandra
-        .execute_typed(query, (org_id, user_id), Consistency::One)
+    let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT role, status FROM org_memberships WHERE org_id = $1 AND user_id = $2",
+    )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_all(pg_pool)
         .await?;
-    if let Some(row) = rows.into_iter().next() {
-        if let Some(status) = row.status.as_ref() {
+    if let Some((role, status)) = rows.into_iter().next() {
+        if let Some(status) = status.as_ref() {
             if status.eq_ignore_ascii_case("suspended") {
                 return Ok(None);
             }
         }
-        return Ok(Some(OrgRole::from_str(&row.role)));
+        return Ok(Some(OrgRole::from_str(&role)));
     }
     Ok(None)
 }
 
 pub async fn require_org_role(
-    cassandra: &CassandraClient,
+    pg_pool: &PgPool,
     org_id: Uuid,
     user_id: Uuid,
     required: OrgRole,
 ) -> Result<()> {
-    let role = get_org_role(cassandra, org_id, user_id).await?;
+    let role = get_org_role(pg_pool, org_id, user_id).await?;
     match role {
         Some(role) if role.meets(required) => Ok(()),
         _ => Err(anyhow!("Forbidden: org role insufficient")),
@@ -468,55 +451,77 @@ impl TierLimits {
 pub struct AuthService {
     pub jwt_secret: String,
     pub cassandra: Arc<CassandraClient>,
+    pub pg_pool: PgPool,
+    pub valkey: Arc<ValkeyClient>,
+    pub session_cache: Arc<SessionCache>,
+    pub rate_limit_cache: Arc<RateLimitCache>,
 }
 
 impl AuthService {
-    pub fn new(jwt_secret: String, cassandra: Arc<CassandraClient>) -> Self {
-        Self { jwt_secret, cassandra }
+    pub fn new(
+        jwt_secret: String,
+        cassandra: Arc<CassandraClient>,
+        pg_pool: PgPool,
+        valkey: Arc<ValkeyClient>,
+    ) -> Self {
+        let session_cache = Arc::new(SessionCache::new(valkey.clone()));
+        let rate_limit_cache = Arc::new(RateLimitCache::new(valkey.clone()));
+        Self {
+            jwt_secret,
+            cassandra,
+            pg_pool,
+            valkey,
+            session_cache,
+            rate_limit_cache,
+        }
     }
 
-    /// Get user tier from Cassandra
+    fn user_tier_cache_key(user_id: &str) -> String {
+        format!("auth:user_tier:{}", user_id)
+    }
+
+    /// Get user tier from PostgreSQL
     pub async fn get_user_tier(&self, user_id: &str) -> Result<UserTier> {
         let user_uuid = Uuid::parse_str(user_id)
             .map_err(|_| anyhow!("Invalid user ID format"))?;
 
-        let query = "SELECT tier FROM users WHERE user_id = ?";
-        let rows: Vec<TierRow> = self.cassandra
-            .execute_typed(query, (user_uuid,), Consistency::All)
+        if let Ok(mut conn) = self.valkey.get_conn().await {
+            if let Ok(Some(cached_tier)) = conn.get::<_, Option<i32>>(Self::user_tier_cache_key(user_id)).await {
+                return Ok(UserTier::from_i32(cached_tier));
+            }
+        }
+
+        let row = sqlx::query("SELECT tier, is_active FROM users WHERE id = $1")
+            .bind(user_uuid)
+            .fetch_optional(&self.pg_pool)
             .await
             .map_err(|e| anyhow!("Database error: {}", e))?;
 
-        let tier = if let Some(typed) = rows.into_iter().next() {
-            UserTier::from_str(typed.tier.as_deref().unwrap_or("free"))
-        } else {
+        let Some(row) = row else {
             return Err(anyhow!("User not found"));
         };
+        let is_active: bool = row.try_get("is_active").unwrap_or(true);
+        if !is_active {
+            return Err(anyhow!("User inactive"));
+        }
+        let tier: i32 = row.try_get("tier").unwrap_or(0);
+        if let Ok(mut conn) = self.valkey.get_conn().await {
+            let _: redis::RedisResult<()> = conn
+                .set_ex(Self::user_tier_cache_key(user_id), tier, 300)
+                .await;
+        }
 
-        Ok(tier)
+        Ok(UserTier::from_i32(tier))
     }
 
     /// Get user info including usage today
     pub async fn get_user(&self, user_id: &str) -> Option<UserInfo> {
         let tier = self.get_user_tier(user_id).await.ok()?;
-        let user_uuid = Uuid::parse_str(user_id).ok()?;
-
-        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-
-        let query = "SELECT action, usage_count FROM user_usage WHERE user_id = ? AND usage_date = ?";
-        let rows: Vec<UsageRow> = self.cassandra
-            .execute_typed(query, (user_uuid, today.clone()), Consistency::All)
-            .await
-            .ok()?;
-
-        let mut usage_today = HashMap::new();
-        for typed in rows {
-            usage_today.insert(typed.action, typed.usage_count as u32);
-        }
 
         Some(UserInfo {
             id: user_id.to_string(),
             tier,
-            usage_today,
+            usage_today: HashMap::new(),
             last_reset: Utc::now(),
         })
     }
@@ -528,37 +533,17 @@ impl AuthService {
             .map_err(|_| anyhow!("Invalid user ID format"))?;
 
         let limits = TierLimits::for_tier(&tier);
-        let limit = limits.get_limit(action) as i32;
-
-        let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-
-        // Ensure record exists (Cassandra IF NOT EXISTS)
-        let init_query = r#"
-            INSERT INTO user_usage (user_id, action, usage_count, usage_date)
-            VALUES (?, ?, 0, ?)
-            IF NOT EXISTS
-        "#;
-        let _ = self.cassandra
-            .execute_rows(init_query, (user_uuid, action.to_string(), today.clone()), Consistency::All)
-            .await?;
-
-        // Attempt atomic increment if under limit (lightweight transaction)
-        let update_query = r#"
-            UPDATE user_usage
-            SET usage_count = usage_count + 1
-            WHERE user_id = ? AND action = ? AND usage_date = ?
-            IF usage_count < ?
-        "#;
-        let result: Vec<AppliedRow> = self.cassandra
-            .execute_typed(update_query, (user_uuid, action.to_string(), today.clone(), limit), Consistency::All)
-            .await?;
-
-        // If applied, we are under the limit
-        if let Some(typed) = result.into_iter().next() {
-            Ok(typed.applied)
-        } else {
-            Ok(false)
+        let limit = limits.get_limit(action);
+        if limit == 0 {
+            return Ok(false);
         }
+
+        let (allowed, _remaining) = self
+            .rate_limit_cache
+            .check_and_increment(&user_uuid, action, limit as u64, 86_400)
+            .await?;
+
+        Ok(allowed)
     }
 }
 /// Generate secure JWT tokens
@@ -728,12 +713,18 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
             };
             
             if !can_proceed {
-                // Get user's tier limits for error message
-                let user = auth_service.get_user(&claims.sub).await
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-                let limits = TierLimits::for_tier(&user.tier);
+                let limits = TierLimits::for_tier(&claims.tier);
                 let limit = limits.get_limit(action);
-                let tier_name = format!("{:?}", user.tier).to_lowercase();
+                let tier_name = format!("{:?}", claims.tier).to_lowercase();
+                let current_usage = if let Ok(user_id) = Uuid::parse_str(&claims.sub) {
+                    auth_service
+                        .rate_limit_cache
+                        .get_current_count(&user_id, action, 86_400)
+                        .await
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 
                 return Ok(Json(json!({
                     "error": "Rate limit exceeded",
@@ -741,8 +732,8 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
                                      limit, action, tier_name),
                     "action": action,
                     "limit": limit,
-                    "tier": user.tier,
-                    "current_usage": user.usage_today.get(action).unwrap_or(&0)
+                    "tier": claims.tier,
+                    "current_usage": current_usage
                 })).into_response());
             }
             
