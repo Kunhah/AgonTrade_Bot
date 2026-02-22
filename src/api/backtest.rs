@@ -16,7 +16,7 @@ use crate::{
     api::lead_scoring,
     brokers::{factory::BrokerConfig, BrokerFactory, BrokerType, Kline},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    security::auth::UserInfo,
+    security::auth::{is_admin_tier, UserInfo},
 };
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +69,11 @@ struct BacktestRow {
     created_at: i64,
 }
 
+#[derive(Debug, DeserializeRow)]
+struct BotOwnerRow {
+    user_id: Uuid,
+}
+
 #[derive(scylla::SerializeRow)]
 struct InsertBacktestParams<'a> {
     user_id: Uuid,
@@ -100,6 +105,20 @@ pub async fn create_backtest(
     }
 
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let owner_rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id FROM trading_bots WHERE id = ?",
+            (request.bot_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != user_id && !is_admin_tier(&user.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     let start_ts = parse_iso_date_to_ms(&request.start_date).ok_or(StatusCode::BAD_REQUEST)?;
     let end_ts = parse_iso_date_to_ms(&request.end_date).ok_or(StatusCode::BAD_REQUEST)?;
     if end_ts <= start_ts {

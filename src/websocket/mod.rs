@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
 use crate::database::CassandraClient;
+use crate::security::auth::{is_admin_tier, Claims};
 
 #[derive(serde::Deserialize)]
 pub struct WsConnectParams {
@@ -28,12 +29,18 @@ struct BotRow {
     is_active: bool,
 }
 
+#[derive(DeserializeRow)]
+struct BotOwnerRow {
+    user_id: Uuid,
+}
+
 pub type BroadcastTx = broadcast::Sender<String>;
 
 pub async fn websocket_handler(
     ws: WebSocketUpgrade,
     Extension(cassandra): Extension<Arc<CassandraClient>>,
     Extension(tx): Extension<BroadcastTx>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
     Query(params): Query<WsConnectParams>,
 ) -> Response {
@@ -43,6 +50,44 @@ pub async fn websocket_handler(
             .body(axum::body::Body::from("websocket not enabled"))
             .unwrap();
     }
+
+    let requester_id = match Uuid::parse_str(&claims.sub) {
+        Ok(v) => v,
+        Err(_) => {
+            return Response::builder()
+                .status(axum::http::StatusCode::UNAUTHORIZED)
+                .body(axum::body::Body::from("invalid token subject"))
+                .unwrap();
+        }
+    };
+    let owner_rows: Vec<BotOwnerRow> = match cassandra
+        .execute_typed("SELECT user_id FROM trading_bots WHERE id = ?", (bot_id,), Consistency::Quorum)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from("failed to load bot"))
+                .unwrap();
+        }
+    };
+    let owner = match owner_rows.into_iter().next() {
+        Some(row) => row,
+        None => {
+            return Response::builder()
+                .status(axum::http::StatusCode::NOT_FOUND)
+                .body(axum::body::Body::from("bot not found"))
+                .unwrap();
+        }
+    };
+    if owner.user_id != requester_id && !is_admin_tier(&claims.tier) {
+        return Response::builder()
+            .status(axum::http::StatusCode::FORBIDDEN)
+            .body(axum::body::Body::from("forbidden"))
+            .unwrap();
+    }
+
     ws.on_upgrade(move |socket| websocket_connection(socket, cassandra, tx, bot_id))
 }
 

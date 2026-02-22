@@ -8,8 +8,8 @@ use anyhow::Result;
 use scylla::statement::unprepared::Statement;
 use scylla::statement::Consistency;
 
-use crate::models::{TradingBot, TechnicalIndicatorsWebSocket};
-use crate::trading::strategies::EnhancedTradingStrategy;
+use crate::models::TradingBot;
+use crate::trading::strategies::{EnhancedTradingStrategy, TradingSignal};
 use crate::trading::ml;
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 use crate::trading::bot_distributor::BotDistributor;
@@ -501,7 +501,7 @@ impl TradingEngine {
         };
 
         // Execute trade if signal is strong enough
-        if let Some(trading_signal) = trading_signal {
+        if let Some(trading_signal) = trading_signal.as_ref() {
             let strategies = self.strategies.read().await;
             if let Some(strategy) = strategies.get(&key) {
                 if self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
@@ -515,7 +515,14 @@ impl TradingEngine {
         // Broadcast technical indicators
         let mut calculators = self.calculators.write().await;
         if let Some(calculator) = calculators.get_mut(&key) {
-            self.broadcast_technical_indicators(&bot, &signal.symbol, calculator, signal.kline.close).await?;
+            self.broadcast_technical_indicators(
+                &bot,
+                &signal.symbol,
+                calculator,
+                signal.kline.close,
+                trading_signal.as_ref(),
+            )
+            .await?;
         }
 
         Ok(())
@@ -579,34 +586,57 @@ impl TradingEngine {
         score >= best
     }
 
-    async fn broadcast_technical_indicators(&self, bot: &TradingBot, symbol: &str, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Result<()> {
-        let indicators = TechnicalIndicatorsWebSocket {
-            bot_id: bot.id,
-            symbol: symbol.to_string(),
-            timestamp: chrono::Utc::now(),
-            price: current_price,
-            volume: calculator.volumes.back().copied().unwrap_or(Decimal::from(1000)),
-            rsi: Some(calculator.calculate_rsi(14).unwrap_or(Decimal::from(50))),
-            vwap: Some(current_price),
-            macd: Some(Decimal::from(0)),
-            signal: Some(Decimal::from(0)),
-            short_ema: Some(calculator.calculate_ema(bot.ema_short_period as usize).unwrap_or(current_price)),
-            long_ema: Some(calculator.calculate_ema(bot.ema_long_period as usize).unwrap_or(current_price)),
-            upper_band: Some(current_price * Decimal::new(102, 2)),
-            lower_band: Some(current_price * Decimal::new(98, 2)),
-            tenkan_sen: Some(current_price),
-            kijun_sen: Some(current_price),
-            senkou_span_a: Some(current_price),
-            senkou_span_b: Some(current_price),
-            buy_signals: Decimal::ZERO,
-            sell_signals: Decimal::ZERO,
-            recommendation: "HOLD".to_string(),
-        };
+    async fn broadcast_technical_indicators(
+        &self,
+        bot: &TradingBot,
+        symbol: &str,
+        calculator: &mut TechnicalIndicatorCalculator,
+        current_price: Decimal,
+        signal: Option<&TradingSignal>,
+    ) -> Result<()> {
+        let (macd_line, signal_line, _histogram) = calculator
+            .calculate_macd(12, 26, 9)
+            .unwrap_or((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
+        let vwap = calculator.calculate_vwap().unwrap_or(current_price);
+        let trading_signal = signal.cloned().unwrap_or_else(TradingSignal::new);
 
-        // Broadcast via channel (serialized to JSON string)
-        if let Ok(json) = serde_json::to_string(&indicators) {
-            let _ = self.broadcast_tx.send(json);
-        }
+        let message = serde_json::json!({
+            "type": "technical_indicators",
+            "bot_id": bot.id.to_string(),
+            "symbol": symbol,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "data": {
+                "price": current_price,
+                "volume": calculator.volumes.back().copied().unwrap_or(Decimal::from(1000)),
+                "rsi": calculator.calculate_rsi(14).unwrap_or(Decimal::from(50)),
+                "vwap": vwap,
+                "macd": macd_line,
+                "signal": signal_line,
+                "ema_short": calculator
+                    .calculate_ema(bot.ema_short_period as usize)
+                    .unwrap_or(current_price),
+                "ema_long": calculator
+                    .calculate_ema(bot.ema_long_period as usize)
+                    .unwrap_or(current_price),
+                "bollinger_upper": current_price * Decimal::new(102, 2),
+                "bollinger_lower": current_price * Decimal::new(98, 2),
+                "ichimoku": {
+                    "tenkan_sen": current_price,
+                    "kijun_sen": current_price,
+                    "senkou_span_a": current_price,
+                    "senkou_span_b": current_price
+                },
+                "signals": {
+                    "buy_strength": trading_signal.buy_strength,
+                    "sell_strength": trading_signal.sell_strength,
+                    "recommendation": trading_signal.recommendation,
+                    "confidence": trading_signal.confidence,
+                    "reasons": trading_signal.reasons,
+                }
+            }
+        });
+
+        let _ = self.broadcast_tx.send(message.to_string());
         Ok(())
     }
 

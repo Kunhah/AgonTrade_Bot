@@ -3,6 +3,7 @@ use epochalquant::*;
 use anyhow::Result;
 use axum::{
     extract::Extension,
+    middleware,
     routing::get,
     Router,
 };
@@ -19,7 +20,7 @@ use crate::{
     api::create_router,
     trading::engine::TradingEngine,
     websocket::websocket_handler,
-    security::auth::AuthService,
+    security::auth::{jwt_auth_middleware, AuthService},
     database::{cassandra::CassandraClient, ValkeyClient, BotCacheValkey},
     grpc,
     api::AppState,
@@ -151,6 +152,10 @@ async fn main() -> Result<()> {
     info!("📡 Registering WebSocket route at /ws/{{bot_id}}");
     let ws_router = Router::new()
         .route("/ws/{bot_id}", get(websocket_handler))
+        .route_layer(middleware::from_fn_with_state(
+            auth_service.clone(),
+            jwt_auth_middleware,
+        ))
         .layer(Extension(cassandra.clone()))
         .layer(Extension(broadcast_tx.clone()));
 

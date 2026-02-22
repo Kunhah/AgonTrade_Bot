@@ -480,6 +480,10 @@ impl AuthService {
         format!("auth:user_tier:{}", user_id)
     }
 
+    fn usage_snapshot_cache_key(user_id: &Uuid, date: chrono::NaiveDate) -> String {
+        format!("usage:snapshot:{}:{}", user_id, date.format("%Y-%m-%d"))
+    }
+
     /// Get user tier from PostgreSQL
     pub async fn get_user_tier(&self, user_id: &str) -> Result<UserTier> {
         let user_uuid = Uuid::parse_str(user_id)
@@ -542,6 +546,14 @@ impl AuthService {
             .rate_limit_cache
             .check_and_increment(&user_uuid, action, limit as u64, 86_400)
             .await?;
+
+        // Keep usage snapshot cache coherent with latest usage counter updates.
+        let today = Utc::now().date_naive();
+        if let Ok(mut conn) = self.valkey.get_conn().await {
+            let _: redis::RedisResult<()> = conn
+                .del(Self::usage_snapshot_cache_key(&user_uuid, today))
+                .await;
+        }
 
         Ok(allowed)
     }

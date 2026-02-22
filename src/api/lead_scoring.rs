@@ -144,37 +144,8 @@ pub async fn record_lead_event(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    if let Some(user_id) = request.user_id {
-        let tier_email = fetch_user_identity(&app_state, user_id).await?;
-        let tier = tier_email
-            .as_ref()
-            .and_then(|v| v.0.clone())
-            .unwrap_or_else(|| "free".to_string());
-        let fallback_email = tier_email.and_then(|v| v.1);
-        let email = request
-            .email
-            .clone()
-            .or(fallback_email)
-            .and_then(normalize_email_str);
-
-        let profile = apply_user_event(
-            &app_state,
-            user_id,
-            email,
-            tier,
-            normalized_event,
-            request.source,
-            request.metadata,
-        )
-        .await?;
-
-        return Ok(Json(json!({
-            "success": true,
-            "scope": "user",
-            "user_id": user_id,
-            "lead_score": profile.lead_score,
-            "lead_bucket": profile.lead_bucket
-        })));
+    if request.user_id.is_some() {
+        return Err(StatusCode::FORBIDDEN);
     }
 
     let email = normalize_email_opt(request.email).ok_or(StatusCode::BAD_REQUEST)?;

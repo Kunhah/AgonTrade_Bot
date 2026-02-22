@@ -1,7 +1,7 @@
 # EpochalQuant Trading Bot Platform Dockerfile
 # Trading bots for a new era
 
-FROM rust:1.88 as builder
+FROM rust:1.88 as chef
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
@@ -17,14 +17,23 @@ RUN update-ca-certificates
 # Set working directory
 WORKDIR /app
 
-# Copy dependency files
-COPY Cargo.toml Cargo.lock ./
-COPY build.rs ./build.rs
-COPY proto ./proto
+# Install cargo-chef so dependency compilation can be cached independently.
+RUN cargo install cargo-chef --locked
 
-# Copy source code
-COPY src ./src
-COPY migrations ./migrations
+FROM chef as planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef as cacher
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json --bin main
+
+FROM chef as builder
+
+# Copy full source and reuse cooked dependency/cache artifacts
+COPY . .
+COPY --from=cacher /app/target /app/target
+COPY --from=cacher /usr/local/cargo /usr/local/cargo
 
 # Build the application in release mode
 RUN cargo build --release --bin main \

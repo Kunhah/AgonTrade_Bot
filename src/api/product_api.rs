@@ -117,6 +117,7 @@ pub async fn purchase_credits(
     Extension(claims): Extension<Claims>,
     JsonBody(request): JsonBody<PurchaseCreditsRequest>,
 ) -> Result<Json<Value>, StatusCode> {
+    let _ = (app_state, claims);
     if request.credits <= 0 {
         return Ok(Json(json!({
             "success": false,
@@ -124,37 +125,10 @@ pub async fn purchase_credits(
         })));
     }
 
-    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::BAD_REQUEST)?;
-    ensure_wallet_exists(&app_state.auth_service, user_id).await?;
-
-    let (available, used) = fetch_wallet(&app_state.auth_service, user_id).await?;
-    let updated = available.saturating_add(request.credits);
-    sqlx::query(
-        "UPDATE user_api_credit_wallet SET available_credits = $1, used_credits = $2, updated_at = NOW() WHERE user_id = $3",
-    )
-        .bind(updated)
-        .bind(used)
-        .bind(user_id)
-        .execute(&app_state.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    lead_scoring::track_user_event_best_effort(
-        &app_state,
-        user_id,
-        None,
-        Some(format!("{:?}", claims.tier).to_lowercase()),
-        "custom_engagement",
-    )
-    .await;
-
     Ok(Json(json!({
-        "success": true,
-        "purchased_credits": request.credits,
-        "available_credits": updated,
-        "used_credits": used,
-        "usd_per_credit": USD_PER_CREDIT,
-        "estimated_cost_usd": (request.credits as f64) * USD_PER_CREDIT
+        "success": false,
+        "error": "Direct credit top-up is disabled",
+        "message": "Credits can only be added by verified billing webhook processing."
     })))
 }
 

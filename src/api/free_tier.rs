@@ -198,18 +198,26 @@ pub async fn get_free_tier_usage(
         }
     }
 
-    let usage_rows = sqlx::query_as::<_, (String, i32)>(
-        "SELECT action, usage_count FROM user_usage WHERE user_id = $1 AND usage_date = $2",
-    )
-    .bind(user_id)
-    .bind(today_date)
-    .fetch_all(&state.pg_pool)
-    .await
-    .unwrap_or_default();
-
     let mut usage_map: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
-    for (action, count) in usage_rows {
-        usage_map.insert(action, count.max(0));
+    let tracked_actions = [
+        "active_bots",
+        "api_calls_per_day",
+        "backtests",
+        "copy_trading_wallets",
+        "active_limit_orders",
+        "active_dca_strategies",
+        "active_sniper_configs",
+        "buy_trade",
+        "sell_trade",
+    ];
+    for action in tracked_actions {
+        let count = state
+            .auth_service
+            .rate_limit_cache
+            .get_current_count(&user_id, action, 86_400)
+            .await
+            .unwrap_or(0);
+        usage_map.insert(action.to_string(), count as i32);
     }
 
     lead_scoring::track_user_event_best_effort(

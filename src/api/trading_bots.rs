@@ -646,10 +646,13 @@ pub async fn list_bots(
 ) -> Result<Json<Vec<TradingBotSummary>>, StatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let is_admin = is_admin_tier(&claims.tier);
+    if !is_admin && params.user_id.is_some() && params.user_id != Some(requester_id) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let effective_user_id = if is_admin {
         params.user_id
     } else {
-        Some(params.user_id.unwrap_or(requester_id))
+        Some(requester_id)
     };
 
     // Fast path: active-bot listing is frequently requested and can be served from Valkey.
@@ -1029,6 +1032,16 @@ pub async fn create_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
+        let _ = app_state
+            .bot_cache
+            .set_bot(&crate::database::BotState::from_trading_bot(
+                &bot,
+                bot.instance_id.clone(),
+            ))
+            .await;
+    }
+
     lead_scoring::track_user_event_best_effort(
         &app_state,
         user_id,
@@ -1300,6 +1313,16 @@ pub async fn update_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
+        let _ = app_state
+            .bot_cache
+            .set_bot(&crate::database::BotState::from_trading_bot(
+                &bot,
+                bot.instance_id.clone(),
+            ))
+            .await;
+    }
+
     Ok(Json(json!({
         "success": true,
         "message": "Trading bot updated successfully"
@@ -1338,6 +1361,8 @@ pub async fn delete_bot(
         .execute_rows(query, (bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = app_state.bot_cache.delete_bot(&bot_id, &owner_id).await;
 
     Ok(Json(json!({
         "success": true,
@@ -1407,6 +1432,16 @@ pub async fn start_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
+        let _ = app_state
+            .bot_cache
+            .set_bot(&crate::database::BotState::from_trading_bot(
+                &bot,
+                bot.instance_id.clone(),
+            ))
+            .await;
+    }
+
     Ok(Json(json!({
         "success": true,
         "message": "Trading bot started successfully"
@@ -1439,6 +1474,16 @@ pub async fn stop_bot(
         .execute_rows(update_q, (now_ts, bot_id), Consistency::Quorum)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
+        let _ = app_state
+            .bot_cache
+            .set_bot(&crate::database::BotState::from_trading_bot(
+                &bot,
+                bot.instance_id.clone(),
+            ))
+            .await;
+    }
 
     Ok(Json(json!({
         "success": true,

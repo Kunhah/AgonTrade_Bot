@@ -17,7 +17,7 @@ use crate::{
     api::lead_scoring,
     brokers::{factory::BrokerConfig, BrokerFactory, BrokerType},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    security::auth::UserInfo,
+    security::auth::{is_admin_tier, UserInfo},
 };
 
 #[derive(Debug, Deserialize)]
@@ -61,6 +61,11 @@ struct MonteCarloRow {
     created_at: i64,
 }
 
+#[derive(Debug, DeserializeRow)]
+struct BotOwnerRow {
+    user_id: Uuid,
+}
+
 pub async fn create_simulation(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -71,6 +76,19 @@ pub async fn create_simulation(
     }
 
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let owner_rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id FROM trading_bots WHERE id = ?",
+            (request.bot_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != user_id && !is_admin_tier(&user.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
     let steps = request
         .parameters

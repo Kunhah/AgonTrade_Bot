@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::FromRow;
 use uuid::Uuid;
+use redis::AsyncCommands;
 
 use crate::api::{lead_scoring, AppState};
 use crate::models::CreateUser;
@@ -53,8 +54,13 @@ fn parse_tier(raw: &str) -> Option<i32> {
 
 pub async fn create_user(
     Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
     JsonBody(request): JsonBody<CreateUser>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !is_admin_tier(&claims.tier) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
     if !validate_username(&request.username) {
         return Ok(Json(json!({
             "success": false,
@@ -280,6 +286,11 @@ pub async fn admin_update_user(
 
     if affected == 0 {
         return Err(StatusCode::NOT_FOUND);
+    }
+
+    if let Ok(mut conn) = app_state.auth_service.valkey.get_conn().await {
+        let key = format!("auth:user_tier:{}", user_id);
+        let _: redis::RedisResult<()> = conn.del(key).await;
     }
 
     Ok(Json(json!({

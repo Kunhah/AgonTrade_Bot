@@ -23,7 +23,7 @@ use crate::brokers::{
     factory::{BrokerFactory, BrokerConfig},
     traits::{Broker, OrderRequest, OrderSide, OrderType, BrokerType},
 };
-use crate::security::auth::UserInfo;
+use crate::security::auth::{Claims, UserInfo, is_admin_tier};
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
 use crate::api::{lead_scoring, AppState};
@@ -68,6 +68,11 @@ struct CassandraTradingHistoryRow {
     price: String,
     total_amount: String,
     profit_loss: Option<String>,
+}
+
+#[derive(Debug, DeserializeRow)]
+struct BotOwnerOnlyRow {
+    user_id: Uuid,
 }
 
 // Default fee/slippage assumptions (BPS = basis points)
@@ -755,9 +760,28 @@ pub struct HistoryQuery {
 
 pub async fn get_trading_history(
     axum::extract::State(app_state): axum::extract::State<AppState>,
+    Extension(claims): Extension<Claims>,
     Path(bot_id): Path<Uuid>,
     AxumQuery(params): AxumQuery<HistoryQuery>,
 ) -> Result<Json<Vec<TradingHistory>>, AxumStatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| AxumStatusCode::UNAUTHORIZED)?;
+    let owner_rows: Vec<BotOwnerOnlyRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id FROM trading_bots WHERE id = ?",
+            (bot_id,),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = owner_rows
+        .into_iter()
+        .next()
+        .ok_or(AxumStatusCode::NOT_FOUND)?;
+    if owner.user_id != requester_id && !is_admin_tier(&claims.tier) {
+        return Err(AxumStatusCode::FORBIDDEN);
+    }
+
     let limit = params.limit.unwrap_or(100).min(1000);
 
     let query = r#"
