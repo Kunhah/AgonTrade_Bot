@@ -18,7 +18,8 @@ struct PgLimitOrderRow {
 pub async fn run_limit_order_evaluator(context: Arc<WorkerContext>) {
     tracing::info!("Limit order evaluator worker started");
 
-    let database_url = std::env::var("DATABASE_URL")
+    let database_url = std::env::var("POSTGRES_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
     let pg_pool = match crate::database::create_pool(&database_url).await {
         Ok(pool) => pool,

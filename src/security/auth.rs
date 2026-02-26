@@ -67,6 +67,8 @@ pub struct Claims {
     pub sub: String,      // Subject (user ID)
     pub username: String, // Username
     pub tier: UserTier,   // User tier
+    pub iss: String,      // Issuer
+    pub aud: String,      // Audience
     pub exp: i64,         // Expiry timestamp
     pub iat: i64,         // Issued at timestamp
     pub jti: String,      // JWT ID (for revocation)
@@ -560,7 +562,9 @@ impl AuthService {
 }
 /// Generate secure JWT tokens
 pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Result<AuthToken> {
-    let jwt_secret = read_access_secret()?;
+    let signing_private_key = read_access_private_key()?;
+    let jwt_issuer = read_jwt_issuer()?;
+    let jwt_audience = read_jwt_audience()?;
     
     let now = Utc::now();
     let exp = now + Duration::hours(1); // 1 hour expiry
@@ -571,6 +575,8 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
         sub: user_id.to_string(),
         username: username.to_string(),
         tier: tier.clone(),
+        iss: jwt_issuer.clone(),
+        aud: jwt_audience.clone(),
         exp: exp.timestamp(),
         iat: now.timestamp(),
         jti: Uuid::new_v4().to_string(),
@@ -581,13 +587,16 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
         sub: user_id.to_string(),
         username: username.to_string(),
         tier,
+        iss: jwt_issuer,
+        aud: jwt_audience,
         exp: refresh_exp.timestamp(),
         iat: now.timestamp(),
         jti: Uuid::new_v4().to_string(),
     };
     
-    let header = Header::new(Algorithm::HS256);
-    let encoding_key = EncodingKey::from_secret(jwt_secret.as_ref());
+    let header = Header::new(Algorithm::EdDSA);
+    let encoding_key = EncodingKey::from_ed_pem(signing_private_key.as_bytes())
+        .map_err(|e| anyhow!("Invalid JWT_ACCESS_SECRET PEM: {}", e))?;
     
     let access_token = encode(&header, &claims, &encoding_key)
         .map_err(|e| anyhow!("Failed to encode access token: {}", e))?;
@@ -605,10 +614,15 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
 
 /// Validate and decode JWT token
 pub fn validate_jwt_token(token: &str) -> Result<Claims> {
-    let jwt_secret = read_access_secret()?;
+    let public_key = read_public_key()?;
+    let jwt_issuer = read_jwt_issuer()?;
+    let jwt_audience = read_jwt_audience()?;
     
-    let decoding_key = DecodingKey::from_secret(jwt_secret.as_ref());
-    let validation = Validation::new(Algorithm::HS256);
+    let decoding_key = DecodingKey::from_ed_pem(public_key.as_bytes())
+        .map_err(|e| anyhow!("Invalid JWT_PUBLIC_SECRET PEM: {}", e))?;
+    let mut validation = Validation::new(Algorithm::EdDSA);
+    validation.set_issuer(&[jwt_issuer]);
+    validation.set_audience(&[jwt_audience]);
     
     let token_data = decode::<Claims>(token, &decoding_key, &validation)
         .map_err(|e| anyhow!("Invalid token: {}", e))?;
@@ -622,12 +636,43 @@ pub fn validate_jwt_token(token: &str) -> Result<Claims> {
     Ok(token_data.claims)
 }
 
-fn read_access_secret() -> Result<String> {
-    let value = env::var("JWT_ACCESS_SECRET")
-        .or_else(|_| env::var("JWT_SECRET"))
+fn read_access_private_key() -> Result<String> {
+    let value = read_pem_env("JWT_ACCESS_SECRET")
         .map_err(|_| anyhow!("JWT_ACCESS_SECRET environment variable not set"))?;
-    if value.trim().len() < 32 {
-        return Err(anyhow!("JWT_ACCESS_SECRET must be at least 32 characters"));
+    if !value.contains("BEGIN PRIVATE KEY") {
+        return Err(anyhow!("JWT_ACCESS_SECRET must contain a PEM private key"));
+    }
+    Ok(value)
+}
+
+fn read_public_key() -> Result<String> {
+    let value = read_pem_env("JWT_PUBLIC_SECRET")
+        .map_err(|_| anyhow!("JWT_PUBLIC_SECRET environment variable not set"))?;
+    if !value.contains("BEGIN PUBLIC KEY") {
+        return Err(anyhow!("JWT_PUBLIC_SECRET must contain a PEM public key"));
+    }
+    Ok(value)
+}
+
+fn read_pem_env(key: &str) -> Result<String> {
+    let raw = env::var(key)?;
+    Ok(raw.replace("\\n", "\n").trim().to_string())
+}
+
+fn read_jwt_issuer() -> Result<String> {
+    let value = env::var("JWT_ISSUER")
+        .map_err(|_| anyhow!("JWT_ISSUER environment variable not set"))?;
+    if value.trim().is_empty() {
+        return Err(anyhow!("JWT_ISSUER must not be empty"));
+    }
+    Ok(value)
+}
+
+fn read_jwt_audience() -> Result<String> {
+    let value = env::var("JWT_AUDIENCE")
+        .map_err(|_| anyhow!("JWT_AUDIENCE environment variable not set"))?;
+    if value.trim().is_empty() {
+        return Err(anyhow!("JWT_AUDIENCE must not be empty"));
     }
     Ok(value)
 }
@@ -776,7 +821,10 @@ mod tests {
     #[test]
     fn test_jwt_generation_and_validation() {
         unsafe {
-            env::set_var("JWT_SECRET", "test_secret_key_for_testing");
+            env::set_var("JWT_ACCESS_SECRET", "-----BEGIN PRIVATE KEY-----\\nMC4CAQAwBQYDK2VwBCIEIEdv4at39c08CgtprJ85cu9YxS0l8FTFs5KUdN8+ZG/0\\n-----END PRIVATE KEY-----");
+            env::set_var("JWT_PUBLIC_SECRET", "-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAzQA3RQNbgxSAMu+qtDdi3r9GkaIT9wtmON1RiAca+Ww=\\n-----END PUBLIC KEY-----");
+            env::set_var("JWT_ISSUER", "epochalquant-tests");
+            env::set_var("JWT_AUDIENCE", "epochalquant-tests");
         }
         
         let user_id = Uuid::new_v4();
@@ -793,9 +841,9 @@ mod tests {
 
     #[test]
     fn test_bearer_token_extraction() {
-        let header = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...";
+        let header = "Bearer eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9...";
         let token = extract_bearer_token(header).unwrap();
-        assert_eq!(token, "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...");
+        assert_eq!(token, "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9...");
         
         let invalid_header = "InvalidFormat token";
         assert!(extract_bearer_token(invalid_header).is_err());

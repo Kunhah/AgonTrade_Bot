@@ -28,12 +28,10 @@ FROM chef as cacher
 COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json --bin main
 
-FROM chef as builder
+FROM cacher as builder
 
-# Copy full source and reuse cooked dependency/cache artifacts
+# Copy full source on top of cooked dependency/cache artifacts
 COPY . .
-COPY --from=cacher /app/target /app/target
-COPY --from=cacher /usr/local/cargo /usr/local/cargo
 
 # Build the application in release mode
 RUN cargo build --release --bin main \

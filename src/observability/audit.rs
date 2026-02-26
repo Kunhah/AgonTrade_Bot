@@ -8,7 +8,8 @@ pub struct AuditService {
 
 impl AuditService {
     pub fn new() -> Self {
-        let database_url = std::env::var("DATABASE_URL")
+        let database_url = std::env::var("POSTGRES_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
         let pg_pool = crate::database::create_pool_disabled(&database_url)
             .expect("Failed to initialize Postgres pool for AuditService");
@@ -66,7 +67,8 @@ pub struct OrderLifecycleService {
 
 impl OrderLifecycleService {
     pub fn new() -> Self {
-        let database_url = std::env::var("DATABASE_URL")
+        let database_url = std::env::var("POSTGRES_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
         let pg_pool = crate::database::create_pool_disabled(&database_url)
             .expect("Failed to initialize Postgres pool for OrderLifecycleService");

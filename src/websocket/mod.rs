@@ -15,10 +15,21 @@ use std::sync::Arc;
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
 use crate::database::CassandraClient;
 use crate::security::auth::{is_admin_tier, Claims};
+use crate::brokers::factory::{BrokerConfig, BrokerFactory};
+use crate::brokers::traits::BrokerType;
+use serde::Deserialize;
+use std::time::Duration;
 
 #[derive(serde::Deserialize)]
 pub struct WsConnectParams {
     external: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct MarketDataWsParams {
+    broker: String,
+    symbol: String,
+    interval_secs: Option<u64>,
 }
 
 #[derive(DeserializeRow)]
@@ -89,6 +100,20 @@ pub async fn websocket_handler(
     }
 
     ws.on_upgrade(move |socket| websocket_connection(socket, cassandra, tx, bot_id))
+}
+
+pub async fn market_data_ws_handler(
+    ws: WebSocketUpgrade,
+    Query(params): Query<MarketDataWsParams>,
+) -> Response {
+    if params.broker.trim().is_empty() || params.symbol.trim().is_empty() {
+        return Response::builder()
+            .status(axum::http::StatusCode::BAD_REQUEST)
+            .body(axum::body::Body::from("broker and symbol are required"))
+            .unwrap();
+    }
+
+    ws.on_upgrade(move |socket| market_data_ws_connection(socket, params))
 }
 
 async fn websocket_connection(
@@ -204,6 +229,101 @@ async fn websocket_connection(
 
     // Connection closed
     println!("WebSocket connection closed for bot: {}", bot_id);
+}
+
+fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
+    match broker.trim().to_lowercase().as_str() {
+        "binance_spot" => Some(BrokerType::BinanceSpot),
+        "binance_futures" => Some(BrokerType::BinanceFutures),
+        "coinbase" => Some(BrokerType::Coinbase),
+        "kraken" => Some(BrokerType::Kraken),
+        "kraken_futures" => Some(BrokerType::KrakenFutures),
+        "kucoin" => Some(BrokerType::KuCoin),
+        "coinex" => Some(BrokerType::CoinEx),
+        "pancakeswap" => Some(BrokerType::PancakeSwap),
+        "sushiswap" => Some(BrokerType::SushiSwap),
+        _ => None,
+    }
+}
+
+async fn market_data_ws_connection(mut socket: WebSocket, params: MarketDataWsParams) {
+    let broker_type = match broker_type_from_str(&params.broker) {
+        Some(broker_type) => broker_type,
+        None => {
+            let _ = socket
+                .send(Message::Text("unsupported broker".into()))
+                .await;
+            return;
+        }
+    };
+
+    if matches!(broker_type, BrokerType::Coinbase) {
+        let _ = socket
+            .send(Message::Text("coinbase requires authenticated API keys".into()))
+            .await;
+        return;
+    }
+
+    let broker_label = format!("{:?}", broker_type).to_lowercase();
+    let broker = match BrokerFactory::create_broker(BrokerConfig {
+        broker_type,
+        api_key: String::new(),
+        secret_key: String::new(),
+        passphrase: None,
+        is_testnet: false,
+    }) {
+        Ok(broker) => broker,
+        Err(_) => {
+            let _ = socket
+                .send(Message::Text("failed to initialize broker".into()))
+                .await;
+            return;
+        }
+    };
+
+    let interval_secs = params.interval_secs.unwrap_or(2).clamp(1, 60);
+    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
+    let symbol = params.symbol;
+
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                match broker.get_market_data(&symbol).await {
+                    Ok(data) => {
+                        let msg = json!({
+                            "type": "market_data",
+                            "broker": broker_label,
+                            "symbol": data.symbol,
+                            "price": data.price,
+                            "bid_price": data.bid_price,
+                            "ask_price": data.ask_price,
+                            "volume": data.volume,
+                            "timestamp": data.timestamp,
+                        });
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = socket
+                            .send(Message::Text("failed to fetch market data".into()))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            msg = socket.recv() => {
+                match msg {
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Text(text))) if text == "ping" => {
+                        let _ = socket.send(Message::Text("pong".into())).await;
+                    }
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 // Function to broadcast technical indicators to WebSocket clients

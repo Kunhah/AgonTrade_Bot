@@ -7,10 +7,15 @@ echo "🚀 Starting EpochalQuant Trading Bot Platform"
 echo "   Trading bots for a new era"
 echo ""
 
-# Check if database URL is set
-if [ -z "$DATABASE_URL" ]; then
-    echo "⚠️  DATABASE_URL not set, using default PostgreSQL connection"
-    export DATABASE_URL="postgresql://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${PGDATABASE}"
+# Check if Postgres database URL is set
+if [ -z "$POSTGRES_DATABASE_URL" ]; then
+    if [ -n "$DATABASE_URL" ]; then
+        echo "⚠️  POSTGRES_DATABASE_URL not set, using DATABASE_URL fallback"
+        export POSTGRES_DATABASE_URL="$DATABASE_URL"
+    else
+        echo "⚠️  POSTGRES_DATABASE_URL not set, using default PostgreSQL connection"
+        export POSTGRES_DATABASE_URL="postgresql://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/${PGDATABASE}"
+    fi
 fi
 
 # Require explicit admin credential configuration

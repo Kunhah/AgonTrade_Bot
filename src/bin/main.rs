@@ -19,11 +19,12 @@ use tonic::transport::Server;
 use crate::{
     api::create_router,
     trading::engine::TradingEngine,
-    websocket::websocket_handler,
+    websocket::{websocket_handler, market_data_ws_handler},
     security::auth::{jwt_auth_middleware, AuthService},
     database::{cassandra::CassandraClient, ValkeyClient, BotCacheValkey},
     grpc,
     api::AppState,
+    graphql,
 };
 
 #[tokio::main]
@@ -41,7 +42,8 @@ async fn main() -> Result<()> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     // Initialize Postgres for auth/admin/payment/history domains.
-    let database_url = env::var("DATABASE_URL")
+    let database_url = env::var("POSTGRES_DATABASE_URL")
+        .or_else(|_| env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
     let pg_pool = crate::database::create_pool(&database_url)
         .await
@@ -61,10 +63,10 @@ async fn main() -> Result<()> {
     }
 
     // Initialize authentication service with database
-    let jwt_secret = env::var("JWT_SECRET")
+    let jwt_secret = env::var("JWT_ACCESS_SECRET")
         .unwrap_or_else(|_| {
-            info!("⚠️  JWT_SECRET not set, using default (NOT for production!)");
-            "default_jwt_secret_please_change_in_production".to_string()
+            info!("⚠️  JWT_ACCESS_SECRET not set, using default placeholder (NOT for production!)");
+            "missing_jwt_access_secret".to_string()
         });
     let cassandra_nodes = env::var("CASSANDRA_NODES")
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
@@ -159,10 +161,19 @@ async fn main() -> Result<()> {
         .layer(Extension(cassandra.clone()))
         .layer(Extension(broadcast_tx.clone()));
 
+    let public_ws_router = Router::new()
+        .route("/ws/market-data", get(market_data_ws_handler));
+
+    // GraphQL routes (optional)
+    let graphql_schema = graphql::create_schema(bot_cache.clone(), broadcast_tx.clone());
+    let graphql_router = graphql::create_graphql_router(graphql_schema);
+
     // Combine routers
     let app = Router::new()
         .merge(api_router)
         .merge(ws_router)
+        .merge(public_ws_router)
+        .merge(graphql_router)
         .layer(CorsLayer::permissive());
 
     // Start gRPC (with gRPC-web) server on a separate port
