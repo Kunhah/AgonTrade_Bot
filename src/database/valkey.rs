@@ -164,7 +164,10 @@ impl BotCacheValkey {
     pub fn new(valkey: Arc<ValkeyClient>) -> Self {
         Self {
             valkey,
-            bot_active_ttl_seconds: env_u64("VALKEY_BOT_ACTIVE_TTL_SECS", DEFAULT_BOT_ACTIVE_TTL_SECS),
+            bot_active_ttl_seconds: env_u64(
+                "VALKEY_BOT_ACTIVE_TTL_SECS",
+                DEFAULT_BOT_ACTIVE_TTL_SECS,
+            ),
             bot_inactive_ttl_seconds: env_u64(
                 "VALKEY_BOT_INACTIVE_TTL_SECS",
                 DEFAULT_BOT_INACTIVE_TTL_SECS,
@@ -197,11 +200,7 @@ impl BotCacheValkey {
         format!("lock:bot:{}", bot_id)
     }
 
-    async fn get_indexed_bots(
-        &self,
-        index_key: &str,
-        only_active: bool,
-    ) -> Result<Vec<BotState>> {
+    async fn get_indexed_bots(&self, index_key: &str, only_active: bool) -> Result<Vec<BotState>> {
         let mut conn = self.valkey.get_conn().await?;
         let bot_ids: Vec<String> = conn.smembers(index_key).await?;
         if bot_ids.is_empty() {
@@ -276,7 +275,10 @@ impl BotCacheValkey {
         }
 
         let _: () = pipe.query_async(&mut *conn).await?;
-        debug!("Cached bot {} in Valkey (active={})", bot.bot_id, bot.is_active);
+        debug!(
+            "Cached bot {} in Valkey (active={})",
+            bot.bot_id, bot.is_active
+        );
         Ok(())
     }
 
@@ -342,7 +344,10 @@ impl BotCacheValkey {
 
         let acquired = result.is_some();
         if acquired {
-            debug!("Acquired lock for bot {} by instance {}", bot_id, instance_id);
+            debug!(
+                "Acquired lock for bot {} by instance {}",
+                bot_id, instance_id
+            );
         }
 
         Ok(acquired)
@@ -360,7 +365,10 @@ impl BotCacheValkey {
 
         let released = result == 1;
         if released {
-            debug!("Released lock for bot {} by instance {}", bot_id, instance_id);
+            debug!(
+                "Released lock for bot {} by instance {}",
+                bot_id, instance_id
+            );
         }
 
         Ok(released)

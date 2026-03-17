@@ -1,16 +1,16 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
 use scylla::DeserializeRow;
+use serde_json::{Value, json};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::api::{lead_scoring, AppState};
+use crate::api::{AppState, lead_scoring};
 use crate::models::{CreateLimitOrder, LimitOrderResponse, UpdateLimitOrder};
 use crate::risk::{RiskDecision, RiskService};
 use crate::security::auth::UserInfo;
@@ -50,11 +50,14 @@ pub async fn create_limit_order(
 ) -> Result<Json<LimitOrderResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    let check_q =
-        "SELECT broker, strategy_id, leverage, margin_type, org_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
+    let check_q = "SELECT broker, strategy_id, leverage, margin_type, org_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
-        .execute_typed(check_q, (user_id, request.bot_id), scylla::statement::Consistency::One)
+        .execute_typed(
+            check_q,
+            (user_id, request.bot_id),
+            scylla::statement::Consistency::One,
+        )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

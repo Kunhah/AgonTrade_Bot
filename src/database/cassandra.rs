@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
-use scylla::statement::prepared::PreparedStatement;
-use scylla::statement::Consistency;
-use scylla::serialize::row::SerializeRow;
-use scylla::value::Row;
 use scylla::deserialize::row::DeserializeRow;
+use scylla::serialize::row::SerializeRow;
+use scylla::statement::Consistency;
+use scylla::statement::prepared::PreparedStatement;
+use scylla::value::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -29,27 +29,27 @@ impl CassandraClient {
     pub async fn new(nodes: Vec<String>, keyspace: &str) -> Result<Self> {
         info!("🔌 Connecting to Cassandra cluster: {:?}", nodes);
         validate_keyspace(keyspace)?;
-        
+
         let mut session_builder = SessionBuilder::new();
         for node in nodes {
             session_builder = session_builder.known_node(node);
         }
-        
+
         let session = session_builder
             .build()
             .await
             .context("Failed to connect to Cassandra")?;
-        
+
         info!("✅ Connected to Cassandra cluster");
-        
+
         let client = CassandraClient {
             session: Arc::new(session),
             prepared_cache: Arc::new(RwLock::new(HashMap::new())),
         };
-        
+
         client.initialize_keyspace(keyspace).await?;
         client.initialize_schema().await?;
-        
+
         Ok(client)
     }
 
@@ -62,48 +62,51 @@ impl CassandraClient {
             .context("Failed to truncate bot_performance_counters")?;
         Ok(())
     }
-    
+
     pub async fn from_env() -> Result<Self> {
-        let nodes_str = std::env::var("CASSANDRA_NODES")
-            .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
+        let nodes_str =
+            std::env::var("CASSANDRA_NODES").unwrap_or_else(|_| "127.0.0.1:9042".to_string());
         let nodes: Vec<String> = nodes_str.split(',').map(|s| s.to_string()).collect();
-        let keyspace = std::env::var("CASSANDRA_KEYSPACE")
-            .unwrap_or_else(|_| "epochalquant".to_string());
+        let keyspace =
+            std::env::var("CASSANDRA_KEYSPACE").unwrap_or_else(|_| "epochalquant".to_string());
 
         Self::new(nodes, &keyspace).await
     }
-    
+
     async fn initialize_keyspace(&self, keyspace: &str) -> Result<()> {
         info!("🔧 Initializing Cassandra keyspace: {}", keyspace);
-        
+
         // IMPORTANT: Replication factor 3 is the default for production-ready deployments
         // This ensures data durability and availability with QUORUM consistency
         let replication_factor = std::env::var("CASSANDRA_REPLICATION_FACTOR")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(3); // Default to RF=3 for production
-        
+
         let create_keyspace_query = format!(
             "CREATE KEYSPACE IF NOT EXISTS {} WITH replication = {{\
                 'class': 'SimpleStrategy', 'replication_factor': {}\
             }} AND durable_writes = true",
             keyspace, replication_factor
         );
-        
+
         self.session
             .query_unpaged(create_keyspace_query, &[])
             .await
             .context("Failed to create keyspace")?;
-        
+
         self.session
             .use_keyspace(keyspace, false)
             .await
             .context("Failed to use keyspace")?;
-        
-        info!("✅ Keyspace {} initialized (replication_factor={})", keyspace, replication_factor);
+
+        info!(
+            "✅ Keyspace {} initialized (replication_factor={})",
+            keyspace, replication_factor
+        );
         Ok(())
     }
-    
+
     async fn initialize_schema(&self) -> Result<()> {
         info!("📊 Initializing Cassandra schema for trading data and analytics");
 
@@ -112,7 +115,7 @@ impl CassandraClient {
             .query_unpaged("DROP TABLE IF EXISTS limit_orders", &[])
             .await
             .context("Failed dropping legacy Cassandra limit_orders table")?;
-        
+
         let schema_queries = vec![
             // Trading bots table - partitioned by user_id for efficient user queries
             // CRITICAL: Uses QUORUM consistency for bot configuration to ensure data safety
@@ -143,6 +146,9 @@ impl CassandraClient {
                 sensitivity_sell decimal,
                 threshold decimal,
                 quantity decimal,
+                position_sizing_mode text,
+                balance_allocation_pct decimal,
+                risk_per_trade_pct decimal,
                 
                 -- Stop loss parameters
                 stop_loss_partial decimal,
@@ -203,7 +209,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (bot_id ASC)
               AND comment = 'Trading bots configuration and performance data - QUORUM consistency'
             "#,
-
             // Trading history table - time-series data partitioned by bot_id
             r#"
             CREATE TABLE IF NOT EXISTS trading_history (
@@ -221,7 +226,6 @@ impl CassandraClient {
               AND comment = 'Time-series trading history for analytical queries'
               AND default_time_to_live = 7776000
             "#,
-            
             r#"
             CREATE TABLE IF NOT EXISTS bot_performance_counters (
             bot_id uuid PRIMARY KEY,
@@ -229,7 +233,6 @@ impl CassandraClient {
             winning_trades counter
             )
             "#,
-
             r#"
             CREATE TABLE IF NOT EXISTS bot_performance_metrics (
             bot_id uuid PRIMARY KEY,
@@ -239,7 +242,6 @@ impl CassandraClient {
             updated_at timestamp
             )
             "#,
-
             // Technical indicators table - time-series data partitioned by bot_id
             r#"
             CREATE TABLE IF NOT EXISTS technical_indicators (
@@ -282,7 +284,6 @@ impl CassandraClient {
               AND comment = 'Time-series technical indicators for trading analysis'
               AND default_time_to_live = 7776000
             "#,
-            
             // Monte Carlo simulation results - partitioned by user_id
             r#"
             CREATE TABLE IF NOT EXISTS monte_carlo_simulations (
@@ -304,7 +305,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (bot_id ASC, simulation_id DESC)
               AND comment = 'Monte Carlo simulation results for strategy validation'
             "#,
-            
             // Backtest results - partitioned by user_id
             r#"
             CREATE TABLE IF NOT EXISTS backtest_results (
@@ -330,7 +330,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (bot_id ASC, backtest_id DESC)
               AND comment = 'Historical backtest results for strategy analysis'
             "#,
-            
             // User monthly analytics - partitioned by user_id
             r#"
             CREATE TABLE IF NOT EXISTS user_monthly_analytics (
@@ -372,7 +371,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (month DESC)
               AND comment = 'Monthly aggregated analytics per user for performance tracking'
             "#,
-            
             // Bot daily performance - partitioned by bot_id for granular tracking
             r#"
             CREATE TABLE IF NOT EXISTS bot_daily_performance (
@@ -404,7 +402,6 @@ impl CassandraClient {
               AND comment = 'Daily performance metrics per bot for detailed analytics'
               AND default_time_to_live = 31536000
             "#,
-            
             // Copy Trading Configurations - track wallets to replicate
             r#"
             CREATE TABLE IF NOT EXISTS copy_trading_configs (
@@ -439,7 +436,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, config_id)
             ) WITH comment = 'Copy trading wallet configurations with filters and stats'
             "#,
-            
             // DCA Strategies - dollar-cost averaging schedules
             r#"
             CREATE TABLE IF NOT EXISTS dca_strategies (
@@ -476,7 +472,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, strategy_id)
             ) WITH comment = 'Dollar-cost averaging strategies with interval scheduling'
             "#,
-            
             // Sniper Configurations - new token launch sniping
             r#"
             CREATE TABLE IF NOT EXISTS sniper_configs (
@@ -524,7 +519,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, sniper_id)
             ) WITH comment = 'Sniper configurations for new token launches with safety filters'
             "#,
-            
             // Portfolio Holdings - aggregate multi-source holdings
             r#"
             CREATE TABLE IF NOT EXISTS portfolio_holdings (
@@ -559,7 +553,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, source_type, source_id, symbol)
             ) WITH comment = 'Portfolio holdings aggregated from CEX, DEX, DeFi with PNL tracking'
             "#,
-            
             // Portfolio Sources - track portfolio data sources (wallets, exchanges, protocols)
             r#"
             CREATE TABLE IF NOT EXISTS portfolio_sources (
@@ -579,7 +572,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, source_id)
             ) WITH comment = 'Portfolio sources for sync and aggregation'
             "#,
-
             // On-chain Investments - user-managed tracking of on-chain positions
             r#"
             CREATE TABLE IF NOT EXISTS portfolio_onchain_investments (
@@ -611,7 +603,6 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, investment_id)
             ) WITH comment = 'On-chain investments for portfolio tracking'
             "#,
-            
             // Copy Trading Execution History
             r#"
             CREATE TABLE IF NOT EXISTS copy_trade_executions (
@@ -636,7 +627,6 @@ impl CassandraClient {
               AND comment = 'Execution history for copy trading'
               AND default_time_to_live = 7776000
             "#,
-
             // Copy Trading Signals - ingested wallet trade events to replicate
             r#"
             CREATE TABLE IF NOT EXISTS copy_trade_signals (
@@ -654,7 +644,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (signal_id DESC)
               AND comment = 'Incoming copy trading signals for execution'
             "#,
-
             // Sniper Signals - ingested launch events to execute
             r#"
             CREATE TABLE IF NOT EXISTS sniper_signals (
@@ -672,7 +661,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (signal_id DESC)
               AND comment = 'Incoming sniper signals for execution'
             "#,
-
             // Trade Task Queue - execution queue for workers
             r#"
             CREATE TABLE IF NOT EXISTS trade_tasks (
@@ -692,7 +680,6 @@ impl CassandraClient {
                 PRIMARY KEY (task_id)
             ) WITH comment = 'Trade execution tasks'
             "#,
-
             // Lead profile for registered users (score snapshot + engagement counters)
             r#"
             CREATE TABLE IF NOT EXISTS lead_user_metrics (
@@ -724,7 +711,6 @@ impl CassandraClient {
                 updated_at timestamp
             ) WITH comment = 'Lead profile and score for registered users'
             "#,
-
             // Bucketed score index for seller targeting (registered users)
             r#"
             CREATE TABLE IF NOT EXISTS lead_user_scores_by_bucket (
@@ -739,7 +725,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (lead_score DESC, user_id ASC)
               AND comment = 'Lead score index by bucket for seller targeting'
             "#,
-
             // Event stream for registered user lead activity
             r#"
             CREATE TABLE IF NOT EXISTS lead_events_by_user (
@@ -754,7 +739,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (event_id DESC)
               AND comment = 'Lead events for registered users'
             "#,
-
             // Lead profile for email-only prospects (newsletter/pre-signup)
             r#"
             CREATE TABLE IF NOT EXISTS lead_email_metrics (
@@ -771,7 +755,6 @@ impl CassandraClient {
                 updated_at timestamp
             ) WITH comment = 'Lead profile and score for email-only prospects'
             "#,
-
             // Bucketed score index for email-only prospects
             r#"
             CREATE TABLE IF NOT EXISTS lead_email_scores_by_bucket (
@@ -787,7 +770,6 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (lead_score DESC, email ASC)
               AND comment = 'Lead score index by bucket for email-only prospects'
             "#,
-
             // Event stream for email-only prospect activity
             r#"
             CREATE TABLE IF NOT EXISTS lead_events_by_email (
@@ -803,7 +785,7 @@ impl CassandraClient {
               AND comment = 'Lead events for email-only prospects'
             "#,
         ];
-        
+
         for query in schema_queries {
             self.session
                 .query_unpaged(query, &[])
@@ -841,6 +823,29 @@ impl CassandraClient {
                 return Err(err).context("Failed to add indicator_config column to trading_bots");
             }
             info!("trading_bots.indicator_config column already exists, skipping alter");
+        }
+
+        for (column_name, cql_type) in [
+            ("position_sizing_mode", "text"),
+            ("balance_allocation_pct", "decimal"),
+            ("risk_per_trade_pct", "decimal"),
+        ] {
+            let alter = format!("ALTER TABLE trading_bots ADD {} {}", column_name, cql_type);
+            if let Err(err) = self.session.query_unpaged(alter, &[]).await {
+                let msg = err.to_string();
+                let already_exists = msg.contains("already exists")
+                    || msg.contains(&format!(
+                        "Invalid column name {} because it conflicts",
+                        column_name
+                    ))
+                    || msg.contains(&format!("Column {} was already defined", column_name));
+                if !already_exists {
+                    return Err(err).with_context(|| {
+                        format!("Failed to add {} column to trading_bots", column_name)
+                    });
+                }
+                info!("trading_bots.{} column already exists, skipping alter", column_name);
+            }
         }
 
         // Ensure ml_model column exists for storing serialized ML model snapshots.
@@ -946,7 +951,10 @@ impl CassandraClient {
         // Create index on id for single-column lookups.
         if let Err(err) = self
             .session
-            .query_unpaged("CREATE INDEX IF NOT EXISTS trading_bots_id_idx ON trading_bots (id)", &[])
+            .query_unpaged(
+                "CREATE INDEX IF NOT EXISTS trading_bots_id_idx ON trading_bots (id)",
+                &[],
+            )
             .await
         {
             let msg = err.to_string();
@@ -972,7 +980,7 @@ impl CassandraClient {
         info!("   - portfolio_sources: Partitioned by user_id (ONE consistency)");
         info!("   - portfolio_onchain_investments: Partitioned by user_id (ONE consistency)");
         info!("   - copy_trade_executions: Partitioned by config_id (90 day TTL, ONE consistency)");
-        
+
         Ok(())
     }
 
@@ -990,7 +998,10 @@ impl CassandraClient {
 
         for alter in alters {
             if let Err(err) = self.session.query_unpaged(alter, &[]).await {
-                warn!("Skipping Cassandra table option optimization '{}': {}", alter, err);
+                warn!(
+                    "Skipping Cassandra table option optimization '{}': {}",
+                    alter, err
+                );
             }
         }
         Ok(())
@@ -1010,9 +1021,8 @@ impl CassandraClient {
         ];
 
         for (column, column_type) in alters {
-            let query = format!(
-                "ALTER TABLE portfolio_onchain_investments ADD {column} {column_type}"
-            );
+            let query =
+                format!("ALTER TABLE portfolio_onchain_investments ADD {column} {column_type}");
             if let Err(err) = self.session.query_unpaged(query, &[]).await {
                 let msg = err.to_string();
                 let already_exists = msg.contains("already exists")
@@ -1049,7 +1059,7 @@ impl CassandraClient {
         }
         Ok(())
     }
-    
+
     pub fn session(&self) -> Arc<Session> {
         Arc::clone(&self.session)
     }
@@ -1106,7 +1116,8 @@ impl CassandraClient {
         let prepared = self.prepared_statement(query, consistency).await?;
 
         // First get QueryResult
-        let qr = self.session
+        let qr = self
+            .session
             .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra query")?;
@@ -1138,7 +1149,8 @@ impl CassandraClient {
     {
         let prepared = self.prepared_statement(query, consistency).await?;
 
-        let qr = self.session
+        let qr = self
+            .session
             .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra query")?;
@@ -1155,13 +1167,25 @@ impl CassandraClient {
 
         Ok(out)
     }
+
+    pub async fn execute_write(
+        &self,
+        query: &str,
+        params: impl SerializeRow,
+        consistency: Consistency,
+    ) -> Result<()> {
+        let prepared = self.prepared_statement(query, consistency).await?;
+        self.session
+            .execute_unpaged(&prepared, params)
+            .await
+            .context("Failed executing Cassandra write query")?;
+        Ok(())
+    }
 }
 
 fn validate_keyspace(keyspace: &str) -> Result<()> {
     let mut chars = keyspace.chars();
-    let first = chars
-        .next()
-        .context("Keyspace name is empty")?;
+    let first = chars.next().context("Keyspace name is empty")?;
     if !(first.is_ascii_alphabetic() || first == '_') {
         anyhow::bail!("Invalid keyspace name: must start with a letter or underscore");
     }
@@ -1176,15 +1200,13 @@ fn validate_keyspace(keyspace: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     #[tokio::test]
     #[ignore] // Requires running Cassandra instance
     async fn test_cassandra_connection() {
-        let client = CassandraClient::new(
-            vec!["127.0.0.1:9042".to_string()],
-            "epochalquant_test"
-        ).await;
-        
+        let client =
+            CassandraClient::new(vec!["127.0.0.1:9042".to_string()], "epochalquant_test").await;
+
         assert!(client.is_ok());
     }
 }

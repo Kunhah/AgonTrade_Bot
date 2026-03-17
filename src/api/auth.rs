@@ -1,9 +1,9 @@
 use axum::{
+    Json as JsonBody,
     extract::Extension,
     http::{HeaderMap, Request, StatusCode},
     middleware::Next,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -12,12 +12,14 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::Uuid;
 use tracing::warn;
+use uuid::Uuid;
 
-use crate::api::{lead_scoring, AppState};
+use crate::api::{AppState, lead_scoring};
 use crate::models::{LoginRequest, User};
-use crate::security::auth::{extract_bearer_token, generate_jwt_token, validate_jwt_token};
+use crate::security::auth::{
+    extract_bearer_token, generate_jwt_token, validate_access_token, validate_refresh_token,
+};
 use crate::security::crypto::verify_password_secure;
 
 #[derive(Debug, FromRow)]
@@ -58,7 +60,6 @@ pub async fn login(
 
     let password_valid = verify_password_secure(&request.password, &user.password_hash)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
     if !password_valid {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -89,20 +90,22 @@ pub async fn login(
     })))
 }
 
-async fn persist_refresh_token(
+pub(crate) async fn persist_refresh_token(
     app_state: &AppState,
     user_id: Uuid,
     refresh_token: &str,
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
-    let claims = validate_jwt_token(refresh_token).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let claim_user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let claims =
+        validate_refresh_token(refresh_token).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let claim_user_id =
+        Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if claim_user_id != user_id {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let token_id = Uuid::parse_str(&claims.jti).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let expires_at = chrono::DateTime::from_timestamp(claims.exp, 0)
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let expires_at =
+        chrono::DateTime::from_timestamp(claims.exp, 0).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let device_info = headers
         .get("user-agent")
@@ -190,7 +193,7 @@ pub async fn auth_middleware(
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
     let token = extract_bearer_token(auth_header).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let claims = validate_jwt_token(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let claims = validate_access_token(token).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     let user = sqlx::query_as::<_, AuthUserRow>(
@@ -210,7 +213,7 @@ pub async fn auth_middleware(
         user_id: user.id,
         username: user.username,
         tier: user.tier,
-        is_admin: user.tier >= 3,
+        is_admin: false,
     });
 
     Ok(next.run(request).await)
@@ -224,7 +227,10 @@ pub struct AuthenticatedUser {
     pub is_admin: bool,
 }
 
-pub async fn extract_user_from_token(token: &str, app_state: &AppState) -> Result<User, StatusCode> {
+pub async fn extract_user_from_token(
+    token: &str,
+    app_state: &AppState,
+) -> Result<User, StatusCode> {
     let parts: Vec<&str> = token.split(':').collect();
     if parts.len() != 2 {
         return Err(StatusCode::UNAUTHORIZED);

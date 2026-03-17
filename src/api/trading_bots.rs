@@ -1,8 +1,8 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, Query},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -10,19 +10,21 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use scylla::statement::Consistency;
 use scylla::DeserializeRow;
+use scylla::statement::Consistency;
 use scylla::value::CqlDecimal;
 
 use crate::{
     api::AppState,
     api::lead_scoring,
-    models::{CreateTradingBot, TradingBot, TradingBotSummary, UpdateTradingBot},
-    security::auth::{Claims, TierLimits, UserTier, OrgRole, require_org_role, is_admin_tier},
-    security::crypto::encrypt_api_key,
-    utils::validation::*,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
+    models::{CreateTradingBot, PositionSizingMode, TradingBot, TradingBotSummary, UpdateTradingBot},
+    security::auth::{
+        Claims, InternalAdminAccess, OrgRole, UserTier, require_internal_admin, require_org_role,
+    },
+    security::crypto::encrypt_api_key,
     trading::ml,
+    utils::validation::*,
 };
 
 #[derive(Deserialize)]
@@ -86,6 +88,24 @@ struct TradingBotSummaryRow {
     created_at: i64,
 }
 
+#[derive(Debug, DeserializeRow)]
+struct TechnicalIndicatorRow {
+    timestamp: i64,
+    price: CqlDecimal,
+    volume: CqlDecimal,
+    short_ema: Option<CqlDecimal>,
+    upper_band: Option<CqlDecimal>,
+    lower_band: Option<CqlDecimal>,
+    macd: Option<CqlDecimal>,
+    signal: Option<CqlDecimal>,
+    rsi: Option<CqlDecimal>,
+    vwap: Option<CqlDecimal>,
+    tenkan_sen: Option<CqlDecimal>,
+    kijun_sen: Option<CqlDecimal>,
+    senkou_span_a: Option<CqlDecimal>,
+    senkou_span_b: Option<CqlDecimal>,
+}
+
 #[derive(serde::Serialize)]
 pub struct IndicatorDescriptor {
     pub name: &'static str,
@@ -95,35 +115,151 @@ pub struct IndicatorDescriptor {
 
 pub fn available_indicators() -> Vec<IndicatorDescriptor> {
     vec![
-        IndicatorDescriptor { name: "SMA", category: "Trend", description: "Simple Moving Average" },
-        IndicatorDescriptor { name: "EMA", category: "Trend", description: "Exponential Moving Average" },
-        IndicatorDescriptor { name: "WMA", category: "Trend", description: "Weighted Moving Average" },
-        IndicatorDescriptor { name: "HMA", category: "Trend", description: "Hull Moving Average" },
-        IndicatorDescriptor { name: "VWMA", category: "Trend", description: "Volume Weighted Moving Average" },
-        IndicatorDescriptor { name: "MACD", category: "Trend", description: "Moving Average Convergence Divergence" },
-        IndicatorDescriptor { name: "ADX/DMI", category: "Trend", description: "Average Directional Index / Directional Movement" },
-        IndicatorDescriptor { name: "Parabolic SAR", category: "Trend", description: "Stop and Reverse" },
-        IndicatorDescriptor { name: "Ichimoku Cloud", category: "Trend", description: "Multi-line cloud indicator" },
-        IndicatorDescriptor { name: "Supertrend", category: "Trend", description: "ATR-based trailing bands" },
-        IndicatorDescriptor { name: "RSI", category: "Momentum", description: "Relative Strength Index" },
-        IndicatorDescriptor { name: "Stochastic RSI", category: "Momentum", description: "Stochastically scaled RSI" },
-        IndicatorDescriptor { name: "MFI", category: "Momentum", description: "Money Flow Index" },
-        IndicatorDescriptor { name: "CCI", category: "Momentum", description: "Commodity Channel Index" },
-        IndicatorDescriptor { name: "MOM", category: "Momentum", description: "Momentum change" },
-        IndicatorDescriptor { name: "ROC", category: "Momentum", description: "Rate of Change" },
-        IndicatorDescriptor { name: "Bollinger Bands", category: "Volatility", description: "SMA ± StdDev bands" },
-        IndicatorDescriptor { name: "ATR", category: "Volatility", description: "Average True Range" },
-        IndicatorDescriptor { name: "Keltner Channels", category: "Volatility", description: "EMA ± ATR bands" },
-        IndicatorDescriptor { name: "Donchian Channels", category: "Volatility", description: "High/Low channel" },
-        IndicatorDescriptor { name: "OBV", category: "Volume", description: "On-Balance Volume" },
-        IndicatorDescriptor { name: "VWAP", category: "Volume", description: "Volume Weighted Average Price" },
-        IndicatorDescriptor { name: "Volume Oscillator", category: "Volume", description: "Short vs long volume" },
-        IndicatorDescriptor { name: "Chaikin Money Flow", category: "Volume", description: "Accumulation/distribution flow" },
-        IndicatorDescriptor { name: "Support/Resistance", category: "Market Structure", description: "Auto-detected levels" },
-        IndicatorDescriptor { name: "Pivot Points", category: "Market Structure", description: "Classic floor pivots" },
-        IndicatorDescriptor { name: "Fibonacci Retracements", category: "Market Structure", description: "Fib retracement levels" },
-        IndicatorDescriptor { name: "Candle Patterns", category: "Market Structure", description: "Engulfing, hammer-like patterns" },
-        IndicatorDescriptor { name: "ML", category: "Machine Learning", description: "Trained ML price prediction signal" },
+        IndicatorDescriptor {
+            name: "SMA",
+            category: "Trend",
+            description: "Simple Moving Average",
+        },
+        IndicatorDescriptor {
+            name: "EMA",
+            category: "Trend",
+            description: "Exponential Moving Average",
+        },
+        IndicatorDescriptor {
+            name: "WMA",
+            category: "Trend",
+            description: "Weighted Moving Average",
+        },
+        IndicatorDescriptor {
+            name: "HMA",
+            category: "Trend",
+            description: "Hull Moving Average",
+        },
+        IndicatorDescriptor {
+            name: "VWMA",
+            category: "Trend",
+            description: "Volume Weighted Moving Average",
+        },
+        IndicatorDescriptor {
+            name: "MACD",
+            category: "Trend",
+            description: "Moving Average Convergence Divergence",
+        },
+        IndicatorDescriptor {
+            name: "ADX/DMI",
+            category: "Trend",
+            description: "Average Directional Index / Directional Movement",
+        },
+        IndicatorDescriptor {
+            name: "Parabolic SAR",
+            category: "Trend",
+            description: "Stop and Reverse",
+        },
+        IndicatorDescriptor {
+            name: "Ichimoku Cloud",
+            category: "Trend",
+            description: "Multi-line cloud indicator",
+        },
+        IndicatorDescriptor {
+            name: "Supertrend",
+            category: "Trend",
+            description: "ATR-based trailing bands",
+        },
+        IndicatorDescriptor {
+            name: "RSI",
+            category: "Momentum",
+            description: "Relative Strength Index",
+        },
+        IndicatorDescriptor {
+            name: "Stochastic RSI",
+            category: "Momentum",
+            description: "Stochastically scaled RSI",
+        },
+        IndicatorDescriptor {
+            name: "MFI",
+            category: "Momentum",
+            description: "Money Flow Index",
+        },
+        IndicatorDescriptor {
+            name: "CCI",
+            category: "Momentum",
+            description: "Commodity Channel Index",
+        },
+        IndicatorDescriptor {
+            name: "MOM",
+            category: "Momentum",
+            description: "Momentum change",
+        },
+        IndicatorDescriptor {
+            name: "ROC",
+            category: "Momentum",
+            description: "Rate of Change",
+        },
+        IndicatorDescriptor {
+            name: "Bollinger Bands",
+            category: "Volatility",
+            description: "SMA ± StdDev bands",
+        },
+        IndicatorDescriptor {
+            name: "ATR",
+            category: "Volatility",
+            description: "Average True Range",
+        },
+        IndicatorDescriptor {
+            name: "Keltner Channels",
+            category: "Volatility",
+            description: "EMA ± ATR bands",
+        },
+        IndicatorDescriptor {
+            name: "Donchian Channels",
+            category: "Volatility",
+            description: "High/Low channel",
+        },
+        IndicatorDescriptor {
+            name: "OBV",
+            category: "Volume",
+            description: "On-Balance Volume",
+        },
+        IndicatorDescriptor {
+            name: "VWAP",
+            category: "Volume",
+            description: "Volume Weighted Average Price",
+        },
+        IndicatorDescriptor {
+            name: "Volume Oscillator",
+            category: "Volume",
+            description: "Short vs long volume",
+        },
+        IndicatorDescriptor {
+            name: "Chaikin Money Flow",
+            category: "Volume",
+            description: "Accumulation/distribution flow",
+        },
+        IndicatorDescriptor {
+            name: "Support/Resistance",
+            category: "Market Structure",
+            description: "Auto-detected levels",
+        },
+        IndicatorDescriptor {
+            name: "Pivot Points",
+            category: "Market Structure",
+            description: "Classic floor pivots",
+        },
+        IndicatorDescriptor {
+            name: "Fibonacci Retracements",
+            category: "Market Structure",
+            description: "Fib retracement levels",
+        },
+        IndicatorDescriptor {
+            name: "Candle Patterns",
+            category: "Market Structure",
+            description: "Engulfing, hammer-like patterns",
+        },
+        IndicatorDescriptor {
+            name: "ML",
+            category: "Machine Learning",
+            description: "Trained ML price prediction signal",
+        },
     ]
 }
 
@@ -172,10 +308,42 @@ async fn verify_bot_owner(
     Ok(())
 }
 
+async fn verify_bot_reader(
+    app_state: &AppState,
+    bot_id: Uuid,
+    user_id: Uuid,
+    internal_admin: InternalAdminAccess,
+) -> Result<(), StatusCode> {
+    let select_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let owner_row = match rows.into_iter().next() {
+        Some(r) => r,
+        None => return Err(StatusCode::NOT_FOUND),
+    };
+
+    if owner_row.user_id == user_id || internal_admin.0 {
+        return Ok(());
+    }
+
+    if let Some(org_id) = owner_row.org_id {
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        return Ok(());
+    }
+
+    Err(StatusCode::FORBIDDEN)
+}
+
 async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
     let query = r#"
         SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
-               sensitivity_buy, sensitivity_sell, threshold, quantity,
+               sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
                take_profit_partial, take_profit_lower_half_average, take_profit_last,
@@ -199,7 +367,9 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    let to_dec = |value: CqlDecimal| from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    let to_dec = |value: CqlDecimal| {
+        from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    };
 
     Ok(TradingBot {
         id: row.id,
@@ -218,6 +388,12 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         sensitivity_sell: to_dec(row.sensitivity_sell)?,
         threshold: to_dec(row.threshold)?,
         quantity: to_dec(row.quantity)?,
+        position_sizing_mode: parse_position_sizing_mode(row.position_sizing_mode.as_deref())?,
+        balance_allocation_pct: row
+            .balance_allocation_pct
+            .map(to_dec)
+            .transpose()?,
+        risk_per_trade_pct: row.risk_per_trade_pct.map(to_dec).transpose()?,
         stop_loss_partial: to_dec(row.stop_loss_partial)?,
         stop_loss_lower_half_average: to_dec(row.stop_loss_lower_half_average)?,
         stop_loss_last: to_dec(row.stop_loss_last)?,
@@ -259,7 +435,9 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         last_signal_at: ts_to_datetime_opt(row.last_signal_at),
         created_at: ts_to_datetime(row.created_at),
         updated_at: ts_to_datetime(row.updated_at),
-        indicator_config: row.indicator_config.and_then(|cfg| serde_json::from_str(&cfg).ok()),
+        indicator_config: row
+            .indicator_config
+            .and_then(|cfg| serde_json::from_str(&cfg).ok()),
     })
 }
 
@@ -275,8 +453,8 @@ async fn load_ml_model_snapshot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let model_json = rows.into_iter().next().and_then(|row| row.ml_model);
-    let snapshot = model_json
-        .and_then(|value| serde_json::from_str::<ml::MlModelSnapshot>(&value).ok());
+    let snapshot =
+        model_json.and_then(|value| serde_json::from_str::<ml::MlModelSnapshot>(&value).ok());
     Ok(snapshot)
 }
 
@@ -336,7 +514,8 @@ pub async fn train_ml_model(
     .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let snapshot = model.to_snapshot();
-    let model_json = serde_json::to_string(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let model_json =
+        serde_json::to_string(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let update_q = "UPDATE trading_bots SET ml_model = ? WHERE id = ?";
     app_state
         .cassandra
@@ -383,10 +562,7 @@ pub async fn predict_ml(
         .data_timeframe
         .as_deref()
         .unwrap_or(&bot.timeframe);
-    let data_dir = ml_config
-        .data_dir
-        .as_deref()
-        .unwrap_or("past_data");
+    let data_dir = ml_config.data_dir.as_deref().unwrap_or("past_data");
     let candles = ml::load_historical_candles(data_dir, timeframe, &bot.symbol)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     if candles.is_empty() {
@@ -453,6 +629,9 @@ struct TradingBotRow {
     sensitivity_sell: CqlDecimal,
     threshold: CqlDecimal,
     quantity: CqlDecimal,
+    position_sizing_mode: Option<String>,
+    balance_allocation_pct: Option<CqlDecimal>,
+    risk_per_trade_pct: Option<CqlDecimal>,
     stop_loss_partial: CqlDecimal,
     stop_loss_lower_half_average: CqlDecimal,
     stop_loss_last: CqlDecimal,
@@ -503,6 +682,30 @@ fn ts_to_datetime(ms: i64) -> DateTime<Utc> {
 
 fn ts_to_datetime_opt(ms: Option<i64>) -> Option<DateTime<Utc>> {
     ms.and_then(|value| DateTime::from_timestamp_millis(value))
+}
+
+fn parse_position_sizing_mode(raw: Option<&str>) -> Result<PositionSizingMode, StatusCode> {
+    match raw.unwrap_or("fixed_quantity") {
+        "fixed_quantity" => Ok(PositionSizingMode::FixedQuantity),
+        "percent_of_equity" => Ok(PositionSizingMode::PercentOfEquity),
+        "risk_per_trade" => Ok(PositionSizingMode::RiskPerTrade),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+fn validate_percentage_field(
+    value: Option<Decimal>,
+    field_name: &str,
+) -> Result<Option<Decimal>, serde_json::Value> {
+    if let Some(value) = value {
+        if value <= Decimal::ZERO || value > Decimal::ONE {
+            return Err(json!({
+                "success": false,
+                "error": format!("{field_name} must be greater than 0 and at most 1")
+            }));
+        }
+    }
+    Ok(value)
 }
 
 fn normalize_watchlist(
@@ -560,6 +763,9 @@ struct InsertTradingBotParams<'a> {
     sensitivity_sell: CqlDecimal,
     threshold: CqlDecimal,
     quantity: CqlDecimal,
+    position_sizing_mode: &'a str,
+    balance_allocation_pct: Option<CqlDecimal>,
+    risk_per_trade_pct: Option<CqlDecimal>,
 
     stop_loss_partial: CqlDecimal,
     stop_loss_lower_half_average: CqlDecimal,
@@ -618,6 +824,9 @@ struct UpdateTradingBotParams {
     sensitivity_sell: Option<CqlDecimal>,
     threshold: Option<CqlDecimal>,
     quantity: Option<CqlDecimal>,
+    position_sizing_mode: Option<String>,
+    balance_allocation_pct: Option<CqlDecimal>,
+    risk_per_trade_pct: Option<CqlDecimal>,
     stop_loss_partial: Option<CqlDecimal>,
     api_key_encrypted: Option<String>,
     secret_key_encrypted: Option<String>,
@@ -639,13 +848,90 @@ pub async fn list_indicators() -> Result<Json<Vec<IndicatorDescriptor>>, StatusC
     Ok(Json(available_indicators()))
 }
 
+pub async fn get_latest_technical_indicators(
+    Extension(claims): Extension<Claims>,
+    Extension(app_state): Extension<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let claims_user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let owner_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
+    let owners: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(owner_q, (id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = owners.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != claims_user_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let latest_q = r#"
+        SELECT timestamp, price, volume, short_ema, upper_band, lower_band,
+               macd, signal, rsi, vwap, tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
+        FROM technical_indicators
+        WHERE bot_id = ?
+        LIMIT 1
+    "#;
+    let rows: Vec<TechnicalIndicatorRow> = app_state
+        .cassandra
+        .execute_typed(latest_q, (id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+
+    let price = from_cassandra_decimal(row.price).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let volume =
+        from_cassandra_decimal(row.volume).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let short_ema = row
+        .short_ema
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let macd = row
+        .macd
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let rsi = row
+        .rsi
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let vwap = row
+        .vwap
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({
+        "bot_id": id,
+        "timestamp": row.timestamp,
+        "price": price,
+        "volume": volume,
+        "rsi": rsi,
+        "vwap": vwap,
+        "macd": macd,
+        "signal": row.signal.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "ema_short": short_ema,
+        "bollinger_upper": row.upper_band.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "bollinger_lower": row.lower_band.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "ichimoku": {
+            "tenkan_sen": row.tenkan_sen.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            "kijun_sen": row.kijun_sen.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            "senkou_span_a": row.senkou_span_a.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            "senkou_span_b": row.senkou_span_b.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        }
+    })))
+}
+
 pub async fn list_bots(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Query(params): Query<ListBotsQuery>,
 ) -> Result<Json<Vec<TradingBotSummary>>, StatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let is_admin = is_admin_tier(&claims.tier);
+    let is_admin = internal_admin.0;
     if !is_admin && params.user_id.is_some() && params.user_id != Some(requester_id) {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -679,17 +965,16 @@ pub async fn list_bots(
                     total_trades: 0,
                     winning_trades: 0,
                     win_rate: 0.0,
-                    created_at: b
-                        .created_at
-                        .map(ts_to_datetime)
-                        .unwrap_or_else(Utc::now),
+                    created_at: b.created_at.map(ts_to_datetime).unwrap_or_else(Utc::now),
                 })
                 .collect();
             return Ok(Json(summaries));
         }
     }
 
-    let mut query = String::from("SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE");
+    let mut query = String::from(
+        "SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE",
+    );
     let mut clauses: Vec<String> = Vec::new();
 
     if effective_user_id.is_some() {
@@ -719,20 +1004,23 @@ pub async fn list_bots(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let summaries = rows.into_iter().map(|r| TradingBotSummary {
-            id: r.id,
-            user_id: r.user_id,
-            name: r.name,
-            broker: r.broker,
-            symbol: r.symbol,
-            is_active: r.is_active,
-            simulation_mode: false,
-            profit: Decimal::ZERO,
-            total_trades: 0,
-            winning_trades: 0,
-            win_rate: 0.0,
-            created_at: ts_to_datetime(r.created_at),
-        }).collect();
+        let summaries = rows
+            .into_iter()
+            .map(|r| TradingBotSummary {
+                id: r.id,
+                user_id: r.user_id,
+                name: r.name,
+                broker: r.broker,
+                symbol: r.symbol,
+                is_active: r.is_active,
+                simulation_mode: false,
+                profit: Decimal::ZERO,
+                total_trades: 0,
+                winning_trades: 0,
+                win_rate: 0.0,
+                created_at: ts_to_datetime(r.created_at),
+            })
+            .collect();
         return Ok(Json(summaries));
     } else {
         query.push_str(&clauses.join(""));
@@ -745,20 +1033,24 @@ pub async fn list_bots(
                     .execute_typed(&query, (user_id, symbol), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok(Json(rows.into_iter().map(|r| TradingBotSummary {
-                    id: r.id,
-                    user_id: r.user_id,
-                    name: r.name,
-                    broker: r.broker,
-                    symbol: r.symbol,
-                    is_active: r.is_active,
-                    simulation_mode: false,
-                    profit: Decimal::ZERO,
-                    total_trades: 0,
-                    winning_trades: 0,
-                    win_rate: 0.0,
-                    created_at: ts_to_datetime(r.created_at),
-                }).collect()))
+                Ok(Json(
+                    rows.into_iter()
+                        .map(|r| TradingBotSummary {
+                            id: r.id,
+                            user_id: r.user_id,
+                            name: r.name,
+                            broker: r.broker,
+                            symbol: r.symbol,
+                            is_active: r.is_active,
+                            simulation_mode: false,
+                            profit: Decimal::ZERO,
+                            total_trades: 0,
+                            winning_trades: 0,
+                            win_rate: 0.0,
+                            created_at: ts_to_datetime(r.created_at),
+                        })
+                        .collect(),
+                ))
             }
             (Some(user_id), None) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
@@ -766,20 +1058,24 @@ pub async fn list_bots(
                     .execute_typed(&query, (user_id,), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok(Json(rows.into_iter().map(|r| TradingBotSummary {
-                    id: r.id,
-                    user_id: r.user_id,
-                    name: r.name,
-                    broker: r.broker,
-                    symbol: r.symbol,
-                    is_active: r.is_active,
-                    simulation_mode: false,
-                    profit: Decimal::ZERO,
-                    total_trades: 0,
-                    winning_trades: 0,
-                    win_rate: 0.0,
-                    created_at: ts_to_datetime(r.created_at),
-                }).collect()))
+                Ok(Json(
+                    rows.into_iter()
+                        .map(|r| TradingBotSummary {
+                            id: r.id,
+                            user_id: r.user_id,
+                            name: r.name,
+                            broker: r.broker,
+                            symbol: r.symbol,
+                            is_active: r.is_active,
+                            simulation_mode: false,
+                            profit: Decimal::ZERO,
+                            total_trades: 0,
+                            winning_trades: 0,
+                            win_rate: 0.0,
+                            created_at: ts_to_datetime(r.created_at),
+                        })
+                        .collect(),
+                ))
             }
             (None, Some(symbol)) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
@@ -787,20 +1083,24 @@ pub async fn list_bots(
                     .execute_typed(&query, (symbol,), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok(Json(rows.into_iter().map(|r| TradingBotSummary {
-                    id: r.id,
-                    user_id: r.user_id,
-                    name: r.name,
-                    broker: r.broker,
-                    symbol: r.symbol,
-                    is_active: r.is_active,
-                    simulation_mode: false,
-                    profit: Decimal::ZERO,
-                    total_trades: 0,
-                    winning_trades: 0,
-                    win_rate: 0.0,
-                    created_at: ts_to_datetime(r.created_at),
-                }).collect()))
+                Ok(Json(
+                    rows.into_iter()
+                        .map(|r| TradingBotSummary {
+                            id: r.id,
+                            user_id: r.user_id,
+                            name: r.name,
+                            broker: r.broker,
+                            symbol: r.symbol,
+                            is_active: r.is_active,
+                            simulation_mode: false,
+                            profit: Decimal::ZERO,
+                            total_trades: 0,
+                            winning_trades: 0,
+                            win_rate: 0.0,
+                            created_at: ts_to_datetime(r.created_at),
+                        })
+                        .collect(),
+                ))
             }
             (None, None) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
@@ -808,20 +1108,24 @@ pub async fn list_bots(
                     .execute_typed(&query, (), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Ok(Json(rows.into_iter().map(|r| TradingBotSummary {
-                    id: r.id,
-                    user_id: r.user_id,
-                    name: r.name,
-                    broker: r.broker,
-                    symbol: r.symbol,
-                    is_active: r.is_active,
-                    simulation_mode: false,
-                    profit: Decimal::ZERO,
-                    total_trades: 0,
-                    winning_trades: 0,
-                    win_rate: 0.0,
-                    created_at: ts_to_datetime(r.created_at),
-                }).collect()))
+                Ok(Json(
+                    rows.into_iter()
+                        .map(|r| TradingBotSummary {
+                            id: r.id,
+                            user_id: r.user_id,
+                            name: r.name,
+                            broker: r.broker,
+                            symbol: r.symbol,
+                            is_active: r.is_active,
+                            simulation_mode: false,
+                            profit: Decimal::ZERO,
+                            total_trades: 0,
+                            winning_trades: 0,
+                            win_rate: 0.0,
+                            created_at: ts_to_datetime(r.created_at),
+                        })
+                        .collect(),
+                ))
             }
         }
     }
@@ -833,12 +1137,13 @@ pub async fn list_bots(
 pub async fn create_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateTradingBot>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let user_id = match request.target_user_id {
         Some(target_user_id) => {
-            if !is_admin_tier(&claims.tier) {
+            if require_internal_admin(internal_admin).is_err() {
                 return Err(StatusCode::FORBIDDEN);
             }
             target_user_id
@@ -851,7 +1156,11 @@ pub async fn create_bot(
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
-    let tier_limits = TierLimits::for_tier(&claims.tier);
+    let (effective_tier, tier_limits) = app_state
+        .auth_service
+        .get_effective_limits_for_user(user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let limit = tier_limits.active_bots as i32;
 
     let count_query = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
@@ -869,7 +1178,7 @@ pub async fn create_bot(
             "error": "Active bots limit reached",
             "message": format!(
                 "You have reached your limit of {} active bots for {:?} tier",
-                tier_limits.active_bots, claims.tier
+                tier_limits.active_bots, effective_tier
             ),
             "current_active": active_count,
             "limit": tier_limits.active_bots
@@ -897,9 +1206,40 @@ pub async fn create_bot(
         })));
     }
 
+    let position_sizing_mode = request
+        .position_sizing_mode
+        .clone()
+        .unwrap_or(PositionSizingMode::FixedQuantity);
+    let balance_allocation_pct =
+        match validate_percentage_field(request.balance_allocation_pct, "balance_allocation_pct") {
+            Ok(value) => value,
+            Err(err) => return Ok(Json(err)),
+        };
+    let risk_per_trade_pct =
+        match validate_percentage_field(request.risk_per_trade_pct, "risk_per_trade_pct") {
+            Ok(value) => value,
+            Err(err) => return Ok(Json(err)),
+        };
+    match position_sizing_mode {
+        PositionSizingMode::PercentOfEquity if balance_allocation_pct.is_none() => {
+            return Ok(Json(json!({
+                "success": false,
+                "error": "balance_allocation_pct is required for percent_of_equity sizing"
+            })));
+        }
+        PositionSizingMode::RiskPerTrade if risk_per_trade_pct.is_none() => {
+            return Ok(Json(json!({
+                "success": false,
+                "error": "risk_per_trade_pct is required for risk_per_trade sizing"
+            })));
+        }
+        _ => {}
+    }
+
     let only_best_signal = request.only_best_signal.unwrap_or(false);
-    let watchlist = normalize_watchlist(&request.symbol, request.watchlist.clone(), only_best_signal)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let watchlist =
+        normalize_watchlist(&request.symbol, request.watchlist.clone(), only_best_signal)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let ml_requested = request
         .indicator_config
@@ -917,35 +1257,42 @@ pub async fn create_bot(
     let bot_id = Uuid::new_v4();
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
-    let indicator_config_json = request.indicator_config.as_ref()
+    let indicator_config_json = request
+        .indicator_config
+        .as_ref()
         .and_then(|cfg| serde_json::to_string(cfg).ok());
 
-    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if request.credential_id.is_some() {
-        (None, None, None)
-    } else if request.api_key.is_some() || request.secret_key.is_some() {
-        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let api_key = request.api_key.clone().unwrap_or_default();
-        let secret_key = request.secret_key.clone().unwrap_or_default();
-        let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let passphrase_encrypted = request
-            .passphrase
-            .as_ref()
-            .map(|p| encrypt_api_key(p, &master_key))
-            .transpose()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        (Some(api_key_encrypted), Some(secret_key_encrypted), passphrase_encrypted)
-    } else {
-        (None, None, None)
-    };
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) =
+        if request.credential_id.is_some() {
+            (None, None, None)
+        } else if request.api_key.is_some() || request.secret_key.is_some() {
+            let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let api_key = request.api_key.clone().unwrap_or_default();
+            let secret_key = request.secret_key.clone().unwrap_or_default();
+            let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let passphrase_encrypted = request
+                .passphrase
+                .as_ref()
+                .map(|p| encrypt_api_key(p, &master_key))
+                .transpose()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                Some(api_key_encrypted),
+                Some(secret_key_encrypted),
+                passphrase_encrypted,
+            )
+        } else {
+            (None, None, None)
+        };
 
     let insert_q = r#"
         INSERT INTO trading_bots (
             id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
-            sensitivity_buy, sensitivity_sell, threshold, quantity,
+            sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
             stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
             stop_loss_trailing_start, stop_loss_trailing_end,
             take_profit_partial, take_profit_lower_half_average, take_profit_last,
@@ -958,7 +1305,7 @@ pub async fn create_bot(
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
             created_at, updated_at, isVolumeBased, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
     "#;
 
     let params = InsertTradingBotParams {
@@ -974,21 +1321,72 @@ pub async fn create_bot(
         only_best_signal,
         is_minimal: request.is_minimal.unwrap_or(true),
         simulation_mode: request.simulation_mode.unwrap_or(true),
-        sensitivity_buy: to_cassandra_decimal(&request.sensitivity_buy.unwrap_or(Decimal::ONE)).unwrap(),
-        sensitivity_sell: to_cassandra_decimal(&request.sensitivity_sell.unwrap_or(Decimal::ONE)).unwrap(),
+        sensitivity_buy: to_cassandra_decimal(&request.sensitivity_buy.unwrap_or(Decimal::ONE))
+            .unwrap(),
+        sensitivity_sell: to_cassandra_decimal(&request.sensitivity_sell.unwrap_or(Decimal::ONE))
+            .unwrap(),
         threshold: to_cassandra_decimal(&request.threshold.unwrap_or(Decimal::new(95, 2))).unwrap(),
         quantity: to_cassandra_decimal(&request.quantity).unwrap(),
-        stop_loss_partial: to_cassandra_decimal(&request.stop_loss_partial.unwrap_or(Decimal::new(5, 2))).unwrap(),
-        stop_loss_lower_half_average: to_cassandra_decimal(&request.stop_loss_lower_half_average.unwrap_or(Decimal::new(5, 2))).unwrap(),
-        stop_loss_last: to_cassandra_decimal(&request.stop_loss_last.unwrap_or(Decimal::new(5, 2))).unwrap(),
-        stop_loss_trailing_start: to_cassandra_decimal(&request.stop_loss_trailing_start.unwrap_or(Decimal::new(2, 2))).unwrap(),
-        stop_loss_trailing_end: to_cassandra_decimal(&request.stop_loss_trailing_end.unwrap_or(Decimal::new(1, 2))).unwrap(),
+        position_sizing_mode: match position_sizing_mode {
+            PositionSizingMode::FixedQuantity => "fixed_quantity",
+            PositionSizingMode::PercentOfEquity => "percent_of_equity",
+            PositionSizingMode::RiskPerTrade => "risk_per_trade",
+        },
+        balance_allocation_pct: balance_allocation_pct
+            .as_ref()
+            .and_then(|v| to_cassandra_decimal(v).ok()),
+        risk_per_trade_pct: risk_per_trade_pct
+            .as_ref()
+            .and_then(|v| to_cassandra_decimal(v).ok()),
+        stop_loss_partial: to_cassandra_decimal(
+            &request.stop_loss_partial.unwrap_or(Decimal::new(5, 2)),
+        )
+        .unwrap(),
+        stop_loss_lower_half_average: to_cassandra_decimal(
+            &request
+                .stop_loss_lower_half_average
+                .unwrap_or(Decimal::new(5, 2)),
+        )
+        .unwrap(),
+        stop_loss_last: to_cassandra_decimal(&request.stop_loss_last.unwrap_or(Decimal::new(5, 2)))
+            .unwrap(),
+        stop_loss_trailing_start: to_cassandra_decimal(
+            &request
+                .stop_loss_trailing_start
+                .unwrap_or(Decimal::new(2, 2)),
+        )
+        .unwrap(),
+        stop_loss_trailing_end: to_cassandra_decimal(
+            &request.stop_loss_trailing_end.unwrap_or(Decimal::new(1, 2)),
+        )
+        .unwrap(),
 
-        take_profit_partial: to_cassandra_decimal(&request.take_profit_partial.unwrap_or(Decimal::new(1, 1))).unwrap(),
-        take_profit_lower_half_average: to_cassandra_decimal(&request.take_profit_lower_half_average.unwrap_or(Decimal::new(15, 2))).unwrap(),
-        take_profit_last: to_cassandra_decimal(&request.take_profit_last.unwrap_or(Decimal::new(2, 1))).unwrap(),
-        take_profit_trailing_start: to_cassandra_decimal(&request.take_profit_trailing_start.unwrap_or(Decimal::new(5, 2))).unwrap(),
-        take_profit_trailing_end: to_cassandra_decimal(&request.take_profit_trailing_end.unwrap_or(Decimal::new(3, 2))).unwrap(),
+        take_profit_partial: to_cassandra_decimal(
+            &request.take_profit_partial.unwrap_or(Decimal::new(1, 1)),
+        )
+        .unwrap(),
+        take_profit_lower_half_average: to_cassandra_decimal(
+            &request
+                .take_profit_lower_half_average
+                .unwrap_or(Decimal::new(15, 2)),
+        )
+        .unwrap(),
+        take_profit_last: to_cassandra_decimal(
+            &request.take_profit_last.unwrap_or(Decimal::new(2, 1)),
+        )
+        .unwrap(),
+        take_profit_trailing_start: to_cassandra_decimal(
+            &request
+                .take_profit_trailing_start
+                .unwrap_or(Decimal::new(5, 2)),
+        )
+        .unwrap(),
+        take_profit_trailing_end: to_cassandra_decimal(
+            &request
+                .take_profit_trailing_end
+                .unwrap_or(Decimal::new(3, 2)),
+        )
+        .unwrap(),
 
         ema_short_period: request.ema_short_period.unwrap_or(200),
         ema_long_period: request.ema_long_period.unwrap_or(1000),
@@ -1000,12 +1398,24 @@ pub async fn create_bot(
         chikou_span_period: request.chikou_span_period.unwrap_or(26),
 
         ema_exponent: to_cassandra_decimal(&request.ema_exponent.unwrap_or(Decimal::ONE)).unwrap(),
-        bollinger_exponent: to_cassandra_decimal(&request.bollinger_exponent.unwrap_or(Decimal::new(115, 2))).unwrap(),
-        macd_exponent: to_cassandra_decimal(&request.macd_exponent.unwrap_or(Decimal::new(125, 2))).unwrap(),
-        rsi_exponent: to_cassandra_decimal(&request.rsi_exponent.unwrap_or(Decimal::new(115, 2))).unwrap(),
-        vwap_exponent: to_cassandra_decimal(&request.vwap_exponent.unwrap_or(Decimal::new(3, 0))).unwrap(),
-        ichimoku_exponent: to_cassandra_decimal(&request.ichimoku_exponent.unwrap_or(Decimal::new(15, 1))).unwrap(),
-        selling_exponent: to_cassandra_decimal(&request.selling_exponent.unwrap_or(Decimal::new(25, 1))).unwrap(),
+        bollinger_exponent: to_cassandra_decimal(
+            &request.bollinger_exponent.unwrap_or(Decimal::new(115, 2)),
+        )
+        .unwrap(),
+        macd_exponent: to_cassandra_decimal(&request.macd_exponent.unwrap_or(Decimal::new(125, 2)))
+            .unwrap(),
+        rsi_exponent: to_cassandra_decimal(&request.rsi_exponent.unwrap_or(Decimal::new(115, 2)))
+            .unwrap(),
+        vwap_exponent: to_cassandra_decimal(&request.vwap_exponent.unwrap_or(Decimal::new(3, 0)))
+            .unwrap(),
+        ichimoku_exponent: to_cassandra_decimal(
+            &request.ichimoku_exponent.unwrap_or(Decimal::new(15, 1)),
+        )
+        .unwrap(),
+        selling_exponent: to_cassandra_decimal(
+            &request.selling_exponent.unwrap_or(Decimal::new(25, 1)),
+        )
+        .unwrap(),
         api_key_encrypted,
         secret_key_encrypted,
         passphrase_encrypted,
@@ -1064,11 +1474,12 @@ pub async fn create_bot(
 pub async fn get_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<TradingBot>, StatusCode> {
     let query = r#"
         SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
-               sensitivity_buy, sensitivity_sell, threshold, quantity,
+               sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                stop_loss_trailing_start, stop_loss_trailing_end,
                take_profit_partial, take_profit_lower_half_average, take_profit_last,
@@ -1093,10 +1504,12 @@ pub async fn get_bot(
 
     let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if row.user_id != requester_id && !is_admin_tier(&claims.tier) {
+    if row.user_id != requester_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
     }
-    let to_dec = |value: CqlDecimal| from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    let to_dec = |value: CqlDecimal| {
+        from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    };
 
     let bot = TradingBot {
         id: row.id,
@@ -1115,6 +1528,12 @@ pub async fn get_bot(
         sensitivity_sell: to_dec(row.sensitivity_sell)?,
         threshold: to_dec(row.threshold)?,
         quantity: to_dec(row.quantity)?,
+        position_sizing_mode: parse_position_sizing_mode(row.position_sizing_mode.as_deref())?,
+        balance_allocation_pct: row
+            .balance_allocation_pct
+            .map(to_dec)
+            .transpose()?,
+        risk_per_trade_pct: row.risk_per_trade_pct.map(to_dec).transpose()?,
         stop_loss_partial: to_dec(row.stop_loss_partial)?,
         stop_loss_lower_half_average: to_dec(row.stop_loss_lower_half_average)?,
         stop_loss_last: to_dec(row.stop_loss_last)?,
@@ -1156,7 +1575,9 @@ pub async fn get_bot(
         last_signal_at: ts_to_datetime_opt(row.last_signal_at),
         created_at: ts_to_datetime(row.created_at),
         updated_at: ts_to_datetime(row.updated_at),
-        indicator_config: row.indicator_config.and_then(|cfg| serde_json::from_str(&cfg).ok()),
+        indicator_config: row
+            .indicator_config
+            .and_then(|cfg| serde_json::from_str(&cfg).ok()),
     };
 
     Ok(Json(bot))
@@ -1168,6 +1589,7 @@ pub async fn get_bot(
 pub async fn update_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
     JsonBody(update): JsonBody<UpdateTradingBot>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -1185,19 +1607,23 @@ pub async fn update_bot(
         None => return Err(StatusCode::NOT_FOUND),
     };
 
-    if owner_row.user_id != user_id && !is_admin_tier(&claims.tier) {
+    if owner_row.user_id != user_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
     }
 
     let activating = update.is_active == Some(true) && !owner_row.is_active;
     if activating {
-        let tier_limits = TierLimits::for_tier(&claims.tier);
+        let (effective_tier, tier_limits) = app_state
+            .auth_service
+            .get_effective_limits_for_user(owner_row.user_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let limit = tier_limits.active_bots as i32;
 
         let count_q = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
         let rows: Vec<CountRow> = app_state
             .cassandra
-            .execute_typed(count_q, (user_id,), Consistency::Quorum)
+            .execute_typed(count_q, (owner_row.user_id,), Consistency::Quorum)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -1209,7 +1635,7 @@ pub async fn update_bot(
                 "error": "Active bots limit reached",
                 "message": format!(
                     "You have reached your limit of {} active bots for {:?} tier",
-                    tier_limits.active_bots, claims.tier
+                    tier_limits.active_bots, effective_tier
                 ),
                 "current_active": active_count,
                 "limit": tier_limits.active_bots
@@ -1230,11 +1656,51 @@ pub async fn update_bot(
         })));
     }
 
+    let existing_bot = load_bot_by_id(&app_state, bot_id).await?;
+    let target_position_sizing_mode = update
+        .position_sizing_mode
+        .clone()
+        .unwrap_or(existing_bot.position_sizing_mode.clone());
+    let target_balance_allocation_pct = match validate_percentage_field(
+        update
+            .balance_allocation_pct
+            .or(existing_bot.balance_allocation_pct),
+        "balance_allocation_pct",
+    ) {
+        Ok(value) => value,
+        Err(err) => return Ok(Json(err)),
+    };
+    let target_risk_per_trade_pct = match validate_percentage_field(
+        update.risk_per_trade_pct.or(existing_bot.risk_per_trade_pct),
+        "risk_per_trade_pct",
+    ) {
+        Ok(value) => value,
+        Err(err) => return Ok(Json(err)),
+    };
+    match target_position_sizing_mode {
+        PositionSizingMode::PercentOfEquity if target_balance_allocation_pct.is_none() => {
+            return Ok(Json(json!({
+                "success": false,
+                "error": "balance_allocation_pct is required for percent_of_equity sizing"
+            })));
+        }
+        PositionSizingMode::RiskPerTrade if target_risk_per_trade_pct.is_none() => {
+            return Ok(Json(json!({
+                "success": false,
+                "error": "risk_per_trade_pct is required for risk_per_trade sizing"
+            })));
+        }
+        _ => {}
+    }
+
     let target_only_best = update
         .only_best_signal
         .unwrap_or(owner_row.only_best_signal.unwrap_or(false));
     let watchlist_update = if update.watchlist.is_some() || update.only_best_signal.is_some() {
-        let base_list = update.watchlist.clone().or_else(|| owner_row.watchlist.clone());
+        let base_list = update
+            .watchlist
+            .clone()
+            .or_else(|| owner_row.watchlist.clone());
         normalize_watchlist(&owner_row.symbol, base_list, target_only_best)
             .map_err(|_| StatusCode::BAD_REQUEST)?
     } else {
@@ -1243,35 +1709,57 @@ pub async fn update_bot(
 
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
-    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if update.credential_id.is_some() {
-        (None, None, None)
-    } else if update.api_key.is_some() || update.secret_key.is_some() {
-        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let api_key = update.api_key.clone().unwrap_or_default();
-        let secret_key = update.secret_key.clone().unwrap_or_default();
-        let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let passphrase_encrypted = update
-            .passphrase
-            .as_ref()
-            .map(|p| encrypt_api_key(p, &master_key))
-            .transpose()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        (Some(api_key_encrypted), Some(secret_key_encrypted), passphrase_encrypted)
-    } else {
-        (None, None, None)
-    };
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) =
+        if update.credential_id.is_some() {
+            (None, None, None)
+        } else if update.api_key.is_some() || update.secret_key.is_some() {
+            let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let api_key = update.api_key.clone().unwrap_or_default();
+            let secret_key = update.secret_key.clone().unwrap_or_default();
+            let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let passphrase_encrypted = update
+                .passphrase
+                .as_ref()
+                .map(|p| encrypt_api_key(p, &master_key))
+                .transpose()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                Some(api_key_encrypted),
+                Some(secret_key_encrypted),
+                passphrase_encrypted,
+            )
+        } else {
+            (None, None, None)
+        };
     let params = UpdateTradingBotParams {
         name: update.name.clone(),
         is_active: update.is_active,
-        sensitivity_buy: update.sensitivity_buy.and_then(|v| to_cassandra_decimal(&v).ok()),
-        sensitivity_sell: update.sensitivity_sell.and_then(|v| to_cassandra_decimal(&v).ok()),
+        sensitivity_buy: update
+            .sensitivity_buy
+            .and_then(|v| to_cassandra_decimal(&v).ok()),
+        sensitivity_sell: update
+            .sensitivity_sell
+            .and_then(|v| to_cassandra_decimal(&v).ok()),
         threshold: update.threshold.and_then(|v| to_cassandra_decimal(&v).ok()),
         quantity: update.quantity.and_then(|v| to_cassandra_decimal(&v).ok()),
-        stop_loss_partial: update.stop_loss_partial.and_then(|v| to_cassandra_decimal(&v).ok()),
+        position_sizing_mode: update.position_sizing_mode.map(|mode| match mode {
+            PositionSizingMode::FixedQuantity => "fixed_quantity".to_string(),
+            PositionSizingMode::PercentOfEquity => "percent_of_equity".to_string(),
+            PositionSizingMode::RiskPerTrade => "risk_per_trade".to_string(),
+        }),
+        balance_allocation_pct: update
+            .balance_allocation_pct
+            .and_then(|v| to_cassandra_decimal(&v).ok()),
+        risk_per_trade_pct: update
+            .risk_per_trade_pct
+            .and_then(|v| to_cassandra_decimal(&v).ok()),
+        stop_loss_partial: update
+            .stop_loss_partial
+            .and_then(|v| to_cassandra_decimal(&v).ok()),
         api_key_encrypted,
         secret_key_encrypted,
         passphrase_encrypted,
@@ -1280,7 +1768,10 @@ pub async fn update_bot(
         org_id: update.org_id,
         updated_at: now_ms,
         id: bot_id,
-        indicator_config: update.indicator_config.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok()),
+        indicator_config: update
+            .indicator_config
+            .as_ref()
+            .and_then(|cfg| serde_json::to_string(cfg).ok()),
         watchlist: watchlist_update,
         only_best_signal: update.only_best_signal,
     };
@@ -1293,6 +1784,9 @@ pub async fn update_bot(
             sensitivity_sell = COALESCE(?, sensitivity_sell),
             threshold = COALESCE(?, threshold),
             quantity = COALESCE(?, quantity),
+            position_sizing_mode = COALESCE(?, position_sizing_mode),
+            balance_allocation_pct = COALESCE(?, balance_allocation_pct),
+            risk_per_trade_pct = COALESCE(?, risk_per_trade_pct),
             stop_loss_partial = COALESCE(?, stop_loss_partial),
             api_key_encrypted = COALESCE(?, api_key_encrypted),
             secret_key_encrypted = COALESCE(?, secret_key_encrypted),
@@ -1335,6 +1829,7 @@ pub async fn update_bot(
 pub async fn delete_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -1345,7 +1840,7 @@ pub async fn delete_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (owner_id, org_id) = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner_id != user_id && !is_admin_tier(&claims.tier) {
+    if owner_id != user_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
     }
     if let Some(org_id) = org_id {
@@ -1376,6 +1871,7 @@ pub async fn delete_bot(
 pub async fn start_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -1392,7 +1888,7 @@ pub async fn start_bot(
         None => return Err(StatusCode::NOT_FOUND),
     };
 
-    if owner_row.user_id != user_id && !is_admin_tier(&claims.tier) {
+    if owner_row.user_id != user_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1403,13 +1899,17 @@ pub async fn start_bot(
         })));
     }
 
-    let tier_limits = TierLimits::for_tier(&claims.tier);
+    let (_effective_tier, tier_limits) = app_state
+        .auth_service
+        .get_effective_limits_for_user(owner_row.user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let limit = tier_limits.active_bots as i32;
     let count_q = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
 
     let rows: Vec<CountRow> = app_state
         .cassandra
-        .execute_typed(count_q, (user_id,), Consistency::Quorum)
+        .execute_typed(count_q, (owner_row.user_id,), Consistency::Quorum)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -1454,16 +1954,21 @@ pub async fn start_bot(
 pub async fn stop_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
     let owner_rows: Vec<(Uuid,)> = app_state
         .cassandra
-        .execute_typed("SELECT user_id FROM trading_bots WHERE id = ?", (bot_id,), Consistency::One)
+        .execute_typed(
+            "SELECT user_id FROM trading_bots WHERE id = ?",
+            (bot_id,),
+            Consistency::One,
+        )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (owner_id,) = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner_id != requester_id && !is_admin_tier(&claims.tier) {
+    if owner_id != requester_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -1497,9 +2002,12 @@ pub async fn stop_bot(
 pub async fn get_bot_performance(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
     let bot_q = "SELECT user_id, name, symbol, is_active, simulation_mode, created_at, updated_at FROM trading_bots WHERE id = ?";
     let rows: Vec<BotInfoRow> = app_state
         .cassandra
@@ -1511,11 +2019,9 @@ pub async fn get_bot_performance(
         Some(r) => r,
         None => return Err(StatusCode::NOT_FOUND),
     };
-    if bot_info.user_id != requester_id && !is_admin_tier(&claims.tier) {
-        return Err(StatusCode::FORBIDDEN);
-    }
 
-    let counters_q = "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
+    let counters_q =
+        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
     let counter_rows: Vec<CountersRow> = app_state
         .cassandra
         .execute_typed(counters_q, (bot_id,), Consistency::Quorum)

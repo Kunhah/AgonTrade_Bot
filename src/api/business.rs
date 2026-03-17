@@ -1,8 +1,8 @@
-use axum::{extract::State, http::StatusCode, response::Json, Json as JsonBody};
+use axum::{Json as JsonBody, extract::State, http::StatusCode, response::Json};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::{lead_scoring, AppState};
+use crate::api::{AppState, lead_scoring};
 
 #[derive(Debug, Deserialize)]
 pub struct BusinessRequestPayload {
@@ -51,17 +51,17 @@ pub async fn submit_business_request(
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'new', NOW())
         "#,
     )
-        .bind(request_id)
-        .bind(org_name)
-        .bind(normalize_optional(payload.contact_name))
-        .bind(contact_email.clone())
-        .bind(normalize_optional(payload.contact_role))
-        .bind(normalize_optional(payload.deployment))
-        .bind(normalize_optional(payload.volume_estimate))
-        .bind(normalize_optional(payload.notes))
-        .execute(&app_state.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .bind(request_id)
+    .bind(org_name)
+    .bind(normalize_optional(payload.contact_name))
+    .bind(contact_email.clone())
+    .bind(normalize_optional(payload.contact_role))
+    .bind(normalize_optional(payload.deployment))
+    .bind(normalize_optional(payload.volume_estimate))
+    .bind(normalize_optional(payload.notes))
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     lead_scoring::track_email_event_best_effort(
         &app_state,

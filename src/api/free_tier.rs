@@ -1,15 +1,19 @@
 use axum::{
     extract::{Extension, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Json,
 };
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tracing::warn;
 use uuid::Uuid;
 
-use super::{lead_scoring, AppState};
-use crate::security::auth::{TierLimits, UserInfo, UserTier};
+use super::{AppState, lead_scoring};
+use crate::api::auth::persist_refresh_token;
+use crate::security::auth::{TierLimits, UserInfo, UserTier, generate_jwt_token};
+use crate::security::crypto::hash_password_secure;
+use crate::utils::validation::{validate_email, validate_password, validate_username};
 
 #[derive(Debug, Serialize)]
 pub struct FreeTierLimits {
@@ -21,7 +25,10 @@ pub struct FreeTierLimits {
     pub limit_orders: u32,
     pub dca_strategies: u32,
     pub sniper_configs: u32,
-    pub swap_fee_bps: u16,
+    pub performance_fee_bps: u16,
+    pub monthly_volume_cap_usd: Option<f64>,
+    pub billing_options: Vec<String>,
+    pub billing_option_details: Value,
     pub features: Vec<String>,
 }
 
@@ -35,6 +42,7 @@ pub struct FreeTierRegisterRequest {
 #[derive(Debug, Serialize)]
 pub struct FreeTierRegisterResponse {
     pub user_id: String,
+    pub username: String,
     pub email: String,
     pub tier: String,
     pub access_token: String,
@@ -43,7 +51,7 @@ pub struct FreeTierRegisterResponse {
 
 pub async fn get_free_tier_info() -> Json<FreeTierLimits> {
     Json(FreeTierLimits {
-        tier_name: "Free".to_string(),
+        tier_name: "Starter".to_string(),
         active_bots: 1,
         api_calls_per_day: 50,
         backtests_per_day: 2,
@@ -51,7 +59,15 @@ pub async fn get_free_tier_info() -> Json<FreeTierLimits> {
         limit_orders: 1,
         dca_strategies: 1,
         sniper_configs: 0,
-        swap_fee_bps: 97,
+        performance_fee_bps: 0,
+        monthly_volume_cap_usd: Some(1000.0),
+        billing_options: vec!["none".to_string()],
+        billing_option_details: json!({
+            "none": {
+                "label": "No billing by default",
+                "description": "Starter accounts are not billed until they are upgraded."
+            }
+        }),
         features: vec![
             "1 active trading bot".to_string(),
             "Basic market data".to_string(),
@@ -59,17 +75,18 @@ pub async fn get_free_tier_info() -> Json<FreeTierLimits> {
             "Limited backtesting".to_string(),
             "1 active limit order".to_string(),
             "1 DCA strategy".to_string(),
-            "Public swap endpoints (0.97% fee)".to_string(),
+            "Public swap endpoints".to_string(),
         ],
     })
 }
 
 pub async fn get_all_tiers_info() -> Json<Value> {
     Json(json!({
+        "capabilities_matrix": tier_capabilities_matrix(),
         "tiers": [
             {
-                "name": "Free",
-                "price_usd": 0,
+                "name": "Starter",
+                "price_usd": "Performance percentage",
                 "active_bots": 1,
                 "api_calls_per_day": 50,
                 "backtests_per_day": 2,
@@ -77,7 +94,15 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 1,
                 "dca_strategies": 1,
                 "sniper_configs": 0,
-                "swap_fee_bps": 97
+                "performance_fee_bps": 0,
+                "monthly_volume_cap_usd": 1000.0,
+                "billing_options": ["none"],
+                "billing_option_details": {
+                    "none": {
+                        "label": "No billing by default",
+                        "description": "Starter accounts are not billed until upgraded."
+                    }
+                }
             },
             {
                 "name": "Basic",
@@ -89,7 +114,19 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 4,
                 "dca_strategies": 2,
                 "sniper_configs": 1,
-                "swap_fee_bps": 50
+                "performance_fee_bps": 1390,
+                "monthly_volume_cap_usd": 5000.0,
+                "billing_options": ["monthly", "performance_tiered"],
+                "billing_option_details": {
+                    "monthly": {
+                        "label": "Monthly Subscription",
+                        "description": "Fixed monthly price."
+                    },
+                    "performance_tiered": {
+                        "label": "Performance Percentage",
+                        "description": "Pay 13.9% of realized profits."
+                    }
+                }
             },
             {
                 "name": "Pro",
@@ -101,7 +138,19 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 16,
                 "dca_strategies": 8,
                 "sniper_configs": 2,
-                "swap_fee_bps": 25
+                "performance_fee_bps": 1590,
+                "monthly_volume_cap_usd": 8000.0,
+                "billing_options": ["monthly", "performance_tiered"],
+                "billing_option_details": {
+                    "monthly": {
+                        "label": "Monthly Subscription",
+                        "description": "Fixed monthly price."
+                    },
+                    "performance_tiered": {
+                        "label": "Performance Percentage",
+                        "description": "Pay 15.9% of realized profits."
+                    }
+                }
             },
             {
                 "name": "Advanced",
@@ -113,7 +162,19 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 40,
                 "dca_strategies": 20,
                 "sniper_configs": 4,
-                "swap_fee_bps": 10
+                "performance_fee_bps": 1790,
+                "monthly_volume_cap_usd": 60000.0,
+                "billing_options": ["monthly", "performance_tiered"],
+                "billing_option_details": {
+                    "monthly": {
+                        "label": "Monthly Subscription",
+                        "description": "Fixed monthly price."
+                    },
+                    "performance_tiered": {
+                        "label": "Performance Percentage",
+                        "description": "Pay 17.9% of realized profits."
+                    }
+                }
             },
             {
                 "name": "VIP",
@@ -125,50 +186,423 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 150,
                 "dca_strategies": 80,
                 "sniper_configs": 8,
-                "swap_fee_bps": 0
+                "performance_fee_bps": 1990,
+                "monthly_volume_cap_usd": 250000.0,
+                "billing_options": ["monthly", "performance_tiered"],
+                "billing_option_details": {
+                    "monthly": {
+                        "label": "Monthly Subscription",
+                        "description": "Fixed monthly price."
+                    },
+                    "performance_tiered": {
+                        "label": "Performance Percentage",
+                        "description": "Pay 19.9% of realized profits."
+                    }
+                }
+            },
+            {
+                "name": "Fund",
+                "price_usd": 499.0,
+                "active_bots": 100,
+                "api_calls_per_day": 500000,
+                "backtests_per_day": 5000,
+                "copy_trading_wallets": 100,
+                "limit_orders": 500,
+                "dca_strategies": 200,
+                "sniper_configs": 20,
+                "performance_fee_bps": 2190,
+                "monthly_volume_cap_usd": 1000000.0,
+                "billing_options": ["monthly", "performance_tiered"],
+                "billing_option_details": {
+                    "monthly": {
+                        "label": "Monthly Subscription",
+                        "description": "Fixed monthly price."
+                    },
+                    "performance_tiered": {
+                        "label": "Performance Percentage",
+                        "description": "Pay 21.9% of realized profits."
+                    }
+                }
             },
             {
                 "name": "Enterprise",
                 "price_usd": "Contact Sales",
-                "active_bots": "Unlimited",
-                "api_calls_per_day": "Unlimited",
-                "backtests_per_day": "Unlimited",
-                "copy_trading_wallets": "Unlimited",
-                "limit_orders": "Unlimited",
-                "dca_strategies": "Unlimited",
-                "sniper_configs": "Unlimited",
-                "swap_fee_bps": 0
+                "active_bots": "Custom",
+                "api_calls_per_day": "Custom",
+                "backtests_per_day": "Custom",
+                "copy_trading_wallets": "Custom",
+                "limit_orders": "Custom",
+                "dca_strategies": "Custom",
+                "sniper_configs": "Custom",
+                "billing_options": ["enterprise_custom", "performance_custom", "hybrid"],
+                "billing_option_details": {
+                    "enterprise_custom": {
+                        "label": "Custom Billing Terms",
+                        "description": "Negotiated monthly and/or performance terms."
+                    },
+                    "performance_custom": {
+                        "label": "Negotiated Performance",
+                        "description": "Negotiated performance fee, typically in the 5% to 15% range."
+                    },
+                    "hybrid": {
+                        "label": "Hybrid Billing",
+                        "description": "Combination of monthly + negotiated performance percentage."
+                    }
+                },
+                "negotiated_performance_fee_bps_range": { "min": 500, "max": 1500 },
+                "hybrid_billing_supported": true,
+                "infrastructure_options": [
+                    "Custom infrastructure",
+                    "Private RPC (optional)",
+                    "Dedicated execution"
+                ],
+                "features": [
+                    "Custom infrastructure",
+                    "Private RPC option",
+                    "Dedicated execution stack",
+                    "Negotiated 5% to 15% performance",
+                    "Optional hybrid monthly + performance"
+                ],
+                "billing_note": "Enterprise pricing, limits, infra, and billing are negotiated per account and configured by admins."
             }
         ]
     }))
 }
 
+pub async fn get_tier_capabilities_matrix() -> Json<Value> {
+    Json(tier_capabilities_matrix())
+}
+
+fn tier_capabilities_matrix() -> Value {
+    json!({
+        "dimensions": [
+            "strategy_access",
+            "execution_priority",
+            "risk_controls",
+            "research_depth",
+            "alpha_access"
+        ],
+        "tiers": [
+            {
+                "name": "Starter",
+                "performance_fee_bps": 0,
+                "strategy_access": {
+                    "live": ["Core strategies (trend + mean reversion)", "Basic parameter controls"],
+                    "roadmap": ["Strategy stacking", "Custom indicator builder"]
+                },
+                "execution_priority": {
+                    "live": ["Standard execution lane", "Standard routing"],
+                    "roadmap": ["Priority routing", "Private RPC"]
+                },
+                "risk_controls": {
+                    "live": ["Basic stop-loss", "Basic DCA controls"],
+                    "roadmap": ["Portfolio-level guardrails", "Equity curve protection"]
+                },
+                "research_depth": {
+                    "live": ["Limited backtests and Monte Carlo", "Single-run backtest mode"],
+                    "roadmap": ["Walk-forward analysis", "Advanced optimization"]
+                },
+                "alpha_access": {
+                    "live": ["Public signal pool"],
+                    "roadmap": ["Early alpha bucket", "Private signal feed"]
+                }
+            },
+            {
+                "name": "Basic",
+                "performance_fee_bps": 1390,
+                "strategy_access": {
+                    "live": ["All core strategies", "Limited strategy stacking"],
+                    "roadmap": ["Cross-pair strategies", "Custom strategy uploads"]
+                },
+                "execution_priority": {
+                    "live": ["Improved routing priority over Starter"],
+                    "roadmap": ["Mempool-aware execution", "Dedicated lane"]
+                },
+                "risk_controls": {
+                    "live": ["Portfolio stop", "Drawdown guard"],
+                    "roadmap": ["Volatility-adjusted sizing", "Correlation hedging"]
+                },
+                "research_depth": {
+                    "live": ["Higher simulation/backtest depth", "Limited parameter search"],
+                    "roadmap": ["Walk-forward analysis", "Massive simulation batches"]
+                },
+                "alpha_access": {
+                    "live": ["Standard alpha feed"],
+                    "roadmap": ["Early signal bucket", "Pre-release strategies"]
+                }
+            },
+            {
+                "name": "Pro",
+                "performance_fee_bps": 1590,
+                "strategy_access": {
+                    "live": ["Advanced strategy set", "Expanded stacking and tuning"],
+                    "roadmap": ["Custom strategy upload pipeline"]
+                },
+                "execution_priority": {
+                    "live": ["High-priority routing"],
+                    "roadmap": ["Dedicated execution lane"]
+                },
+                "risk_controls": {
+                    "live": ["Dynamic sizing controls", "Equity protection primitives"],
+                    "roadmap": ["Full VaR and allocator automation"]
+                },
+                "research_depth": {
+                    "live": ["Walk-forward enabled", "Deeper parameter search and run limits"],
+                    "roadmap": ["Regime modeling and strategy blending"]
+                },
+                "alpha_access": {
+                    "live": ["Early signal bucket"],
+                    "roadmap": ["Private alpha feed"]
+                }
+            },
+            {
+                "name": "Advanced",
+                "performance_fee_bps": 1790,
+                "strategy_access": {
+                    "live": ["All standard strategies", "Expanded multi-market controls"],
+                    "roadmap": ["Arbitrage modules", "Restricted custom uploads"]
+                },
+                "execution_priority": {
+                    "live": ["Very high routing priority", "MEV-aware execution", "Slippage minimization engine"],
+                    "roadmap": ["Private RPC lane"]
+                },
+                "risk_controls": {
+                    "live": ["Advanced portfolio protection controls"],
+                    "roadmap": ["Correlation hedging automation", "Capital allocator"]
+                },
+                "research_depth": {
+                    "live": ["Large simulation budget", "Advanced optimization depth"],
+                    "roadmap": ["Automated strategy blending"]
+                },
+                "alpha_access": {
+                    "live": ["Priority signal queue"],
+                    "roadmap": ["Beta alpha pool"]
+                }
+            },
+            {
+                "name": "VIP",
+                "performance_fee_bps": 1990,
+                "strategy_access": {
+                    "live": ["Priority access to advanced and experimental strategy set"],
+                    "roadmap": ["Marketplace and model fine-tuning workflows"]
+                },
+                "execution_priority": {
+                    "live": ["Top routing priority", "Fastest signal dispatch", "MEV-aware execution", "Slippage minimization engine"],
+                    "roadmap": ["Dedicated lane and custom execution tuning"]
+                },
+                "risk_controls": {
+                    "live": ["Highest-tier risk controls and custom constraints"],
+                    "roadmap": ["Full automated capital allocator"]
+                },
+                "research_depth": {
+                    "live": ["Highest standard research depth for retail tiers"],
+                    "roadmap": ["Direct model-training surface"]
+                },
+                "alpha_access": {
+                    "live": ["First access to new alpha cohorts"],
+                    "roadmap": ["Private alpha governance workflows"]
+                }
+            },
+            {
+                "name": "Enterprise",
+                "performance_fee_bps": "Negotiated (typically 500-1500 bps)",
+                "strategy_access": {
+                    "live": ["Custom strategy policy", "Custom limits and controls"],
+                    "roadmap": []
+                },
+                "execution_priority": {
+                    "live": ["Dedicated execution", "Optional private RPC", "Custom infra"],
+                    "roadmap": []
+                },
+                "risk_controls": {
+                    "live": ["Custom risk mandates and hard limits"],
+                    "roadmap": []
+                },
+                "research_depth": {
+                    "live": ["Custom research quotas and workflows"],
+                    "roadmap": []
+                },
+                "alpha_access": {
+                    "live": ["Negotiated alpha access model"],
+                    "roadmap": []
+                }
+            }
+        ]
+    })
+}
+
 pub async fn register_free_tier(
+    headers: HeaderMap,
     State(state): State<AppState>,
     Json(request): Json<FreeTierRegisterRequest>,
 ) -> Result<Json<FreeTierRegisterResponse>, StatusCode> {
+    let email = request.email.trim().to_lowercase();
+    if !validate_email(&email) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Err(_) = validate_password(&request.password) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let requested_username = request
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let username = resolve_registration_username(&state, requested_username, &email).await?;
+
+    let email_exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
+        .bind(&email)
+        .fetch_optional(&state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if email_exists.is_some() {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let password_hash =
+        hash_password_secure(&request.password).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let user_id = Uuid::new_v4();
 
-    lead_scoring::track_email_event_best_effort(
+    sqlx::query(
+        r#"
+        INSERT INTO users (id, username, password_hash, email, tier, billing_model, payment_mode, default_payment_method, allowed_payment_methods, performance_fee_bps, enterprise_config, is_active, email_verified, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, 0, 'none', 'none', 'none', '[]'::jsonb, 0, NULL, TRUE, FALSE, NOW(), NOW())
+        "#,
+    )
+    .bind(user_id)
+    .bind(&username)
+    .bind(password_hash)
+    .bind(Some(email.clone()))
+    .execute(&state.pg_pool)
+    .await
+    .map_err(|err| {
+        if let Some(db_err) = err.as_database_error() {
+            if let Some(code) = db_err.code() {
+                if code == "23505" {
+                    return StatusCode::CONFLICT;
+                }
+            }
+        }
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+
+    lead_scoring::track_user_event_best_effort(
         &state,
-        request.email.clone(),
-        "newsletter_subscribed",
+        user_id,
+        Some(email.clone()),
+        Some("starter".to_string()),
+        "account_created",
     )
     .await;
-    lead_scoring::track_email_event_best_effort(
+    lead_scoring::track_user_event_best_effort(
         &state,
-        request.email.clone(),
-        "free_tier_enrolled",
+        user_id,
+        Some(email.clone()),
+        Some("starter".to_string()),
+        "starter_tier_enrolled",
     )
     .await;
-    
+
+    let tokens = match generate_jwt_token(user_id, &username, UserTier::Free) {
+        Ok(tokens) => tokens,
+        Err(_) => {
+            cleanup_failed_registration(&state, user_id).await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    if persist_refresh_token(&state, user_id, &tokens.refresh_token, &headers)
+        .await
+        .is_err()
+    {
+        cleanup_failed_registration(&state, user_id).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     Ok(Json(FreeTierRegisterResponse {
         user_id: user_id.to_string(),
-        email: request.email,
-        tier: "Free".to_string(),
-        access_token: "jwt_access_token".to_string(),
-        refresh_token: "jwt_refresh_token".to_string(),
+        username,
+        email,
+        tier: "Starter".to_string(),
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
     }))
+}
+
+async fn cleanup_failed_registration(state: &AppState, user_id: Uuid) {
+    if let Err(err) = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.pg_pool)
+        .await
+    {
+        warn!(
+            user_id = %user_id,
+            error = %err,
+            "failed to remove user after registration error"
+        );
+    }
+}
+
+async fn resolve_registration_username(
+    state: &AppState,
+    requested_username: Option<String>,
+    email: &str,
+) -> Result<String, StatusCode> {
+    if let Some(username) = requested_username {
+        if !validate_username(&username) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&state.pg_pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if exists.is_some() {
+            return Err(StatusCode::CONFLICT);
+        }
+        return Ok(username);
+    }
+
+    let local_part = email.split('@').next().unwrap_or("starter");
+    let mut base: String = local_part
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
+        .collect();
+    if base.len() < 3 {
+        base.push_str("starter");
+    }
+    if base.len() > 24 {
+        base.truncate(24);
+    }
+    if !validate_username(&base) {
+        base = "starter_user".to_string();
+    }
+
+    for suffix in 0..1000 {
+        let candidate = if suffix == 0 {
+            base.clone()
+        } else {
+            let mut value = format!("{}_{}", base, suffix);
+            if value.len() > 30 {
+                value.truncate(30);
+            }
+            value
+        };
+        if !validate_username(&candidate) {
+            continue;
+        }
+        let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE username = $1")
+            .bind(&candidate)
+            .fetch_optional(&state.pg_pool)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if exists.is_none() {
+            return Ok(candidate);
+        }
+    }
+
+    Err(StatusCode::CONFLICT)
 }
 
 pub async fn get_free_tier_usage(
@@ -185,7 +619,12 @@ pub async fn get_free_tier_usage(
     };
 
     let tier = user.tier;
-    let limits = TierLimits::for_tier(&tier);
+    let limits = state
+        .auth_service
+        .get_effective_limits_for_user(user_id)
+        .await
+        .map(|(_, limits)| limits)
+        .unwrap_or_else(|_| TierLimits::for_tier(&tier));
     let today_date = chrono::Utc::now().date_naive();
     let today = today_date.format("%Y-%m-%d").to_string();
     let cache_key = format!("usage:snapshot:{}:{}", user_id, today);
@@ -254,9 +693,7 @@ pub async fn get_free_tier_usage(
     });
 
     if let Ok(mut conn) = state.auth_service.valkey.get_conn().await {
-        let _: redis::RedisResult<()> = conn
-            .set_ex(&cache_key, payload.to_string(), 15_u64)
-            .await;
+        let _: redis::RedisResult<()> = conn.set_ex(&cache_key, payload.to_string(), 15_u64).await;
     }
 
     Json(payload)
@@ -264,11 +701,12 @@ pub async fn get_free_tier_usage(
 
 fn tier_label(tier: &UserTier) -> &'static str {
     match tier {
-        UserTier::Free => "Free",
+        UserTier::Free => "Starter",
         UserTier::Basic => "Basic",
         UserTier::Pro => "Pro",
         UserTier::Advanced => "Advanced",
         UserTier::VIP => "VIP",
+        UserTier::Fund => "Fund",
         UserTier::Enterprise => "Enterprise",
     }
 }

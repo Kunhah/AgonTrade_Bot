@@ -1,43 +1,30 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
-use serde_json::{json, Value};
-use uuid::Uuid;
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 use std::collections::HashMap;
 
-use crate::models::{
-    AddPortfolioSource,
-    CreateOnChainInvestment,
-    OnChainInvestment,
-    OnChainInvestmentMetrics,
-    OnChainInvestmentRiskSummary,
-    OnChainInvestmentSummary,
-    OnChainInvestmentsByChain,
-    OnChainInvestmentsByProtocol,
-    OnChainInvestmentsByType,
-    PortfolioBySourceType,
-    PortfolioHolding,
-    PortfolioResponse,
-    PortfolioSummary,
-    SyncResponse,
-};
-use crate::security::auth::UserInfo;
 use crate::api::AppState;
 use crate::database::cassandra_helpers::{
-    from_cassandra_decimal,
+    PortfolioHoldingRow, PortfolioOnChainInvestmentRow, PortfolioSourceRow, from_cassandra_decimal,
     to_cassandra_decimal,
-    PortfolioHoldingRow,
-    PortfolioOnChainInvestmentRow,
-    PortfolioSourceRow,
+};
+use crate::models::{
+    AddPortfolioSource, CreateOnChainInvestment, OnChainInvestment, OnChainInvestmentMetrics,
+    OnChainInvestmentRiskSummary, OnChainInvestmentSummary, OnChainInvestmentsByChain,
+    OnChainInvestmentsByProtocol, OnChainInvestmentsByType, PortfolioBySourceType,
+    PortfolioHolding, PortfolioResponse, PortfolioSummary, SyncResponse,
 };
 use crate::portfolio::fetch_positions_from_source;
+use crate::security::auth::UserInfo;
 
 #[derive(scylla::SerializeRow)]
 struct InsertOnChainInvestmentParams<'a> {
@@ -75,7 +62,12 @@ fn ratio_percentage(numerator: Decimal, denominator: Decimal) -> Option<Decimal>
     }
 }
 
-fn onchain_position_key(chain: &str, protocol: &str, position_id: &str, asset_symbol: &str) -> String {
+fn onchain_position_key(
+    chain: &str,
+    protocol: &str,
+    position_id: &str,
+    asset_symbol: &str,
+) -> String {
     format!(
         "{}|{}|{}|{}",
         chain.to_lowercase(),
@@ -142,12 +134,14 @@ fn compute_onchain_metrics(
         + leverage_risk_component
         + apy_risk_component)
         / Decimal::new(4, 0))
-        .min(Decimal::new(100, 0));
+    .min(Decimal::new(100, 0));
 
     let is_near_liquidation = liquidation_proximity_percentage
         .map(|p| p >= Decimal::new(85, 0))
         .unwrap_or(false)
-        || health_factor.map(|hf| hf <= Decimal::new(11, 1)).unwrap_or(false);
+        || health_factor
+            .map(|hf| hf <= Decimal::new(11, 1))
+            .unwrap_or(false);
 
     let risk_level = if risk_score >= Decimal::new(80, 0) {
         "critical"
@@ -179,26 +173,29 @@ pub async fn get_portfolio_summary(
     Extension(user): Extension<UserInfo>,
 ) -> Result<Json<PortfolioSummary>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
+
     let query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
-    
-    let holdings: Vec<PortfolioHoldingRow> = app_state.cassandra
+
+    let holdings: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
         .execute_typed(query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let sources_query = "SELECT * FROM portfolio_sources WHERE user_id = ?";
-    let sources: Vec<PortfolioSourceRow> = app_state.cassandra
+    let sources: Vec<PortfolioSourceRow> = app_state
+        .cassandra
         .execute_typed(sources_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let onchain_query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
-    let onchain_investments: Vec<PortfolioOnChainInvestmentRow> = app_state.cassandra
+    let onchain_investments: Vec<PortfolioOnChainInvestmentRow> = app_state
+        .cassandra
         .execute_typed(onchain_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+
     let mut total_value = Decimal::ZERO;
     let mut total_unrealized_pnl = Decimal::ZERO;
     let mut total_realized_pnl = Decimal::ZERO;
@@ -206,7 +203,7 @@ pub async fn get_portfolio_summary(
     let mut by_source: HashMap<String, (Decimal, Decimal, i32)> = HashMap::new();
     let mut holding_models = Vec::with_capacity(holdings.len());
     let holdings_count = holdings.len() as i32;
-    
+
     for row in holdings {
         let value = from_cassandra_decimal(row.total_value_usd)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -219,7 +216,10 @@ pub async fn get_portfolio_summary(
         total_unrealized_pnl += unrealized;
         total_realized_pnl += realized;
 
-        let entry = by_source.entry(row.source_type.clone()).or_insert((Decimal::ZERO, Decimal::ZERO, 0));
+        let entry =
+            by_source
+                .entry(row.source_type.clone())
+                .or_insert((Decimal::ZERO, Decimal::ZERO, 0));
         entry.0 += value;
         entry.1 += unrealized + realized;
         entry.2 += 1;
@@ -228,8 +228,8 @@ pub async fn get_portfolio_summary(
             latest_synced_at = Some(row.last_synced_at);
         }
 
-        let quantity = from_cassandra_decimal(row.quantity)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let quantity =
+            from_cassandra_decimal(row.quantity).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let avg_price = from_cassandra_decimal(row.average_buy_price)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let current_price = from_cassandra_decimal(row.current_price)
@@ -253,8 +253,10 @@ pub async fn get_portfolio_summary(
             wallet_address: row.wallet_address,
             exchange_name: row.exchange_name,
             protocol_name: row.protocol_name,
-            last_synced_at: DateTime::<Utc>::from_timestamp_millis(row.last_synced_at).unwrap_or_else(Utc::now),
-            updated_at: row.updated_at
+            last_synced_at: DateTime::<Utc>::from_timestamp_millis(row.last_synced_at)
+                .unwrap_or_else(Utc::now),
+            updated_at: row
+                .updated_at
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .unwrap_or_else(Utc::now),
         });
@@ -420,18 +422,18 @@ pub async fn get_portfolio_summary(
                 protocol_name,
                 (total_invested, total_current, total_yield, risk_score_sum, count, near_liq),
             )| OnChainInvestmentsByProtocol {
-            protocol_name,
-            total_invested_usd: total_invested,
-            total_current_value_usd: total_current,
-            total_yield_usd: total_yield,
-            average_risk_score: if count > 0 {
-                risk_score_sum / Decimal::from(count)
-            } else {
-                Decimal::ZERO
+                protocol_name,
+                total_invested_usd: total_invested,
+                total_current_value_usd: total_current,
+                total_yield_usd: total_yield,
+                average_risk_score: if count > 0 {
+                    risk_score_sum / Decimal::from(count)
+                } else {
+                    Decimal::ZERO
+                },
+                near_liquidation_positions: near_liq,
+                investments_count: count,
             },
-            near_liquidation_positions: near_liq,
-            investments_count: count,
-        },
         )
         .collect();
 
@@ -450,7 +452,11 @@ pub async fn get_portfolio_summary(
         )
         .collect();
 
-    holding_models.sort_by(|a, b| b.value_usd.partial_cmp(&a.value_usd).unwrap_or(std::cmp::Ordering::Equal));
+    holding_models.sort_by(|a, b| {
+        b.value_usd
+            .partial_cmp(&a.value_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let top_holdings: Vec<PortfolioHolding> = holding_models.into_iter().take(5).collect();
 
     let total_pnl = total_unrealized_pnl + total_realized_pnl;
@@ -520,13 +526,15 @@ pub async fn sync_portfolio(
     let mut errors = Vec::new();
 
     let sources_query = "SELECT * FROM portfolio_sources WHERE user_id = ?";
-    let sources: Vec<PortfolioSourceRow> = app_state.cassandra
+    let sources: Vec<PortfolioSourceRow> = app_state
+        .cassandra
         .execute_typed(sources_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let onchain_query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
-    let existing_onchain_rows: Vec<PortfolioOnChainInvestmentRow> = app_state.cassandra
+    let existing_onchain_rows: Vec<PortfolioOnChainInvestmentRow> = app_state
+        .cassandra
         .execute_typed(onchain_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -556,8 +564,13 @@ pub async fn sync_portfolio(
     let mut synced_onchain_positions = 0;
     for source in &sources {
         let update_q = "UPDATE portfolio_sources SET last_synced_at = ?, updated_at = ? WHERE user_id = ? AND source_id = ?";
-        app_state.cassandra
-            .execute_void(update_q, (now, now, user_id, source.source_id.as_str()), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_q,
+                (now, now, user_id, source.source_id.as_str()),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -571,7 +584,10 @@ pub async fn sync_portfolio(
         let fetched = match fetch_positions_from_source(source).await {
             Ok(positions) => positions,
             Err(err) => {
-                errors.push(format!("source '{}' sync failed: {}", source.source_id, err));
+                errors.push(format!(
+                    "source '{}' sync failed: {}",
+                    source.source_id, err
+                ));
                 continue;
             }
         };
@@ -592,49 +608,85 @@ pub async fn sync_portfolio(
             let amount = match to_cassandra_decimal(&position.amount) {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} amount conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} amount conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
             let amount_usd = match to_cassandra_decimal(&position.amount_usd) {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} amount_usd conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} amount_usd conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
             let current_value_usd = match to_cassandra_decimal(&position.current_value_usd) {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} current_value_usd conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} current_value_usd conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
             let rewards_earned_usd = match to_cassandra_decimal(&position.rewards_earned_usd) {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} rewards conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} rewards conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
-            let estimated_apy = match position.estimated_apy.as_ref().map(to_cassandra_decimal).transpose() {
+            let estimated_apy = match position
+                .estimated_apy
+                .as_ref()
+                .map(to_cassandra_decimal)
+                .transpose()
+            {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} apy conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} apy conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
-            let collateral_usd = match position.collateral_usd.as_ref().map(to_cassandra_decimal).transpose() {
+            let collateral_usd = match position
+                .collateral_usd
+                .as_ref()
+                .map(to_cassandra_decimal)
+                .transpose()
+            {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} collateral conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} collateral conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
-            let debt_usd = match position.debt_usd.as_ref().map(to_cassandra_decimal).transpose() {
+            let debt_usd = match position
+                .debt_usd
+                .as_ref()
+                .map(to_cassandra_decimal)
+                .transpose()
+            {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} debt conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} debt conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
@@ -668,10 +720,18 @@ pub async fn sync_portfolio(
                     continue;
                 }
             };
-            let health_factor = match position.health_factor.as_ref().map(to_cassandra_decimal).transpose() {
+            let health_factor = match position
+                .health_factor
+                .as_ref()
+                .map(to_cassandra_decimal)
+                .transpose()
+            {
                 Ok(v) => v,
                 Err(err) => {
-                    errors.push(format!("{} health_factor conversion failed: {}", position.protocol_position_id, err));
+                    errors.push(format!(
+                        "{} health_factor conversion failed: {}",
+                        position.protocol_position_id, err
+                    ));
                     continue;
                 }
             };
@@ -722,11 +782,12 @@ pub async fn sync_portfolio(
     }
 
     let holdings_query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
-    let holdings: Vec<PortfolioHoldingRow> = app_state.cassandra
+    let holdings: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
         .execute_typed(holdings_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+
     Ok(Json(SyncResponse {
         success: true,
         message: format!(
@@ -754,7 +815,8 @@ pub async fn add_portfolio_source(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_void(
             insert_q,
             (
@@ -775,10 +837,13 @@ pub async fn add_portfolio_source(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
+
     Ok(Json(PortfolioResponse {
         success: true,
-        message: format!("Portfolio source '{}' added for user {}", request.source_type, user_id),
+        message: format!(
+            "Portfolio source '{}' added for user {}",
+            request.source_type, user_id
+        ),
         portfolio: None,
     }))
 }
@@ -793,10 +858,9 @@ pub async fn add_onchain_investment(
     let investment_id = Uuid::new_v4();
     let status = request.status.unwrap_or_else(|| "active".to_string());
 
-    let amount = to_cassandra_decimal(&request.amount)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let amount_usd = to_cassandra_decimal(&request.amount_usd)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let amount = to_cassandra_decimal(&request.amount).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let amount_usd =
+        to_cassandra_decimal(&request.amount_usd).map_err(|_| StatusCode::BAD_REQUEST)?;
     let current_value_usd = request
         .current_value_usd
         .as_ref()
@@ -883,7 +947,8 @@ pub async fn add_onchain_investment(
         updated_at: Some(now),
     };
 
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_void(insert_q, params, Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -937,15 +1002,16 @@ pub async fn list_onchain_investments(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
-    let rows: Vec<PortfolioOnChainInvestmentRow> = app_state.cassandra
+    let rows: Vec<PortfolioOnChainInvestmentRow> = app_state
+        .cassandra
         .execute_typed(query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut investments = Vec::with_capacity(rows.len());
     for row in rows {
-        let amount = from_cassandra_decimal(row.amount)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let amount =
+            from_cassandra_decimal(row.amount).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let amount_usd = from_cassandra_decimal(row.amount_usd)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let current_value_usd = row
@@ -991,9 +1057,10 @@ pub async fn list_onchain_investments(
             .transpose()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at)
-            .unwrap_or_else(Utc::now);
-        let updated_at = row.updated_at
+        let created_at =
+            DateTime::<Utc>::from_timestamp_millis(row.created_at).unwrap_or_else(Utc::now);
+        let updated_at = row
+            .updated_at
             .and_then(DateTime::<Utc>::from_timestamp_millis)
             .unwrap_or_else(|| created_at);
         let metrics = compute_onchain_metrics(
@@ -1044,45 +1111,49 @@ pub async fn list_holdings(
     Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<Value>>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    
+
     let query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
-    
-    let holdings: Vec<PortfolioHoldingRow> = app_state.cassandra
+
+    let holdings: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
         .execute_typed(query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    
-    let result: Vec<Value> = holdings.into_iter().map(|row| {
-        let quantity = from_cassandra_decimal(row.quantity).ok();
-        let avg_price = from_cassandra_decimal(row.average_buy_price).ok();
-        let current_price = from_cassandra_decimal(row.current_price).ok();
-        let value = from_cassandra_decimal(row.total_value_usd).ok();
-        let pnl = from_cassandra_decimal(row.unrealized_pnl).ok();
-        let pnl_pct = from_cassandra_decimal(row.unrealized_pnl_percentage).ok();
-        let realized_pnl = from_cassandra_decimal(row.realized_pnl).ok();
-        
-        json!({
-            "holding_id": row.holding_id,
-            "source_type": row.source_type,
-            "source_id": row.source_id,
-            "chain": row.chain,
-            "symbol": row.symbol,
-            "token_address": row.token_address,
-            "quantity": quantity,
-            "average_buy_price": avg_price,
-            "current_price": current_price,
-            "total_value_usd": value,
-            "unrealized_pnl": pnl,
-            "unrealized_pnl_percentage": pnl_pct,
-            "realized_pnl": realized_pnl,
-            "wallet_address": row.wallet_address,
-            "exchange_name": row.exchange_name,
-            "protocol_name": row.protocol_name,
-            "last_synced_at": row.last_synced_at,
-            "created_at": row.created_at,
-            "updated_at": row.updated_at,
+
+    let result: Vec<Value> = holdings
+        .into_iter()
+        .map(|row| {
+            let quantity = from_cassandra_decimal(row.quantity).ok();
+            let avg_price = from_cassandra_decimal(row.average_buy_price).ok();
+            let current_price = from_cassandra_decimal(row.current_price).ok();
+            let value = from_cassandra_decimal(row.total_value_usd).ok();
+            let pnl = from_cassandra_decimal(row.unrealized_pnl).ok();
+            let pnl_pct = from_cassandra_decimal(row.unrealized_pnl_percentage).ok();
+            let realized_pnl = from_cassandra_decimal(row.realized_pnl).ok();
+
+            json!({
+                "holding_id": row.holding_id,
+                "source_type": row.source_type,
+                "source_id": row.source_id,
+                "chain": row.chain,
+                "symbol": row.symbol,
+                "token_address": row.token_address,
+                "quantity": quantity,
+                "average_buy_price": avg_price,
+                "current_price": current_price,
+                "total_value_usd": value,
+                "unrealized_pnl": pnl,
+                "unrealized_pnl_percentage": pnl_pct,
+                "realized_pnl": realized_pnl,
+                "wallet_address": row.wallet_address,
+                "exchange_name": row.exchange_name,
+                "protocol_name": row.protocol_name,
+                "last_synced_at": row.last_synced_at,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+            })
         })
-    }).collect();
-    
+        .collect();
+
     Ok(Json(result))
 }

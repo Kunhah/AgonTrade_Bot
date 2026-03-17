@@ -1,23 +1,23 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
-use serde_json::{json, Value};
-use uuid::Uuid;
-use chrono::{Utc, Duration, DateTime};
+use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
+use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::CqlDecimal;
-use scylla::DeserializeRow;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::models::{CreateDCAStrategy, UpdateDCAStrategy, DCAStrategyResponse};
-use crate::security::auth::UserInfo;
-use crate::api::{lead_scoring, AppState};
+use crate::api::{AppState, lead_scoring};
 use crate::database::cassandra_helpers::{
-    DCAStrategyRow, to_cassandra_decimal, from_cassandra_decimal,
+    DCAStrategyRow, from_cassandra_decimal, to_cassandra_decimal,
 };
+use crate::models::{CreateDCAStrategy, DCAStrategyResponse, UpdateDCAStrategy};
+use crate::security::auth::UserInfo;
 
 #[derive(scylla::SerializeRow)]
 struct InsertParams<'a> {
@@ -58,7 +58,8 @@ pub async fn create_dca_strategy(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let bot_query = "SELECT broker FROM trading_bots WHERE user_id = ? AND bot_id = ?";
-    let bot_rows: Vec<BotBrokerRow> = app_state.cassandra
+    let bot_rows: Vec<BotBrokerRow> = app_state
+        .cassandra
         .execute_typed(bot_query, (user_id, request.bot_id), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -76,12 +77,12 @@ pub async fn create_dca_strategy(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
-    let amount_per_execution = to_cassandra_decimal(&request.amount_per_execution)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let total_budget = to_cassandra_decimal(&request.total_budget)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let zero_decimal = to_cassandra_decimal(&Decimal::ZERO)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let amount_per_execution =
+        to_cassandra_decimal(&request.amount_per_execution).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let total_budget =
+        to_cassandra_decimal(&request.total_budget).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let zero_decimal =
+        to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let insert_q = r#"
         INSERT INTO dca_strategies (
@@ -119,7 +120,8 @@ pub async fn create_dca_strategy(
         expires_at: request.expires_at.map(|dt| dt.timestamp_millis()),
     };
 
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_void(insert_q, params, Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -149,7 +151,8 @@ pub async fn list_dca_strategies(
 
     let query = "SELECT * FROM dca_strategies WHERE user_id = ?";
 
-    let rows: Vec<DCAStrategyRow> = app_state.cassandra
+    let rows: Vec<DCAStrategyRow> = app_state
+        .cassandra
         .execute_typed(query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -166,9 +169,11 @@ pub async fn list_dca_strategies(
 
         let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at);
         let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at);
-        let last_execution_at = row.last_execution_at
+        let last_execution_at = row
+            .last_execution_at
             .and_then(DateTime::<Utc>::from_timestamp_millis);
-        let updated_at = row.updated_at
+        let updated_at = row
+            .updated_at
             .and_then(DateTime::<Utc>::from_timestamp_millis);
 
         strategies.push(json!({
@@ -209,7 +214,8 @@ pub async fn get_dca_strategy(
 
     let query = "SELECT * FROM dca_strategies WHERE user_id = ? AND strategy_id = ?";
 
-    let rows: Vec<DCAStrategyRow> = app_state.cassandra
+    let rows: Vec<DCAStrategyRow> = app_state
+        .cassandra
         .execute_typed(query, (user_id, strategy_id), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -218,16 +224,18 @@ pub async fn get_dca_strategy(
 
     let amount = from_cassandra_decimal(row.amount_per_execution)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let total_budget = from_cassandra_decimal(row.total_budget)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let total_budget =
+        from_cassandra_decimal(row.total_budget).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let remaining = from_cassandra_decimal(row.remaining_budget)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at);
     let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at);
-    let last_execution_at = row.last_execution_at
+    let last_execution_at = row
+        .last_execution_at
         .and_then(DateTime::<Utc>::from_timestamp_millis);
-    let updated_at = row.updated_at
+    let updated_at = row
+        .updated_at
         .and_then(DateTime::<Utc>::from_timestamp_millis);
 
     Ok(Json(json!({
@@ -265,7 +273,8 @@ pub async fn update_dca_strategy(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let check_query = "SELECT * FROM dca_strategies WHERE user_id = ? AND strategy_id = ?";
-    let rows: Vec<DCAStrategyRow> = app_state.cassandra
+    let rows: Vec<DCAStrategyRow> = app_state
+        .cassandra
         .execute_typed(check_query, (user_id, strategy_id), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -279,41 +288,63 @@ pub async fn update_dca_strategy(
 
     if let Some(is_active) = request.is_active {
         let update_query = "UPDATE dca_strategies SET is_active = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
-        app_state.cassandra
-            .execute_void(update_query, (is_active, now, user_id, strategy_id), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_query,
+                (is_active, now, user_id, strategy_id),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     if let Some(amount_per_execution) = request.amount_per_execution {
-        let dec = to_cassandra_decimal(&amount_per_execution)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let dec =
+            to_cassandra_decimal(&amount_per_execution).map_err(|_| StatusCode::BAD_REQUEST)?;
         let update_query = "UPDATE dca_strategies SET amount_per_execution = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
-        app_state.cassandra
-            .execute_void(update_query, (dec, now, user_id, strategy_id), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_query,
+                (dec, now, user_id, strategy_id),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     if let Some(total_budget) = request.total_budget {
-        let total_budget_dec = to_cassandra_decimal(&total_budget)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let total_budget_dec =
+            to_cassandra_decimal(&total_budget).map_err(|_| StatusCode::BAD_REQUEST)?;
         let adjusted_remaining = if current_remaining_budget > total_budget {
             total_budget
         } else {
             current_remaining_budget
         };
-        let remaining_budget_dec = to_cassandra_decimal(&adjusted_remaining)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let remaining_budget_dec =
+            to_cassandra_decimal(&adjusted_remaining).map_err(|_| StatusCode::BAD_REQUEST)?;
         let update_query = "UPDATE dca_strategies SET total_budget = ?, remaining_budget = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
-        app_state.cassandra
-            .execute_void(update_query, (total_budget_dec, remaining_budget_dec, now, user_id, strategy_id), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_query,
+                (
+                    total_budget_dec,
+                    remaining_budget_dec,
+                    now,
+                    user_id,
+                    strategy_id,
+                ),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     if request.interval_type.is_some() || request.interval_value.is_some() {
-        let interval_type = request.interval_type
+        let interval_type = request
+            .interval_type
             .as_deref()
             .unwrap_or(current_interval_type.as_str());
         let interval_value = request.interval_value.unwrap_or(current_interval_value);
@@ -325,21 +356,39 @@ pub async fn update_dca_strategy(
             _ => return Err(StatusCode::BAD_REQUEST),
         };
         let update_query = "UPDATE dca_strategies SET interval_type = ?, interval_value = ?, next_execution_at = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
-        app_state.cassandra
-            .execute_void(update_query, (interval_type, interval_value, next_execution.timestamp_millis(), now, user_id, strategy_id), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_query,
+                (
+                    interval_type,
+                    interval_value,
+                    next_execution.timestamp_millis(),
+                    now,
+                    user_id,
+                    strategy_id,
+                ),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     if let Some(expires_at) = request.expires_at {
         let update_query = "UPDATE dca_strategies SET expires_at = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
-        app_state.cassandra
-            .execute_void(update_query, (expires_at.timestamp_millis(), now, user_id, strategy_id), Consistency::One)
+        app_state
+            .cassandra
+            .execute_void(
+                update_query,
+                (expires_at.timestamp_millis(), now, user_id, strategy_id),
+                Consistency::One,
+            )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
-    let refreshed_rows: Vec<DCAStrategyRow> = app_state.cassandra
+    let refreshed_rows: Vec<DCAStrategyRow> = app_state
+        .cassandra
         .execute_typed(check_query, (user_id, strategy_id), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -363,7 +412,8 @@ pub async fn delete_dca_strategy(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let query = "DELETE FROM dca_strategies WHERE user_id = ? AND strategy_id = ?";
 
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_void(query, (user_id, strategy_id), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

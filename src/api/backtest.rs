@@ -1,22 +1,22 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
-    response::Json,
-    Json as JsonBody,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use rust_decimal::{prelude::FromPrimitive, prelude::ToPrimitive, Decimal};
-use scylla::{statement::Consistency, value::CqlDecimal, DeserializeRow};
+use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
+use scylla::{DeserializeRow, statement::Consistency, value::CqlDecimal};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     api::AppState,
     api::lead_scoring,
-    brokers::{factory::BrokerConfig, BrokerFactory, BrokerType, Kline},
+    brokers::{BrokerFactory, BrokerType, Kline, factory::BrokerConfig},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    security::auth::{is_admin_tier, UserInfo},
+    security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
 #[derive(Debug, Deserialize)]
@@ -95,11 +95,59 @@ struct InsertBacktestParams<'a> {
     created_at: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct BacktestResearchPolicy {
+    max_runs: u32,
+    max_parameter_search_depth: u32,
+    allow_walk_forward: bool,
+}
+
+fn backtest_research_policy_for_tier(tier: &UserTier) -> BacktestResearchPolicy {
+    match tier {
+        UserTier::Free => BacktestResearchPolicy {
+            max_runs: 1,
+            max_parameter_search_depth: 8,
+            allow_walk_forward: false,
+        },
+        UserTier::Basic => BacktestResearchPolicy {
+            max_runs: 3,
+            max_parameter_search_depth: 20,
+            allow_walk_forward: false,
+        },
+        UserTier::Pro => BacktestResearchPolicy {
+            max_runs: 10,
+            max_parameter_search_depth: 80,
+            allow_walk_forward: true,
+        },
+        UserTier::Advanced => BacktestResearchPolicy {
+            max_runs: 25,
+            max_parameter_search_depth: 200,
+            allow_walk_forward: true,
+        },
+        UserTier::VIP => BacktestResearchPolicy {
+            max_runs: 50,
+            max_parameter_search_depth: 500,
+            allow_walk_forward: true,
+        },
+        UserTier::Enterprise => BacktestResearchPolicy {
+            max_runs: 500,
+            max_parameter_search_depth: 5_000,
+            allow_walk_forward: true,
+        },
+        UserTier::Fund => BacktestResearchPolicy {
+            max_runs: 1000,
+            max_parameter_search_depth: 10_000,
+            allow_walk_forward: true,
+        },
+    }
+}
+
 pub async fn create_backtest(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateBacktestRequest>,
-) -> Result<Json<BacktestResponse>, StatusCode> {
+) -> Result<Response, StatusCode> {
     if request.initial_balance <= 0.0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -115,8 +163,72 @@ pub async fn create_backtest(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner.user_id != user_id && !is_admin_tier(&user.tier) {
+    if owner.user_id != user_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
+    }
+    let research_policy = backtest_research_policy_for_tier(&user.tier);
+    let requested_runs = request
+        .parameters
+        .get("runs")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as u32;
+    if requested_runs > research_policy.max_runs {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "runs",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": requested_runs,
+                "allowed": research_policy.max_runs,
+                "message": "Requested backtest runs exceed your tier limit."
+            })),
+        )
+            .into_response());
+    }
+    let requested_parameter_search_depth = request
+        .parameters
+        .get("parameter_search_depth")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            request
+                .parameters
+                .get("optimization_trials")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(1) as u32;
+    if requested_parameter_search_depth > research_policy.max_parameter_search_depth {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "parameter_search_depth",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": requested_parameter_search_depth,
+                "allowed": research_policy.max_parameter_search_depth,
+                "message": "Requested parameter search depth exceeds your tier limit."
+            })),
+        )
+            .into_response());
+    }
+    let walk_forward_requested = request
+        .parameters
+        .get("walk_forward")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if walk_forward_requested && !research_policy.allow_walk_forward {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "walk_forward",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": true,
+                "allowed": false,
+                "message": "Walk-forward analysis is available starting from Pro tier."
+            })),
+        )
+            .into_response());
     }
 
     let start_ts = parse_iso_date_to_ms(&request.start_date).ok_or(StatusCode::BAD_REQUEST)?;
@@ -190,16 +302,30 @@ pub async fn create_backtest(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let fee_bps = request
+    let broker_fee_bps = request
         .parameters
-        .get("fee_bps")
+        .get("broker_fee_bps")
+        .and_then(Value::as_f64)
+        .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let slippage_bps = request
+        .parameters
+        .get("slippage_bps")
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .max(0.0);
 
     let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
-        run_ma_crossover_backtest(&filtered, request.initial_balance, short_window, long_window, fee_bps)
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        run_ma_crossover_backtest(
+            &filtered,
+            request.initial_balance,
+            short_window,
+            long_window,
+            broker_fee_bps,
+            slippage_bps,
+        )
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let profit_loss = final_balance - request.initial_balance;
     let win_rate = if total_trades > 0 {
@@ -210,7 +336,8 @@ pub async fn create_backtest(
 
     let backtest_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
-    let parameters_text = serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let parameters_text =
+        serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     let insert = InsertBacktestParams {
         user_id,
@@ -268,7 +395,8 @@ pub async fn create_backtest(
         sharpe_ratio,
         parameters: request.parameters,
         created_at: datetime_from_ms(created_at),
-    }))
+    })
+    .into_response())
 }
 
 pub async fn get_backtest(
@@ -288,7 +416,10 @@ pub async fn get_backtest(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let row = rows.into_iter().find(|r| r.backtest_id == id).ok_or(StatusCode::NOT_FOUND)?;
+    let row = rows
+        .into_iter()
+        .find(|r| r.backtest_id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(backtest_row_to_response(row)?))
 }
 
@@ -391,7 +522,8 @@ fn run_ma_crossover_backtest(
     initial_balance: f64,
     short_window: usize,
     long_window: usize,
-    fee_bps: f64,
+    broker_fee_bps: f64,
+    slippage_bps: f64,
 ) -> Option<(f64, u32, u32, u32, f64, Option<f64>)> {
     if klines.len() < long_window + 2 || initial_balance <= 0.0 {
         return None;
@@ -405,7 +537,7 @@ fn run_ma_crossover_backtest(
         return None;
     }
 
-    let fee_rate = (fee_bps / 10_000.0).max(0.0);
+    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
 
     let mut cash = initial_balance;
     let mut units = 0.0_f64;
@@ -427,16 +559,26 @@ fn run_ma_crossover_backtest(
         let long_avg = closes[i - long_window..i].iter().sum::<f64>() / long_window as f64;
 
         if short_avg > long_avg && !in_position {
-            units = (cash * (1.0 - fee_rate)) / price;
+            units = (cash * (1.0 - execution_cost_rate)) / price;
             entry_value = cash;
             cash = 0.0;
             in_position = true;
             total_trades = total_trades.saturating_add(1);
+            #[cfg(test)]
+            println!(
+                "SIGNAL BUY  idx={} price={:.6} short_avg={:.6} long_avg={:.6} units={:.6}",
+                i, price, short_avg, long_avg, units
+            );
         } else if short_avg < long_avg && in_position {
-            cash = units * price * (1.0 - fee_rate);
+            cash = units * price * (1.0 - execution_cost_rate);
             units = 0.0;
             in_position = false;
             total_trades = total_trades.saturating_add(1);
+            #[cfg(test)]
+            println!(
+                "SIGNAL SELL idx={} price={:.6} short_avg={:.6} long_avg={:.6} cash={:.6}",
+                i, price, short_avg, long_avg, cash
+            );
 
             if cash >= entry_value {
                 winning_trades = winning_trades.saturating_add(1);
@@ -447,14 +589,18 @@ fn run_ma_crossover_backtest(
 
         let value = if in_position { units * price } else { cash };
         peak = peak.max(value);
-        let drawdown = if peak > 0.0 { (peak - value) / peak } else { 0.0 };
+        let drawdown = if peak > 0.0 {
+            (peak - value) / peak
+        } else {
+            0.0
+        };
         max_drawdown = max_drawdown.max(drawdown);
         portfolio_values.push(value);
     }
 
     let final_balance = if in_position {
         let last_price = *closes.last()?;
-        units * last_price * (1.0 - fee_rate)
+        units * last_price * (1.0 - execution_cost_rate)
     } else {
         cash
     };
@@ -496,4 +642,175 @@ fn run_ma_crossover_backtest(
         max_drawdown,
         sharpe_ratio,
     ))
+}
+
+fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {
+    ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
+}
+
+#[cfg(test)]
+fn calculate_performance_fee_from_backtest_profit(profit_loss: f64, fee_bps: i32) -> f64 {
+    if profit_loss > 0.0 && fee_bps > 0 {
+        profit_loss * (fee_bps as f64 / 10_000.0)
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::prelude::FromPrimitive;
+
+    fn make_historical_like_klines() -> Vec<Kline> {
+        // Synthetic cyclical market: repeated pullback -> rally -> cool-off
+        // to generate multiple MA entries/exits while remaining broadly bullish.
+        let mut out = Vec::new();
+        let mut open_time = 1_700_000_000_000_i64;
+        for cycle in 0..6 {
+            let anchor = 100.0 + (cycle as f64 * 12.0);
+
+            // Pullback: ~16%
+            for j in 0..20 {
+                let price = anchor * (1.0 - 0.008 * j as f64);
+                let close = Decimal::from_f64(price.max(1.0)).unwrap();
+                out.push(Kline {
+                    open_time,
+                    open: close,
+                    high: close,
+                    low: close,
+                    close,
+                    volume: Decimal::ONE,
+                    close_time: open_time + 60_000,
+                });
+                open_time += 60_000;
+            }
+
+            // Rally: from 84% of anchor to ~124% of anchor
+            for j in 0..40 {
+                let price = anchor * 0.84 * (1.0 + 0.012 * j as f64);
+                let close = Decimal::from_f64(price.max(1.0)).unwrap();
+                out.push(Kline {
+                    open_time,
+                    open: close,
+                    high: close,
+                    low: close,
+                    close,
+                    volume: Decimal::ONE,
+                    close_time: open_time + 60_000,
+                });
+                open_time += 60_000;
+            }
+
+            // Cool-off: ~9.5%
+            for j in 0..20 {
+                let price = anchor * 1.2432 * (1.0 - 0.004 * j as f64);
+                let close = Decimal::from_f64(price.max(1.0)).unwrap();
+                out.push(Kline {
+                    open_time,
+                    open: close,
+                    high: close,
+                    low: close,
+                    close,
+                    volume: Decimal::ONE,
+                    close_time: open_time + 60_000,
+                });
+                open_time += 60_000;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn performance_fee_from_backtest_profit_matches_tiered_schedule() {
+        let klines = make_historical_like_klines();
+        let initial_balance = 10_000.0;
+        let broker_fee_bps = 6.0;
+        let slippage_bps = 10.0;
+        let (
+            final_balance,
+            total_trades,
+            winning_trades,
+            losing_trades,
+            max_drawdown,
+            sharpe_ratio,
+        ) = run_ma_crossover_backtest(
+            &klines,
+            initial_balance,
+            12,
+            36,
+            broker_fee_bps,
+            slippage_bps,
+        )
+        .expect("backtest should produce a result");
+        let profit_loss = final_balance - initial_balance;
+        let profitability_pct = (profit_loss / initial_balance) * 100.0;
+        assert!(profit_loss > 0.0, "fixture should produce positive profit");
+        assert!(
+            total_trades >= 6,
+            "fixture should produce multiple trade events, got {}",
+            total_trades
+        );
+        let round_trips = total_trades / 2;
+
+        println!("========== Backtest Profitability Audit ==========");
+        println!("initial_balance: {:.8}", initial_balance);
+        println!("final_balance:   {:.8}", final_balance);
+        println!(
+            "profitability:   {:.6}% (broker_fee_bps={} slippage_bps={})",
+            profitability_pct, broker_fee_bps, slippage_bps
+        );
+        println!(
+            "profit_formula:  final_balance ({:.8}) - initial_balance ({:.8}) = {:.8}",
+            final_balance, initial_balance, profit_loss
+        );
+        println!(
+            "trade_stats: events={} (~{} round-trips), winning={}, losing={}, max_drawdown={:.6}, sharpe_ratio={:?}",
+            total_trades, round_trips, winning_trades, losing_trades, max_drawdown, sharpe_ratio
+        );
+        println!("==========================================");
+
+        let cases = [
+            (1190, 0.119),
+            (1390, 0.139),
+            (1590, 0.159),
+            (1790, 0.179),
+            (1990, 0.199),
+        ];
+
+        for (bps, rate) in cases {
+            let charged = calculate_performance_fee_from_backtest_profit(profit_loss, bps);
+            let expected = profit_loss * rate;
+            let net_after_fee = final_balance - charged;
+            let charged_pct_of_profit = if profit_loss > 0.0 {
+                (charged / profit_loss) * 100.0
+            } else {
+                0.0
+            };
+            println!(
+                "tier_bps={} charged_pct={:.4}% expected_pct={:.4}% charged={:.8} net_after_fee={:.8}",
+                bps,
+                charged_pct_of_profit,
+                rate * 100.0,
+                charged,
+                net_after_fee
+            );
+            assert!(
+                (charged - expected).abs() < 1e-8,
+                "bps={} charged={} expected={}",
+                bps,
+                charged,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn performance_fee_from_backtest_profit_is_zero_for_losses() {
+        assert_eq!(
+            calculate_performance_fee_from_backtest_profit(-50.0, 1590),
+            0.0
+        );
+        assert_eq!(calculate_performance_fee_from_backtest_profit(50.0, 0), 0.0);
+    }
 }

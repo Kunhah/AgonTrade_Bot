@@ -1,4 +1,5 @@
 use anyhow::Result;
+use ethers::abi::{decode, ParamType, Token};
 use ethers::prelude::*;
 use ethers::abi::Abi;
 use ethers::types::{Address, U256};
@@ -44,10 +45,30 @@ impl SwapContract {
     
     /// Execute a batch swap on-chain
     pub async fn batch_swap(&self, swaps: Vec<Swap>) -> Result<SwapResult> {
+        let total_amount_in = swaps
+            .iter()
+            .fold(U256::zero(), |acc, swap| acc.saturating_add(swap.amount));
+
+        let balance_checks: Vec<Option<(Address, Address, U256)>> = futures_util::future::join_all(
+            swaps
+                .iter()
+                .map(|swap| async move {
+                    let final_step = swap.swap_steps.last()?;
+                    let min_amount_out = Self::decode_min_amount_out(&final_step.data).ok()?;
+                    let balance_before = self
+                        .get_token_balance(final_step.token_out, swap.sender)
+                        .await
+                        .ok()?;
+                    Some((final_step.token_out, swap.sender, balance_before.min(U256::MAX.saturating_sub(min_amount_out))))
+                }),
+        )
+        .await;
+
         // Convert Rust types to contract types
         // PayTypes.Swap tuple order in Solidity is: (swapSteps, sender, amount)
         let swap_structs: Vec<(Vec<(Address, Address, u8, Bytes)>, Address, U256)> = swaps
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|swap| {
                 let steps: Vec<(Address, Address, u8, Bytes)> = swap.swap_steps
                     .into_iter()
@@ -80,12 +101,35 @@ impl SwapContract {
         let receipt = tx.await?.ok_or_else(|| {
             anyhow::anyhow!("Transaction failed - no receipt")
         })?;
+
+        let mut total_amount_out = U256::zero();
+        for (swap, balance_check) in swaps.iter().zip(balance_checks.iter()) {
+            let Some((token_out, recipient, balance_before)) = balance_check else {
+                continue;
+            };
+            let final_step = swap
+                .swap_steps
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("Swap has no execution steps"))?;
+            let min_amount_out = Self::decode_min_amount_out(&final_step.data)?;
+            let balance_after = self.get_token_balance(*token_out, *recipient).await?;
+            let realized_amount_out = balance_after.saturating_sub(*balance_before);
+
+            if realized_amount_out < min_amount_out {
+                return Err(anyhow::anyhow!(
+                    "swap realized {} output tokens, below minimum {}",
+                    realized_amount_out,
+                    min_amount_out
+                ));
+            }
+            total_amount_out = total_amount_out.saturating_add(realized_amount_out);
+        }
         
         Ok(SwapResult {
             success: receipt.status == Some(1.into()),
             transaction_hash: format!("{:?}", receipt.transaction_hash),
-            amount_in: U256::zero(), // Would need to parse from logs
-            amount_out: U256::zero(), // Would need to parse from logs
+            amount_in: total_amount_in,
+            amount_out: total_amount_out,
             gas_used: receipt.gas_used.unwrap_or_default(),
             error: None,
         })
@@ -185,12 +229,23 @@ impl SwapContract {
         ]
         "#).expect("Invalid ERC20 ABI")
     }
+
+    fn decode_min_amount_out(data: &[u8]) -> Result<U256> {
+        let decoded = decode(&[ParamType::Uint(256)], data)?;
+        match decoded.first() {
+            Some(Token::Uint(value)) => Ok(*value),
+            _ => Err(anyhow::anyhow!("swap step data missing minAmountOut")),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::SwapContract;
     use ethers::abi::ParamType;
+    use ethers::abi::encode;
+    use ethers::abi::Token;
+    use ethers::types::U256;
 
     #[test]
     fn batch_swap_abi_matches_paytypes_swap_layout() {
@@ -223,5 +278,12 @@ mod tests {
 
         assert!(matches!(swap_components[1], ParamType::Address), "Swap.sender must be address");
         assert!(matches!(swap_components[2], ParamType::Uint(256)), "Swap.amount must be uint256");
+    }
+
+    #[test]
+    fn swap_step_data_decodes_min_amount_out() {
+        let encoded = encode(&[Token::Uint(U256::from(123_456u64))]);
+        let decoded = SwapContract::decode_min_amount_out(&encoded).expect("decode min out");
+        assert_eq!(decoded, U256::from(123_456u64));
     }
 }

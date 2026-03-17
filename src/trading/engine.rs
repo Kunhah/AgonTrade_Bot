@@ -8,6 +8,7 @@ use anyhow::Result;
 use scylla::statement::unprepared::Statement;
 use scylla::statement::Consistency;
 
+use crate::database::cassandra_helpers::to_cassandra_decimal;
 use crate::models::TradingBot;
 use crate::trading::strategies::{EnhancedTradingStrategy, TradingSignal};
 use crate::trading::ml;
@@ -49,6 +50,7 @@ pub struct SharedBrokerInstance {
 
 pub struct TradingEngine {
     pub broadcast_tx: broadcast::Sender<String>,
+    pub cassandra: Arc<CassandraClient>,
     pub strategies: Arc<RwLock<HashMap<BotSymbolKey, EnhancedTradingStrategy>>>,
     pub calculators: Arc<RwLock<HashMap<BotSymbolKey, TechnicalIndicatorCalculator>>>,
     pub signal_scores: Arc<RwLock<HashMap<BotSymbolKey, Decimal>>>,
@@ -76,6 +78,7 @@ impl TradingEngine {
         
         Ok(Self {
             broadcast_tx,
+            cassandra,
             strategies: Arc::new(RwLock::new(HashMap::new())),
             calculators: Arc::new(RwLock::new(HashMap::new())),
             signal_scores: Arc::new(RwLock::new(HashMap::new())),
@@ -536,11 +539,18 @@ impl TradingEngine {
         };
 
         println!("Executing {} trade for bot {} at price {}", side, bot.name, current_price);
-
-        // TODO: Record trade in Cassandra trading_history table instead of PostgreSQL
-        // Trades have been migrated to Cassandra for horizontal scaling
-        // Implementation needed when Cassandra client is integrated into TradingEngine
-
+        let order_side = match side {
+            "BUY" => crate::brokers::traits::OrderSide::Buy,
+            "SELL" => crate::brokers::traits::OrderSide::Sell,
+            _ => return Ok(()),
+        };
+        crate::trading::execute_market_order_for_bot(
+            &self.cassandra,
+            bot.user_id,
+            bot.id,
+            order_side,
+        )
+        .await?;
         Ok(())
     }
 
@@ -598,33 +608,72 @@ impl TradingEngine {
             .calculate_macd(12, 26, 9)
             .unwrap_or((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
         let vwap = calculator.calculate_vwap().unwrap_or(current_price);
+        let volume = calculator.volumes.back().copied().unwrap_or(Decimal::from(1000));
+        let rsi = calculator.calculate_rsi(14).unwrap_or(Decimal::from(50));
+        let short_ema = calculator
+            .calculate_ema(bot.ema_short_period as usize)
+            .unwrap_or(current_price);
+        let upper_band = current_price * Decimal::new(102, 2);
+        let lower_band = current_price * Decimal::new(98, 2);
+        let tenkan_sen = current_price;
+        let kijun_sen = current_price;
+        let senkou_span_a = current_price;
+        let senkou_span_b = current_price;
         let trading_signal = signal.cloned().unwrap_or_else(TradingSignal::new);
+        let timestamp = chrono::Utc::now();
+
+        let insert_q = r#"
+            INSERT INTO technical_indicators (
+                bot_id, timestamp, price, volume, short_ema,
+                upper_band, lower_band, macd, signal, rsi, vwap,
+                tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#;
+        let _ = self
+            .cassandra
+            .execute_write(
+                insert_q,
+                (
+                    bot.id,
+                    timestamp.timestamp_millis(),
+                    to_cassandra_decimal(&current_price)?,
+                    to_cassandra_decimal(&volume)?,
+                    to_cassandra_decimal(&short_ema)?,
+                    to_cassandra_decimal(&upper_band)?,
+                    to_cassandra_decimal(&lower_band)?,
+                    to_cassandra_decimal(&macd_line)?,
+                    to_cassandra_decimal(&signal_line)?,
+                    to_cassandra_decimal(&rsi)?,
+                    to_cassandra_decimal(&vwap)?,
+                    to_cassandra_decimal(&tenkan_sen)?,
+                    to_cassandra_decimal(&kijun_sen)?,
+                    to_cassandra_decimal(&senkou_span_a)?,
+                    to_cassandra_decimal(&senkou_span_b)?,
+                ),
+                Consistency::One,
+            )
+            .await;
 
         let message = serde_json::json!({
             "type": "technical_indicators",
             "bot_id": bot.id.to_string(),
             "symbol": symbol,
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": timestamp.to_rfc3339(),
             "data": {
                 "price": current_price,
-                "volume": calculator.volumes.back().copied().unwrap_or(Decimal::from(1000)),
-                "rsi": calculator.calculate_rsi(14).unwrap_or(Decimal::from(50)),
+                "volume": volume,
+                "rsi": rsi,
                 "vwap": vwap,
                 "macd": macd_line,
                 "signal": signal_line,
-                "ema_short": calculator
-                    .calculate_ema(bot.ema_short_period as usize)
-                    .unwrap_or(current_price),
-                "ema_long": calculator
-                    .calculate_ema(bot.ema_long_period as usize)
-                    .unwrap_or(current_price),
-                "bollinger_upper": current_price * Decimal::new(102, 2),
-                "bollinger_lower": current_price * Decimal::new(98, 2),
+                "ema_short": short_ema,
+                "bollinger_upper": upper_band,
+                "bollinger_lower": lower_band,
                 "ichimoku": {
-                    "tenkan_sen": current_price,
-                    "kijun_sen": current_price,
-                    "senkou_span_a": current_price,
-                    "senkou_span_b": current_price
+                    "tenkan_sen": tenkan_sen,
+                    "kijun_sen": kijun_sen,
+                    "senkou_span_a": senkou_span_a,
+                    "senkou_span_b": senkou_span_b
                 },
                 "signals": {
                     "buy_strength": trading_signal.buy_strength,
@@ -660,6 +709,7 @@ impl Clone for TradingEngine {
     fn clone(&self) -> Self {
         Self {
             broadcast_tx: self.broadcast_tx.clone(),
+            cassandra: Arc::clone(&self.cassandra),
             strategies: Arc::clone(&self.strategies),
             calculators: Arc::clone(&self.calculators),
             signal_scores: Arc::clone(&self.signal_scores),

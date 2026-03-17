@@ -20,7 +20,7 @@ contract Swap is ReferralSystem {
     address public constant ProtocolAddress = address(0x0000000000000000000000000000000000000000);
 
     uint256 public constant FEE_BPS = 197_000; // 19.7%
-    uint256 public constant FEE_FLAT = 9_700; // 0.97%
+    uint256 public constant FEE_FLAT = 197_000; // 19.7%
     uint256 public constant BPS_DIVISOR = 1_000_000;
 
     //mapping(address => mapping(address => uint256)) unclaimedFee; // user => token => amount

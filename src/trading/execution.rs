@@ -1,17 +1,24 @@
 use anyhow::{anyhow, Result};
-use scylla::statement::Consistency;
-use scylla::DeserializeRow;
-use uuid::Uuid;
 use rust_decimal::Decimal;
+use scylla::statement::Consistency;
+use scylla::value::CqlDecimal;
+use scylla::DeserializeRow;
 use serde_json::json;
+use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::brokers::factory::{BrokerFactory, BrokerConfig};
-use crate::brokers::traits::{BrokerType, OrderRequest, OrderResponse, OrderSide, OrderType, TimeInForce};
+use crate::brokers::traits::{
+    AccountBalance, Broker, BrokerType, OrderRequest, OrderResponse, OrderSide, OrderType,
+    TimeInForce,
+};
+use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::database::cassandra::CassandraClient;
+use crate::models::PositionSizingMode;
+use crate::observability::OrderLifecycleService;
+use crate::risk::{RiskDecision, RiskService};
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
-use crate::risk::{RiskDecision, RiskService};
-use crate::observability::OrderLifecycleService;
 
 #[derive(Debug, DeserializeRow)]
 struct BotExecRow {
@@ -21,6 +28,13 @@ struct BotExecRow {
     pub symbol: String,
     pub simulation_mode: bool,
     pub is_active: bool,
+    pub quantity: Option<CqlDecimal>,
+    pub position_sizing_mode: Option<String>,
+    pub balance_allocation_pct: Option<CqlDecimal>,
+    pub risk_per_trade_pct: Option<CqlDecimal>,
+    pub stop_loss_partial: Option<CqlDecimal>,
+    pub stop_loss_lower_half_average: Option<CqlDecimal>,
+    pub stop_loss_last: Option<CqlDecimal>,
     pub api_key_encrypted: Option<String>,
     pub secret_key_encrypted: Option<String>,
     pub passphrase_encrypted: Option<String>,
@@ -48,7 +62,7 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
 }
 
 async fn load_credentials(
-    cassandra: &CassandraClient,
+    _cassandra: &CassandraClient,
     user_id: Uuid,
     bot: &BotExecRow,
 ) -> Result<(String, String, Option<String>)> {
@@ -87,49 +101,197 @@ async fn load_credentials(
     Ok((api_key, secret_key, passphrase))
 }
 
-pub async fn execute_market_order(
+fn parse_position_sizing_mode(raw: Option<&str>) -> PositionSizingMode {
+    match raw.unwrap_or("fixed_quantity") {
+        "percent_of_equity" => PositionSizingMode::PercentOfEquity,
+        "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+        _ => PositionSizingMode::FixedQuantity,
+    }
+}
+
+fn dec_opt(value: Option<CqlDecimal>) -> Result<Option<Decimal>> {
+    value.map(from_cassandra_decimal).transpose().map_err(|e| anyhow!(e))
+}
+
+fn fixed_quantity(bot: &BotExecRow) -> Result<Decimal> {
+    dec_opt(bot.quantity.clone())?
+        .filter(|value| *value > Decimal::ZERO)
+        .ok_or_else(|| anyhow!("Bot quantity is not configured"))
+}
+
+fn is_spot_broker(broker_type: BrokerType) -> bool {
+    matches!(
+        broker_type,
+        BrokerType::BinanceSpot
+            | BrokerType::Coinbase
+            | BrokerType::Kraken
+            | BrokerType::KuCoin
+            | BrokerType::CoinEx
+            | BrokerType::PancakeSwap
+            | BrokerType::SushiSwap
+            | BrokerType::OnChain
+    )
+}
+
+fn split_symbol_assets(symbol: &str) -> (Option<String>, Option<String>) {
+    for delimiter in ['-', '/', '_'] {
+        if let Some((base, quote)) = symbol.split_once(delimiter) {
+            return (
+                Some(base.trim().to_uppercase()),
+                Some(quote.trim().to_uppercase()),
+            );
+        }
+    }
+
+    const QUOTES: [&str; 11] = [
+        "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
+    ];
+    let upper = symbol.trim().to_uppercase();
+    for quote in QUOTES {
+        if upper.len() > quote.len() && upper.ends_with(quote) {
+            let base = upper[..upper.len() - quote.len()].to_string();
+            return (Some(base), Some(quote.to_string()));
+        }
+    }
+
+    (None, None)
+}
+
+fn balance_free_for_asset(balances: &[AccountBalance], asset: &str) -> Option<Decimal> {
+    balances
+        .iter()
+        .find(|balance| balance.asset.eq_ignore_ascii_case(asset))
+        .map(|balance| balance.free.max(Decimal::ZERO))
+}
+
+fn choose_collateral_balance(balances: &[AccountBalance], quote_asset: Option<&str>) -> Option<Decimal> {
+    if let Some(quote_asset) = quote_asset {
+        if let Some(value) = balance_free_for_asset(balances, quote_asset) {
+            return Some(value);
+        }
+    }
+
+    for asset in ["USDT", "USDC", "BUSD", "FDUSD", "USD"] {
+        if let Some(value) = balance_free_for_asset(balances, asset) {
+            if value > Decimal::ZERO {
+                return Some(value);
+            }
+        }
+    }
+
+    balances
+        .iter()
+        .map(|balance| balance.free.max(Decimal::ZERO))
+        .max()
+}
+
+fn stop_loss_pct(bot: &BotExecRow) -> Result<Decimal> {
+    [
+        dec_opt(bot.stop_loss_last.clone())?,
+        dec_opt(bot.stop_loss_partial.clone())?,
+        dec_opt(bot.stop_loss_lower_half_average.clone())?,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|value| *value > Decimal::ZERO)
+    .ok_or_else(|| anyhow!("risk_per_trade sizing requires a positive stop loss percentage"))
+}
+
+async fn compute_bot_order_quantity(
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    broker_type: BrokerType,
+    side: OrderSide,
+    price: Decimal,
+) -> Result<Decimal> {
+    let mode = parse_position_sizing_mode(bot.position_sizing_mode.as_deref());
+    if mode == PositionSizingMode::FixedQuantity {
+        return fixed_quantity(bot);
+    }
+
+    let balances = broker
+        .get_balances()
+        .await
+        .map_err(|e| anyhow!("Failed to load balances for dynamic sizing: {}", e))?;
+    let (base_asset, quote_asset) = split_symbol_assets(&bot.symbol);
+    let leverage = Decimal::from(bot.leverage.unwrap_or(1).max(1));
+
+    let computed = match mode {
+        PositionSizingMode::FixedQuantity => fixed_quantity(bot)?,
+        PositionSizingMode::PercentOfEquity => {
+            let allocation_pct = dec_opt(bot.balance_allocation_pct.clone())?
+                .filter(|value| *value > Decimal::ZERO)
+                .ok_or_else(|| anyhow!("balance_allocation_pct is required for percent_of_equity sizing"))?;
+            if is_spot_broker(broker_type) {
+                match side {
+                    OrderSide::Buy => {
+                        let quote_balance = choose_collateral_balance(&balances, quote_asset.as_deref())
+                            .ok_or_else(|| anyhow!("No quote balance available for {}", bot.symbol))?;
+                        (quote_balance * allocation_pct) / price
+                    }
+                    OrderSide::Sell => {
+                        let base_asset = base_asset
+                            .as_deref()
+                            .ok_or_else(|| anyhow!("Unable to infer base asset for {}", bot.symbol))?;
+                        let base_balance = balance_free_for_asset(&balances, base_asset)
+                            .ok_or_else(|| anyhow!("No base balance available for {}", bot.symbol))?;
+                        base_balance * allocation_pct
+                    }
+                }
+            } else {
+                let collateral = choose_collateral_balance(&balances, quote_asset.as_deref())
+                    .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+                (collateral * allocation_pct * leverage) / price
+            }
+        }
+        PositionSizingMode::RiskPerTrade => {
+            let risk_pct = dec_opt(bot.risk_per_trade_pct.clone())?
+                .filter(|value| *value > Decimal::ZERO)
+                .ok_or_else(|| anyhow!("risk_per_trade_pct is required for risk_per_trade sizing"))?;
+            let account_equity = choose_collateral_balance(&balances, quote_asset.as_deref())
+                .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+            let stop_loss_pct = stop_loss_pct(bot)?;
+            let risk_amount = account_equity * risk_pct;
+            let quantity = risk_amount / (price * stop_loss_pct);
+            if is_spot_broker(broker_type) && matches!(side, OrderSide::Sell) {
+                if let Some(base_asset) = base_asset.as_deref() {
+                    if let Some(base_balance) = balance_free_for_asset(&balances, base_asset) {
+                        quantity.min(base_balance)
+                    } else {
+                        quantity
+                    }
+                } else {
+                    quantity
+                }
+            } else {
+                quantity
+            }
+        }
+    };
+
+    if computed <= Decimal::ZERO {
+        return Err(anyhow!("Dynamic sizing produced a non-positive quantity"));
+    }
+
+    Ok(computed)
+}
+
+async fn place_market_order(
     cassandra: &CassandraClient,
     user_id: Uuid,
     bot_id: Uuid,
+    bot: BotExecRow,
+    broker: Arc<dyn Broker>,
     side: OrderSide,
     quantity: Decimal,
 ) -> Result<OrderResponse> {
-    let query = r#"
-        SELECT user_id, bot_id, broker, symbol, simulation_mode, is_active,
-               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id
-        FROM trading_bots WHERE user_id = ? AND bot_id = ?
-    "#;
-
-    let rows: Vec<BotExecRow> = cassandra
-        .execute_typed(query, (user_id, bot_id), Consistency::One)
-        .await
-        .map_err(|e| anyhow!("Failed to load bot: {}", e))?;
-
-    let bot = rows.into_iter().next().ok_or_else(|| anyhow!("Bot not found"))?;
-    if !bot.is_active {
-        return Err(anyhow!("Bot is inactive"));
-    }
-
-    let broker_type = broker_type_from_str(&bot.broker)
-        .ok_or_else(|| anyhow!("Unsupported broker {}", bot.broker))?;
-
-    let (api_key, secret_key, passphrase) = load_credentials(cassandra, user_id, &bot).await?;
-    let broker = BrokerFactory::create_broker(BrokerConfig {
-        broker_type,
-        api_key,
-        secret_key,
-        passphrase,
-        is_testnet: false,
-    })
-    .map_err(|e| anyhow!(e.to_string()))?;
-
     let market_data = broker
         .get_market_data(&bot.symbol)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
 
     let notional = quantity * market_data.price;
-    let risk_service = RiskService::new(std::sync::Arc::new(cassandra.clone()));
+    let risk_service = RiskService::new(Arc::new(cassandra.clone()));
     match risk_service
         .check_pre_trade(
             bot.org_id,
@@ -219,4 +381,68 @@ pub async fn execute_market_order(
         .await;
 
     Ok(response)
+}
+
+async fn load_bot_and_broker(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Result<(BotExecRow, BrokerType, Arc<dyn Broker>)> {
+    let query = r#"
+        SELECT user_id, bot_id, broker, symbol, simulation_mode, is_active, quantity,
+               position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
+               stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id
+        FROM trading_bots WHERE user_id = ? AND bot_id = ?
+    "#;
+
+    let rows: Vec<BotExecRow> = cassandra
+        .execute_typed(query, (user_id, bot_id), Consistency::One)
+        .await
+        .map_err(|e| anyhow!("Failed to load bot: {}", e))?;
+
+    let bot = rows.into_iter().next().ok_or_else(|| anyhow!("Bot not found"))?;
+    if !bot.is_active {
+        return Err(anyhow!("Bot is inactive"));
+    }
+
+    let broker_type = broker_type_from_str(&bot.broker)
+        .ok_or_else(|| anyhow!("Unsupported broker {}", bot.broker))?;
+    let (api_key, secret_key, passphrase) = load_credentials(cassandra, user_id, &bot).await?;
+    let broker = BrokerFactory::create_broker(BrokerConfig {
+        broker_type: broker_type.clone(),
+        api_key,
+        secret_key,
+        passphrase,
+        is_testnet: false,
+    })
+    .map_err(|e| anyhow!(e.to_string()))?;
+
+    Ok((bot, broker_type, broker))
+}
+
+pub async fn execute_market_order(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+    side: OrderSide,
+    quantity: Decimal,
+) -> Result<OrderResponse> {
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
+}
+
+pub async fn execute_market_order_for_bot(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+    side: OrderSide,
+) -> Result<OrderResponse> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let market_data = broker
+        .get_market_data(&bot.symbol)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let quantity = compute_bot_order_quantity(&bot, &broker, broker_type, side, market_data.price).await?;
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
 }

@@ -72,10 +72,9 @@ Preferred communication style: Simple, everyday language.
 ## Solana & EVM Swap Integration (December 2025 - Public Routes)
 - **Dual-Chain Support**: Swap functionalities for EVM chains (Ethereum, BSC, Polygon, Arbitrum, Optimism, Base, Avalanche) and Solana.
 - **Smart Contracts**: `SwapLib.sol` (EVM) integrating Uniswap, SushiSwap, PancakeSwap, Curve; `Swap.rs` (Solana) with Raydium, Orca, Jupiter routing.
-- **Fee Model**: Volume-based 0.97% fee per transaction collected on-chain via smart contract
-    - Unauthenticated users: Full 0.97% fee on all transactions
-    - Free tier: 0.97% fee with access to basic features
-    - Paid tiers: Reduced fees (50 bps for Basic, 25 bps for Pro, 10 bps for Advanced, 0 for VIP/Enterprise)
+- **Fee Model**: 19.7% performance fee on realized profits, settled on-chain via smart contract
+    - Applies to realized profits (not gross transaction volume)
+    - Public and authenticated swap routes expose the same performance-fee model
 - **Public Endpoints** (no auth required):
     - `/api/solana/quote`, `/api/solana/swap`, `/api/solana/status/:signature`
     - `/api/evm/chains`, `/api/evm/quote`, `/api/evm/build-tx`, `/api/evm/swap`, `/api/evm/status/:chain/:tx_hash`

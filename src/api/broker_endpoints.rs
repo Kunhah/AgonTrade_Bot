@@ -1,13 +1,17 @@
 use crate::{
-    brokers::{factory::{BrokerFactory, BrokerConfig}, traits::BrokerType, traits::*},
+    brokers::{
+        factory::{BrokerConfig, BrokerFactory},
+        traits::BrokerType,
+        traits::*,
+    },
     models::user::User,
     security::validation::validate_password,
 };
 use axum::{
+    Extension,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::Json,
-    Extension,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,18 +65,47 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
         .into_iter()
         .map(|broker_type| {
             let (name, slug, required_fields) = match &broker_type {
-                BrokerType::BinanceSpot => ("Binance Spot".to_string(), "binance_spot".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::BinanceFutures => ("Binance Futures".to_string(), "binance_futures".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::Coinbase => ("Coinbase Pro".to_string(), "coinbase".to_string(), vec!["api_key".to_string(), "secret_key".to_string(), "passphrase".to_string()]),
-                BrokerType::Kraken => ("Kraken".to_string(), "kraken".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::KrakenFutures => ("Kraken Futures".to_string(), "kraken_futures".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::KuCoin => ("KuCoin".to_string(), "kucoin".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::CoinEx => ("CoinEx".to_string(), "coinex".to_string(), vec!["api_key".to_string(), "secret_key".to_string()]),
-                BrokerType::PancakeSwap => ("PancakeSwap".to_string(), "pancakeswap".to_string(), vec![]),
+                BrokerType::BinanceSpot => (
+                    "Binance Spot".to_string(),
+                    "binance_spot".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::BinanceFutures => (
+                    "Binance Futures".to_string(),
+                    "binance_futures".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::Coinbase => (
+                    "Coinbase Pro".to_string(),
+                    "coinbase".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
+                BrokerType::Kraken => (
+                    "Kraken".to_string(),
+                    "kraken".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::KuCoin => (
+                    "KuCoin".to_string(),
+                    "kucoin".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::CoinEx => (
+                    "CoinEx".to_string(),
+                    "coinex".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::PancakeSwap => {
+                    ("PancakeSwap".to_string(), "pancakeswap".to_string(), vec![])
+                }
                 BrokerType::SushiSwap => ("SushiSwap".to_string(), "sushiswap".to_string(), vec![]),
-                BrokerType::OnChain => ("On-Chain DEX".to_string(), "onchain".to_string(), vec!["wallet_address".to_string(), "private_key".to_string()]),
+                BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),
             };
-            
+
             BrokerInfo {
                 slug,
                 broker_type: broker_type.clone(),
@@ -90,7 +123,6 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
 
 /// Get available trading symbols for a broker
 pub async fn get_broker_symbols(
-    
     Query(query): Query<GetSymbolsQuery>,
     Extension(user): Extension<User>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
@@ -131,7 +163,6 @@ pub async fn get_broker_symbols(
 
 /// Get current market data for a symbol
 pub async fn get_market_data(
-    
     Query(query): Query<MarketDataQuery>,
     Extension(user): Extension<User>,
 ) -> Result<Json<MarketData>, StatusCode> {
@@ -172,7 +203,6 @@ pub async fn get_market_data(
 
 /// Set leverage for a symbol (futures only)
 pub async fn set_leverage(
-    
     Extension(user): Extension<User>,
     Json(request): Json<SetLeverageRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
@@ -222,7 +252,6 @@ pub async fn set_leverage(
 
 /// Get current positions (futures only)
 pub async fn get_positions(
-    
     Query(query): Query<GetPositionsQuery>,
     Extension(user): Extension<User>,
 ) -> Result<Json<Vec<Position>>, StatusCode> {

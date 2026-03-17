@@ -13,7 +13,7 @@ pub mod swap_with_fee {
     use super::*;
 
     /// Multi-step swap: user gives `amount_in` of token_in_mint, program routes through steps,
-    /// computes USD value before/after (via Pyth), charges 0.97% fee if profit > 0 on the final output token,
+    /// computes USD value before/after (via Pyth), charges a 19.7% performance fee if profit > 0 on the final output token,
     /// sends net output to user's destination token account.
     pub fn route_swap_and_charge(
         ctx: Context<RouteSwap>,
@@ -21,7 +21,7 @@ pub mod swap_with_fee {
         min_amount_out: u64,
         steps: Vec<SwapStepInput>, // each step describes token mints and which DEX to use
     ) -> Result<()> {
-        let fee_bps: u64 = 97; // 0.97% = 97 / 10000
+        let fee_bps: u64 = 1970; // 19.7% = 1970 / 10000
         let bps_div: u64 = 10_000;
 
         // 1) Transfer user's `amount_in` from user_token_in -> program vault_in

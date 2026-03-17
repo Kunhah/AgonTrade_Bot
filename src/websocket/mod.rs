@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
 use crate::database::CassandraClient;
-use crate::security::auth::{is_admin_tier, Claims};
+use crate::security::auth::{Claims, InternalAdminAccess};
 use crate::brokers::factory::{BrokerConfig, BrokerFactory};
 use crate::brokers::traits::BrokerType;
 use serde::Deserialize;
@@ -52,6 +52,7 @@ pub async fn websocket_handler(
     Extension(cassandra): Extension<Arc<CassandraClient>>,
     Extension(tx): Extension<BroadcastTx>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
     Query(params): Query<WsConnectParams>,
 ) -> Response {
@@ -92,7 +93,7 @@ pub async fn websocket_handler(
                 .unwrap();
         }
     };
-    if owner.user_id != requester_id && !is_admin_tier(&claims.tier) {
+    if owner.user_id != requester_id && !internal_admin.0 {
         return Response::builder()
             .status(axum::http::StatusCode::FORBIDDEN)
             .body(axum::body::Body::from("forbidden"))

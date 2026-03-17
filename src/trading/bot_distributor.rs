@@ -10,7 +10,7 @@ use tracing::{debug, error, info};
 
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::database::{BotCacheValkey, CassandraClient};
-use crate::models::TradingBot;
+use crate::models::{PositionSizingMode, TradingBot};
 use crate::utils::InstanceManager;
 
 const DEFAULT_LEASE_SECONDS: u64 = 120;
@@ -33,6 +33,9 @@ struct TradingBotRow {
     sensitivity_sell: CqlDecimal,
     threshold: CqlDecimal,
     quantity: CqlDecimal,
+    position_sizing_mode: Option<String>,
+    balance_allocation_pct: Option<CqlDecimal>,
+    risk_per_trade_pct: Option<CqlDecimal>,
     stop_loss_partial: CqlDecimal,
     stop_loss_lower_half_average: CqlDecimal,
     stop_loss_last: CqlDecimal,
@@ -134,6 +137,16 @@ impl BotDistributor {
             sensitivity_sell: dec(row.sensitivity_sell)?,
             threshold: dec(row.threshold)?,
             quantity: dec(row.quantity)?,
+            position_sizing_mode: match row.position_sizing_mode.as_deref().unwrap_or("fixed_quantity") {
+                "percent_of_equity" => PositionSizingMode::PercentOfEquity,
+                "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+                _ => PositionSizingMode::FixedQuantity,
+            },
+            balance_allocation_pct: row
+                .balance_allocation_pct
+                .map(dec)
+                .transpose()?,
+            risk_per_trade_pct: row.risk_per_trade_pct.map(dec).transpose()?,
             stop_loss_partial: dec(row.stop_loss_partial)?,
             stop_loss_lower_half_average: dec(row.stop_loss_lower_half_average)?,
             stop_loss_last: dec(row.stop_loss_last)?,
@@ -231,7 +244,7 @@ impl BotDistributor {
         info!("🤝 Claiming available bots for instance {}", self.instance_manager.get_instance_id());
         let query = r#"
             SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
-                   sensitivity_buy, sensitivity_sell, threshold, quantity,
+                   sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                    stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                    stop_loss_trailing_start, stop_loss_trailing_end,
                    take_profit_partial, take_profit_lower_half_average, take_profit_last,

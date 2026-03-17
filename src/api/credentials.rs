@@ -1,14 +1,14 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{require_org_role, OrgRole, UserInfo};
+use crate::security::auth::{OrgRole, UserInfo, require_org_role};
 use crate::security::vault::{VaultCredentials, VaultService};
 
 #[derive(Debug, Deserialize)]

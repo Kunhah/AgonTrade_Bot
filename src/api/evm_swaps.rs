@@ -4,9 +4,8 @@ use axum::{
     response::Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
-use rust_decimal::Decimal;
 
 use crate::api::AppState;
 use crate::security::auth::UserInfo;
@@ -113,28 +112,23 @@ pub struct BuildTxResponse {
     pub fee_amount: String,
 }
 
-pub const PLATFORM_FEE_BPS: u16 = 97;
+pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee: 11.9%
 
 pub async fn get_swap_quote(
     Json(request): Json<EvmSwapQuoteRequest>,
 ) -> Result<Json<EvmSwapQuoteResponse>, StatusCode> {
-    let fee_bps = PLATFORM_FEE_BPS;
+    let fee_bps = USER_PERFORMANCE_FEE_BPS;
     let quote_id = Uuid::new_v4().to_string();
     let expires_at = chrono::Utc::now().timestamp() + 60;
-    
-    let amount_in: Decimal = request.amount.parse().unwrap_or(Decimal::ZERO);
-    let fee_amount = (amount_in * Decimal::from(fee_bps)) / Decimal::from(10000);
-    
-    let route = vec![
-        RouteStep {
-            dex: "Uniswap V3".to_string(),
-            pool: format!("{}-{}", request.from_token, request.to_token),
-            token_in: request.from_token.clone(),
-            token_out: request.to_token.clone(),
-            percentage: 100,
-        }
-    ];
-    
+
+    let route = vec![RouteStep {
+        dex: "Uniswap V3".to_string(),
+        pool: format!("{}-{}", request.from_token, request.to_token),
+        token_in: request.from_token.clone(),
+        token_out: request.to_token.clone(),
+        percentage: 100,
+    }];
+
     Ok(Json(EvmSwapQuoteResponse {
         chain: request.chain,
         chain_id: request.chain.chain_id(),
@@ -145,7 +139,7 @@ pub async fn get_swap_quote(
         price_impact: 0.0,
         route,
         fee_bps,
-        fee_amount: fee_amount.to_string(),
+        fee_amount: "0".to_string(),
         gas_estimate: "150000".to_string(),
         quote_id,
         expires_at,
@@ -155,36 +149,28 @@ pub async fn get_swap_quote(
 pub async fn build_transaction(
     Json(request): Json<BuildTxRequest>,
 ) -> Result<Json<BuildTxResponse>, StatusCode> {
-    let amount_in: Decimal = request.amount_in.parse().unwrap_or(Decimal::ZERO);
-    let fee_amount = (amount_in * Decimal::from(PLATFORM_FEE_BPS)) / Decimal::from(10000);
-    
     Ok(Json(BuildTxResponse {
         to: "0x...SwapLib".to_string(),
         data: "0x...".to_string(),
         value: request.amount_in,
         gas_limit: "200000".to_string(),
         chain_id: request.chain.chain_id(),
-        fee_bps: PLATFORM_FEE_BPS,
-        fee_amount: fee_amount.to_string(),
+        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_amount: "0".to_string(),
     }))
 }
 
 pub async fn execute_swap(
     Json(request): Json<EvmExecuteSwapRequest>,
 ) -> Result<Json<EvmSwapResultResponse>, StatusCode> {
-    let amount_in: Decimal = request.amount_in.parse().unwrap_or(Decimal::ZERO);
-    let fee_charged = (amount_in * Decimal::from(PLATFORM_FEE_BPS)) / Decimal::from(10000);
-    let amount_out_before_fee = amount_in;
-    let amount_out = amount_out_before_fee - fee_charged;
-    
     Ok(Json(EvmSwapResultResponse {
         tx_hash: format!("0x{}", Uuid::new_v4().to_string().replace("-", "")),
         chain: request.chain,
         chain_id: request.chain.chain_id(),
         status: "pending".to_string(),
-        amount_in: request.amount_in,
-        amount_out: amount_out.to_string(),
-        fee_charged: fee_charged.to_string(),
+        amount_in: request.amount_in.clone(),
+        amount_out: request.amount_in,
+        fee_charged: "0".to_string(),
         gas_used: "0".to_string(),
     }))
 }
@@ -202,7 +188,7 @@ pub async fn get_transaction_status(
         "avalanche" | "avax" => EvmChain::Avalanche,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    
+
     Ok(Json(json!({
         "tx_hash": tx_hash,
         "chain": chain_enum,
@@ -224,8 +210,9 @@ pub async fn get_supported_chains() -> Json<Value> {
             { "name": "Base", "chain_id": 8453, "symbol": "ETH" },
             { "name": "Avalanche", "chain_id": 43114, "symbol": "AVAX" }
         ],
-        "fee_bps": PLATFORM_FEE_BPS,
-        "fee_description": "0.97% of transaction value collected on-chain"
+        "user_performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
+        "user_performance_fee_percent": "11.9%",
+        "fee_description": "Tiered performance billing on realized profits: Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%; enterprise custom."
     }))
 }
 

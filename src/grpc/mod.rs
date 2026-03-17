@@ -2,7 +2,9 @@ use chrono::Utc;
 use reqwest::Client;
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
+use std::time::Duration;
 use tonic::{Request, Response, Status};
+use tokio::time::timeout;
 use tokio_stream::{Stream, StreamExt};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio::sync::broadcast;
@@ -11,7 +13,7 @@ use uuid::Uuid;
 use crate::api::AppState;
 use crate::brokers::factory::BrokerFactory;
 use crate::brokers::traits::BrokerType;
-use crate::security::auth::{validate_jwt_token, Claims, TierLimits};
+use crate::security::auth::{validate_access_token, Claims};
 
 pub mod epochalquant_bot {
     tonic::include_proto!("epochalquant.bot");
@@ -24,6 +26,8 @@ use epochalquant_bot::{
     HealthResponse, ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,
     ProxyRequest, ProxyResponse,
 };
+
+const GRPC_BACKEND_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone)]
 pub struct BotGrpcService {
@@ -70,9 +74,14 @@ impl BotGrpcService {
 
     async fn authenticate(&self, req: &Request<impl Send>) -> Result<Claims, Status> {
         let token = Self::extract_token(req.metadata())?;
-        let claims = validate_jwt_token(&token)
+        let claims = validate_access_token(&token)
             .map_err(|e| Status::unauthenticated(format!("invalid token: {e}")))?;
-        let user = self.app_state.auth_service.get_user(&claims.sub).await;
+        let user = timeout(
+            GRPC_BACKEND_TIMEOUT,
+            self.app_state.auth_service.get_user(&claims.sub),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("auth lookup timed out"))?;
         if user.is_none() {
             return Err(Status::unauthenticated("user not found"));
         }
@@ -98,18 +107,25 @@ impl BotGrpcService {
         query.push_str(" ALLOW FILTERING");
 
         let rows: Vec<TradingBotSummaryRow> = if has_symbol {
-            self
-                .app_state
-                .cassandra
-                .execute_typed(&query, (user_id, payload.symbol.clone()), Consistency::One)
-                .await
-                .map_err(|_| Status::internal("failed to query bots"))?
+            timeout(
+                GRPC_BACKEND_TIMEOUT,
+                self.app_state
+                    .cassandra
+                    .execute_typed(&query, (user_id, payload.symbol.clone()), Consistency::One),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("bot query timed out"))?
+            .map_err(|_| Status::internal("failed to query bots"))?
         } else {
-            self.app_state
-                .cassandra
-                .execute_typed(&query, (user_id,), Consistency::One)
-                .await
-                .map_err(|_| Status::internal("failed to query bots"))?
+            timeout(
+                GRPC_BACKEND_TIMEOUT,
+                self.app_state
+                    .cassandra
+                    .execute_typed(&query, (user_id,), Consistency::One),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("bot query timed out"))?
+            .map_err(|_| Status::internal("failed to query bots"))?
         };
 
         Ok(rows
@@ -236,7 +252,12 @@ impl BotService for BotGrpcService {
             }));
         }
 
-        let tier_limits = TierLimits::for_tier(&claims.tier);
+        let (_effective_tier, tier_limits) = self
+            .app_state
+            .auth_service
+            .get_effective_limits_for_user(user_id)
+            .await
+            .map_err(|_| Status::internal("failed to resolve tier limits"))?;
         let limit = tier_limits.active_bots as i32;
         let count_q = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
         let rows: Vec<CountRow> = self
@@ -452,9 +473,9 @@ impl BotService for BotGrpcService {
             builder = builder.body(payload.body);
         }
 
-        let response = builder
-            .send()
+        let response = timeout(GRPC_BACKEND_TIMEOUT, builder.send())
             .await
+            .map_err(|_| Status::deadline_exceeded("http proxy request timed out"))?
             .map_err(|e| Status::unavailable(e.to_string()))?;
 
         let status = response.status().as_u16() as u32;
@@ -464,9 +485,9 @@ impl BotService for BotGrpcService {
             .and_then(|value| value.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let body = response
-            .bytes()
+        let body = timeout(GRPC_BACKEND_TIMEOUT, response.bytes())
             .await
+            .map_err(|_| Status::deadline_exceeded("http proxy response body timed out"))?
             .map_err(|e| Status::internal(e.to_string()))?
             .to_vec();
 
@@ -514,11 +535,6 @@ fn build_brokers() -> Vec<BrokerInfo> {
                     "kraken".to_string(),
                     vec!["api_key".to_string(), "secret_key".to_string()],
                 ),
-                BrokerType::KrakenFutures => (
-                    "Kraken Futures".to_string(),
-                    "kraken_futures".to_string(),
-                    vec!["api_key".to_string(), "secret_key".to_string()],
-                ),
                 BrokerType::KuCoin => (
                     "KuCoin".to_string(),
                     "kucoin".to_string(),
@@ -539,11 +555,7 @@ fn build_brokers() -> Vec<BrokerInfo> {
                     "sushiswap".to_string(),
                     vec![],
                 ),
-                BrokerType::OnChain => (
-                    "On-Chain DEX".to_string(),
-                    "onchain".to_string(),
-                    vec!["wallet_address".to_string(), "private_key".to_string()],
-                ),
+                BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),
             };
 
             let leverage_limits = BrokerFactory::get_leverage_limits(&broker_type).unwrap_or((0, 0));

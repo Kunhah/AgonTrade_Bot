@@ -9,7 +9,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{require_org_role, OrgRole, UserInfo};
+use crate::security::auth::{OrgRole, UserInfo, require_org_role};
 
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {

@@ -1,13 +1,13 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Query, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::Utc;
-use scylla::{statement::Consistency, DeserializeRow};
+use scylla::{DeserializeRow, statement::Consistency};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::Row;
 use tracing::warn;
 use uuid::Uuid;
@@ -137,10 +137,17 @@ pub async fn record_lead_event(
     State(app_state): State<AppState>,
     JsonBody(request): JsonBody<RecordLeadEventRequest>,
 ) -> Result<Json<Value>, StatusCode> {
-    let normalized_event = normalize_event_name(&request.event_type)
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let normalized_event =
+        normalize_event_name(&request.event_type).ok_or(StatusCode::BAD_REQUEST)?;
 
-    if request.user_id.is_none() && request.email.as_deref().unwrap_or_default().trim().is_empty() {
+    if request.user_id.is_none()
+        && request
+            .email
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -295,11 +302,7 @@ pub async fn track_user_event_best_effort(
     }
 }
 
-pub async fn track_email_event_best_effort(
-    app_state: &AppState,
-    email: String,
-    event_type: &str,
-) {
+pub async fn track_email_event_best_effort(app_state: &AppState, email: String, event_type: &str) {
     let normalized = normalize_event_name(event_type).unwrap_or("custom_engagement");
     if let Err(err) = apply_email_event(
         app_state,
@@ -409,10 +412,10 @@ async fn fetch_user_identity(
         WHERE id = $1
         "#,
     )
-        .bind(user_id)
-        .fetch_optional(&app_state.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .bind(user_id)
+    .fetch_optional(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(row.map(|r| {
         (
@@ -512,7 +515,8 @@ async fn apply_user_event(
             profile.dca_strategies_created = profile.dca_strategies_created.saturating_add(1);
         }
         "copy_trading_created" => {
-            profile.copy_trading_configs_created = profile.copy_trading_configs_created.saturating_add(1);
+            profile.copy_trading_configs_created =
+                profile.copy_trading_configs_created.saturating_add(1);
         }
         "sniper_created" => {
             profile.sniper_configs_created = profile.sniper_configs_created.saturating_add(1);
@@ -723,12 +727,23 @@ async fn apply_email_event(
         }
     }
 
-    log_lead_email_event(app_state, profile.email.clone(), event_type, source, metadata, now).await?;
+    log_lead_email_event(
+        app_state,
+        profile.email.clone(),
+        event_type,
+        source,
+        metadata,
+        now,
+    )
+    .await?;
 
     Ok(profile)
 }
 
-async fn load_user_profile(app_state: &AppState, user_id: Uuid) -> Result<Option<LeadUserProfile>, StatusCode> {
+async fn load_user_profile(
+    app_state: &AppState,
+    user_id: Uuid,
+) -> Result<Option<LeadUserProfile>, StatusCode> {
     let rows: Vec<LeadUserProfileRow> = app_state
         .cassandra
         .execute_typed(
@@ -765,11 +780,16 @@ async fn load_user_profile(app_state: &AppState, user_id: Uuid) -> Result<Option
         last_activity_at: row.last_activity_at,
         lead_score: row.lead_score.unwrap_or(0),
         lead_bucket: row.lead_bucket.unwrap_or_else(|| "cold".to_string()),
-        updated_at: row.updated_at.unwrap_or_else(|| Utc::now().timestamp_millis()),
+        updated_at: row
+            .updated_at
+            .unwrap_or_else(|| Utc::now().timestamp_millis()),
     }))
 }
 
-async fn load_email_profile(app_state: &AppState, email: String) -> Result<Option<LeadEmailProfile>, StatusCode> {
+async fn load_email_profile(
+    app_state: &AppState,
+    email: String,
+) -> Result<Option<LeadEmailProfile>, StatusCode> {
     let rows: Vec<LeadEmailMetricsRow> = app_state
         .cassandra
         .execute_typed(
@@ -791,7 +811,9 @@ async fn load_email_profile(app_state: &AppState, email: String) -> Result<Optio
         last_activity_at: row.last_activity_at,
         lead_score: row.lead_score.unwrap_or(0),
         lead_bucket: row.lead_bucket.unwrap_or_else(|| "cold".to_string()),
-        updated_at: row.updated_at.unwrap_or_else(|| Utc::now().timestamp_millis()),
+        updated_at: row
+            .updated_at
+            .unwrap_or_else(|| Utc::now().timestamp_millis()),
     }))
 }
 
@@ -994,7 +1016,10 @@ fn normalize_event_name(event_type: &str) -> Option<&'static str> {
 }
 
 fn is_sales_operator(tier: &UserTier) -> bool {
-    matches!(tier, UserTier::Advanced | UserTier::VIP | UserTier::Enterprise)
+    matches!(
+        tier,
+        UserTier::Advanced | UserTier::VIP | UserTier::Enterprise
+    )
 }
 
 fn user_tier_to_label(tier: &UserTier) -> &'static str {
@@ -1005,6 +1030,7 @@ fn user_tier_to_label(tier: &UserTier) -> &'static str {
         UserTier::Advanced => "advanced",
         UserTier::VIP => "vip",
         UserTier::Enterprise => "enterprise",
+        UserTier::Fund => "fund",
     }
 }
 

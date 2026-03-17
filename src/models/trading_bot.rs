@@ -4,6 +4,19 @@ use sqlx::FromRow;
 use uuid::Uuid;
 use rust_decimal::Decimal;
 
+fn default_position_sizing_mode() -> PositionSizingMode {
+    PositionSizingMode::FixedQuantity
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PositionSizingMode {
+    #[default]
+    FixedQuantity,
+    PercentOfEquity,
+    RiskPerTrade,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct IndicatorConfig {
@@ -131,6 +144,10 @@ pub struct TradingBot {
     pub sensitivity_sell: Decimal,
     pub threshold: Decimal,
     pub quantity: Decimal,
+    #[serde(default = "default_position_sizing_mode")]
+    pub position_sizing_mode: PositionSizingMode,
+    pub balance_allocation_pct: Option<Decimal>,
+    pub risk_per_trade_pct: Option<Decimal>,
     
     // Stop loss parameters
     pub stop_loss_partial: Decimal,
@@ -211,6 +228,10 @@ pub struct CreateTradingBot {
     pub sensitivity_sell: Option<Decimal>,
     pub threshold: Option<Decimal>,
     pub quantity: Decimal,
+    #[serde(default)]
+    pub position_sizing_mode: Option<PositionSizingMode>,
+    pub balance_allocation_pct: Option<Decimal>,
+    pub risk_per_trade_pct: Option<Decimal>,
     
     // Stop loss parameters (complete set)
     pub stop_loss_partial: Option<Decimal>,
@@ -269,6 +290,9 @@ pub struct UpdateTradingBot {
     pub sensitivity_sell: Option<Decimal>,
     pub threshold: Option<Decimal>,
     pub quantity: Option<Decimal>,
+    pub position_sizing_mode: Option<PositionSizingMode>,
+    pub balance_allocation_pct: Option<Decimal>,
+    pub risk_per_trade_pct: Option<Decimal>,
     pub stop_loss_partial: Option<Decimal>,
     pub api_key: Option<String>,
     pub secret_key: Option<String>,

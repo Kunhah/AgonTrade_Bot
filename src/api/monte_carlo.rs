@@ -1,23 +1,23 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
-    response::Json,
-    Json as JsonBody,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::{DateTime, Utc};
 use rand::Rng;
-use rust_decimal::{prelude::FromPrimitive, prelude::ToPrimitive, Decimal};
-use scylla::{statement::Consistency, value::CqlDecimal, DeserializeRow};
+use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
+use scylla::{DeserializeRow, statement::Consistency, value::CqlDecimal};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     api::AppState,
     api::lead_scoring,
-    brokers::{factory::BrokerConfig, BrokerFactory, BrokerType},
+    brokers::{BrokerFactory, BrokerType, factory::BrokerConfig},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    security::auth::{is_admin_tier, UserInfo},
+    security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
 #[derive(Debug, Deserialize)]
@@ -66,11 +66,59 @@ struct BotOwnerRow {
     user_id: Uuid,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MonteCarloResearchPolicy {
+    max_iterations: u32,
+    max_parameter_search_depth: u32,
+    allow_walk_forward: bool,
+}
+
+fn monte_carlo_research_policy_for_tier(tier: &UserTier) -> MonteCarloResearchPolicy {
+    match tier {
+        UserTier::Free => MonteCarloResearchPolicy {
+            max_iterations: 500,
+            max_parameter_search_depth: 8,
+            allow_walk_forward: false,
+        },
+        UserTier::Basic => MonteCarloResearchPolicy {
+            max_iterations: 2_000,
+            max_parameter_search_depth: 20,
+            allow_walk_forward: false,
+        },
+        UserTier::Pro => MonteCarloResearchPolicy {
+            max_iterations: 10_000,
+            max_parameter_search_depth: 80,
+            allow_walk_forward: true,
+        },
+        UserTier::Advanced => MonteCarloResearchPolicy {
+            max_iterations: 40_000,
+            max_parameter_search_depth: 200,
+            allow_walk_forward: true,
+        },
+        UserTier::VIP => MonteCarloResearchPolicy {
+            max_iterations: 100_000,
+            max_parameter_search_depth: 500,
+            allow_walk_forward: true,
+        },
+        UserTier::Enterprise => MonteCarloResearchPolicy {
+            max_iterations: 1_000_000,
+            max_parameter_search_depth: 5_000,
+            allow_walk_forward: true,
+        },
+        UserTier::Fund => MonteCarloResearchPolicy {
+            max_iterations: 2_000_000,
+            max_parameter_search_depth: 10_000,
+            allow_walk_forward: true,
+        },
+    }
+}
+
 pub async fn create_simulation(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateSimulationRequest>,
-) -> Result<Json<SimulationResponse>, StatusCode> {
+) -> Result<Response, StatusCode> {
     if request.initial_balance <= 0.0 || request.iterations == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -86,8 +134,67 @@ pub async fn create_simulation(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner.user_id != user_id && !is_admin_tier(&user.tier) {
+    if owner.user_id != user_id && !internal_admin.0 {
         return Err(StatusCode::FORBIDDEN);
+    }
+    let research_policy = monte_carlo_research_policy_for_tier(&user.tier);
+    if request.iterations > research_policy.max_iterations {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "iterations",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": request.iterations,
+                "allowed": research_policy.max_iterations,
+                "message": "Requested Monte Carlo iterations exceed your tier limit."
+            })),
+        )
+            .into_response());
+    }
+    let requested_parameter_search_depth = request
+        .parameters
+        .get("parameter_search_depth")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            request
+                .parameters
+                .get("optimization_trials")
+                .and_then(Value::as_u64)
+        })
+        .unwrap_or(1) as u32;
+    if requested_parameter_search_depth > research_policy.max_parameter_search_depth {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "parameter_search_depth",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": requested_parameter_search_depth,
+                "allowed": research_policy.max_parameter_search_depth,
+                "message": "Requested parameter search depth exceeds your tier limit."
+            })),
+        )
+            .into_response());
+    }
+    let walk_forward_requested = request
+        .parameters
+        .get("walk_forward")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if walk_forward_requested && !research_policy.allow_walk_forward {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "walk_forward",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "requested": true,
+                "allowed": false,
+                "message": "Walk-forward analysis is available starting from Pro tier."
+            })),
+        )
+            .into_response());
     }
 
     let steps = request
@@ -172,13 +279,43 @@ pub async fn create_simulation(
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    let broker_fee_bps = request
+        .parameters
+        .get("broker_fee_bps")
+        .and_then(Value::as_f64)
+        .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+        .max(0.0);
+    let slippage_bps = request
+        .parameters
+        .get("slippage_bps")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let trades_per_step = request
+        .parameters
+        .get("trades_per_step")
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0)
+        .clamp(0.0, 100.0);
+
     let (final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio) =
-        run_monte_carlo(request.initial_balance, request.iterations as usize, steps, mu, sigma)
-            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        run_monte_carlo(
+            request.initial_balance,
+            request.iterations as usize,
+            steps,
+            mu,
+            sigma,
+            broker_fee_bps,
+            slippage_bps,
+            trades_per_step,
+        )
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let simulation_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
-    let parameters_text = serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let parameters_text =
+        serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     app_state
         .cassandra
@@ -226,7 +363,8 @@ pub async fn create_simulation(
         sharpe_ratio,
         parameters: request.parameters,
         created_at: datetime_from_ms(created_at),
-    }))
+    })
+    .into_response())
 }
 
 pub async fn get_simulation(
@@ -246,7 +384,10 @@ pub async fn get_simulation(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let row = rows.into_iter().find(|r| r.simulation_id == id).ok_or(StatusCode::NOT_FOUND)?;
+    let row = rows
+        .into_iter()
+        .find(|r| r.simulation_id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(monte_row_to_response(row)?))
 }
 
@@ -368,10 +509,16 @@ fn run_monte_carlo(
     steps: usize,
     mu: f64,
     sigma: f64,
+    broker_fee_bps: f64,
+    slippage_bps: f64,
+    trades_per_step: f64,
 ) -> Option<(f64, f64, f64, f64, Option<f64>)> {
     if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
         return None;
     }
+
+    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+    let trades_per_step = trades_per_step.max(0.0);
 
     let mut rng = rand::rng();
     let mut finals = Vec::with_capacity(iterations);
@@ -386,6 +533,7 @@ fn run_monte_carlo(
             let z = standard_normal(&mut rng);
             let r = mu + sigma * z;
             balance *= (1.0 + r).max(0.000001);
+            balance = apply_trade_cost(balance, execution_cost_rate, trades_per_step);
 
             peak = peak.max(balance);
             if peak > 0.0 {
@@ -412,17 +560,12 @@ fn run_monte_carlo(
         0.0
     };
 
-    let max_drawdown = max_drawdowns
-        .into_iter()
-        .fold(0.0_f64, f64::max);
+    let max_drawdown = max_drawdowns.into_iter().fold(0.0_f64, f64::max);
 
     let win_count = finals.iter().filter(|v| **v > initial_balance).count();
     let win_rate = win_count as f64 / finals.len() as f64;
 
-    let returns: Vec<f64> = finals
-        .iter()
-        .map(|v| (v / initial_balance) - 1.0)
-        .collect();
+    let returns: Vec<f64> = finals.iter().map(|v| (v / initial_balance) - 1.0).collect();
     let (ret_mean, ret_std) = mean_std(&returns);
     let sharpe_ratio = if ret_std > 0.0 {
         Some((ret_mean / ret_std) * (steps as f64).sqrt())
@@ -431,4 +574,35 @@ fn run_monte_carlo(
     };
 
     Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio))
+}
+
+fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {
+    ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
+}
+
+fn apply_trade_cost(balance: f64, execution_cost_rate: f64, trades_per_step: f64) -> f64 {
+    if trades_per_step <= 0.0 || execution_cost_rate <= 0.0 {
+        return balance;
+    }
+
+    let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
+    let retained_after_costs = retained_per_trade.powf(trades_per_step);
+    balance * retained_after_costs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn per_trade_cost_rate_combines_fee_and_slippage() {
+        let rate = per_trade_execution_cost_rate(10.0, 15.0);
+        assert!((rate - 0.0025).abs() < 1e-12, "expected 25 bps total cost");
+    }
+
+    #[test]
+    fn apply_trade_cost_reduces_balance() {
+        let out = apply_trade_cost(10_000.0, 0.0025, 1.0);
+        assert!((out - 9975.0).abs() < 1e-8, "expected one-trade cost");
+    }
 }

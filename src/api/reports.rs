@@ -3,13 +3,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
+use scylla::DeserializeRow;
+use scylla::statement::Consistency;
 use serde::Deserialize;
 use uuid::Uuid;
-use scylla::statement::Consistency;
-use scylla::DeserializeRow;
 
 use crate::api::AppState;
-use crate::security::auth::{UserInfo, OrgRole, require_org_role};
+use crate::security::auth::{OrgRole, UserInfo, require_org_role};
 
 #[derive(Debug, Deserialize)]
 pub struct TradeReportQuery {
@@ -29,7 +29,6 @@ struct HistoryRow {
     total_amount: String,
     profit_loss: String,
 }
-
 
 pub async fn export_trades_json(
     State(app_state): State<AppState>,
@@ -88,7 +87,9 @@ pub async fn export_trades_csv(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut csv = String::from("bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,timestamp\n");
+    let mut csv = String::from(
+        "bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,timestamp\n",
+    );
     for row in rows {
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{}\n",

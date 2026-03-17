@@ -1,8 +1,8 @@
-use scylla::DeserializeRow;
-use uuid::Uuid;
-use rust_decimal::Decimal;
 use anyhow::{Context, Result};
+use rust_decimal::Decimal;
+use scylla::DeserializeRow;
 use scylla::value::CqlDecimal;
+use uuid::Uuid;
 
 /// Convert rust_decimal::Decimal to Cassandra Decimal
 pub fn to_cassandra_decimal(value: &Decimal) -> Result<CqlDecimal> {

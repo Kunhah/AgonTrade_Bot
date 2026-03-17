@@ -1,24 +1,23 @@
 use axum::{
+    Extension, Json as JsonBody,
     extract::{Request, State},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Json, Response},
-    Extension,
-    Json as JsonBody,
 };
 use chrono::Utc;
 use rand::RngCore;
 use serde::Deserialize;
-use serde_json::{json, Value};
-use sqlx::FromRow;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::FromRow;
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
     api::AppState,
     api::lead_scoring,
-    security::auth::{extract_bearer_token, validate_jwt_token, AuthService, Claims},
+    security::auth::{AuthService, Claims, extract_bearer_token, validate_access_token},
 };
 
 pub const PRODUCT_DEX_AGGREGATOR: &str = "dex_aggregator";
@@ -190,12 +189,11 @@ pub fn create_product_access_middleware(
     product_id: &'static str,
     credits_per_call: i32,
 ) -> impl Clone
-       + Fn(
-            State<Arc<AuthService>>,
-            Request,
-            Next,
-        )
-            -> Pin<Box<dyn Future<Output = Result<Response, StatusCode>> + Send>> {
++ Fn(
+    State<Arc<AuthService>>,
+    Request,
+    Next,
+) -> Pin<Box<dyn Future<Output = Result<Response, StatusCode>> + Send>> {
     move |State(auth_service): State<Arc<AuthService>>, mut request: Request, next: Next| {
         Box::pin(async move {
             if let Some(auth_header) = request
@@ -205,7 +203,7 @@ pub fn create_product_access_middleware(
                 .map(|s| s.to_string())
             {
                 if let Ok(token) = extract_bearer_token(auth_header.as_str()) {
-                    if let Ok(claims) = validate_jwt_token(token) {
+                    if let Ok(claims) = validate_access_token(token) {
                         if let Some(user) = auth_service.get_user(&claims.sub).await {
                             request.extensions_mut().insert(claims);
                             request.extensions_mut().insert(user);
@@ -287,7 +285,9 @@ pub fn create_product_access_middleware(
                     Ok(next.run(request).await)
                 }
                 Ok(false) => {
-                    let (available, _) = fetch_wallet(&auth_service, key.user_id).await.unwrap_or((0, 0));
+                    let (available, _) = fetch_wallet(&auth_service, key.user_id)
+                        .await
+                        .unwrap_or((0, 0));
                     Ok(Json(json!({
                         "error": "Insufficient credits",
                         "message": "Not enough shared credits for this API call",
@@ -308,14 +308,21 @@ pub fn create_product_access_middleware(
 }
 
 fn extract_api_key(request: &Request) -> Option<String> {
-    if let Some(key) = request.headers().get("x-api-key").and_then(|v| v.to_str().ok()) {
+    if let Some(key) = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+    {
         let key = key.trim();
         if !key.is_empty() {
             return Some(key.to_string());
         }
     }
 
-    let auth = request.headers().get("authorization").and_then(|v| v.to_str().ok())?;
+    let auth = request
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())?;
     let prefix = "ApiKey ";
     if let Some(rest) = auth.strip_prefix(prefix) {
         let key = rest.trim();
@@ -326,14 +333,17 @@ fn extract_api_key(request: &Request) -> Option<String> {
     None
 }
 
-async fn resolve_product_key(auth_service: &AuthService, key_hash: &str) -> Result<Option<ProductKeyRow>, StatusCode> {
+async fn resolve_product_key(
+    auth_service: &AuthService,
+    key_hash: &str,
+) -> Result<Option<ProductKeyRow>, StatusCode> {
     let row = sqlx::query_as::<_, ProductKeyRow>(
         "SELECT user_id, key_id, permissions, is_active FROM user_api_keys WHERE key_hash = $1",
     )
-        .bind(key_hash)
-        .fetch_optional(&auth_service.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .bind(key_hash)
+    .fetch_optional(&auth_service.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(row)
 }
 
@@ -343,7 +353,12 @@ fn permission_allows(permissions: &[String], product_id: &str) -> bool {
 }
 
 fn normalize_permissions(permissions: Option<Vec<String>>) -> Result<Vec<String>, StatusCode> {
-    let allowed = [PRODUCT_DEX_AGGREGATOR, PRODUCT_PORTFOLIO, PRODUCT_RESEARCH, "*"];
+    let allowed = [
+        PRODUCT_DEX_AGGREGATOR,
+        PRODUCT_PORTFOLIO,
+        PRODUCT_RESEARCH,
+        "*",
+    ];
     let mut perms = permissions.unwrap_or_else(|| {
         vec![
             PRODUCT_DEX_AGGREGATOR.to_string(),
@@ -390,10 +405,10 @@ async fn ensure_wallet_exists(auth_service: &AuthService, user_id: Uuid) -> Resu
         ON CONFLICT (user_id) DO NOTHING
         "#,
     )
-        .bind(user_id)
-        .execute(&auth_service.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .bind(user_id)
+    .execute(&auth_service.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(())
 }
 
@@ -401,10 +416,10 @@ async fn fetch_wallet(auth_service: &AuthService, user_id: Uuid) -> Result<(i32,
     let row = sqlx::query_as::<_, CreditWalletRow>(
         "SELECT available_credits, used_credits FROM user_api_credit_wallet WHERE user_id = $1",
     )
-        .bind(user_id)
-        .fetch_optional(&auth_service.pg_pool)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .bind(user_id)
+    .fetch_optional(&auth_service.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if let Some(row) = row {
         Ok((row.available_credits, row.used_credits))

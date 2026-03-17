@@ -1,16 +1,14 @@
-use axum::{
-    extract::State,
-    http::StatusCode,
-    response::Json,
-};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use axum::{extract::State, http::StatusCode, response::Json};
+use reqwest::Client;
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::str::FromStr;
 
 use super::AppState;
 
-pub const PLATFORM_FEE_BPS: u16 = 97;
+pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee (11.9%)
 
 #[derive(Debug, Serialize)]
 pub struct FeeInfo {
@@ -46,41 +44,103 @@ pub struct QuickSwapQuote {
     pub expires_in_seconds: u64,
 }
 
+#[derive(Debug, Serialize, Clone)]
+pub struct PublicMarketPrice {
+    pub symbol: String,
+    pub base_asset: String,
+    pub quote_asset: String,
+    pub price: f64,
+    pub current_price: f64,
+    pub change_24h_percent: f64,
+    pub volume_24h: f64,
+    pub quote_volume_24h: f64,
+    pub source: String,
+    pub last_updated: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BinanceTicker24h {
+    symbol: String,
+    #[serde(rename = "lastPrice")]
+    last_price: String,
+    #[serde(rename = "priceChangePercent")]
+    price_change_percent: String,
+    volume: String,
+    #[serde(rename = "quoteVolume")]
+    quote_volume: String,
+}
+
+const PUBLIC_MARKET_SYMBOLS: &[&str] = &[
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "AVAXUSDT",
+    "DOTUSDT",
+    "MATICUSDT",
+];
+
 pub async fn get_fee_info() -> Json<FeeInfo> {
     Json(FeeInfo {
-        fee_bps: PLATFORM_FEE_BPS,
-        fee_percent: "0.97%".to_string(),
-        description: "Volume-based fee collected on-chain via smart contract".to_string(),
-        authenticated_users: "Free tier and above get reduced or zero fees based on tier".to_string(),
-        unauthenticated_users: "0.97% of transaction value".to_string(),
+        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_percent: "11.9%".to_string(),
+        description: "Performance fee collected on realized profits and settled on-chain / platform billing".to_string(),
+        authenticated_users: "Performance billing is tiered: Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%, Fund 21.9%.".to_string(),
+        unauthenticated_users: "Public starter access uses 11.9% performance billing.".to_string(),
     })
 }
 
 pub async fn get_quick_quote(
     Json(request): Json<QuickSwapRequest>,
 ) -> Result<Json<QuickSwapQuote>, StatusCode> {
-    let amount: Decimal = Decimal::from_str(&request.amount).unwrap_or(Decimal::ZERO);
-    let fee_amount = (amount * Decimal::from(PLATFORM_FEE_BPS)) / Decimal::from(10000);
-    
+    let prices = fetch_reference_prices().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let from_symbol = normalize_token_symbol(&request.from_token);
+    let to_symbol = normalize_token_symbol(&request.to_token);
+    let from_price_usd = prices
+        .get(&from_symbol)
+        .copied()
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let to_price_usd = prices
+        .get(&to_symbol)
+        .copied()
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let amount_in = Decimal::from_str(&request.amount).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if amount_in <= Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let from_price_dec = Decimal::from_f64_retain(from_price_usd).ok_or(StatusCode::BAD_GATEWAY)?;
+    let to_price_dec = Decimal::from_f64_retain(to_price_usd).ok_or(StatusCode::BAD_GATEWAY)?;
+    if to_price_dec <= Decimal::ZERO {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let gross_out = (amount_in * from_price_dec) / to_price_dec;
+    let fee_bps = USER_PERFORMANCE_FEE_BPS;
+    let fee_amount = gross_out * Decimal::from(fee_bps) / Decimal::from(10_000u32);
+    let estimated_out = gross_out - fee_amount;
+    let trade_notional_usd = amount_in * from_price_dec;
+    let price_impact = estimate_public_price_impact(trade_notional_usd);
     let quote_id = uuid::Uuid::new_v4().to_string();
-    
+
     Ok(Json(QuickSwapQuote {
         chain_type: request.chain_type,
         from_token: request.from_token,
         to_token: request.to_token,
-        amount_in: request.amount,
-        estimated_out: "0".to_string(),
-        fee_bps: PLATFORM_FEE_BPS,
-        fee_amount: fee_amount.to_string(),
-        price_impact: 0.0,
+        amount_in: amount_in.normalize().to_string(),
+        estimated_out: estimated_out.round_dp(8).normalize().to_string(),
+        fee_bps,
+        fee_amount: fee_amount.round_dp(8).normalize().to_string(),
+        price_impact,
         quote_id,
         expires_in_seconds: 60,
     }))
 }
 
-pub async fn get_supported_tokens(
-    State(state): State<AppState>,
-) -> Json<Value> {
+pub async fn get_supported_tokens(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "evm": {
             "ethereum": ["WETH", "USDC", "USDT", "DAI", "WBTC", "LINK", "UNI"],
@@ -93,18 +153,11 @@ pub async fn get_supported_tokens(
     }))
 }
 
-pub async fn get_market_prices() -> Json<Value> {
-    Json(json!({
-        "prices": {
-            "BTC": "43500.00",
-            "ETH": "2250.00",
-            "SOL": "98.50",
-            "BNB": "315.00",
-            "MATIC": "0.85"
-        },
-        "last_updated": chrono::Utc::now(),
-        "source": "aggregated"
-    }))
+pub async fn get_market_prices() -> Result<Json<Value>, StatusCode> {
+    let markets = fetch_public_market_snapshots()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(json!(markets)))
 }
 
 pub async fn get_gas_prices() -> Json<Value> {
@@ -121,25 +174,102 @@ pub async fn get_gas_prices() -> Json<Value> {
 pub async fn estimate_transaction_cost(
     Json(request): Json<QuickSwapRequest>,
 ) -> Result<Json<Value>, StatusCode> {
-    let amount: Decimal = Decimal::from_str(&request.amount).unwrap_or(Decimal::ZERO);
-    let platform_fee = (amount * Decimal::from(PLATFORM_FEE_BPS)) / Decimal::from(10000);
-    
     let gas_cost_usd = match request.chain_type.as_str() {
         "evm" => Decimal::from_str("5.00").unwrap(),
         "solana" => Decimal::from_str("0.01").unwrap(),
         _ => Decimal::ZERO,
     };
-    
-    let total_cost = platform_fee + gas_cost_usd;
-    
+
     Ok(Json(json!({
-        "platform_fee": platform_fee.to_string(),
-        "platform_fee_bps": PLATFORM_FEE_BPS,
+        "performance_fee": "0",
+        "performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
+        "performance_fee_percent": "11.9%",
         "estimated_gas_usd": gas_cost_usd.to_string(),
-        "total_estimated_cost_usd": total_cost.to_string(),
+        "total_estimated_cost_usd": gas_cost_usd.to_string(),
         "breakdown": {
-            "platform_fee_description": "0.97% of transaction value",
+            "performance_fee_description": "Tiered performance fee on realized profits (Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%; enterprise custom).",
             "gas_description": "Network gas fees (varies by congestion)"
         }
     })))
+}
+
+async fn fetch_public_market_snapshots() -> Result<Vec<PublicMarketPrice>, reqwest::Error> {
+    let client = Client::new();
+    let url = "https://api.binance.com/api/v3/ticker/24hr";
+    let symbols = serde_json::to_string(PUBLIC_MARKET_SYMBOLS).unwrap_or_else(|_| "[]".to_string());
+    let tickers = client
+        .get(url)
+        .query(&[("symbols", symbols)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Vec<BinanceTicker24h>>()
+        .await?;
+
+    let now = chrono::Utc::now();
+    Ok(tickers
+        .into_iter()
+        .filter_map(|ticker| {
+            let symbol = ticker.symbol;
+            let (base_asset, quote_asset) =
+                split_symbol(symbol.as_str()).map(|(base, quote)| (base.to_string(), quote.to_string()))?;
+            Some(PublicMarketPrice {
+                symbol,
+                base_asset,
+                quote_asset,
+                price: parse_f64(&ticker.last_price)?,
+                current_price: parse_f64(&ticker.last_price)?,
+                change_24h_percent: parse_f64(&ticker.price_change_percent)?,
+                volume_24h: parse_f64(&ticker.volume)?,
+                quote_volume_24h: parse_f64(&ticker.quote_volume)?,
+                source: "binance_24hr_ticker".to_string(),
+                last_updated: now,
+            })
+        })
+        .collect())
+}
+
+async fn fetch_reference_prices() -> Result<std::collections::HashMap<String, f64>, reqwest::Error> {
+    let snapshots = fetch_public_market_snapshots().await?;
+    let mut prices = std::collections::HashMap::new();
+    for stable in ["USDT", "USDC", "BUSD", "DAI"] {
+        prices.insert(stable.to_string(), 1.0);
+    }
+    for snapshot in snapshots {
+        if snapshot.quote_asset == "USDT" || snapshot.quote_asset == "USDC" {
+            prices.insert(snapshot.base_asset.clone(), snapshot.price);
+            if snapshot.base_asset == "BTC" {
+                prices.insert("WBTC".to_string(), snapshot.price);
+            }
+            if snapshot.base_asset == "ETH" {
+                prices.insert("WETH".to_string(), snapshot.price);
+            }
+            if snapshot.base_asset == "BNB" {
+                prices.insert("WBNB".to_string(), snapshot.price);
+            }
+        }
+    }
+    Ok(prices)
+}
+
+fn normalize_token_symbol(token: &str) -> String {
+    token.trim().to_ascii_uppercase()
+}
+
+fn estimate_public_price_impact(notional_usd: Decimal) -> f64 {
+    let amount = notional_usd.to_f64().unwrap_or(0.0).abs();
+    (amount / 1_000_000.0).clamp(0.0005, 0.05)
+}
+
+fn parse_f64(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok()
+}
+
+fn split_symbol(symbol: &str) -> Option<(&str, &str)> {
+    for quote in ["USDT", "USDC", "BUSD", "BTC", "ETH"] {
+        if let Some(base) = symbol.strip_suffix(quote) {
+            return Some((base, quote));
+        }
+    }
+    None
 }

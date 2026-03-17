@@ -3,10 +3,13 @@ pub mod cassandra_helpers;
 pub mod valkey;
 
 pub use cassandra::CassandraClient;
-pub use valkey::{ValkeyClient, BotCacheValkey, SessionCache, RateLimitCache, BotState};
+pub use valkey::{BotCacheValkey, BotState, RateLimitCache, SessionCache, ValkeyClient};
 
 use anyhow::Result;
-use sqlx::{postgres::{PgConnectOptions, PgPoolOptions}, PgPool};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use std::{str::FromStr, time::Duration};
 
 pub async fn create_pool(database_url: &str) -> Result<PgPool> {
@@ -67,12 +70,37 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             password_hash TEXT NOT NULL,
             email VARCHAR(255),
             tier INTEGER NOT NULL DEFAULT 0,
+            roles TEXT[] NOT NULL DEFAULT ARRAY['10001']::TEXT[],
+            billing_model VARCHAR(32) NOT NULL DEFAULT 'none',
+            payment_mode VARCHAR(16) NOT NULL DEFAULT 'none',
+            default_payment_method VARCHAR(32) NOT NULL DEFAULT 'none',
+            allowed_payment_methods JSONB NOT NULL DEFAULT '[]'::jsonb,
+            performance_fee_bps INTEGER NOT NULL DEFAULT 0,
+            performance_fees_accrued DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+            enterprise_config JSONB,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
             email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+            confirmation_token TEXT,
+            two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            two_factor_secret TEXT,
+            last_login_at TIMESTAMPTZ,
+            last_login_ip TEXT,
+            last_machine_fingerprint TEXT,
+            terms_accepted BOOLEAN NOT NULL DEFAULT FALSE,
+            privacy_accepted BOOLEAN NOT NULL DEFAULT FALSE,
+            risk_acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+            terms_version TEXT,
+            privacy_version TEXT,
+            consent_language TEXT,
+            consented_at TIMESTAMPTZ,
+            consent_ip TEXT,
+            consent_user_agent TEXT,
             max_active_bots INTEGER NOT NULL DEFAULT 1,
             max_active_bots_full INTEGER NOT NULL DEFAULT 0,
             amount_tradeable DECIMAL(15,2) NOT NULL DEFAULT 1000.00,
             amount_traded DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+            monthly_volume_addon DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+            monthly_volume_addon_spent_usd DECIMAL(15,2) NOT NULL DEFAULT 0.00,
             max_online_backtests INTEGER NOT NULL DEFAULT 0,
             amount_online_backtests INTEGER NOT NULL DEFAULT 0,
             reset_timestamp TIMESTAMPTZ DEFAULT NOW() + INTERVAL '30 days',
@@ -90,6 +118,211 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL")
         .execute(pool)
         .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN password_hash TYPE TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS roles TEXT[] NOT NULL DEFAULT ARRAY['10001']::TEXT[]")
+        .execute(pool)
+        .await?;
+    // Backward-compatible upgrades for existing deployments.
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS billing_model VARCHAR(32) NOT NULL DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS payment_mode VARCHAR(16) NOT NULL DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS default_payment_method VARCHAR(32) NOT NULL DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS allowed_payment_methods JSONB NOT NULL DEFAULT '[]'::jsonb")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_fee_bps INTEGER NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN billing_model SET DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN payment_mode SET DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN default_payment_method SET DEFAULT 'none'")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN allowed_payment_methods SET DEFAULT '[]'::jsonb")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ALTER COLUMN performance_fee_bps SET DEFAULT 0")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_fees_accrued DECIMAL(15,2) NOT NULL DEFAULT 0.00")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_volume_addon DECIMAL(15,2) NOT NULL DEFAULT 0.00")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_volume_addon_spent_usd DECIMAL(15,2) NOT NULL DEFAULT 0.00")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS enterprise_config JSONB")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS confirmation_token TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_secret TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TIMESTAMPTZ")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_ip TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_machine_fingerprint TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_accepted BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS risk_acknowledged BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS privacy_version TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_language TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS consented_at TIMESTAMPTZ")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_ip TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS consent_user_agent TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_confirmation_token_unique ON users(confirmation_token) WHERE confirmation_token IS NOT NULL")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_users_roles_gin ON users USING GIN (roles)")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "UPDATE users SET billing_model = 'performance_custom' WHERE billing_model LIKE 'performance_business%' OR billing_model LIKE 'profit_share_business%'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET billing_model = 'performance_tiered' WHERE billing_model IN ('performance_user_27_9', 'profit_share_user_27_9')",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1190 WHERE billing_model = 'performance_tiered' AND tier = 0 AND performance_fee_bps IN (0, 1290)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1390 WHERE billing_model = 'performance_tiered' AND tier = 1 AND performance_fee_bps = 1490",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1590 WHERE billing_model = 'performance_tiered' AND tier = 2 AND performance_fee_bps = 1690",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1790 WHERE billing_model = 'performance_tiered' AND tier = 3 AND performance_fee_bps = 1890",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1990 WHERE billing_model = 'performance_tiered' AND tier = 4 AND performance_fee_bps = 2090",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET billing_model = 'enterprise_custom', performance_fee_bps = 0 WHERE tier = 5 AND billing_model = 'performance_custom'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET payment_mode = 'autopay', default_payment_method = 'card', allowed_payment_methods = '[\"card\"]'::jsonb WHERE billing_model IN ('performance_tiered', 'performance_custom')",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET allowed_payment_methods = '[\"card\",\"pix\",\"crypto\",\"bank_transfer\"]'::jsonb WHERE billing_model = 'monthly' AND (allowed_payment_methods IS NULL OR jsonb_array_length(allowed_payment_methods) = 0)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS volume_addon_purchases (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            pack_code VARCHAR(32) NOT NULL,
+            added_volume DECIMAL(15,2) NOT NULL,
+            price_usd DECIMAL(15,2) NOT NULL,
+            payment_method VARCHAR(32) NOT NULL,
+            billing_window_reset_at TIMESTAMPTZ,
+            purchased_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_volume_addon_purchases_user_time ON volume_addon_purchases(user_id, purchased_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS volume_addon_catalog (
+            code VARCHAR(32) PRIMARY KEY,
+            added_volume DECIMAL(15,2) NOT NULL,
+            price_usd DECIMAL(15,2) NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            updated_by UUID REFERENCES users(id),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_volume_addon_catalog_active_sort ON volume_addon_catalog(is_active, sort_order ASC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO volume_addon_catalog (code, added_volume, price_usd, is_active, sort_order)
+        VALUES
+            ('volume_10k', 10000.00, 19.00, TRUE, 10),
+            ('volume_50k', 50000.00, 69.00, TRUE, 20),
+            ('volume_250k', 250000.00, 249.00, TRUE, 30)
+        ON CONFLICT (code) DO NOTHING
+        "#,
+    )
+    .execute(pool)
+    .await?;
 
     sqlx::query(
         r#"
@@ -229,9 +462,11 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_limit_orders_user_created ON limit_orders(user_id, created_at DESC)")
         .execute(pool)
         .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_limit_orders_user_order ON limit_orders(user_id, order_id)")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_limit_orders_user_order ON limit_orders(user_id, order_id)",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_limit_orders_user_bot_active ON limit_orders(user_id, bot_id, is_active)")
         .execute(pool)
         .await?;
@@ -397,9 +632,11 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_credential_vault_user ON credential_vault(user_id)")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_credential_vault_user ON credential_vault(user_id)",
+    )
+    .execute(pool)
+    .await?;
 
     sqlx::query(
         r#"
@@ -420,9 +657,11 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_org_credential_vault_org ON org_credential_vault(org_id)")
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_org_credential_vault_org ON org_credential_vault(org_id)",
+    )
+    .execute(pool)
+    .await?;
 
     sqlx::query(
         r#"

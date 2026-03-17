@@ -1,8 +1,8 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{require_org_role, OrgRole, UserInfo};
+use crate::security::auth::{OrgRole, UserInfo, require_org_role};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateOrgRequest {

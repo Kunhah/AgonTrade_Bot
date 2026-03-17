@@ -1,13 +1,13 @@
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
     pub username: String,
-    pub password_hash: String, // Keccak256 hash
+    pub password_hash: String, // Argon2id PHC string with embedded salt
     pub email: Option<String>,
     pub tier: i32, // 0: Free, 1: Basic, 2: Pro, 3: Advanced, 4: VIP, 5: Enterprise
     pub is_active: bool,
@@ -67,7 +67,7 @@ impl TierLimits {
             max_online_backtests: 0,
         }
     }
-    
+
     pub fn basic() -> Self {
         Self {
             amount_tradeable: rust_decimal::Decimal::from(5000),
@@ -85,7 +85,7 @@ impl TierLimits {
             max_online_backtests: 2,
         }
     }
-    
+
     pub fn advanced() -> Self {
         Self {
             amount_tradeable: rust_decimal::Decimal::from(60000),
@@ -94,7 +94,7 @@ impl TierLimits {
             max_online_backtests: 5,
         }
     }
-    
+
     pub fn vip() -> Self {
         Self {
             amount_tradeable: rust_decimal::Decimal::from(250000),

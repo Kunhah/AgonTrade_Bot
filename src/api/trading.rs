@@ -1,35 +1,38 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Path, Query as AxumQuery},
     http::StatusCode as AxumStatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::Deserialize;
 use serde_json::json;
-use uuid::Uuid;
-use rust_decimal::Decimal;
-use std::str::FromStr;
-use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
-use std::sync::Arc;
+use sqlx::PgPool;
 use std::env;
+use std::str::FromStr;
+use std::sync::Arc;
+use uuid::Uuid;
 
-use scylla::statement::Consistency;
 use scylla::DeserializeRow;
+use scylla::statement::Consistency;
 
-use crate::models::{CreateTradeOrder, TradeOrderResponse, TradingHistory};
-use crate::utils::validation::*;
+use crate::api::{AppState, lead_scoring};
 use crate::brokers::{
-    factory::{BrokerFactory, BrokerConfig},
-    traits::{Broker, OrderRequest, OrderSide, OrderType, BrokerType},
+    factory::{BrokerConfig, BrokerFactory},
+    traits::{Broker, BrokerType, OrderRequest, OrderSide, OrderType},
 };
-use crate::security::auth::{Claims, UserInfo, is_admin_tier};
+use crate::database::cassandra_helpers::to_cassandra_decimal;
+use crate::models::{CreateTradeOrder, TradeOrderResponse, TradingHistory};
+use crate::observability::{AuditService, OrderLifecycleService};
+use crate::risk::{RiskDecision, RiskService};
+use crate::security::auth::{
+    Claims, InternalAdminAccess, OrgRole, UserInfo, UserTier, require_org_role,
+};
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
-use crate::api::{lead_scoring, AppState};
-use crate::database::cassandra_helpers::to_cassandra_decimal;
-use crate::risk::{RiskDecision, RiskService};
-use crate::observability::OrderLifecycleService;
+use crate::utils::validation::*;
 
 /// Typed representation of a trading_bots row (used by both buy & sell)
 #[derive(Debug, DeserializeRow)]
@@ -70,15 +73,48 @@ struct CassandraTradingHistoryRow {
     profit_loss: Option<String>,
 }
 
-#[derive(Debug, DeserializeRow)]
-struct BotOwnerOnlyRow {
-    user_id: Uuid,
-}
-
 // Default fee/slippage assumptions (BPS = basis points)
-const DEFAULT_VOLUME_TAX_BPS: i64 = 97; // 0.97% platform/volume tax
+// On-chain paths use performance fees settled separately, so no per-trade volume tax here.
+const DEFAULT_VOLUME_TAX_BPS: i64 = 0;
 const DEFAULT_CEX_SWAP_TAX_BPS: i64 = 10; // 0.10% CEX swap tax
 const DEFAULT_SLIPPAGE_BPS: i64 = 50; // 0.50% slippage buffer
+const HIGHER_TIER_ADVANCED_EXEC_MIN_SLIPPAGE_BPS: u16 = 10; // 0.10%
+const HIGHER_TIER_ADVANCED_EXEC_MAX_SLIPPAGE_BPS: u16 = 150; // 1.50%
+const DEFAULT_ADVANCED_EXEC_MAX_SLIPPAGE_BPS: u16 = 35; // 0.35%
+const DEFAULT_MEV_GUARD_BPS: u16 = 25; // 0.25%
+const DEFAULT_ADVANCED_EXEC_SLICES: u8 = 3;
+const MAX_ADVANCED_EXEC_SLICES: u8 = 10;
+const PERFORMANCE_BILLING_MODEL_TIERED: &str = "performance_tiered";
+const PERFORMANCE_BILLING_MODEL_CUSTOM: &str = "performance_custom";
+const ENTERPRISE_BILLING_MODEL_CUSTOM: &str = "enterprise_custom";
+const DEFAULT_FREE_BILLING_MODEL: &str = "none";
+const DEFAULT_FREE_PERFORMANCE_FEE_BPS: i64 = 0;
+
+#[derive(Debug, Clone)]
+struct UserBillingSnapshot {
+    tier: i32,
+    billing_model: String,
+    performance_fee_bps: i32,
+    amount_traded: Decimal,
+    amount_tradeable: Decimal,
+    monthly_volume_addon: Decimal,
+    reset_timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdvancedExecutionConfig {
+    slippage_minimization: bool,
+    mev_aware_execution: bool,
+    execution_slices: u8,
+    max_slippage_rate: Decimal,
+    mev_price_guard_rate: Decimal,
+}
+
+#[derive(Debug)]
+struct ExecutionSummary {
+    executed_price: Decimal,
+    executed_quantity: Decimal,
+}
 
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
     match broker.to_lowercase().as_str() {
@@ -109,8 +145,8 @@ async fn load_bot_credentials(
         return Ok((creds.api_key, creds.secret_key, creds.passphrase));
     }
 
-    let master_key = env::var("MASTER_ENCRYPTION_KEY")
-        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    let master_key =
+        env::var("MASTER_ENCRYPTION_KEY").map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
     let api_key = bot
         .api_key_encrypted
@@ -134,6 +170,248 @@ fn decimal_from_bps(bps: i64) -> Decimal {
     Decimal::from_i64(bps).unwrap_or(Decimal::ZERO) / Decimal::from_i64(10_000).unwrap()
 }
 
+fn decimal_from_u16_bps(bps: u16) -> Decimal {
+    Decimal::from_u16(bps).unwrap_or(Decimal::ZERO)
+        / Decimal::from_i64(10_000).unwrap_or(Decimal::ONE)
+}
+
+fn is_higher_tier_execution_enabled(tier: &UserTier) -> bool {
+    matches!(
+        tier,
+        UserTier::Advanced | UserTier::VIP | UserTier::Enterprise
+    )
+}
+
+fn is_onchain_like_broker(broker_type: &BrokerType) -> bool {
+    matches!(
+        broker_type,
+        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
+    )
+}
+
+fn decimal_abs(value: Decimal) -> Decimal {
+    if value < Decimal::ZERO { -value } else { value }
+}
+
+fn build_advanced_execution_config(
+    user: &UserInfo,
+    broker_type: &BrokerType,
+    request: &CreateTradeOrder,
+) -> Result<Option<AdvancedExecutionConfig>, String> {
+    let higher_tier = is_higher_tier_execution_enabled(&user.tier);
+    let broker_onchain_like = is_onchain_like_broker(broker_type);
+
+    let slippage_requested = request.enable_slippage_minimization.unwrap_or(false)
+        || request.max_slippage_bps.is_some()
+        || request.execution_slices.is_some();
+    let mev_requested =
+        request.enable_mev_protection.unwrap_or(false) || request.mev_price_guard_bps.is_some();
+
+    if (slippage_requested || mev_requested) && !higher_tier {
+        return Err(
+            "Advanced execution is available only for Advanced, VIP, and Enterprise tiers"
+                .to_string(),
+        );
+    }
+    if mev_requested && !broker_onchain_like {
+        return Err(
+            "MEV-aware execution is available only for on-chain brokers (PancakeSwap/SushiSwap/OnChain)"
+                .to_string(),
+        );
+    }
+
+    let slippage_minimization = if higher_tier {
+        request.enable_slippage_minimization.unwrap_or(true)
+    } else {
+        false
+    };
+    let mev_aware_execution = if higher_tier && broker_onchain_like {
+        request.enable_mev_protection.unwrap_or(true)
+    } else {
+        false
+    };
+
+    if !slippage_minimization && !mev_aware_execution {
+        return Ok(None);
+    }
+
+    let max_slippage_bps = request
+        .max_slippage_bps
+        .unwrap_or(DEFAULT_ADVANCED_EXEC_MAX_SLIPPAGE_BPS)
+        .clamp(
+            HIGHER_TIER_ADVANCED_EXEC_MIN_SLIPPAGE_BPS,
+            HIGHER_TIER_ADVANCED_EXEC_MAX_SLIPPAGE_BPS,
+        );
+    let mev_guard_bps = request
+        .mev_price_guard_bps
+        .unwrap_or(DEFAULT_MEV_GUARD_BPS)
+        .clamp(
+            HIGHER_TIER_ADVANCED_EXEC_MIN_SLIPPAGE_BPS,
+            HIGHER_TIER_ADVANCED_EXEC_MAX_SLIPPAGE_BPS,
+        );
+    let execution_slices = request
+        .execution_slices
+        .unwrap_or(if slippage_minimization {
+            DEFAULT_ADVANCED_EXEC_SLICES
+        } else {
+            1
+        })
+        .clamp(1, MAX_ADVANCED_EXEC_SLICES);
+
+    Ok(Some(AdvancedExecutionConfig {
+        slippage_minimization,
+        mev_aware_execution,
+        execution_slices,
+        max_slippage_rate: decimal_from_u16_bps(max_slippage_bps),
+        mev_price_guard_rate: decimal_from_u16_bps(mev_guard_bps),
+    }))
+}
+
+fn split_quantity(total_quantity: Decimal, slices: u8) -> Vec<Decimal> {
+    if slices <= 1 {
+        return vec![total_quantity];
+    }
+    let slice_count = i64::from(slices);
+    let unit = total_quantity / Decimal::from_i64(slice_count).unwrap_or(Decimal::ONE);
+    let mut chunks = Vec::with_capacity(slices as usize);
+    let mut remaining = total_quantity;
+    for idx in 0..slices {
+        let is_last = idx == slices - 1;
+        let chunk = if is_last { remaining } else { unit };
+        chunks.push(chunk.max(Decimal::ZERO));
+        remaining -= chunk;
+    }
+    chunks
+}
+
+fn adverse_move_exceeded(
+    side: OrderSide,
+    reference_price: Decimal,
+    current_price: Decimal,
+    max_move_rate: Decimal,
+) -> bool {
+    if reference_price <= Decimal::ZERO {
+        return false;
+    }
+    match side {
+        OrderSide::Buy => current_price > reference_price * (Decimal::ONE + max_move_rate),
+        OrderSide::Sell => current_price < reference_price * (Decimal::ONE - max_move_rate),
+    }
+}
+
+async fn execute_order_with_advanced_controls(
+    broker: &Arc<dyn Broker>,
+    symbol: &str,
+    side: OrderSide,
+    quantity: Decimal,
+    config: Option<AdvancedExecutionConfig>,
+) -> Result<ExecutionSummary, String> {
+    let Some(config) = config else {
+        let order_request = OrderRequest {
+            symbol: symbol.to_string(),
+            side,
+            order_type: OrderType::Market,
+            quantity,
+            price: None,
+            stop_price: None,
+            time_in_force: None,
+            leverage: None,
+        };
+        let order_response = broker
+            .place_order(order_request)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(ExecutionSummary {
+            executed_price: order_response.price,
+            executed_quantity: order_response.filled_quantity,
+        });
+    };
+
+    let slices = if config.slippage_minimization {
+        config.execution_slices
+    } else {
+        1
+    };
+    let mut reference_price: Option<Decimal> = None;
+    let mut filled_quantity = Decimal::ZERO;
+    let mut filled_notional = Decimal::ZERO;
+
+    for chunk in split_quantity(quantity, slices) {
+        if chunk <= Decimal::ZERO {
+            continue;
+        }
+
+        let market = broker
+            .get_market_data(symbol)
+            .await
+            .map_err(|e| format!("Failed to fetch market data for advanced execution: {}", e))?;
+        let quote_price = match side {
+            OrderSide::Buy => market.ask_price.max(market.price),
+            OrderSide::Sell => {
+                if market.bid_price > Decimal::ZERO {
+                    market.bid_price
+                } else {
+                    market.price
+                }
+            }
+        };
+        let baseline = *reference_price.get_or_insert(quote_price);
+
+        if config.mev_aware_execution
+            && adverse_move_exceeded(side, baseline, quote_price, config.mev_price_guard_rate)
+        {
+            return Err(
+                "MEV-aware protection halted execution due to adverse pre-trade price movement"
+                    .to_string(),
+            );
+        }
+
+        if config.slippage_minimization {
+            let spread_rate = if market.price > Decimal::ZERO {
+                decimal_abs(market.ask_price - market.bid_price) / market.price
+            } else {
+                Decimal::ZERO
+            };
+            let effective_slippage = config
+                .max_slippage_rate
+                .min(spread_rate * Decimal::new(3, 0));
+            if adverse_move_exceeded(side, baseline, quote_price, effective_slippage) {
+                return Err(
+                    "Slippage minimization rejected execution because projected slippage exceeded the configured cap"
+                        .to_string(),
+                );
+            }
+        }
+
+        let order_request = OrderRequest {
+            symbol: symbol.to_string(),
+            side,
+            order_type: OrderType::Market,
+            quantity: chunk,
+            price: None,
+            stop_price: None,
+            time_in_force: None,
+            leverage: None,
+        };
+
+        let order_response = broker
+            .place_order(order_request)
+            .await
+            .map_err(|e| e.to_string())?;
+        filled_quantity += order_response.filled_quantity;
+        filled_notional += order_response.filled_quantity * order_response.price;
+    }
+
+    if filled_quantity <= Decimal::ZERO {
+        return Err("Advanced execution completed with zero filled quantity".to_string());
+    }
+
+    Ok(ExecutionSummary {
+        executed_price: filled_notional / filled_quantity,
+        executed_quantity: filled_quantity,
+    })
+}
+
 fn rate_from_env(key: &str, default_bps: i64) -> Decimal {
     env::var(key)
         .ok()
@@ -152,6 +430,191 @@ fn fee_profile_for_broker(broker_type: &BrokerType) -> (Decimal, Decimal) {
             rate_from_env("CEX_SWAP_TAX_BPS", DEFAULT_CEX_SWAP_TAX_BPS),
             rate_from_env("CEX_SLIPPAGE_BPS", DEFAULT_SLIPPAGE_BPS),
         ),
+    }
+}
+
+fn is_cex_broker(broker_type: &BrokerType) -> bool {
+    !matches!(
+        broker_type,
+        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
+    )
+}
+
+fn billing_model_default_for_tier(tier: i32) -> &'static str {
+    match tier {
+        0 => DEFAULT_FREE_BILLING_MODEL,
+        1..=5 => "monthly",
+        _ => ENTERPRISE_BILLING_MODEL_CUSTOM,
+    }
+}
+
+fn is_performance_billing_model(billing_model: &str) -> bool {
+    matches!(
+        billing_model,
+        PERFORMANCE_BILLING_MODEL_TIERED
+            | PERFORMANCE_BILLING_MODEL_CUSTOM
+            | "performance"
+            | "performance_19_7"
+            | "profit_share_19_7"
+            | "performance_user_27_9"
+            | "profit_share_user_27_9"
+    )
+}
+
+fn default_performance_fee_bps_for_tier(tier: i32) -> i32 {
+    match tier {
+        0 => 0,
+        1 => 1390, // Basic: 13.9%
+        2 => 1590, // Pro: 15.9%
+        3 => 1790, // Advanced: 17.9%
+        4 => 1990, // VIP: 19.9%
+        5 => 2190, // Fund: 21.9%
+        _ => 0,
+    }
+}
+
+fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
+    match tier {
+        0 => Some(Decimal::from(1000)),
+        1 => Some(Decimal::from(5000)),
+        2 => Some(Decimal::from(8000)),
+        3 => Some(Decimal::from(60000)),
+        4 => Some(Decimal::from(250000)),
+        5 => Some(Decimal::from(1_000_000)),
+        _ => None,
+    }
+}
+
+fn monthly_volume_cap_for_snapshot(snapshot: &UserBillingSnapshot) -> Option<Decimal> {
+    // Tier 6+ is treated as enterprise/no cap.
+    if snapshot.tier >= 6 {
+        return None;
+    }
+    let base = if snapshot.amount_tradeable > Decimal::ZERO {
+        snapshot.amount_tradeable
+    } else {
+        default_monthly_trade_volume_cap_for_tier(snapshot.tier)?
+    };
+    Some(base + snapshot.monthly_volume_addon.max(Decimal::ZERO))
+}
+
+fn should_enforce_monthly_trade_volume_cap(snapshot: &UserBillingSnapshot) -> bool {
+    !is_performance_billing_model(snapshot.billing_model.as_str())
+}
+
+fn monthly_volume_would_be_exceeded(
+    snapshot: &UserBillingSnapshot,
+    trade_notional: Decimal,
+) -> Option<(Decimal, Decimal)> {
+    let cap = monthly_volume_cap_for_snapshot(snapshot)?;
+    let projected = snapshot.amount_traded + trade_notional.max(Decimal::ZERO);
+    if projected > cap {
+        Some((cap, projected))
+    } else {
+        None
+    }
+}
+
+async fn load_user_billing_snapshot(
+    pg_pool: &PgPool,
+    user_id: Uuid,
+) -> Result<UserBillingSnapshot, AxumStatusCode> {
+    let row: Option<(i32, String, i32, Decimal, Decimal, Decimal, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT tier, billing_model, performance_fee_bps, amount_traded, amount_tradeable, monthly_volume_addon, reset_timestamp FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pg_pool)
+    .await
+    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(match row {
+        Some((
+            tier,
+            billing_model,
+            performance_fee_bps,
+            amount_traded,
+            amount_tradeable,
+            monthly_volume_addon,
+            reset_timestamp,
+        )) => UserBillingSnapshot {
+            tier,
+            billing_model,
+            performance_fee_bps,
+            amount_traded,
+            amount_tradeable,
+            monthly_volume_addon,
+            reset_timestamp,
+        },
+        None => UserBillingSnapshot {
+            tier: 0,
+            billing_model: billing_model_default_for_tier(0).to_string(),
+            performance_fee_bps: DEFAULT_FREE_PERFORMANCE_FEE_BPS as i32,
+            amount_traded: Decimal::ZERO,
+            amount_tradeable: Decimal::ZERO,
+            monthly_volume_addon: Decimal::ZERO,
+            reset_timestamp: Utc::now() + chrono::Duration::days(30),
+        },
+    })
+}
+
+async fn maybe_reset_monthly_volume_window(
+    pg_pool: &PgPool,
+    user_id: Uuid,
+    snapshot: &mut UserBillingSnapshot,
+) -> Result<(), AxumStatusCode> {
+    if Utc::now() < snapshot.reset_timestamp {
+        return Ok(());
+    }
+
+    let new_reset = Utc::now() + chrono::Duration::days(30);
+    sqlx::query(
+        "UPDATE users SET amount_traded = 0, monthly_volume_addon = 0, reset_timestamp = $1, updated_at = NOW() WHERE id = $2",
+    )
+    .bind(new_reset)
+    .bind(user_id)
+    .execute(pg_pool)
+    .await
+    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    snapshot.amount_traded = Decimal::ZERO;
+    snapshot.monthly_volume_addon = Decimal::ZERO;
+    snapshot.reset_timestamp = new_reset;
+    Ok(())
+}
+
+async fn increment_monthly_traded_amount(
+    pg_pool: &PgPool,
+    user_id: Uuid,
+    amount: Decimal,
+) -> Result<(), AxumStatusCode> {
+    if amount <= Decimal::ZERO {
+        return Ok(());
+    }
+
+    sqlx::query(
+        "UPDATE users SET amount_traded = amount_traded + $1, updated_at = NOW() WHERE id = $2",
+    )
+    .bind(amount)
+    .bind(user_id)
+    .execute(pg_pool)
+    .await
+    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(())
+}
+
+fn calculate_performance_fee_cost(
+    net_before_performance_fee: Decimal,
+    effective_bps: i32,
+    performance_mode_selected: bool,
+    is_cex: bool,
+) -> Decimal {
+    if performance_mode_selected && is_cex && net_before_performance_fee > Decimal::ZERO {
+        net_before_performance_fee
+            * (Decimal::from_i32(effective_bps).unwrap_or(Decimal::ZERO)
+                / Decimal::from_i32(10_000).unwrap_or(Decimal::ONE))
+    } else {
+        Decimal::ZERO
     }
 }
 
@@ -191,12 +654,15 @@ pub async fn buy_order(
         FROM trading_bots WHERE id = ?
     "#;
 
-    let bot_rows: Vec<BotRow> = app_state.cassandra
+    let bot_rows: Vec<BotRow> = app_state
+        .cassandra
         .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let bot_row = bot_rows.into_iter().next()
+    let bot_row = bot_rows
+        .into_iter()
+        .next()
         .ok_or(AxumStatusCode::NOT_FOUND)?;
 
     // Verify ownership
@@ -232,17 +698,25 @@ pub async fn buy_order(
                 trade_id: None,
                 executed_price: None,
                 executed_quantity: None,
-            }))
+            }));
         }
     };
 
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
+    let mut user_billing = load_user_billing_snapshot(&app_state.pg_pool, bot_row.user_id).await?;
+    if should_enforce_monthly_trade_volume_cap(&user_billing) {
+        maybe_reset_monthly_volume_window(&app_state.pg_pool, bot_row.user_id, &mut user_billing)
+            .await?;
+    }
 
     // Execute trade (or simulation)
     if !simulation_mode {
-        let (api_key, secret_key, passphrase) = if matches!(broker_type, BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain) {
+        let (api_key, secret_key, passphrase) = if matches!(
+            broker_type,
+            BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
+        ) {
             (String::new(), String::new(), None)
         } else {
             load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
@@ -273,6 +747,22 @@ pub async fn buy_order(
                     .await
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
+                if should_enforce_monthly_trade_volume_cap(&user_billing) {
+                    if let Some((cap, projected)) =
+                        monthly_volume_would_be_exceeded(&user_billing, notional)
+                    {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message: format!(
+                                "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
+                                projected, cap
+                            ),
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                }
                 let risk_service = RiskService::new(app_state.cassandra.clone());
                 match risk_service
                     .check_pre_trade(
@@ -300,32 +790,32 @@ pub async fn buy_order(
                     }
                 }
 
-                let order_request = OrderRequest {
-                    symbol: symbol.clone(),
-                    side: OrderSide::Buy,
-                    order_type: OrderType::Market,
-                    quantity: request.quantity,
-                    price: None,
-                    stop_price: None,
-                    time_in_force: None,
-                    leverage: None,
-                };
+                let advanced_config =
+                    match build_advanced_execution_config(&user, &broker_type, &request) {
+                        Ok(cfg) => cfg,
+                        Err(msg) => {
+                            return Ok(Json(TradeOrderResponse {
+                                success: false,
+                                message: msg,
+                                trade_id: None,
+                                executed_price: None,
+                                executed_quantity: None,
+                            }));
+                        }
+                    };
 
-                match broker.place_order(order_request).await {
-                    Ok(order_response) => {
-                        executed_price = order_response.price;
-                        executed_quantity = order_response.filled_quantity;
-                        let lifecycle = OrderLifecycleService::new();
-                        let _ = lifecycle
-                            .record_event(
-                                bot_row.user_id,
-                                bot_row.org_id,
-                                &order_response.id,
-                                &format!("{:?}", order_response.status).to_lowercase(),
-                                None,
-                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
-                            )
-                            .await;
+                match execute_order_with_advanced_controls(
+                    &broker,
+                    &symbol,
+                    OrderSide::Buy,
+                    request.quantity,
+                    advanced_config,
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        executed_price = summary.executed_price;
+                        executed_quantity = summary.executed_quantity;
                     }
                     Err(e) => {
                         let lifecycle = OrderLifecycleService::new();
@@ -335,7 +825,7 @@ pub async fn buy_order(
                                 bot_row.org_id,
                                 "unknown",
                                 "rejected",
-                                Some(&e.to_string()),
+                                Some(&e),
                                 json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
                             )
                             .await;
@@ -364,6 +854,23 @@ pub async fn buy_order(
             .await
             .unwrap_or(Decimal::new(50000, 0));
         executed_quantity = request.quantity;
+        if should_enforce_monthly_trade_volume_cap(&user_billing) {
+            let simulated_notional = executed_quantity * executed_price;
+            if let Some((cap, projected)) =
+                monthly_volume_would_be_exceeded(&user_billing, simulated_notional)
+            {
+                return Ok(Json(TradeOrderResponse {
+                    success: false,
+                    message: format!(
+                        "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
+                        projected, cap
+                    ),
+                    trade_id: None,
+                    executed_price: None,
+                    executed_quantity: None,
+                }));
+            }
+        }
     }
 
     let total_amount = executed_quantity * executed_price;
@@ -372,7 +879,8 @@ pub async fn buy_order(
         INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     "#;
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_rows(
             insert_trade_q,
             (
@@ -380,10 +888,14 @@ pub async fn buy_order(
                 Utc::now().timestamp_millis(),
                 trade_id,
                 "BUY",
-                to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&Decimal::ZERO).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_quantity)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_price)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&total_amount)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&Decimal::ZERO)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
         )
@@ -392,23 +904,49 @@ pub async fn buy_order(
 
     let risk_service = RiskService::new(app_state.cassandra.clone());
     let _ = risk_service
-        .record_daily_trade(bot_row.org_id, bot_row.user_id, "user", bot_row.user_id, total_amount, Decimal::ZERO)
+        .record_daily_trade(
+            bot_row.org_id,
+            bot_row.user_id,
+            "user",
+            bot_row.user_id,
+            total_amount,
+            Decimal::ZERO,
+        )
         .await;
     let _ = risk_service
-        .record_daily_trade(bot_row.org_id, bot_row.user_id, "bot", bot_row.id, total_amount, Decimal::ZERO)
+        .record_daily_trade(
+            bot_row.org_id,
+            bot_row.user_id,
+            "bot",
+            bot_row.id,
+            total_amount,
+            Decimal::ZERO,
+        )
         .await;
     if let Some(strategy_id) = bot_row.strategy_id {
         let _ = risk_service
-            .record_daily_trade(bot_row.org_id, bot_row.user_id, "strategy", strategy_id, total_amount, Decimal::ZERO)
+            .record_daily_trade(
+                bot_row.org_id,
+                bot_row.user_id,
+                "strategy",
+                strategy_id,
+                total_amount,
+                Decimal::ZERO,
+            )
             .await;
     }
 
     // Increment counters
-    let inc_counters_q = r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1 WHERE bot_id = ?"#;
-    app_state.cassandra
+    let inc_counters_q =
+        r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1 WHERE bot_id = ?"#;
+    app_state
+        .cassandra
         .execute_rows(inc_counters_q, (request.bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    if should_enforce_monthly_trade_volume_cap(&user_billing) {
+        increment_monthly_traded_amount(&app_state.pg_pool, bot_row.user_id, total_amount).await?;
+    }
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
@@ -418,6 +956,41 @@ pub async fn buy_order(
         "trade_executed",
     )
     .await;
+
+    let audit = AuditService::new();
+    let audit_metadata = json!({
+        "trade_id": trade_id,
+        "bot_id": request.bot_id,
+        "symbol": symbol,
+        "order_type": "BUY",
+        "order_side": request.order_side,
+        "simulation_mode": simulation_mode,
+        "quantity": executed_quantity.to_string(),
+        "executed_price": executed_price.to_string(),
+        "total_amount": total_amount.to_string(),
+    });
+    let _ = audit
+        .record_event(
+            bot_row.user_id,
+            bot_row.org_id,
+            Some(bot_row.user_id),
+            "trade.buy",
+            "trading_order",
+            audit_metadata.clone(),
+        )
+        .await;
+
+    let lifecycle = OrderLifecycleService::new();
+    let _ = lifecycle
+        .record_event(
+            bot_row.user_id,
+            bot_row.org_id,
+            &trade_id.to_string(),
+            "executed",
+            None,
+            audit_metadata,
+        )
+        .await;
 
     Ok(Json(TradeOrderResponse {
         success: true,
@@ -467,12 +1040,15 @@ pub async fn sell_order(
         FROM trading_bots WHERE id = ?
     "#;
 
-    let bot_rows: Vec<BotRow> = app_state.cassandra
+    let bot_rows: Vec<BotRow> = app_state
+        .cassandra
         .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let bot_row = bot_rows.into_iter().next()
+    let bot_row = bot_rows
+        .into_iter()
+        .next()
         .ok_or(AxumStatusCode::NOT_FOUND)?;
 
     if bot_row.user_id.to_string() != user.id {
@@ -500,28 +1076,44 @@ pub async fn sell_order(
     let broker_str = bot_row.broker.clone();
     let broker_type = match broker_type_from_str(&broker_str) {
         Some(bt) => bt,
-        None => return Ok(Json(TradeOrderResponse {
-            success: false,
-            message: format!("Unsupported broker: {}", broker_str),
-            trade_id: None,
-            executed_price: None,
-            executed_quantity: None,
-        })),
+        None => {
+            return Ok(Json(TradeOrderResponse {
+                success: false,
+                message: format!("Unsupported broker: {}", broker_str),
+                trade_id: None,
+                executed_price: None,
+                executed_quantity: None,
+            }));
+        }
     };
 
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
+    let mut user_billing = load_user_billing_snapshot(&app_state.pg_pool, bot_row.user_id).await?;
+    if should_enforce_monthly_trade_volume_cap(&user_billing) {
+        maybe_reset_monthly_volume_window(&app_state.pg_pool, bot_row.user_id, &mut user_billing)
+            .await?;
+    }
 
     // Execute or simulate
     if !simulation_mode {
-        let (api_key, secret_key, passphrase) = if matches!(broker_type, BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain) {
+        let (api_key, secret_key, passphrase) = if matches!(
+            broker_type,
+            BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
+        ) {
             (String::new(), String::new(), None)
         } else {
             load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
         };
 
-        let broker_config = BrokerConfig { broker_type: broker_type.clone(), api_key, secret_key, passphrase, is_testnet: false };
+        let broker_config = BrokerConfig {
+            broker_type: broker_type.clone(),
+            api_key,
+            secret_key,
+            passphrase,
+            is_testnet: false,
+        };
         if let Err(e) = BrokerFactory::validate_config(&broker_config) {
             return Ok(Json(TradeOrderResponse {
                 success: false,
@@ -539,6 +1131,22 @@ pub async fn sell_order(
                     .await
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
+                if should_enforce_monthly_trade_volume_cap(&user_billing) {
+                    if let Some((cap, projected)) =
+                        monthly_volume_would_be_exceeded(&user_billing, notional)
+                    {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message: format!(
+                                "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
+                                projected, cap
+                            ),
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                }
                 let risk_service = RiskService::new(app_state.cassandra.clone());
                 match risk_service
                     .check_pre_trade(
@@ -566,32 +1174,32 @@ pub async fn sell_order(
                     }
                 }
 
-                let order_request = OrderRequest {
-                    symbol: symbol.clone(),
-                    side: OrderSide::Sell,
-                    order_type: OrderType::Market,
-                    quantity: request.quantity,
-                    price: None,
-                    stop_price: None,
-                    time_in_force: None,
-                    leverage: None,
-                };
-                match broker.place_order(order_request).await {
-                    Ok(order_response) => {
-                        executed_price = order_response.price;
-                        executed_quantity = order_response.filled_quantity;
-                        let lifecycle = OrderLifecycleService::new();
-                        let _ = lifecycle
-                            .record_event(
-                                bot_row.user_id,
-                                bot_row.org_id,
-                                &order_response.id,
-                                &format!("{:?}", order_response.status).to_lowercase(),
-                                None,
-                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
-                            )
-                            .await;
-                    },
+                let advanced_config =
+                    match build_advanced_execution_config(&user, &broker_type, &request) {
+                        Ok(cfg) => cfg,
+                        Err(msg) => {
+                            return Ok(Json(TradeOrderResponse {
+                                success: false,
+                                message: msg,
+                                trade_id: None,
+                                executed_price: None,
+                                executed_quantity: None,
+                            }));
+                        }
+                    };
+                match execute_order_with_advanced_controls(
+                    &broker,
+                    &symbol,
+                    OrderSide::Sell,
+                    request.quantity,
+                    advanced_config,
+                )
+                .await
+                {
+                    Ok(summary) => {
+                        executed_price = summary.executed_price;
+                        executed_quantity = summary.executed_quantity;
+                    }
                     Err(e) => {
                         let lifecycle = OrderLifecycleService::new();
                         let _ = lifecycle
@@ -600,7 +1208,7 @@ pub async fn sell_order(
                                 bot_row.org_id,
                                 "unknown",
                                 "rejected",
-                                Some(&e.to_string()),
+                                Some(&e),
                                 json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
                             )
                             .await;
@@ -613,25 +1221,47 @@ pub async fn sell_order(
                         }));
                     }
                 }
-            },
-            Err(e) => return Ok(Json(TradeOrderResponse {
-                success: false,
-                message: format!("Failed to create broker: {}", e),
-                trade_id: None,
-                executed_price: None,
-                executed_quantity: None,
-            })),
+            }
+            Err(e) => {
+                return Ok(Json(TradeOrderResponse {
+                    success: false,
+                    message: format!("Failed to create broker: {}", e),
+                    trade_id: None,
+                    executed_price: None,
+                    executed_quantity: None,
+                }));
+            }
         }
     } else {
-        executed_price = get_current_market_price(&symbol).await.unwrap_or(Decimal::new(50000, 0));
+        executed_price = get_current_market_price(&symbol)
+            .await
+            .unwrap_or(Decimal::new(50000, 0));
         executed_quantity = request.quantity;
+        if should_enforce_monthly_trade_volume_cap(&user_billing) {
+            let simulated_notional = executed_quantity * executed_price;
+            if let Some((cap, projected)) =
+                monthly_volume_would_be_exceeded(&user_billing, simulated_notional)
+            {
+                return Ok(Json(TradeOrderResponse {
+                    success: false,
+                    message: format!(
+                        "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
+                        projected, cap
+                    ),
+                    trade_id: None,
+                    executed_price: None,
+                    executed_quantity: None,
+                }));
+            }
+        }
     }
 
     let total_amount = executed_price * executed_quantity;
 
     // Compute P&L using metrics table
     let select_avg_q = r#"SELECT max_profit, max_loss, total_profit_loss FROM bot_performance_metrics WHERE bot_id = ?"#;
-    let avg_rows: Vec<MetricsRow> = app_state.cassandra
+    let avg_rows: Vec<MetricsRow> = app_state
+        .cassandra
         .execute_typed(select_avg_q, (request.bot_id,), Consistency::Quorum)
         .await
         .unwrap_or_default();
@@ -654,13 +1284,50 @@ pub async fn sell_order(
     let (fee_rate, slippage_rate) = fee_profile_for_broker(&broker_type);
     let fee_cost = total_amount * fee_rate;
     let slippage_cost = total_amount * slippage_rate;
-    let profit_loss = gross_profit_loss - fee_cost - slippage_cost;
+    let net_before_performance_fee = gross_profit_loss - fee_cost - slippage_cost;
+
+    let default_bps = default_performance_fee_bps_for_tier(user_billing.tier);
+
+    let effective_bps = if user_billing.performance_fee_bps > 0 {
+        user_billing.performance_fee_bps
+    } else {
+        default_bps
+    };
+
+    let performance_mode_selected =
+        effective_bps > 0 && is_performance_billing_model(user_billing.billing_model.as_str());
+
+    let performance_fee_cost = calculate_performance_fee_cost(
+        net_before_performance_fee,
+        effective_bps,
+        performance_mode_selected,
+        is_cex_broker(&broker_type),
+    );
+
+    let profit_loss = net_before_performance_fee - performance_fee_cost;
+
+    if performance_fee_cost > Decimal::ZERO {
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET performance_fees_accrued = performance_fees_accrued + $1,
+                updated_at = NOW()
+            WHERE id = $2
+            "#,
+        )
+        .bind(performance_fee_cost)
+        .bind(bot_row.user_id)
+        .execute(&app_state.pg_pool)
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    }
 
     let insert_trade_q = r#"
         INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     "#;
-    app_state.cassandra
+    app_state
+        .cassandra
         .execute_rows(
             insert_trade_q,
             (
@@ -668,10 +1335,14 @@ pub async fn sell_order(
                 Utc::now().timestamp_millis(),
                 trade_id,
                 "SELL",
-                to_cassandra_decimal(&executed_quantity).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&executed_price).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&total_amount).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                to_cassandra_decimal(&profit_loss).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_quantity)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&executed_price)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&total_amount)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&profit_loss)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
         )
@@ -680,49 +1351,86 @@ pub async fn sell_order(
 
     let risk_service = RiskService::new(app_state.cassandra.clone());
     let _ = risk_service
-        .record_daily_trade(bot_row.org_id, bot_row.user_id, "user", bot_row.user_id, total_amount, profit_loss)
+        .record_daily_trade(
+            bot_row.org_id,
+            bot_row.user_id,
+            "user",
+            bot_row.user_id,
+            total_amount,
+            profit_loss,
+        )
         .await;
     let _ = risk_service
-        .record_daily_trade(bot_row.org_id, bot_row.user_id, "bot", bot_row.id, total_amount, profit_loss)
+        .record_daily_trade(
+            bot_row.org_id,
+            bot_row.user_id,
+            "bot",
+            bot_row.id,
+            total_amount,
+            profit_loss,
+        )
         .await;
     if let Some(strategy_id) = bot_row.strategy_id {
         let _ = risk_service
-            .record_daily_trade(bot_row.org_id, bot_row.user_id, "strategy", strategy_id, total_amount, profit_loss)
+            .record_daily_trade(
+                bot_row.org_id,
+                bot_row.user_id,
+                "strategy",
+                strategy_id,
+                total_amount,
+                profit_loss,
+            )
             .await;
     }
 
     // Update counters
     let is_winning_trade = profit_loss > Decimal::ZERO;
     let update_counters_q = r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1, winning_trades = winning_trades + ? WHERE bot_id = ?"#;
-    app_state.cassandra
-        .execute_rows(update_counters_q, (if is_winning_trade {1_i64} else {0_i64}, request.bot_id), Consistency::Quorum)
+    app_state
+        .cassandra
+        .execute_rows(
+            update_counters_q,
+            (if is_winning_trade { 1_i64 } else { 0_i64 }, request.bot_id),
+            Consistency::Quorum,
+        )
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    if should_enforce_monthly_trade_volume_cap(&user_billing) {
+        increment_monthly_traded_amount(&app_state.pg_pool, bot_row.user_id, total_amount).await?;
+    }
 
     // Update metrics (read-modify-write)
     let select_metrics_q = r#"SELECT max_profit, max_loss, total_profit_loss FROM bot_performance_metrics WHERE bot_id = ?"#;
-    let metrics_rows: Vec<MetricsRow> = app_state.cassandra
+    let metrics_rows: Vec<MetricsRow> = app_state
+        .cassandra
         .execute_typed(select_metrics_q, (request.bot_id,), Consistency::Quorum)
         .await
         .unwrap_or_default();
 
     if let Some(mrow) = metrics_rows.into_iter().next() {
-        let prev_max = Decimal::from_str(mrow.max_profit.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
-        let prev_min = Decimal::from_str(mrow.max_loss.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
-        let total_profit = Decimal::from_str(mrow.total_profit_loss.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
+        let prev_max =
+            Decimal::from_str(mrow.max_profit.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
+        let prev_min =
+            Decimal::from_str(mrow.max_loss.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
+        let total_profit = Decimal::from_str(mrow.total_profit_loss.as_deref().unwrap_or("0"))
+            .unwrap_or(Decimal::ZERO);
 
         let max_profit_new = prev_max.max(profit_loss);
         let max_loss_new = prev_min.min(profit_loss);
         let total_profit_new = total_profit + profit_loss;
 
         let update_metrics_q = r#"UPDATE bot_performance_metrics SET total_profit_loss = ?, max_profit = ?, max_loss = ? WHERE bot_id = ?"#;
-        app_state.cassandra
+        app_state
+            .cassandra
             .execute_rows(
                 update_metrics_q,
                 (
-                    to_cassandra_decimal(&total_profit_new).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                    to_cassandra_decimal(&max_profit_new).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                    to_cassandra_decimal(&max_loss_new).map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                    to_cassandra_decimal(&total_profit_new)
+                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                    to_cassandra_decimal(&max_profit_new)
+                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                    to_cassandra_decimal(&max_loss_new)
+                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
                     request.bot_id,
                 ),
                 Consistency::Quorum,
@@ -740,12 +1448,55 @@ pub async fn sell_order(
     )
     .await;
 
+    let audit = AuditService::new();
+    let audit_metadata = json!({
+        "trade_id": trade_id,
+        "bot_id": request.bot_id,
+        "symbol": symbol,
+        "order_type": "SELL",
+        "order_side": request.order_side,
+        "simulation_mode": simulation_mode,
+        "quantity": executed_quantity.to_string(),
+        "executed_price": executed_price.to_string(),
+        "total_amount": total_amount.to_string(),
+        "net_profit_loss": profit_loss.to_string(),
+        "performance_fee_cost": performance_fee_cost.to_string(),
+    });
+    let _ = audit
+        .record_event(
+            bot_row.user_id,
+            bot_row.org_id,
+            Some(bot_row.user_id),
+            "trade.sell",
+            "trading_order",
+            audit_metadata.clone(),
+        )
+        .await;
+
+    let lifecycle = OrderLifecycleService::new();
+    let _ = lifecycle
+        .record_event(
+            bot_row.user_id,
+            bot_row.org_id,
+            &trade_id.to_string(),
+            "executed",
+            None,
+            audit_metadata,
+        )
+        .await;
+
     Ok(Json(TradeOrderResponse {
         success: true,
         message: if simulation_mode {
-            format!("Simulated sell order executed. Net P&L after fees/slippage: {:.4}", profit_loss)
+            format!(
+                "Simulated sell order executed. Net P&L after fees/slippage/performance-fee: {:.4} (performance fee: {:.4})",
+                profit_loss, performance_fee_cost
+            )
         } else {
-            format!("Sell order executed successfully. Net P&L after fees/slippage: {:.4}", profit_loss)
+            format!(
+                "Sell order executed successfully. Net P&L after fees/slippage/performance-fee: {:.4} (performance fee: {:.4})",
+                profit_loss, performance_fee_cost
+            )
         },
         trade_id: Some(trade_id),
         executed_price: Some(executed_price),
@@ -761,26 +1512,12 @@ pub struct HistoryQuery {
 pub async fn get_trading_history(
     axum::extract::State(app_state): axum::extract::State<AppState>,
     Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
     Path(bot_id): Path<Uuid>,
     AxumQuery(params): AxumQuery<HistoryQuery>,
 ) -> Result<Json<Vec<TradingHistory>>, AxumStatusCode> {
     let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| AxumStatusCode::UNAUTHORIZED)?;
-    let owner_rows: Vec<BotOwnerOnlyRow> = app_state
-        .cassandra
-        .execute_typed(
-            "SELECT user_id FROM trading_bots WHERE id = ?",
-            (bot_id,),
-            Consistency::Quorum,
-        )
-        .await
-        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let owner = owner_rows
-        .into_iter()
-        .next()
-        .ok_or(AxumStatusCode::NOT_FOUND)?;
-    if owner.user_id != requester_id && !is_admin_tier(&claims.tier) {
-        return Err(AxumStatusCode::FORBIDDEN);
-    }
+    can_access_bot_read(&app_state, bot_id, requester_id, internal_admin).await?;
 
     let limit = params.limit.unwrap_or(100).min(1000);
 
@@ -832,4 +1569,217 @@ fn dec_to_f64(d: &rust_decimal::Decimal) -> f64 {
 }
 fn dec_to_string(d: &rust_decimal::Decimal) -> String {
     d.to_string()
+}
+
+async fn can_access_bot_read(
+    app_state: &AppState,
+    bot_id: Uuid,
+    requester_id: Uuid,
+    internal_admin: InternalAdminAccess,
+) -> Result<(), AxumStatusCode> {
+    let rows: Vec<(Uuid, Option<Uuid>)> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id, org_id FROM trading_bots WHERE id = ?",
+            (bot_id,),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let (owner_id, org_id) = rows.into_iter().next().ok_or(AxumStatusCode::NOT_FOUND)?;
+    if owner_id == requester_id || internal_admin.0 {
+        return Ok(());
+    }
+
+    if let Some(org_id) = org_id {
+        require_org_role(&app_state.pg_pool, org_id, requester_id, OrgRole::Viewer)
+            .await
+            .map_err(|_| AxumStatusCode::FORBIDDEN)?;
+        return Ok(());
+    }
+
+    Err(AxumStatusCode::FORBIDDEN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+    use std::collections::HashMap;
+
+    fn user_for_tier(tier: UserTier) -> UserInfo {
+        UserInfo {
+            id: Uuid::new_v4().to_string(),
+            tier,
+            usage_today: HashMap::new(),
+            last_reset: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn tiered_performance_bps_mapping_is_correct() {
+        assert_eq!(default_performance_fee_bps_for_tier(0), 0);
+        assert_eq!(default_performance_fee_bps_for_tier(1), 1390);
+        assert_eq!(default_performance_fee_bps_for_tier(2), 1590);
+        assert_eq!(default_performance_fee_bps_for_tier(3), 1790);
+        assert_eq!(default_performance_fee_bps_for_tier(4), 1990);
+        assert_eq!(default_performance_fee_bps_for_tier(5), 0);
+    }
+
+    #[test]
+    fn performance_fee_cost_matches_bps_formula() {
+        let pnl = Decimal::new(2500, 0); // 2500
+        let fee = calculate_performance_fee_cost(pnl, 1590, true, true);
+        assert_eq!(fee, Decimal::new(39750, 2)); // 397.50
+    }
+
+    #[test]
+    fn performance_fee_cost_is_zero_for_losses_or_disabled_mode() {
+        let losing = Decimal::new(-2500, 0);
+        assert_eq!(
+            calculate_performance_fee_cost(losing, 1590, true, true),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            calculate_performance_fee_cost(Decimal::new(1000, 0), 1590, false, true),
+            Decimal::ZERO
+        );
+        assert_eq!(
+            calculate_performance_fee_cost(Decimal::new(1000, 0), 1590, true, false),
+            Decimal::ZERO
+        );
+    }
+
+    #[test]
+    fn monthly_volume_cap_applies_only_to_non_performance_billing() {
+        let monthly = UserBillingSnapshot {
+            tier: 1,
+            billing_model: "monthly".to_string(),
+            performance_fee_bps: 1390,
+            amount_traded: Decimal::ZERO,
+            amount_tradeable: Decimal::from(5000),
+            monthly_volume_addon: Decimal::ZERO,
+            reset_timestamp: Utc::now() + Duration::days(30),
+        };
+        let performance = UserBillingSnapshot {
+            billing_model: "performance_tiered".to_string(),
+            ..monthly.clone()
+        };
+
+        assert!(should_enforce_monthly_trade_volume_cap(&monthly));
+        assert!(!should_enforce_monthly_trade_volume_cap(&performance));
+    }
+
+    #[test]
+    fn monthly_volume_cap_uses_user_override_and_detects_excess() {
+        let snapshot = UserBillingSnapshot {
+            tier: 2,
+            billing_model: "monthly".to_string(),
+            performance_fee_bps: 1590,
+            amount_traded: Decimal::from(9000),
+            amount_tradeable: Decimal::from(10000),
+            monthly_volume_addon: Decimal::ZERO,
+            reset_timestamp: Utc::now() + Duration::days(30),
+        };
+
+        let exceed = monthly_volume_would_be_exceeded(&snapshot, Decimal::from(2000));
+        assert_eq!(exceed, Some((Decimal::from(10000), Decimal::from(11000))));
+    }
+
+    #[test]
+    fn enterprise_has_no_default_monthly_volume_cap() {
+        let snapshot = UserBillingSnapshot {
+            tier: 5,
+            billing_model: "enterprise_custom".to_string(),
+            performance_fee_bps: 0,
+            amount_traded: Decimal::from(999999),
+            amount_tradeable: Decimal::from(1000),
+            monthly_volume_addon: Decimal::ZERO,
+            reset_timestamp: Utc::now() + Duration::days(30),
+        };
+
+        assert_eq!(monthly_volume_cap_for_snapshot(&snapshot), None);
+    }
+
+    #[test]
+    fn monthly_volume_cap_includes_addon_volume() {
+        let snapshot = UserBillingSnapshot {
+            tier: 1,
+            billing_model: "monthly".to_string(),
+            performance_fee_bps: 1390,
+            amount_traded: Decimal::from(12000),
+            amount_tradeable: Decimal::from(5000),
+            monthly_volume_addon: Decimal::from(10000),
+            reset_timestamp: Utc::now() + Duration::days(30),
+        };
+        assert_eq!(
+            monthly_volume_would_be_exceeded(&snapshot, Decimal::from(2000)),
+            None
+        );
+        assert_eq!(
+            monthly_volume_would_be_exceeded(&snapshot, Decimal::from(4000)),
+            Some((Decimal::from(15000), Decimal::from(16000)))
+        );
+    }
+
+    #[test]
+    fn advanced_execution_is_restricted_below_advanced_tier() {
+        let request = CreateTradeOrder {
+            bot_id: Uuid::new_v4(),
+            order_type: "BUY".to_string(),
+            quantity: Decimal::ONE,
+            order_side: "MARKET".to_string(),
+            enable_mev_protection: Some(true),
+            enable_slippage_minimization: Some(true),
+            max_slippage_bps: None,
+            execution_slices: None,
+            mev_price_guard_bps: None,
+        };
+        let user = user_for_tier(UserTier::Pro);
+        assert!(
+            build_advanced_execution_config(&user, &BrokerType::PancakeSwap, &request).is_err()
+        );
+    }
+
+    #[test]
+    fn mev_aware_execution_requires_onchain_like_broker() {
+        let request = CreateTradeOrder {
+            bot_id: Uuid::new_v4(),
+            order_type: "BUY".to_string(),
+            quantity: Decimal::ONE,
+            order_side: "MARKET".to_string(),
+            enable_mev_protection: Some(true),
+            enable_slippage_minimization: Some(false),
+            max_slippage_bps: None,
+            execution_slices: None,
+            mev_price_guard_bps: None,
+        };
+        let user = user_for_tier(UserTier::Advanced);
+        assert!(
+            build_advanced_execution_config(&user, &BrokerType::BinanceSpot, &request).is_err()
+        );
+    }
+
+    #[test]
+    fn higher_tier_defaults_enable_both_engines_onchain() {
+        let request = CreateTradeOrder {
+            bot_id: Uuid::new_v4(),
+            order_type: "BUY".to_string(),
+            quantity: Decimal::ONE,
+            order_side: "MARKET".to_string(),
+            enable_mev_protection: None,
+            enable_slippage_minimization: None,
+            max_slippage_bps: None,
+            execution_slices: None,
+            mev_price_guard_bps: None,
+        };
+        let user = user_for_tier(UserTier::VIP);
+        let config = build_advanced_execution_config(&user, &BrokerType::SushiSwap, &request)
+            .expect("config result")
+            .expect("config present");
+        assert!(config.slippage_minimization);
+        assert!(config.mev_aware_execution);
+        assert_eq!(config.execution_slices, DEFAULT_ADVANCED_EXEC_SLICES);
+    }
 }

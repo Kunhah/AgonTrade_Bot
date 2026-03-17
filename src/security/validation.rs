@@ -1,28 +1,21 @@
-use regex::Regex;
+use crate::security::crypto::verify_password_secure;
 use anyhow::{Result, anyhow};
-use once_cell::sync::Lazy;
 use axum::http::HeaderMap;
-use sha3::{Digest, Keccak256};
+use once_cell::sync::Lazy;
+use regex::Regex;
 
 // Compiled regex patterns for performance
-static EMAIL_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").unwrap()
-});
+static EMAIL_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").unwrap());
 
-static USERNAME_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[a-zA-Z0-9_-]{3,50}$").unwrap()
-});
+static USERNAME_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{3,50}$").unwrap());
 
-static SYMBOL_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[A-Z]{2,10}(?:USD|USDT|BTC|ETH)?$").unwrap()
-});
+static SYMBOL_REGEX: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[A-Z]{2,10}(?:USD|USDT|BTC|ETH)?$").unwrap());
 
-static API_KEY_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[A-Za-z0-9+/=]{20,500}$").unwrap()
-});
+static API_KEY_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9+/=]{20,500}$").unwrap());
 
-/// Validate password from headers against stored hash
-/// Extracts password from Authorization header and compares Keccak256 hash
+/// Validate password from headers against the stored password hash.
 pub fn validate_password(headers: &HeaderMap, stored_hash: &str) -> bool {
     // Extract password from headers (e.g., Authorization: Bearer <password>)
     let auth_header = match headers.get("authorization") {
@@ -32,17 +25,11 @@ pub fn validate_password(headers: &HeaderMap, stored_hash: &str) -> bool {
         },
         None => return false,
     };
-    
+
     // Remove "Bearer " prefix if present
     let password = auth_header.trim_start_matches("Bearer ").trim();
-    
-    // Hash the provided password with Keccak256
-    let mut hasher = Keccak256::new();
-    hasher.update(password.as_bytes());
-    let hash = format!("{:x}", hasher.finalize());
-    
-    // Compare with stored hash
-    hash == stored_hash
+
+    verify_password_secure(password, stored_hash).unwrap_or(false)
 }
 
 /// Validate password strength
@@ -50,45 +37,53 @@ pub fn validate_password_strength(password: &str) -> Result<()> {
     if password.len() < 12 {
         return Err(anyhow!("Password must be at least 12 characters long"));
     }
-    
+
     if password.len() > 128 {
         return Err(anyhow!("Password must be less than 128 characters long"));
     }
-    
+
     let has_lower = password.chars().any(|c| c.is_lowercase());
     let has_upper = password.chars().any(|c| c.is_uppercase());
     let has_digit = password.chars().any(|c| c.is_numeric());
-    let has_special = password.chars().any(|c| "!@#$%^&*()_+-=[]{}|;:,.<>?".contains(c));
-    
+    let has_special = password
+        .chars()
+        .any(|c| "!@#$%^&*()_+-=[]{}|;:,.<>?".contains(c));
+
     if !has_lower {
-        return Err(anyhow!("Password must contain at least one lowercase letter"));
+        return Err(anyhow!(
+            "Password must contain at least one lowercase letter"
+        ));
     }
-    
+
     if !has_upper {
-        return Err(anyhow!("Password must contain at least one uppercase letter"));
+        return Err(anyhow!(
+            "Password must contain at least one uppercase letter"
+        ));
     }
-    
+
     if !has_digit {
         return Err(anyhow!("Password must contain at least one digit"));
     }
-    
+
     if !has_special {
-        return Err(anyhow!("Password must contain at least one special character"));
+        return Err(anyhow!(
+            "Password must contain at least one special character"
+        ));
     }
-    
+
     // Check for common weak passwords
     let lowercase_password = password.to_lowercase();
     let weak_passwords = [
-        "password", "123456", "qwerty", "admin", "letmein",
-        "welcome", "monkey", "dragon", "princess", "sunshine"
+        "password", "123456", "qwerty", "admin", "letmein", "welcome", "monkey", "dragon",
+        "princess", "sunshine",
     ];
-    
+
     for weak in weak_passwords {
         if lowercase_password.contains(weak) {
             return Err(anyhow!("Password contains common weak patterns"));
         }
     }
-    
+
     Ok(())
 }
 
@@ -97,28 +92,36 @@ pub fn validate_email(email: &str) -> Result<()> {
     if email.len() > 254 {
         return Err(anyhow!("Email address too long"));
     }
-    
+
     if !EMAIL_REGEX.is_match(email) {
         return Err(anyhow!("Invalid email format"));
     }
-    
+
     Ok(())
 }
 
 /// Validate username
 pub fn validate_username(username: &str) -> Result<()> {
     if !USERNAME_REGEX.is_match(username) {
-        return Err(anyhow!("Username must be 3-50 characters, alphanumeric, underscore, or hyphen only"));
+        return Err(anyhow!(
+            "Username must be 3-50 characters, alphanumeric, underscore, or hyphen only"
+        ));
     }
-    
+
     let reserved_usernames = [
-        "admin", "root", "administrator", "api", "system", "null", "undefined"
+        "admin",
+        "root",
+        "administrator",
+        "api",
+        "system",
+        "null",
+        "undefined",
     ];
-    
+
     if reserved_usernames.contains(&username.to_lowercase().as_str()) {
         return Err(anyhow!("Username is reserved"));
     }
-    
+
     Ok(())
 }
 
@@ -127,7 +130,7 @@ pub fn validate_trading_symbol(symbol: &str) -> Result<()> {
     if !SYMBOL_REGEX.is_match(symbol) {
         return Err(anyhow!("Invalid trading symbol format"));
     }
-    
+
     Ok(())
 }
 
@@ -136,11 +139,11 @@ pub fn validate_api_key(api_key: &str) -> Result<()> {
     if api_key.trim().is_empty() {
         return Err(anyhow!("API key cannot be empty"));
     }
-    
+
     if !API_KEY_REGEX.is_match(api_key) {
         return Err(anyhow!("Invalid API key format"));
     }
-    
+
     Ok(())
 }
 
@@ -164,26 +167,31 @@ pub fn validate_trading_params(
     if quantity <= 0.0 || quantity > 1_000_000.0 {
         return Err(anyhow!("Quantity must be between 0 and 1,000,000"));
     }
-    
+
     if let Some(lev) = leverage {
         if lev < 1 || lev > 125 {
             return Err(anyhow!("Leverage must be between 1x and 125x"));
         }
     }
-    
+
     if stop_loss < 0.0 || stop_loss > 1.0 {
         return Err(anyhow!("Stop loss must be between 0% and 100%"));
     }
-    
+
     if take_profit < 0.0 || take_profit > 10.0 {
         return Err(anyhow!("Take profit must be between 0% and 1000%"));
     }
-    
+
     Ok(())
 }
 
 /// Rate limiting helper - check if action is allowed
-pub fn check_rate_limit(user_id: &str, action: &str, max_requests: u32, window_seconds: u64) -> Result<bool> {
+pub fn check_rate_limit(
+    user_id: &str,
+    action: &str,
+    max_requests: u32,
+    window_seconds: u64,
+) -> Result<bool> {
     // This would integrate with Valkey or in-memory store
     // For now, returning true (allowing all requests)
     // TODO: Implement proper rate limiting with Valkey

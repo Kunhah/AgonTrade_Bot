@@ -1,5 +1,6 @@
 use jsonwebtoken::{encode, decode, Header, Algorithm, Validation, EncodingKey, DecodingKey};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use chrono::{Utc, Duration, DateTime};
 use uuid::Uuid;
 use anyhow::{Result, anyhow};
@@ -30,6 +31,7 @@ pub enum UserTier {
     Pro,
     Advanced,
     VIP,
+    Fund,
     Enterprise,  // White label business tier
 }
 
@@ -41,17 +43,20 @@ impl UserTier {
             2 => UserTier::Pro,
             3 => UserTier::Advanced,
             4 => UserTier::VIP,
-            5 => UserTier::Enterprise,
+            5 => UserTier::Fund,
+            6 => UserTier::Enterprise,
             _ => UserTier::Free, // Default to Free for unknown values
         }
     }
 
     pub fn from_str(value: &str) -> Self {
         match value.trim().to_lowercase().as_str() {
+            "starter" => UserTier::Free,
             "basic" => UserTier::Basic,
             "pro" => UserTier::Pro,
             "advanced" => UserTier::Advanced,
             "vip" => UserTier::VIP,
+            "fund" => UserTier::Fund,
             "enterprise" => UserTier::Enterprise,
             _ => UserTier::Free,
         }
@@ -59,7 +64,8 @@ impl UserTier {
 }
 
 pub fn is_admin_tier(tier: &UserTier) -> bool {
-    matches!(tier, UserTier::Advanced | UserTier::VIP | UserTier::Enterprise)
+    let _ = tier;
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,11 +73,19 @@ pub struct Claims {
     pub sub: String,      // Subject (user ID)
     pub username: String, // Username
     pub tier: UserTier,   // User tier
+    pub token_use: TokenUse,
     pub iss: String,      // Issuer
     pub aud: String,      // Audience
     pub exp: i64,         // Expiry timestamp
     pub iat: i64,         // Issued at timestamp
     pub jti: String,      // JWT ID (for revocation)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenUse {
+    Access,
+    Refresh,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,6 +103,37 @@ pub struct UserInfo {
     pub tier: UserTier,
     pub usage_today: HashMap<String, u32>, // Action -> Count
     pub last_reset: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InternalAdminAccess(pub bool);
+
+fn configured_internal_admin_secret() -> Option<String> {
+    env::var("BOT_INTERNAL_ADMIN_SECRET")
+        .ok()
+        .or_else(|| env::var("INTERNAL_SYNC_SECRET").ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+pub fn internal_admin_access_from_headers(headers: &HeaderMap) -> InternalAdminAccess {
+    let Some(configured_secret) = configured_internal_admin_secret() else {
+        return InternalAdminAccess(false);
+    };
+    let provided_secret = headers
+        .get("x-internal-admin-secret")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    InternalAdminAccess(provided_secret == Some(configured_secret.as_str()))
+}
+
+pub fn require_internal_admin(access: InternalAdminAccess) -> Result<()> {
+    if access.0 {
+        Ok(())
+    } else {
+        Err(anyhow!("Internal admin access required"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +344,29 @@ impl TierLimits {
                 ml_train: 15,
                 ml_predict: 400,
             },
+            UserTier::Fund => TierLimits {
+                create_bot: 100,
+                active_bots: 100,
+                api_calls_per_day: 500_000,
+                trading_calls_per_day: 50_000,
+                get_bots: 20_000,
+                delete_bot: 2000,
+                buy_trade: 50_000,
+                sell_trade: 50_000,
+                get_market_data: 200_000,
+                websocket_connections: 100,
+                monte_carlo_simulations: 5000,
+                backtests: 5000,
+                
+                copy_trading_wallets: 100,
+                active_limit_orders: 500,
+                active_dca_strategies: 200,
+                active_sniper_configs: 20,
+                portfolio_sources: 100,
+                ml_access: 500,
+                ml_train: 50,
+                ml_predict: 2000,
+            },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
                 active_bots: 999999,
@@ -350,6 +418,40 @@ impl TierLimits {
             "ml_predict" => self.ml_predict,
             _ => 0, // Unknown actions have no limit
         }
+    }
+
+    fn apply_enterprise_overrides(&mut self, config: &Value) {
+        let get_value = |key: &str| {
+            config
+                .get("limits")
+                .and_then(|limits| limits.get(key))
+                .or_else(|| config.get(key))
+        };
+        let parse_limit = |value: Option<&Value>| -> Option<u32> {
+            value
+                .and_then(|v| v.as_i64())
+                .and_then(|v| if v >= 0 { Some(v as u32) } else { None })
+        };
+        if let Some(v) = parse_limit(get_value("create_bot")) { self.create_bot = v; }
+        if let Some(v) = parse_limit(get_value("active_bots")) { self.active_bots = v; }
+        if let Some(v) = parse_limit(get_value("api_calls_per_day")) { self.api_calls_per_day = v; }
+        if let Some(v) = parse_limit(get_value("trading_calls_per_day")) { self.trading_calls_per_day = v; }
+        if let Some(v) = parse_limit(get_value("get_bots")) { self.get_bots = v; }
+        if let Some(v) = parse_limit(get_value("delete_bot")) { self.delete_bot = v; }
+        if let Some(v) = parse_limit(get_value("buy_trade")) { self.buy_trade = v; }
+        if let Some(v) = parse_limit(get_value("sell_trade")) { self.sell_trade = v; }
+        if let Some(v) = parse_limit(get_value("get_market_data")) { self.get_market_data = v; }
+        if let Some(v) = parse_limit(get_value("websocket_connections")) { self.websocket_connections = v; }
+        if let Some(v) = parse_limit(get_value("monte_carlo_simulations")) { self.monte_carlo_simulations = v; }
+        if let Some(v) = parse_limit(get_value("backtests")) { self.backtests = v; }
+        if let Some(v) = parse_limit(get_value("copy_trading_wallets")) { self.copy_trading_wallets = v; }
+        if let Some(v) = parse_limit(get_value("active_limit_orders")) { self.active_limit_orders = v; }
+        if let Some(v) = parse_limit(get_value("active_dca_strategies")) { self.active_dca_strategies = v; }
+        if let Some(v) = parse_limit(get_value("active_sniper_configs")) { self.active_sniper_configs = v; }
+        if let Some(v) = parse_limit(get_value("portfolio_sources")) { self.portfolio_sources = v; }
+        if let Some(v) = parse_limit(get_value("ml_access")) { self.ml_access = v; }
+        if let Some(v) = parse_limit(get_value("ml_train")) { self.ml_train = v; }
+        if let Some(v) = parse_limit(get_value("ml_predict")) { self.ml_predict = v; }
     }
 }
 
@@ -486,6 +588,32 @@ impl AuthService {
         format!("usage:snapshot:{}:{}", user_id, date.format("%Y-%m-%d"))
     }
 
+    pub async fn get_effective_limits_for_user(
+        &self,
+        user_id: Uuid,
+    ) -> Result<(UserTier, TierLimits)> {
+        let row = sqlx::query("SELECT tier, enterprise_config FROM users WHERE id = $1 AND is_active = TRUE")
+            .bind(user_id)
+            .fetch_optional(&self.pg_pool)
+            .await
+            .map_err(|e| anyhow!("Database error: {}", e))?;
+
+        let Some(row) = row else {
+            return Err(anyhow!("User not found"));
+        };
+
+        let tier = UserTier::from_i32(row.try_get::<i32, _>("tier").unwrap_or(0));
+        let mut limits = TierLimits::for_tier(&tier);
+
+        if matches!(tier, UserTier::Enterprise) {
+            if let Some(config) = row.try_get::<Option<Value>, _>("enterprise_config").unwrap_or(None) {
+                limits.apply_enterprise_overrides(&config);
+            }
+        }
+
+        Ok((tier, limits))
+    }
+
     /// Get user tier from PostgreSQL
     pub async fn get_user_tier(&self, user_id: &str) -> Result<UserTier> {
         let user_uuid = Uuid::parse_str(user_id)
@@ -538,7 +666,11 @@ impl AuthService {
         let user_uuid = Uuid::parse_str(user_id)
             .map_err(|_| anyhow!("Invalid user ID format"))?;
 
-        let limits = TierLimits::for_tier(&tier);
+        let limits = if matches!(tier, UserTier::Enterprise) {
+            self.get_effective_limits_for_user(user_uuid).await?.1
+        } else {
+            TierLimits::for_tier(&tier)
+        };
         let limit = limits.get_limit(action);
         if limit == 0 {
             return Ok(false);
@@ -575,6 +707,7 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
         sub: user_id.to_string(),
         username: username.to_string(),
         tier: tier.clone(),
+        token_use: TokenUse::Access,
         iss: jwt_issuer.clone(),
         aud: jwt_audience.clone(),
         exp: exp.timestamp(),
@@ -587,6 +720,7 @@ pub fn generate_jwt_token(user_id: Uuid, username: &str, tier: UserTier) -> Resu
         sub: user_id.to_string(),
         username: username.to_string(),
         tier,
+        token_use: TokenUse::Refresh,
         iss: jwt_issuer,
         aud: jwt_audience,
         exp: refresh_exp.timestamp(),
@@ -634,6 +768,22 @@ pub fn validate_jwt_token(token: &str) -> Result<Claims> {
     }
     
     Ok(token_data.claims)
+}
+
+pub fn validate_access_token(token: &str) -> Result<Claims> {
+    let claims = validate_jwt_token(token)?;
+    if claims.token_use != TokenUse::Access {
+        return Err(anyhow!("Access token required"));
+    }
+    Ok(claims)
+}
+
+pub fn validate_refresh_token(token: &str) -> Result<Claims> {
+    let claims = validate_jwt_token(token)?;
+    if claims.token_use != TokenUse::Refresh {
+        return Err(anyhow!("Refresh token required"));
+    }
+    Ok(claims)
 }
 
 fn read_access_private_key() -> Result<String> {
@@ -684,6 +834,7 @@ pub async fn jwt_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    let internal_admin = internal_admin_access_from_headers(&headers);
     // Extract JWT token from Authorization header
     let auth_header = match headers.get("authorization") {
         Some(header) => match header.to_str() {
@@ -715,7 +866,7 @@ pub async fn jwt_auth_middleware(
     };
     
     // Validate JWT token
-    let claims = match validate_jwt_token(token) {
+    let claims = match validate_access_token(token) {
         Ok(claims) => claims,
         Err(e) => {
             return Ok(Json(json!({
@@ -739,6 +890,7 @@ pub async fn jwt_auth_middleware(
     // Add claims and user info to request extensions for use in handlers
     request.extensions_mut().insert(claims);
     request.extensions_mut().insert(user);
+    request.extensions_mut().insert(internal_admin);
     
     Ok(next.run(request).await)
 }
@@ -770,17 +922,29 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
             };
             
             if !can_proceed {
-                let limits = TierLimits::for_tier(&claims.tier);
-                let limit = limits.get_limit(action);
-                let tier_name = format!("{:?}", claims.tier).to_lowercase();
-                let current_usage = if let Ok(user_id) = Uuid::parse_str(&claims.sub) {
-                    auth_service
+                let (tier_name, limit, current_usage) = if let Ok(user_id) = Uuid::parse_str(&claims.sub) {
+                    let resolved = auth_service.get_effective_limits_for_user(user_id).await;
+                    let (resolved_tier, resolved_limits) = match resolved {
+                        Ok((tier, limits)) => (tier, limits),
+                        Err(_) => (claims.tier, TierLimits::for_tier(&claims.tier)),
+                    };
+                    let current_usage = auth_service
                         .rate_limit_cache
                         .get_current_count(&user_id, action, 86_400)
                         .await
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    (
+                        format!("{:?}", resolved_tier).to_lowercase(),
+                        resolved_limits.get_limit(action),
+                        current_usage,
+                    )
                 } else {
-                    0
+                    let fallback_limits = TierLimits::for_tier(&claims.tier);
+                    (
+                        format!("{:?}", claims.tier).to_lowercase(),
+                        fallback_limits.get_limit(action),
+                        0,
+                    )
                 };
                 
                 return Ok(Json(json!({

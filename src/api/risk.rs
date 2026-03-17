@@ -1,15 +1,15 @@
 use axum::{
+    Json as JsonBody,
     extract::{Extension, Query, State},
     http::StatusCode,
     response::Json,
-    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::risk::{RiskLimits, RiskService};
-use crate::security::auth::{UserInfo, OrgRole, require_org_role};
+use crate::security::auth::{OrgRole, UserInfo, require_org_role};
 
 #[derive(Debug, Deserialize)]
 pub struct RiskLimitUpsertRequest {

@@ -22,6 +22,11 @@ pub struct CreateTradeOrder {
     pub order_type: String,
     pub quantity: Decimal,
     pub order_side: String, // MARKET, LIMIT
+    pub enable_mev_protection: Option<bool>,
+    pub enable_slippage_minimization: Option<bool>,
+    pub max_slippage_bps: Option<u16>,
+    pub execution_slices: Option<u8>,
+    pub mev_price_guard_bps: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
