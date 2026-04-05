@@ -174,7 +174,7 @@ pub async fn get_user_swap_history(
         "#,
     )
     .bind(user_id)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -208,7 +208,7 @@ pub async fn get_user_analytics(
         "#,
     )
     .bind(user_id)
-    .fetch_one(&app_state.pg_pool)
+    .fetch_one(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

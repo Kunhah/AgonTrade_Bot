@@ -49,19 +49,32 @@ pub struct AppState {
     pub auth_service: Arc<AuthService>,
     pub cassandra: Arc<crate::database::cassandra::CassandraClient>,
     pub pg_pool: PgPool,
+    pub pg_read_pool: PgPool,
     pub bot_cache: Arc<BotCacheValkey>,
+}
+
+impl AppState {
+    pub fn pg_writer(&self) -> &PgPool {
+        &self.pg_pool
+    }
+
+    pub fn pg_reader(&self) -> &PgPool {
+        &self.pg_read_pool
+    }
 }
 
 pub fn create_router(
     auth_service: Arc<AuthService>,
     cassandra: Arc<crate::database::cassandra::CassandraClient>,
     pg_pool: PgPool,
+    pg_read_pool: PgPool,
     bot_cache: Arc<BotCacheValkey>,
 ) -> Router {
     let app_state = AppState {
         auth_service: auth_service.clone(),
         cassandra,
         pg_pool,
+        pg_read_pool,
         bot_cache,
     };
     // Create public routes (no authentication required)

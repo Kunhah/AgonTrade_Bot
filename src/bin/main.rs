@@ -51,12 +51,38 @@ async fn main() -> Result<()> {
             error!("Failed to connect to Postgres: {:?}", e);
             e
         })?;
+    let (pg_read_pool, replica_is_configured) = if let Ok(replica_url) = env::var("POSTGRES_READ_REPLICA_URL")
+        .or_else(|_| env::var("POSTGRES_REPLICA_DATABASE_URL"))
+    {
+        info!("🔎 Connecting to Postgres read replica");
+        let pool = crate::database::create_pool(&replica_url)
+            .await
+            .map_err(|e| {
+                error!("Failed to connect to Postgres read replica: {:?}", e);
+                e
+            })?;
+        (pool, true)
+    } else {
+        info!("ℹ️ No Postgres read replica configured, using primary for reads");
+        (pg_pool.clone(), false)
+    };
     crate::database::initialize_postgres_schema(&pg_pool)
         .await
         .map_err(|e| {
             error!("Failed to initialize Postgres schema: {:?}", e);
             e
         })?;
+    if replica_is_configured {
+        let strict_sync = env::var("POSTGRES_STRICT_REPLICA_CONSISTENCY")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        crate::database::validate_replication_topology(&pg_pool, &pg_read_pool, strict_sync)
+            .await
+            .map_err(|e| {
+                error!("Postgres replication topology validation failed: {:?}", e);
+                e
+            })?;
+    }
     if migrations_only {
         info!("✅ Postgres schema initialized, exiting due to RUN_MIGRATIONS_ONLY");
         return Ok(());
@@ -101,6 +127,7 @@ async fn main() -> Result<()> {
         jwt_secret,
         cassandra.clone(),
         pg_pool.clone(),
+        pg_read_pool.clone(),
         valkey.clone(),
     ));
     info!("🔐 Authentication service initialized with Valkey-backed rate limiting");
@@ -146,6 +173,7 @@ async fn main() -> Result<()> {
         auth_service.clone(),
         cassandra.clone(),
         pg_pool.clone(),
+        pg_read_pool.clone(),
         bot_cache.clone(),
     );
     info!("✅ REST API router ready");
@@ -165,7 +193,8 @@ async fn main() -> Result<()> {
         .route("/ws/market-data", get(market_data_ws_handler));
 
     // GraphQL routes (optional)
-    let graphql_schema = graphql::create_schema(bot_cache.clone(), broadcast_tx.clone());
+    let graphql_schema =
+        graphql::create_schema(bot_cache.clone(), cassandra.clone(), broadcast_tx.clone());
     let graphql_router = graphql::create_graphql_router(graphql_schema);
 
     // Combine routers
@@ -188,6 +217,7 @@ async fn main() -> Result<()> {
         auth_service: auth_service.clone(),
         cassandra: cassandra.clone(),
         pg_pool: pg_pool.clone(),
+        pg_read_pool: pg_read_pool.clone(),
         bot_cache: bot_cache.clone(),
     };
     let grpc_cors = build_grpc_cors();

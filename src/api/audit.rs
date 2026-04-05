@@ -58,7 +58,7 @@ pub async fn list_audit_events(
         )
         .bind(org_id)
         .bind(limit)
-        .fetch_all(&app_state.pg_pool)
+        .fetch_all(app_state.pg_reader())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     } else {
@@ -73,7 +73,7 @@ pub async fn list_audit_events(
         )
         .bind(user_id)
         .bind(limit)
-        .fetch_all(&app_state.pg_pool)
+        .fetch_all(app_state.pg_reader())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
@@ -116,7 +116,7 @@ pub async fn get_order_lifecycle(
         )
         .bind(org_id)
         .bind(order_id.as_str())
-        .fetch_all(&app_state.pg_pool)
+        .fetch_all(app_state.pg_reader())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     } else {
@@ -130,7 +130,7 @@ pub async fn get_order_lifecycle(
         )
         .bind(user_id)
         .bind(order_id.as_str())
-        .fetch_all(&app_state.pg_pool)
+        .fetch_all(app_state.pg_reader())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };

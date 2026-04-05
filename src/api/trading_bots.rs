@@ -445,6 +445,8 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         apply_live_bot_state(&mut bot, &state);
     }
 
+    let _ = cache_bot_preserving_live_state(app_state, &bot).await;
+
     Ok(bot)
 }
 
@@ -453,6 +455,48 @@ fn apply_live_bot_state(bot: &mut TradingBot, state: &BotState) {
     bot.heartbeat_at = ts_to_datetime_opt(state.heartbeat_at);
     bot.lease_expires_at = ts_to_datetime_opt(state.lease_expires_at);
     bot.last_signal_at = ts_to_datetime_opt(state.last_signal_at);
+}
+
+fn bot_state_from_summary_row(row: &TradingBotSummaryRow) -> BotState {
+    BotState {
+        bot_id: row.id,
+        user_id: row.user_id,
+        name: row.name.clone(),
+        broker: row.broker.clone(),
+        symbol: row.symbol.clone(),
+        created_at: Some(row.created_at),
+        is_active: row.is_active,
+        instance_id: None,
+        heartbeat_at: None,
+        lease_expires_at: None,
+        last_signal_at: None,
+    }
+}
+
+fn trading_bot_summary_from_row(row: TradingBotSummaryRow) -> TradingBotSummary {
+    TradingBotSummary {
+        id: row.id,
+        user_id: row.user_id,
+        name: row.name,
+        broker: row.broker,
+        symbol: row.symbol,
+        is_active: row.is_active,
+        simulation_mode: false,
+        profit: Decimal::ZERO,
+        total_trades: 0,
+        winning_trades: 0,
+        win_rate: 0.0,
+        created_at: ts_to_datetime(row.created_at),
+    }
+}
+
+async fn warm_cache_from_summary_rows(app_state: &AppState, rows: &[TradingBotSummaryRow]) {
+    for row in rows {
+        let _ = app_state
+            .bot_cache
+            .set_bot(&bot_state_from_summary_row(row))
+            .await;
+    }
 }
 
 async fn cache_bot_preserving_live_state(
@@ -1066,23 +1110,11 @@ pub async fn list_bots(
             .execute_typed(&query, (), Consistency::One)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        warm_cache_from_summary_rows(&app_state, &rows).await;
 
         let summaries = rows
             .into_iter()
-            .map(|r| TradingBotSummary {
-                id: r.id,
-                user_id: r.user_id,
-                name: r.name,
-                broker: r.broker,
-                symbol: r.symbol,
-                is_active: r.is_active,
-                simulation_mode: false,
-                profit: Decimal::ZERO,
-                total_trades: 0,
-                winning_trades: 0,
-                win_rate: 0.0,
-                created_at: ts_to_datetime(r.created_at),
-            })
+            .map(trading_bot_summary_from_row)
             .collect();
         return Ok(Json(summaries));
     } else {
@@ -1096,22 +1128,10 @@ pub async fn list_bots(
                     .execute_typed(&query, (user_id, symbol), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
-                        .map(|r| TradingBotSummary {
-                            id: r.id,
-                            user_id: r.user_id,
-                            name: r.name,
-                            broker: r.broker,
-                            symbol: r.symbol,
-                            is_active: r.is_active,
-                            simulation_mode: false,
-                            profit: Decimal::ZERO,
-                            total_trades: 0,
-                            winning_trades: 0,
-                            win_rate: 0.0,
-                            created_at: ts_to_datetime(r.created_at),
-                        })
+                        .map(trading_bot_summary_from_row)
                         .collect(),
                 ))
             }
@@ -1121,22 +1141,10 @@ pub async fn list_bots(
                     .execute_typed(&query, (user_id,), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
-                        .map(|r| TradingBotSummary {
-                            id: r.id,
-                            user_id: r.user_id,
-                            name: r.name,
-                            broker: r.broker,
-                            symbol: r.symbol,
-                            is_active: r.is_active,
-                            simulation_mode: false,
-                            profit: Decimal::ZERO,
-                            total_trades: 0,
-                            winning_trades: 0,
-                            win_rate: 0.0,
-                            created_at: ts_to_datetime(r.created_at),
-                        })
+                        .map(trading_bot_summary_from_row)
                         .collect(),
                 ))
             }
@@ -1146,22 +1154,10 @@ pub async fn list_bots(
                     .execute_typed(&query, (symbol,), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
-                        .map(|r| TradingBotSummary {
-                            id: r.id,
-                            user_id: r.user_id,
-                            name: r.name,
-                            broker: r.broker,
-                            symbol: r.symbol,
-                            is_active: r.is_active,
-                            simulation_mode: false,
-                            profit: Decimal::ZERO,
-                            total_trades: 0,
-                            winning_trades: 0,
-                            win_rate: 0.0,
-                            created_at: ts_to_datetime(r.created_at),
-                        })
+                        .map(trading_bot_summary_from_row)
                         .collect(),
                 ))
             }
@@ -1171,22 +1167,10 @@ pub async fn list_bots(
                     .execute_typed(&query, (), Consistency::One)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
-                        .map(|r| TradingBotSummary {
-                            id: r.id,
-                            user_id: r.user_id,
-                            name: r.name,
-                            broker: r.broker,
-                            symbol: r.symbol,
-                            is_active: r.is_active,
-                            simulation_mode: false,
-                            profit: Decimal::ZERO,
-                            total_trades: 0,
-                            winning_trades: 0,
-                            win_rate: 0.0,
-                            created_at: ts_to_datetime(r.created_at),
-                        })
+                        .map(trading_bot_summary_from_row)
                         .collect(),
                 ))
             }

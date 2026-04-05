@@ -556,6 +556,7 @@ pub struct AuthService {
     pub jwt_secret: String,
     pub cassandra: Arc<CassandraClient>,
     pub pg_pool: PgPool,
+    pub pg_read_pool: PgPool,
     pub valkey: Arc<ValkeyClient>,
     pub session_cache: Arc<SessionCache>,
     pub rate_limit_cache: Arc<RateLimitCache>,
@@ -566,6 +567,7 @@ impl AuthService {
         jwt_secret: String,
         cassandra: Arc<CassandraClient>,
         pg_pool: PgPool,
+        pg_read_pool: PgPool,
         valkey: Arc<ValkeyClient>,
     ) -> Self {
         let session_cache = Arc::new(SessionCache::new(valkey.clone()));
@@ -574,10 +576,19 @@ impl AuthService {
             jwt_secret,
             cassandra,
             pg_pool,
+            pg_read_pool,
             valkey,
             session_cache,
             rate_limit_cache,
         }
+    }
+
+    pub fn pg_writer(&self) -> &PgPool {
+        &self.pg_pool
+    }
+
+    pub fn pg_reader(&self) -> &PgPool {
+        &self.pg_read_pool
     }
 
     fn user_tier_cache_key(user_id: &str) -> String {

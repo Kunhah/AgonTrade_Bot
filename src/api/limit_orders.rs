@@ -157,7 +157,7 @@ pub async fn list_limit_orders(
         "#,
     )
     .bind(user_id)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -205,7 +205,7 @@ pub async fn get_limit_order(
     )
     .bind(user_id)
     .bind(order_id)
-    .fetch_optional(&app_state.pg_pool)
+    .fetch_optional(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;

@@ -558,7 +558,7 @@ pub async fn get_current_user(
         "SELECT billing_model, payment_mode, default_payment_method, allowed_payment_methods, performance_fee_bps, performance_fees_accrued, enterprise_config, amount_tradeable, amount_traded, monthly_volume_addon, tier FROM users WHERE id = $1",
     )
     .bind(user_id)
-    .fetch_optional(&app_state.pg_pool)
+    .fetch_optional(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -636,7 +636,7 @@ pub async fn get_volume_addon_options(
         "SELECT tier, billing_model, default_payment_method, allowed_payment_methods, amount_tradeable, amount_traded, monthly_volume_addon FROM users WHERE id = $1",
     )
     .bind(user_id)
-    .fetch_optional(&app_state.pg_pool)
+    .fetch_optional(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -656,7 +656,7 @@ pub async fn get_volume_addon_options(
         default_monthly_trade_volume_cap_for_tier(tier).unwrap_or(Decimal::ZERO)
     };
     let effective_monthly_cap = base_monthly_cap + monthly_volume_addon.max(Decimal::ZERO);
-    let pack_rows = load_volume_addon_catalog(&app_state.pg_pool, true).await?;
+    let pack_rows = load_volume_addon_catalog(app_state.pg_reader(), true).await?;
     let packs: Vec<Value> = pack_rows.iter().map(serialize_volume_addon_pack).collect();
 
     Ok(Json(json!({
@@ -851,7 +851,7 @@ pub async fn admin_list_users(
         "#,
     )
     .bind(limit)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -906,7 +906,7 @@ pub async fn admin_get_user(
         "#,
     )
     .bind(user_id)
-    .fetch_optional(&app_state.pg_pool)
+    .fetch_optional(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
@@ -938,7 +938,7 @@ pub async fn admin_list_user_audit_events(
     )
     .bind(user_id)
     .bind(limit)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -969,7 +969,7 @@ pub async fn admin_list_volume_addons(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let packs = load_volume_addon_catalog(&app_state.pg_pool, false).await?;
+    let packs = load_volume_addon_catalog(app_state.pg_reader(), false).await?;
     let serialized: Vec<Value> = packs.iter().map(serialize_volume_addon_pack).collect();
     Ok(Json(json!({
         "success": true,

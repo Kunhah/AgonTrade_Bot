@@ -5,12 +5,14 @@ pub mod valkey;
 pub use cassandra::CassandraClient;
 pub use valkey::{BotCacheValkey, BotState, RateLimitCache, SessionCache, ValkeyClient};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use sqlx::{
+    Row,
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::{str::FromStr, time::Duration};
+use tracing::{info, warn};
 
 pub async fn create_pool(database_url: &str) -> Result<PgPool> {
     let connect_options = PgConnectOptions::from_str(database_url)?
@@ -44,6 +46,118 @@ pub fn create_pool_disabled(database_url: &str) -> Result<PgPool> {
 
 pub async fn test_connection(pool: &PgPool) -> Result<()> {
     sqlx::query("SELECT 1").fetch_one(pool).await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PostgresPrimaryReplicationConfig {
+    pub in_recovery: bool,
+    pub wal_level: String,
+    pub max_wal_senders: i32,
+    pub max_replication_slots: i32,
+    pub synchronous_commit: String,
+    pub synchronous_standby_names: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PostgresReplicaStatus {
+    pub in_recovery: bool,
+    pub replay_lag_seconds: Option<f64>,
+}
+
+pub async fn inspect_primary_replication_config(
+    pool: &PgPool,
+) -> Result<PostgresPrimaryReplicationConfig> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            pg_is_in_recovery() AS in_recovery,
+            current_setting('wal_level') AS wal_level,
+            current_setting('max_wal_senders')::int AS max_wal_senders,
+            current_setting('max_replication_slots')::int AS max_replication_slots,
+            current_setting('synchronous_commit') AS synchronous_commit,
+            current_setting('synchronous_standby_names') AS synchronous_standby_names
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok(PostgresPrimaryReplicationConfig {
+        in_recovery: row.try_get("in_recovery")?,
+        wal_level: row.try_get("wal_level")?,
+        max_wal_senders: row.try_get("max_wal_senders")?,
+        max_replication_slots: row.try_get("max_replication_slots")?,
+        synchronous_commit: row.try_get("synchronous_commit")?,
+        synchronous_standby_names: row.try_get("synchronous_standby_names")?,
+    })
+}
+
+pub async fn inspect_replica_status(pool: &PgPool) -> Result<PostgresReplicaStatus> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            pg_is_in_recovery() AS in_recovery,
+            EXTRACT(EPOCH FROM (now() - pg_last_xact_replay_timestamp())) AS replay_lag_seconds
+        "#,
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok(PostgresReplicaStatus {
+        in_recovery: row.try_get("in_recovery")?,
+        replay_lag_seconds: row.try_get("replay_lag_seconds").ok(),
+    })
+}
+
+pub async fn validate_replication_topology(
+    primary: &PgPool,
+    replica: &PgPool,
+    strict_sync: bool,
+) -> Result<()> {
+    let primary_cfg = inspect_primary_replication_config(primary).await?;
+    if primary_cfg.in_recovery {
+        return Err(anyhow!("Primary Postgres pool points to a standby server"));
+    }
+    if primary_cfg.wal_level != "replica" && primary_cfg.wal_level != "logical" {
+        return Err(anyhow!(
+            "Primary wal_level={} is not valid for streaming replication",
+            primary_cfg.wal_level
+        ));
+    }
+    if primary_cfg.max_wal_senders <= 0 {
+        return Err(anyhow!("Primary max_wal_senders must be > 0 for replication"));
+    }
+    if primary_cfg.max_replication_slots <= 0 {
+        warn!("Primary max_replication_slots is 0; replication without slots is fragile");
+    }
+
+    let replica_status = inspect_replica_status(replica).await?;
+    if !replica_status.in_recovery {
+        return Err(anyhow!("Replica pool does not point to a standby server"));
+    }
+
+    info!(
+        "Postgres replica status: replay_lag_seconds={:?}",
+        replica_status.replay_lag_seconds
+    );
+
+    if strict_sync {
+        let sync_commit = primary_cfg.synchronous_commit.to_ascii_lowercase();
+        if sync_commit == "off" || sync_commit == "local" {
+            return Err(anyhow!(
+                "Strict replica consistency requires synchronous_commit not to be {}",
+                primary_cfg.synchronous_commit
+            ));
+        }
+        if primary_cfg.synchronous_standby_names.trim().is_empty() {
+            return Err(anyhow!(
+                "Strict replica consistency requires synchronous_standby_names to be configured"
+            ));
+        }
+    } else if primary_cfg.synchronous_standby_names.trim().is_empty() {
+        warn!("synchronous_standby_names is empty; replica reads are eventually consistent");
+    }
+
     Ok(())
 }
 

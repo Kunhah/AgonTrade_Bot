@@ -107,7 +107,7 @@ pub async fn list_orgs(
         "#,
     )
     .bind(user_id)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -128,7 +128,7 @@ pub async fn list_members(
         "SELECT org_id, user_id, role, status FROM org_memberships WHERE org_id = $1 ORDER BY created_at ASC",
     )
     .bind(org_id)
-    .fetch_all(&app_state.pg_pool)
+    .fetch_all(app_state.pg_reader())
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

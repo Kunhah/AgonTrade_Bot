@@ -9,6 +9,8 @@ services:
       - PORT=5000
       # PostgreSQL
       - POSTGRES_DATABASE_URL=postgresql://${POSTGRES_USER:?POSTGRES_USER not set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}@postgres:${POSTGRES_PORT:-5432}/${POSTGRES_DB:?POSTGRES_DB not set}
+      - POSTGRES_READ_REPLICA_URL=${POSTGRES_READ_REPLICA_URL:-postgresql://${POSTGRES_USER:?POSTGRES_USER not set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}@postgres-replica:${POSTGRES_PORT:-5432}/${POSTGRES_DB:?POSTGRES_DB not set}}
+      - POSTGRES_STRICT_REPLICA_CONSISTENCY=${POSTGRES_STRICT_REPLICA_CONSISTENCY:-false}
       - PGUSER=${POSTGRES_USER:?POSTGRES_USER not set}
       - PGPASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
       - PGHOST=postgres
@@ -30,6 +32,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      postgres-replica:
+        condition: service_healthy
       cassandra:
         condition: service_healthy
       valkey:
@@ -44,6 +48,27 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB not set}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:-replicator_password}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=replica"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "max_replication_slots=10"
+      - "-c"
+      - "wal_keep_size=1024MB"
+      - "-c"
+      - "hot_standby=on"
+      - "-c"
+      - "hot_standby_feedback=on"
+      - "-c"
+      - "shared_preload_libraries=pg_stat_statements"
+      - "-c"
+      - "synchronous_commit=on"
     ports:
       - "5432:5432"
     healthcheck:
@@ -53,6 +78,45 @@ services:
       retries: 5
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/01-init-replication.sh:/docker-entrypoint-initdb.d/01-init-replication.sh:ro
+    restart: unless-stopped
+
+  postgres-replica:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB not set}
+      POSTGRES_PRIMARY_HOST: postgres
+      POSTGRES_PRIMARY_PORT: ${POSTGRES_PORT:-5432}
+      POSTGRES_REPLICATION_USER: ${POSTGRES_REPLICATION_USER:-replicator}
+      POSTGRES_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:-replicator_password}
+      POSTGRES_REPLICATION_SLOT: ${POSTGRES_REPLICATION_SLOT:-postgres_replica_slot}
+      POSTGRES_REPLICA_APP_NAME: postgres-replica
+      PGDATA: /var/lib/postgresql/data
+    entrypoint:
+      - /bin/bash
+      - /usr/local/bin/replica-entrypoint.sh
+    command:
+      - "postgres"
+      - "-c"
+      - "hot_standby=on"
+      - "-c"
+      - "hot_standby_feedback=on"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} && psql -U $${POSTGRES_USER} -d $${POSTGRES_DB} -tAc 'SELECT pg_is_in_recovery()' | grep -q t"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./docker/postgres/replica-entrypoint.sh:/usr/local/bin/replica-entrypoint.sh:ro
     restart: unless-stopped
 
   cassandra:
@@ -89,5 +153,6 @@ services:
 
 volumes:
   postgres_data:
+  postgres_replica_data:
   cassandra_data:
   valkey_data:
