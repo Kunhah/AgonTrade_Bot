@@ -168,6 +168,13 @@ impl BotGrpcService {
             winning_trades,
         }
     }
+
+    fn forwardable_proxy_header(key: &str) -> bool {
+        !matches!(
+            key.trim().to_ascii_lowercase().as_str(),
+            "" | "authorization" | "cookie" | "host" | "connection" | "content-length"
+        )
+    }
 }
 
 fn extract_cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
@@ -437,6 +444,7 @@ impl BotService for BotGrpcService {
     }
 
     async fn proxy(&self, req: Request<ProxyRequest>) -> Result<Response<ProxyResponse>, Status> {
+        let _claims = self.authenticate(&req).await?;
         let metadata = req.metadata().clone();
         let payload = req.into_inner();
 
@@ -466,7 +474,9 @@ impl BotService for BotGrpcService {
         }
 
         for (k, v) in payload.headers {
-            builder = builder.header(k, v);
+            if Self::forwardable_proxy_header(&k) {
+                builder = builder.header(k, v);
+            }
         }
 
         if !payload.body.is_empty() {

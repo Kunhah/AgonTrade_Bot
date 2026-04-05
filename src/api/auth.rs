@@ -1,9 +1,10 @@
 use axum::{
+    body::{to_bytes, Body},
     Json as JsonBody,
-    extract::Extension,
-    http::{HeaderMap, Request, StatusCode},
+    extract::{Extension, Request, State},
+    http::{HeaderMap, Request as HttpRequest, StatusCode},
     middleware::Next,
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -11,16 +12,21 @@ use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{AppState, lead_scoring};
 use crate::models::{LoginRequest, User};
+use crate::security::auth::AuthService;
 use crate::security::auth::{
     extract_bearer_token, generate_jwt_token, validate_access_token, validate_refresh_token,
 };
 use crate::security::crypto::verify_password_secure;
+
+const LOGIN_ATTEMPT_WINDOW_SECONDS: u64 = 300;
+const LOGIN_ATTEMPT_MAX_BODY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, FromRow)]
 struct AuthUserRow {
@@ -38,6 +44,46 @@ pub struct LoginResponse {
     pub username: String,
     pub tier: i32,
     pub token: String,
+}
+
+pub async fn login_rate_limit_middleware(
+    State(auth_service): State<Arc<AuthService>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let (parts, body) = request.into_parts();
+    let body_bytes = to_bytes(body, LOGIN_ATTEMPT_MAX_BODY_BYTES)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    let login_request = serde_json::from_slice::<LoginRequest>(&body_bytes).ok();
+    let fingerprint = login_attempt_fingerprint(&parts.headers, login_request.as_ref());
+    let limit = login_attempt_limit();
+
+    let (allowed, _) = auth_service
+        .rate_limit_cache
+        .check_and_increment(
+            &fingerprint,
+            "login_attempt",
+            limit,
+            LOGIN_ATTEMPT_WINDOW_SECONDS,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if !allowed {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": "Rate limit exceeded",
+                "message": "Too many login attempts. Please wait before trying again."
+            })),
+        )
+            .into_response());
+    }
+
+    let request = HttpRequest::from_parts(parts, Body::from(body_bytes));
+    Ok(next.run(request).await)
 }
 
 pub async fn login(
@@ -174,6 +220,46 @@ fn hash_token(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn login_attempt_fingerprint(headers: &HeaderMap, request: Option<&LoginRequest>) -> Uuid {
+    let username = request
+        .map(|payload| payload.username.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    let ip = login_request_ip(headers).unwrap_or_else(|| "unknown".to_string());
+    let mut hasher = Sha256::new();
+    hasher.update(format!("login:{username}:{ip}").as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(bytes)
+}
+
+fn login_request_ip(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn login_attempt_limit() -> u64 {
+    std::env::var("LOGIN_ATTEMPT_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(10)
 }
 
 pub async fn auth_middleware(

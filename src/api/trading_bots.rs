@@ -17,6 +17,7 @@ use scylla::value::CqlDecimal;
 use crate::{
     api::AppState,
     api::lead_scoring,
+    database::BotState,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     models::{CreateTradingBot, PositionSizingMode, TradingBot, TradingBotSummary, UpdateTradingBot},
     security::auth::{
@@ -264,7 +265,7 @@ pub fn available_indicators() -> Vec<IndicatorDescriptor> {
 }
 
 fn ml_allowed_for_tier(tier: &UserTier) -> bool {
-    matches!(tier, UserTier::VIP | UserTier::Enterprise)
+    matches!(tier, UserTier::VIP | UserTier::Fund | UserTier::Enterprise)
 }
 
 #[derive(Debug, Deserialize)]
@@ -371,7 +372,7 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     };
 
-    Ok(TradingBot {
+    let mut bot = TradingBot {
         id: row.id,
         user_id: row.user_id,
         strategy_id: row.strategy_id,
@@ -438,7 +439,69 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         indicator_config: row
             .indicator_config
             .and_then(|cfg| serde_json::from_str(&cfg).ok()),
-    })
+    };
+
+    if let Ok(Some(state)) = app_state.bot_cache.get_bot(&bot_id).await {
+        apply_live_bot_state(&mut bot, &state);
+    }
+
+    Ok(bot)
+}
+
+fn apply_live_bot_state(bot: &mut TradingBot, state: &BotState) {
+    bot.instance_id = state.instance_id.clone();
+    bot.heartbeat_at = ts_to_datetime_opt(state.heartbeat_at);
+    bot.lease_expires_at = ts_to_datetime_opt(state.lease_expires_at);
+    bot.last_signal_at = ts_to_datetime_opt(state.last_signal_at);
+}
+
+async fn cache_bot_preserving_live_state(
+    app_state: &AppState,
+    bot: &TradingBot,
+) -> Result<(), StatusCode> {
+    let live_state = app_state
+        .bot_cache
+        .get_bot(&bot.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Some(existing) = live_state.as_ref() {
+        if !bot.is_active {
+            if let Some(instance_id) = existing.instance_id.as_deref() {
+                let _ = app_state
+                    .bot_cache
+                    .release_bot_lock(&bot.id, instance_id)
+                    .await;
+                let _ = app_state
+                    .bot_cache
+                    .remove_instance_bot(instance_id, &bot.id)
+                    .await;
+            }
+            let _ = app_state.bot_cache.clear_bot_lease(&bot.id).await;
+        }
+    }
+
+    let state = if let Some(existing) = live_state {
+        BotState {
+            instance_id: if bot.is_active { existing.instance_id } else { None },
+            heartbeat_at: if bot.is_active { existing.heartbeat_at } else { None },
+            lease_expires_at: if bot.is_active {
+                existing.lease_expires_at
+            } else {
+                None
+            },
+            last_signal_at: existing.last_signal_at,
+            ..BotState::from_trading_bot(bot, None)
+        }
+    } else {
+        BotState::from_trading_bot(bot, bot.instance_id.clone())
+    };
+
+    app_state
+        .bot_cache
+        .set_bot(&state)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn load_ml_model_snapshot(
@@ -464,7 +527,7 @@ pub async fn get_ml_features(
     if !ml_allowed_for_tier(&claims.tier) {
         return Ok(Json(serde_json::json!({
             "success": false,
-            "error": "ML bots are restricted to VIP and Enterprise tiers"
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
         })));
     }
 
@@ -484,7 +547,7 @@ pub async fn train_ml_model(
     if !ml_allowed_for_tier(&claims.tier) {
         return Ok(Json(serde_json::json!({
             "success": false,
-            "error": "ML bots are restricted to VIP and Enterprise tiers"
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
         })));
     }
 
@@ -539,7 +602,7 @@ pub async fn predict_ml(
     if !ml_allowed_for_tier(&claims.tier) {
         return Ok(Json(serde_json::json!({
             "success": false,
-            "error": "ML bots are restricted to VIP and Enterprise tiers"
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
         })));
     }
 
@@ -1250,7 +1313,7 @@ pub async fn create_bot(
     if ml_requested && !ml_allowed_for_tier(&claims.tier) {
         return Ok(Json(serde_json::json!({
             "success": false,
-            "error": "ML bots are restricted to VIP and Enterprise tiers"
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
         })));
     }
 
@@ -1443,13 +1506,7 @@ pub async fn create_bot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
-        let _ = app_state
-            .bot_cache
-            .set_bot(&crate::database::BotState::from_trading_bot(
-                &bot,
-                bot.instance_id.clone(),
-            ))
-            .await;
+        let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
     lead_scoring::track_user_event_best_effort(
@@ -1511,7 +1568,7 @@ pub async fn get_bot(
         from_cassandra_decimal(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     };
 
-    let bot = TradingBot {
+    let mut bot = TradingBot {
         id: row.id,
         user_id: row.user_id,
         strategy_id: row.strategy_id,
@@ -1579,6 +1636,10 @@ pub async fn get_bot(
             .indicator_config
             .and_then(|cfg| serde_json::from_str(&cfg).ok()),
     };
+
+    if let Ok(Some(state)) = app_state.bot_cache.get_bot(&bot_id).await {
+        apply_live_bot_state(&mut bot, &state);
+    }
 
     Ok(Json(bot))
 }
@@ -1652,7 +1713,7 @@ pub async fn update_bot(
     if ml_requested && !ml_allowed_for_tier(&claims.tier) {
         return Ok(Json(json!({
             "success": false,
-            "error": "ML bots are restricted to VIP and Enterprise tiers"
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
         })));
     }
 
@@ -1808,13 +1869,7 @@ pub async fn update_bot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
-        let _ = app_state
-            .bot_cache
-            .set_bot(&crate::database::BotState::from_trading_bot(
-                &bot,
-                bot.instance_id.clone(),
-            ))
-            .await;
+        let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
     Ok(Json(json!({
@@ -1857,6 +1912,18 @@ pub async fn delete_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Ok(Some(existing)) = app_state.bot_cache.get_bot(&bot_id).await {
+        if let Some(instance_id) = existing.instance_id.as_deref() {
+            let _ = app_state
+                .bot_cache
+                .release_bot_lock(&bot_id, instance_id)
+                .await;
+            let _ = app_state
+                .bot_cache
+                .remove_instance_bot(instance_id, &bot_id)
+                .await;
+        }
+    }
     let _ = app_state.bot_cache.delete_bot(&bot_id, &owner_id).await;
 
     Ok(Json(json!({
@@ -1933,13 +2000,7 @@ pub async fn start_bot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
-        let _ = app_state
-            .bot_cache
-            .set_bot(&crate::database::BotState::from_trading_bot(
-                &bot,
-                bot.instance_id.clone(),
-            ))
-            .await;
+        let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
     Ok(Json(json!({
@@ -1981,13 +2042,7 @@ pub async fn stop_bot(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
-        let _ = app_state
-            .bot_cache
-            .set_bot(&crate::database::BotState::from_trading_bot(
-                &bot,
-                bot.instance_id.clone(),
-            ))
-            .await;
+        let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
     Ok(Json(json!({

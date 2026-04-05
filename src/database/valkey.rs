@@ -131,6 +131,7 @@ pub struct BotState {
     pub is_active: bool,
     pub instance_id: Option<String>,
     pub heartbeat_at: Option<i64>,
+    pub lease_expires_at: Option<i64>,
     pub last_signal_at: Option<i64>,
 }
 
@@ -145,8 +146,9 @@ impl BotState {
             created_at: Some(bot.created_at.timestamp_millis()),
             is_active: bot.is_active,
             instance_id,
-            heartbeat_at: bot.heartbeat_at.map(|ts| ts.timestamp()),
-            last_signal_at: bot.last_signal_at.map(|ts| ts.timestamp()),
+            heartbeat_at: bot.heartbeat_at.map(|ts| ts.timestamp_millis()),
+            lease_expires_at: bot.lease_expires_at.map(|ts| ts.timestamp_millis()),
+            last_signal_at: bot.last_signal_at.map(|ts| ts.timestamp_millis()),
         }
     }
 }
@@ -394,12 +396,29 @@ impl BotCacheValkey {
     }
 
     pub async fn update_bot_heartbeat(&self, bot_id: &Uuid) -> Result<()> {
+        self.update_bot_lease(bot_id, None, chrono::Utc::now().timestamp_millis(), None)
+            .await
+    }
+
+    pub async fn update_bot_lease(
+        &self,
+        bot_id: &Uuid,
+        instance_id: Option<String>,
+        heartbeat_at_ms: i64,
+        lease_expires_at_ms: Option<i64>,
+    ) -> Result<()> {
         let mut conn = self.valkey.get_conn().await?;
         let key = Self::bot_key(bot_id);
 
         if let Some(value) = conn.get::<_, Option<String>>(&key).await? {
             if let Ok(mut bot) = serde_json::from_str::<BotState>(&value) {
-                bot.heartbeat_at = Some(chrono::Utc::now().timestamp());
+                if let Some(instance_id) = instance_id {
+                    bot.instance_id = Some(instance_id);
+                }
+                bot.heartbeat_at = Some(heartbeat_at_ms);
+                if let Some(lease_expires_at_ms) = lease_expires_at_ms {
+                    bot.lease_expires_at = Some(lease_expires_at_ms);
+                }
                 let new_value = serde_json::to_string(&bot)?;
                 if bot.is_active {
                     let _: () = conn
@@ -418,9 +437,37 @@ impl BotCacheValkey {
         Ok(())
     }
 
+    pub async fn clear_bot_lease(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::bot_key(bot_id);
+
+        if let Some(value) = conn.get::<_, Option<String>>(&key).await? {
+            if let Ok(mut bot) = serde_json::from_str::<BotState>(&value) {
+                bot.instance_id = None;
+                bot.heartbeat_at = None;
+                bot.lease_expires_at = None;
+                let new_value = serde_json::to_string(&bot)?;
+                if bot.is_active {
+                    let _: () = conn
+                        .set_ex(&key, &new_value, self.bot_active_ttl_seconds)
+                        .await?;
+                } else {
+                    let _: () = redis::cmd("SET")
+                        .arg(&key)
+                        .arg(&new_value)
+                        .arg("KEEPTTL")
+                        .query_async(&mut *conn)
+                        .await?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn set_bot_signal(&self, bot_id: &Uuid, signal_type: &str) -> Result<()> {
         if let Some(mut bot) = self.get_bot(bot_id).await? {
-            bot.last_signal_at = Some(chrono::Utc::now().timestamp());
+            bot.last_signal_at = Some(chrono::Utc::now().timestamp_millis());
             self.set_bot(&bot).await?;
         }
 

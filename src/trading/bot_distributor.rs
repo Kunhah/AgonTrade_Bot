@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
@@ -78,14 +78,6 @@ struct TradingBotRow {
     created_at: i64,
     updated_at: i64,
     indicator_config: Option<String>,
-}
-
-#[derive(Debug, DeserializeRow)]
-struct LeaseRow {
-    id: Uuid,
-    user_id: Uuid,
-    instance_id: Option<String>,
-    lease_expires_at: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -201,42 +193,10 @@ impl BotDistributor {
     }
 
     pub async fn reclaim_orphaned_bots(&self) -> Result<()> {
-        info!("🔄 Reclaiming orphaned bots for instance {}", self.instance_manager.get_instance_id());
-        let query = r#"
-            SELECT id, user_id, instance_id, toUnixTimestamp(lease_expires_at) AS lease_expires_at
-            FROM trading_bots
-            WHERE is_active = true
-            ALLOW FILTERING
-        "#;
-
-        let rows: Vec<LeaseRow> = self.cassandra
-            .execute_typed(query, (), Consistency::Quorum)
-            .await
-            .inspect_err(|e| error!("❌ Failed to load bots for reclamation: {:?}", e))
-            .context("Failed to load bots for reclamation")?;
-
-        debug!("🔍 Found {} active bots to check for reclamation", rows.len());
-
-        let now_ms = Utc::now().timestamp_millis();
-
-        for row in rows {
-            if let Some(expires_at) = row.lease_expires_at {
-                if expires_at <= now_ms {
-                    let clear_q = "UPDATE trading_bots SET instance_id = null, heartbeat_at = null, lease_expires_at = null WHERE id = ?";
-                    self.cassandra
-                        .execute_void(clear_q, (row.id,), Consistency::Quorum)
-                        .await
-                        .context("Failed to clear expired bot lease")?;
-
-                    if let Some(instance_id) = row.instance_id.as_ref() {
-                        let _ = self.bot_cache.remove_instance_bot(instance_id, &row.id).await;
-                    }
-                } else {
-                    debug!("⏱️ Keeping lease for bot {} (expires_at={} now={})", row.id, expires_at, now_ms);
-                }
-            }
-        }
-
+        info!(
+            "🔄 Valkey-first bot distribution enabled for instance {}",
+            self.instance_manager.get_instance_id()
+        );
         Ok(())
     }
 
@@ -256,7 +216,7 @@ impl BotDistributor {
             api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
             timeframe, leverage, margin_type, position_side,
             profit, total_trades, winning_trades,
-            instance_id,
+                   instance_id,
             toUnixTimestamp(heartbeat_at) AS heartbeat_at,
             toUnixTimestamp(lease_expires_at) AS lease_expires_at,
             toUnixTimestamp(last_signal_at) AS last_signal_at,
@@ -275,21 +235,11 @@ impl BotDistributor {
             .context("Failed to fetch active bots")?;
 
         let instance_id = self.instance_manager.get_instance_id().to_string();
-        let now_ms = Utc::now().timestamp_millis();
         let mut claimed = Vec::new();
 
         for row in rows {
-            // Skip bots whose lease is still valid
-            if let Some(expires_at) = row.lease_expires_at {
-                if expires_at > now_ms && row.instance_id.is_some() {
-                    debug!("⏩ Skipping bot {} (lease held until {})", row.id, expires_at);
-                    continue;
-                }
-            }
-
             let bot_id = row.id;
 
-            // Distributed lock in Valkey to avoid double-claiming
             let acquired = self
                 .bot_cache
                 .acquire_bot_lock(&bot_id, &instance_id, self.lease_seconds)
@@ -301,27 +251,13 @@ impl BotDistributor {
                 continue;
             }
 
+            let now_ms = Utc::now().timestamp_millis();
             let lease_expires_at = now_ms + (self.lease_seconds as i64 * 1000);
-            let heartbeat_at = now_ms;
+            let mut bot = Self::row_to_bot(row)?;
+            bot.instance_id = Some(instance_id.clone());
+            bot.heartbeat_at = DateTime::from_timestamp_millis(now_ms);
+            bot.lease_expires_at = DateTime::from_timestamp_millis(lease_expires_at);
 
-            let update_q = "UPDATE trading_bots SET instance_id = ?, heartbeat_at = ?, lease_expires_at = ? WHERE id = ?";
-            self.cassandra
-                .execute_void(
-                    update_q,
-                    (
-                        instance_id.clone(),
-                        heartbeat_at,
-                        lease_expires_at,
-                        bot_id,
-                    ),
-                    Consistency::Quorum,
-                )
-                .await
-                .context("Failed to mark bot as claimed")?;
-
-            let bot = Self::row_to_bot(row)?;
-
-            // Cache the bot for cross-instance visibility
             self.bot_cache
                 .set_bot(&crate::database::BotState::from_trading_bot(
                     &bot,
@@ -360,26 +296,22 @@ impl BotDistributor {
                 .unwrap_or(false);
 
             if extended {
-                let update_q =
-                    "UPDATE trading_bots SET heartbeat_at = ?, lease_expires_at = ? WHERE id = ?";
-                self.cassandra
-                    .execute_void(update_q, (now_ms, lease_expires_at, bot_id), Consistency::Quorum)
-                    .await
-                    .context("Failed to update bot heartbeat")?;
-
-                let _ = self.bot_cache.update_bot_heartbeat(&bot_id).await;
+                let _ = self
+                    .bot_cache
+                    .update_bot_lease(
+                        &bot_id,
+                        Some(instance_id.clone()),
+                        now_ms,
+                        Some(lease_expires_at),
+                    )
+                    .await;
+                let _ = self.bot_cache.add_instance_bot(&instance_id, &bot_id).await;
             } else {
-                // Lost the lock, release assignment
-                let clear_q = "UPDATE trading_bots SET instance_id = null, heartbeat_at = null, lease_expires_at = null WHERE id = ?";
-                self.cassandra
-                    .execute_void(clear_q, (bot_id,), Consistency::Quorum)
-                    .await
-                    .context("Failed to release bot after lock loss")?;
-
                 let _ = self
                     .bot_cache
                     .remove_instance_bot(&instance_id, &bot_id)
                     .await;
+                let _ = self.bot_cache.clear_bot_lease(&bot_id).await;
             }
         }
 

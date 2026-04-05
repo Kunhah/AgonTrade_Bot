@@ -37,17 +37,17 @@ tower-http = { version = "0.6.8", features = ["fs", "cors"] }
 hyper = { version = "1.8.1", features = ["server"] }
 
 # HTTP client
-reqwest = { version = "0.13.2", features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12.24", features = ["json", "rustls-tls"] }
 rustls = "0.23.37"
 clearscreen = "4.0.6"
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "chrono", "uuid", "migrate", "macros", "rust_decimal"] }
-scylla = "1.5.0"  # Cassandra/ScyllaDB async driver for time-series trading data
+scylla = "1.4.1"  # Cassandra/ScyllaDB async driver for time-series trading data
 
 # Serialization
 serde = { version = "1.0.219", features = ["derive"] }
-serde_json = "1.0.149"
+serde_json = "1.0.140"
 serde_urlencoded = "0.7"
 
 # Cryptography
@@ -60,11 +60,11 @@ aes-gcm = "0.10.3"
 rand = "0.10.0"
 
 # Time and utility
-chrono = { version = "0.4.44", features = ["serde"] }
+chrono = { version = "0.4.40", features = ["serde"] }
 uuid = { version = "1.22.0", features = ["v4", "serde"] }
 once_cell = "1.21.3"
 lazy_static = "1.4.0"
-hostname = "0.4.2"
+hostname = "0.4"
 argon2 = "0.5"
 jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
 
@@ -81,22 +81,22 @@ csv = "1.1.6"
 async-trait = "0.1.88"
 
 # Error handling
-anyhow = "1.0.102"
+anyhow = "1.0"
 thiserror = "2.0.18"
 
 # Logging
-tracing = "0.1.44"
-tracing-subscriber = "0.3.23"
+tracing = "0.1"
+tracing-subscriber = "0.3"
 
 # Math for Monte Carlo simulation
 statrs = "0.18.0"
 
 # Additional dependencies for decimal operations
-rust_decimal = { version = "1.40.0", features = ["serde-with-str", "db-postgres"] }
-rust_decimal_macros = "1.40.0"
+rust_decimal = { version = "1.0", features = ["serde-with-str", "db-postgres"] }
+rust_decimal_macros = "1.0"
 
 # Regex for validation
-regex = "1.12.3"
+regex = "1.11"
 
 # Web3 and Ethereum integration
 ethers = { version = "2.0", features = ["abigen", "rustls", "ws"] }
@@ -115,17 +115,22 @@ redis = { version = "1.0.5", features = ["tokio-comp", "connection-manager"] }
 bb8 = "0.9.1"
 
 # GraphQL for real-time data updates (replacing WebSockets)
-async-graphql = { version = "7.2.1", features = ["dataloader"] }
-async-graphql-axum = "7.2.1"
-tokio-stream = { version = "0.1.18", features = ["sync"] }
+async-graphql = { version = "=7.0.17", features = ["dataloader"] }
+async-graphql-axum = "=7.0.17"
+async-graphql-derive = "=7.0.17"
+async-graphql-parser = "=7.0.17"
+async-graphql-value = "=7.0.17"
+tokio-stream = { version = "0.1", features = ["sync"] }
 
 # gRPC (internal + gRPC-web for frontend)
-tonic = { version = "0.14.5", features = ["transport"] }
-tonic-web = "0.14.5"
-prost = "0.14.3"
+tonic = { version = "0.14.2", features = ["transport"] }
+tonic-web = "0.14.2"
+prost = "0.14.1"
+tonic-prost = "0.14.2"
 
 [build-dependencies]
-tonic-build = "0.14.5"
+tonic-build = "0.14.2"
+tonic-prost-build = "0.14.2"
 
 # Solana blockchain integration (TODO: Add for production on-chain swaps)
 # solana-sdk = "2.1"

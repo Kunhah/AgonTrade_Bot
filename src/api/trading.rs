@@ -178,7 +178,7 @@ fn decimal_from_u16_bps(bps: u16) -> Decimal {
 fn is_higher_tier_execution_enabled(tier: &UserTier) -> bool {
     matches!(
         tier,
-        UserTier::Advanced | UserTier::VIP | UserTier::Enterprise
+        UserTier::Advanced | UserTier::VIP | UserTier::Fund | UserTier::Enterprise
     )
 }
 

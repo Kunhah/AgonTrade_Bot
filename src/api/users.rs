@@ -339,6 +339,7 @@ fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
         3 => Some(Decimal::from(60000)),
         4 => Some(Decimal::from(250000)),
         5 => Some(Decimal::from(1_000_000)),
+        6 => Some(Decimal::from(5_000_000)),
         _ => None,
     }
 }
@@ -1658,7 +1659,8 @@ fn tier_to_label(tier: i32) -> &'static str {
         2 => "pro",
         3 => "advanced",
         4 => "vip",
-        5 => "enterprise",
+        5 => "fund",
+        6 => "enterprise",
         _ => "starter",
     }
 }

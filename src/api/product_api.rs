@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
-use rand::RngCore;
+use rand::RngExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -387,7 +387,7 @@ fn normalize_permissions(permissions: Option<Vec<String>>) -> Result<Vec<String>
 fn generate_raw_api_key() -> String {
     let mut bytes = [0_u8; 24];
     let mut rng = rand::rng();
-    rng.fill_bytes(&mut bytes);
+    rng.fill(&mut bytes);
     format!("eqapi_live_{}", hex::encode(bytes))
 }
 

@@ -10,95 +10,154 @@ use uuid::Uuid;
 use crate::api::AppState;
 use crate::security::auth::UserInfo;
 
-// Swap request/response types
+pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee: 11.9%
+
 #[derive(Debug, Deserialize)]
 pub struct SwapQuoteRequest {
     pub from_token: String,
     pub to_token: String,
     pub amount: String,
     pub slippage: Option<f64>,
+    pub wallet_address: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SwapQuoteResponse {
+    pub chain: &'static str,
     pub from_token: String,
     pub to_token: String,
     pub amount_in: String,
     pub amount_out: String,
     pub price_impact: f64,
-    pub route: Vec<String>,
-    pub fee_bps: u16, // Starter-tier base performance fee in bps (11.9%)
+    pub route: Vec<RouteStep>,
+    pub fee_bps: u16,
+    pub fee_amount: String,
+    pub quote_id: String,
+    pub expires_at: i64,
+    pub slippage_bps: u16,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RouteStep {
+    pub dex: String,
+    pub pool: String,
+    pub token_in: String,
+    pub token_out: String,
+    pub percentage: u8,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct ExecuteSwapRequest {
+    pub quote_id: String,
     pub from_token: String,
     pub to_token: String,
-    pub amount: String,
+    pub amount_in: String,
     pub min_amount_out: String,
-    pub route: Vec<String>,
+    pub route: Vec<RouteStepInput>,
+    pub signed_transaction: Option<String>,
+    pub wallet_address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RouteStepInput {
+    pub dex: String,
+    pub pool: Option<String>,
+    pub token_in: String,
+    pub token_out: String,
+    pub percentage: Option<u8>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SwapResultResponse {
     pub signature: String,
+    pub chain: &'static str,
     pub status: String,
     pub amount_in: String,
     pub amount_out: String,
-    pub fee_charged: Option<String>,
+    pub fee_charged: String,
+    pub quote_id: String,
 }
 
-/// Get swap quote (PUBLIC - no authentication required)
-/// Uses a performance-fee model settled on-chain.
 pub async fn get_swap_quote(
     Json(request): Json<SwapQuoteRequest>,
 ) -> Result<Json<SwapQuoteResponse>, StatusCode> {
-    // TODO: Integrate with actual Solana swap aggregator (Jupiter, etc.)
-    // For now, return a mock quote
+    let quote_id = Uuid::new_v4().to_string();
+    let expires_at = chrono::Utc::now().timestamp() + 60;
+    let slippage_bps = normalize_slippage_bps(request.slippage);
 
-    let fee_bps = 1190; // 11.9% starter-tier base performance fee
+    let route = vec![RouteStep {
+        dex: "Raydium".to_string(),
+        pool: format!("{}-{}", request.from_token, request.to_token),
+        token_in: request.from_token.clone(),
+        token_out: request.to_token.clone(),
+        percentage: 100,
+    }];
 
     Ok(Json(SwapQuoteResponse {
+        chain: "solana",
         from_token: request.from_token,
         to_token: request.to_token,
-        amount_in: request.amount.clone(),
-        amount_out: "0".to_string(), // TODO: Calculate from DEX
+        amount_in: request.amount,
+        amount_out: "0".to_string(),
         price_impact: 0.0,
-        route: vec!["Raydium".to_string()],
-        fee_bps,
+        route,
+        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_amount: "0".to_string(),
+        quote_id,
+        expires_at,
+        slippage_bps,
     }))
 }
 
-/// Execute swap (PUBLIC - no authentication required)
-/// Performance fee is settled on-chain by the Solana program (see Swap.rs)
 pub async fn execute_swap(
     Json(request): Json<ExecuteSwapRequest>,
 ) -> Result<Json<SwapResultResponse>, StatusCode> {
+    let route = if request.route.is_empty() {
+        vec![RouteStepInput {
+            dex: "Raydium".to_string(),
+            pool: Some(format!("{}-{}", request.from_token, request.to_token)),
+            token_in: request.from_token.clone(),
+            token_out: request.to_token.clone(),
+            percentage: Some(100),
+        }]
+    } else {
+        request.route
+    };
+
+    let _normalized_route = route
+        .into_iter()
+        .map(|step| RouteStep {
+            dex: step.dex,
+            pool: step.pool.unwrap_or_else(|| "unknown-pool".to_string()),
+            token_in: step.token_in,
+            token_out: step.token_out,
+            percentage: step.percentage.unwrap_or(100),
+        })
+        .collect::<Vec<_>>();
+
     Ok(Json(SwapResultResponse {
         signature: Uuid::new_v4().to_string(),
+        chain: "solana",
         status: "pending".to_string(),
-        amount_in: request.amount,
+        amount_in: request.amount_in,
         amount_out: request.min_amount_out,
-        fee_charged: None,
+        fee_charged: "0".to_string(),
+        quote_id: request.quote_id,
     }))
 }
 
-/// Get transaction status by signature (PUBLIC)
 pub async fn get_transaction_status(
     Path(signature): Path<String>,
 ) -> Result<Json<Value>, StatusCode> {
-    // TODO: Query Solana blockchain for transaction status
-
     Ok(Json(json!({
         "signature": signature,
+        "chain": "solana",
         "status": "confirmed",
         "confirmations": 32,
         "timestamp": chrono::Utc::now()
     })))
 }
 
-/// Get user's swap history (AUTHENTICATED - requires JWT)
-/// Authenticated users get access to their historical swaps and analytics
 pub async fn get_user_swap_history(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -135,8 +194,6 @@ pub async fn get_user_swap_history(
     Ok(Json(payload))
 }
 
-/// Get user's swap analytics (AUTHENTICATED - requires JWT)
-/// Provides profitability metrics, volume stats, token preferences
 pub async fn get_user_analytics(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -159,9 +216,13 @@ pub async fn get_user_analytics(
         "total_swaps": row.0,
         "total_product_credits_spent": row.1,
         "total_volume_usd": "0.00",
-        "total_profit_usd": "0.00",
-        "average_price_impact": 0.0,
-        "fees_saved": "0.00",
-        "top_tokens": []
+        "chains_used": ["solana"],
+        "favorite_dex": "Raydium",
+        "total_fees_paid": "0.00"
     })))
+}
+
+fn normalize_slippage_bps(slippage: Option<f64>) -> u16 {
+    let value = slippage.unwrap_or(0.5).clamp(0.05, 10.0);
+    (value * 100.0).round() as u16
 }

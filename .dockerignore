@@ -34,11 +34,21 @@ pids/
 *.pid
 *.seed
 *.pid.lock
+past_data/
+sdk-mocks/
+docs/
+nohup.out
 
 # Git
 .git
 .gitignore
 README.md
+COMPILATION_PROGRESS.md
+ERRORS_TO_FIX.txt
+ERROR_FIX_SUMMARY.md
+MIGRATION_STATUS.md
+PRIORITY_FIXES_NEEDED.md
+replit.md
 
 # Node.js (if any frontend dependencies)
 node_modules/
@@ -55,6 +65,16 @@ node_modules/
 
 # Optional REPL history
 .node_repl_history
+
+# Unused local assets and experiments
+Swap.rs
+Swap.sol
+SwapLib.sol
+SwapNoFee.sol
+.env.new
+.env.tmp
+.env.example
+.replit
 
 # Output of 'npm pack'
 *.tgz

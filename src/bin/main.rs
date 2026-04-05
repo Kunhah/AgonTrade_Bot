@@ -196,8 +196,9 @@ async fn main() -> Result<()> {
         info!("🧠 gRPC server listening on port {}", grpc_port);
         if let Err(err) = Server::builder()
             .accept_http1(true)
+            .layer(tonic_web::GrpcWebLayer::new())
             .layer(grpc_cors)
-            .add_service(tonic_web::enable(grpc_service))
+            .add_service(grpc_service)
             .serve(grpc_addr)
             .await
         {

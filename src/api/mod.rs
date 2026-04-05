@@ -68,16 +68,7 @@ pub fn create_router(
     // Fees can use a tiered performance-fee model (Starter 11.9% -> VIP 19.9%; enterprise custom)
     let public_routes = Router::new()
         .route("/health", get(health_check))
-        .route("/api/auth/login", post(auth::login))
         .route("/api/auth/register", post(free_tier::register_free_tier))
-        .route(
-            "/api/internal/users/subscription-tier",
-            post(users::internal_sync_subscription_tier),
-        )
-        .route(
-            "/api/internal/users/mirror",
-            post(users::internal_upsert_mirror_user),
-        )
         // Fee and tier information (public)
         .route("/api/fees", get(public_trading::get_fee_info))
         .route("/api/tiers", get(free_tier::get_all_tiers_info))
@@ -125,6 +116,21 @@ pub fn create_router(
 
     // Create protected routes with JWT authentication and tier-based rate limiting
     let protected_routes = Router::new()
+        .route(
+            "/api/auth/login",
+            post(auth::login).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                auth::login_rate_limit_middleware,
+            )),
+        )
+        .route(
+            "/api/internal/users/subscription-tier",
+            post(users::internal_sync_subscription_tier),
+        )
+        .route(
+            "/api/internal/users/mirror",
+            post(users::internal_upsert_mirror_user),
+        )
         // User management endpoints
         .route("/api/users", post(users::create_user))
         .route("/api/users/me", get(users::get_current_user))

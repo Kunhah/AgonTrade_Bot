@@ -106,7 +106,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             },
             {
                 "name": "Basic",
-                "price_usd": 29.0,
+                "price_usd": 27.70,
                 "active_bots": 3,
                 "api_calls_per_day": 800,
                 "backtests_per_day": 10,
@@ -130,7 +130,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             },
             {
                 "name": "Pro",
-                "price_usd": 79.0,
+                "price_usd": 77.70,
                 "active_bots": 10,
                 "api_calls_per_day": 8000,
                 "backtests_per_day": 50,
@@ -154,7 +154,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             },
             {
                 "name": "Advanced",
-                "price_usd": 149.0,
+                "price_usd": 147.70,
                 "active_bots": 25,
                 "api_calls_per_day": 40000,
                 "backtests_per_day": 200,
@@ -178,7 +178,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             },
             {
                 "name": "VIP",
-                "price_usd": 299.0,
+                "price_usd": 277.70,
                 "active_bots": 50,
                 "api_calls_per_day": 150000,
                 "backtests_per_day": 1000,
@@ -202,7 +202,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             },
             {
                 "name": "Fund",
-                "price_usd": 499.0,
+                "price_usd": 477.70,
                 "active_bots": 100,
                 "api_calls_per_day": 500000,
                 "backtests_per_day": 5000,

@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use chrono::{DateTime, Utc};
-use rand::Rng;
+use rand::{Rng, RngExt};
 use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
 use scylla::{DeserializeRow, statement::Consistency, value::CqlDecimal};
 use serde::{Deserialize, Serialize};
@@ -498,9 +498,9 @@ fn mean_std(values: &[f64]) -> (f64, f64) {
 }
 
 fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
-    let u1 = rng.random::<f64>().clamp(1e-12, 1.0);
+    let u1 = rng.random::<f64>().clamp(1e-12_f64, 1.0_f64);
     let u2 = rng.random::<f64>();
-    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    (-2.0_f64 * u1.ln()).sqrt() * (2.0_f64 * std::f64::consts::PI * u2).cos()
 }
 
 fn run_monte_carlo(
