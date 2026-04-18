@@ -1,17 +1,18 @@
+use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
-    AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest, OrderResponse, OrderSide,
-    OrderStatus, OrderType, Position, TimeInForce, WebSocketSignal,
+    AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
+    OrderResponse, Position, QuoteSignal, WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
-use futures_util::{StreamExt, SinkExt};
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use std::time::Duration;
 
 pub struct KuCoinBroker {
     client: Client,
@@ -23,7 +24,7 @@ pub struct KuCoinBroker {
 impl KuCoinBroker {
     pub fn new(api_key: String, secret_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_low_latency_client(),
             api_key,
             secret_key,
             base_url: "https://api.kucoin.com".to_string(),
@@ -121,7 +122,10 @@ impl Broker for KuCoinBroker {
     }
 
     async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
-        let url = format!("{}/api/v1/market/orderbook/level1?symbol={}", self.base_url, symbol);
+        let url = format!(
+            "{}/api/v1/market/orderbook/level1?symbol={}",
+            self.base_url, symbol
+        );
         let resp: Value = self.client.get(url).send().await?.json().await?;
         let data = resp.get("data").ok_or("Missing market data")?;
 
@@ -159,7 +163,12 @@ impl Broker for KuCoinBroker {
         Err("KuCoin leverage not implemented".into())
     }
 
-    async fn get_klines(&self, symbol: &str, interval: &str, limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
+    async fn get_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<u32>,
+    ) -> BrokerResult<Vec<Kline>> {
         let mapped = Self::map_interval(interval);
         let url = format!(
             "{}/api/v1/market/candles?type={}&symbol={}&limit={}",
@@ -169,9 +178,7 @@ impl Broker for KuCoinBroker {
             limit.unwrap_or(200)
         );
         let resp: Value = self.client.get(url).send().await?.json().await?;
-        let data = resp["data"]
-            .as_array()
-            .ok_or("Missing candle data")?;
+        let data = resp["data"].as_array().ok_or("Missing candle data")?;
 
         let candles = data
             .iter()
@@ -209,7 +216,11 @@ impl Broker for KuCoinBroker {
         let connect_id = Uuid::new_v4().to_string();
         let ws_url = format!("{endpoint}?token={token}&connectId={connect_id}");
 
-        let topic = format!("/market/candles:{}_{}", symbol, Self::map_interval(timeframe));
+        let topic = format!(
+            "/market/candles:{}_{}",
+            symbol,
+            Self::map_interval(timeframe)
+        );
         let symbol = symbol.to_string();
         let timeframe = timeframe.to_string();
 
@@ -228,12 +239,15 @@ impl Broker for KuCoinBroker {
                             "response": true
                         });
 
-                        if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await {
+                        if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await
+                        {
                             println!("⚠️ KuCoin subscribe failed: {}", e);
                             continue;
                         }
 
-                        let mut ping_timer = tokio::time::interval(Duration::from_millis(ping_interval.saturating_sub(500)));
+                        let mut ping_timer = tokio::time::interval(Duration::from_millis(
+                            ping_interval.saturating_sub(500),
+                        ));
 
                         loop {
                             tokio::select! {
@@ -321,6 +335,106 @@ impl Broker for KuCoinBroker {
                         println!("❌ KuCoin WebSocket connection failed: {}", e);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn start_quote_websocket(
+        &self,
+        symbol: &str,
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> BrokerResult<()> {
+        let (endpoint, token, ping_interval) = self.fetch_ws_token().await?;
+        let connect_id = Uuid::new_v4().to_string();
+        let ws_url = format!("{endpoint}?token={token}&connectId={connect_id}");
+        let topic = format!("/market/ticker:{symbol}");
+        let symbol = symbol.to_string();
+
+        tokio::spawn(async move {
+            loop {
+                match connect_with_retry(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        let (mut write, mut read) = ws_stream.split();
+                        let sub_msg = json!({
+                            "id": connect_id,
+                            "type": "subscribe",
+                            "topic": topic,
+                            "privateChannel": false,
+                            "response": true
+                        });
+
+                        if write
+                            .send(Message::Text(sub_msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
+
+                        let mut ping_timer = tokio::time::interval(Duration::from_millis(
+                            ping_interval.saturating_sub(500),
+                        ));
+
+                        loop {
+                            tokio::select! {
+                                _ = ping_timer.tick() => {
+                                    let ping = json!({"id": chrono::Utc::now().timestamp_millis().to_string(), "type": "ping"});
+                                    if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(json_msg) = serde_json::from_str::<Value>(&text) {
+                                                if json_msg.get("type").and_then(|v| v.as_str()) == Some("message") {
+                                                    let Some(data) = json_msg.get("data") else {
+                                                        continue;
+                                                    };
+                                                    let best_bid = data["bestBid"].as_str().and_then(|v| v.parse().ok());
+                                                    let best_ask = data["bestAsk"].as_str().and_then(|v| v.parse().ok());
+                                                    let best_bid_size = data["bestBidSize"].as_str().and_then(|v| v.parse().ok()).unwrap_or(Decimal::ONE);
+                                                    let best_ask_size = data["bestAskSize"].as_str().and_then(|v| v.parse().ok()).unwrap_or(Decimal::ONE);
+
+                                                    if let (Some(bid_price), Some(ask_price)) = (best_bid, best_ask) {
+                                                        let signal = QuoteSignal {
+                                                            symbol: symbol.clone(),
+                                                            bid_price,
+                                                            ask_price,
+                                                            bid_size: best_bid_size,
+                                                            ask_size: best_ask_size,
+                                                            timestamp: chrono::Utc::now(),
+                                                            broker_type: BrokerType::KuCoin,
+                                                        };
+
+                                                        if signal_sender.send(signal).is_err() {
+                                                            return;
+                                                        }
+                                                    }
+                                                } else if json_msg.get("type").and_then(|v| v.as_str()) == Some("ping") {
+                                                    let pong = json!({"id": json_msg.get("id").cloned().unwrap_or(Value::Null), "type": "pong"});
+                                                    if write.send(Message::Text(pong.to_string().into())).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if write.send(Message::Pong(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
         });

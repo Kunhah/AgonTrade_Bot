@@ -21,12 +21,24 @@ pub struct CreateTradeOrder {
     pub bot_id: Uuid,
     pub order_type: String,
     pub quantity: Decimal,
-    pub order_side: String, // MARKET, LIMIT
+    #[serde(alias = "order_side")]
+    pub execution_type: String, // MARKET, LIMIT, STOP, STOP_LIMIT
+    pub price: Option<Decimal>,
+    pub stop_price: Option<Decimal>,
+    /// Optional semantic reason for SELL exits.
+    /// Accepted values include: stop_loss, take_profit, trailing_stop, manual, signal, risk.
+    pub exit_reason: Option<String>,
     pub enable_mev_protection: Option<bool>,
     pub enable_slippage_minimization: Option<bool>,
     pub max_slippage_bps: Option<u16>,
     pub execution_slices: Option<u8>,
     pub mev_price_guard_bps: Option<u16>,
+}
+
+impl CreateTradeOrder {
+    pub fn execution_type(&self) -> &str {
+        &self.execution_type
+    }
 }
 
 #[derive(Debug, Serialize)]

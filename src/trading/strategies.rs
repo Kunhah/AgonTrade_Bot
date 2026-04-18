@@ -435,10 +435,10 @@ impl EnhancedTradingStrategy {
         let mut sell_signal = Decimal::ZERO;
 
         // Golden Cross / Death Cross
-        if ema_short > ema_long {
+        if ema_short > ema_long && ema_long != Decimal::ZERO {
             let strength = ((ema_short - ema_long) / ema_long) * Decimal::from(100);
             buy_signal += strength.min(Decimal::from(3));
-        } else if ema_long > ema_short {
+        } else if ema_long > ema_short && ema_short != Decimal::ZERO {
             let strength = ((ema_long - ema_short) / ema_short) * Decimal::from(100);
             sell_signal += strength.min(Decimal::from(3));
         }
@@ -501,10 +501,10 @@ impl EnhancedTradingStrategy {
         let mut sell_signal = Decimal::ZERO;
 
         // MACD line above signal line is bullish
-        if macd_line > signal_line {
+        if macd_line > signal_line && signal_line.abs() > Decimal::ZERO {
             let strength = ((macd_line - signal_line) / signal_line.abs()).min(Decimal::from(2));
             buy_signal += strength;
-        } else if signal_line > macd_line {
+        } else if signal_line > macd_line && macd_line.abs() > Decimal::ZERO {
             let strength = ((signal_line - macd_line) / macd_line.abs()).min(Decimal::from(2));
             sell_signal += strength;
         }
@@ -546,6 +546,9 @@ impl EnhancedTradingStrategy {
     // VWAP Strategy
     fn calculate_vwap_strategy(&self, _bot: &TradingBot, current_price: Decimal) -> Option<(Decimal, Decimal)> {
         let vwap = self.calculator.calculate_vwap()?;
+        if vwap == Decimal::ZERO {
+            return Some((Decimal::ZERO, Decimal::ZERO));
+        }
 
         let mut buy_signal = Decimal::ZERO;
         let mut sell_signal = Decimal::ZERO;
@@ -608,8 +611,12 @@ impl EnhancedTradingStrategy {
         }
 
         let lookback = self.params.roc_period;
-        let recent_prices: Vec<Decimal> = self.calculator.prices.iter().rev().take(lookback).cloned().collect();
-        let mean_price = recent_prices.iter().sum::<Decimal>() / Decimal::from(recent_prices.len());
+        let start = self.calculator.prices.len() - lookback;
+        let mean_price = self.calculator.prices.range(start..).copied().sum::<Decimal>()
+            / Decimal::from(lookback);
+        if mean_price == Decimal::ZERO {
+            return Some((Decimal::ZERO, Decimal::ZERO));
+        }
         
         let mut buy_signal = Decimal::ZERO;
         let mut sell_signal = Decimal::ZERO;
@@ -633,6 +640,9 @@ impl EnhancedTradingStrategy {
         }
 
         let past = *self.calculator.prices.get(self.calculator.prices.len() - 1 - self.params.momentum_period)?;
+        if past == Decimal::ZERO {
+            return Some((Decimal::ZERO, Decimal::ZERO));
+        }
         let momentum = current_price - past;
 
         let mut buy_signal = Decimal::ZERO;

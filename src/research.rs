@@ -1,0 +1,1943 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{Result, anyhow};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use rand::{Rng, RngExt};
+use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::brokers::Kline;
+use crate::models::{IndicatorConfig, MlConfig, PositionSizingMode, TradingBot};
+use crate::trading::strategies::{EnhancedTradingStrategy, IndicatorParams};
+
+#[derive(Debug, Clone)]
+pub struct HistoricalDataConfig<'a> {
+    pub data_dir: &'a str,
+    pub timeframe: &'a str,
+    pub symbol: &'a str,
+    pub csv: Option<&'a HistoricalCsvConfig>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BacktestConfig {
+    pub initial_balance: f64,
+    pub short_window: usize,
+    pub long_window: usize,
+    pub broker_fee_bps: f64,
+    pub slippage_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BacktestReport {
+    pub symbol: String,
+    pub timeframe: String,
+    pub candles: usize,
+    pub initial_balance: f64,
+    pub final_balance: f64,
+    pub return_pct: f64,
+    pub total_trades: u32,
+    pub round_trips: u32,
+    pub winning_trades: u32,
+    pub losing_trades: u32,
+    pub win_rate: f64,
+    pub profit_loss: f64,
+    pub max_drawdown: f64,
+    pub sharpe_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MonteCarloConfig {
+    pub initial_balance: f64,
+    pub iterations: usize,
+    pub horizon_steps: usize,
+    pub broker_fee_bps: f64,
+    pub slippage_bps: f64,
+    pub trades_per_step: f64,
+    pub mu: Option<f64>,
+    pub sigma: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MonteCarloReport {
+    pub symbol: String,
+    pub timeframe: String,
+    pub candles: usize,
+    pub calibrated_mu: f64,
+    pub calibrated_sigma: f64,
+    pub iterations: usize,
+    pub horizon_steps: usize,
+    pub initial_balance: f64,
+    pub final_balance_avg: f64,
+    pub final_balance_std: f64,
+    pub final_balance_min: f64,
+    pub final_balance_p05: f64,
+    pub final_balance_p25: f64,
+    pub final_balance_p50: f64,
+    pub final_balance_p75: f64,
+    pub final_balance_p95: f64,
+    pub final_balance_max: f64,
+    pub max_drawdown: f64,
+    pub win_rate: f64,
+    pub loss_rate: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub outcome_histogram: Vec<(f64, f64, usize)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoricalRunnerConfig {
+    pub data_dir: String,
+    pub data_path: Option<String>,
+    pub symbol: String,
+    pub timeframe: String,
+    pub max_candles: Option<usize>,
+    pub csv: HistoricalCsvConfig,
+    pub bot: HistoricalBotConfig,
+    pub backtest: BacktestRunSettings,
+    pub monte_carlo: MonteCarloRunSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoricalCsvConfig {
+    pub path: Option<String>,
+    pub provider: String,
+    pub has_headers: Option<bool>,
+    pub delimiter: Option<String>,
+    pub open_time_column: Option<String>,
+    pub open_column: Option<String>,
+    pub high_column: Option<String>,
+    pub low_column: Option<String>,
+    pub close_column: Option<String>,
+    pub volume_column: Option<String>,
+    pub close_time_column: Option<String>,
+    pub timestamp_format: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedCsvConfig {
+    has_headers: bool,
+    delimiter: u8,
+    open_time_column: ColumnSelector,
+    open_column: ColumnSelector,
+    high_column: ColumnSelector,
+    low_column: ColumnSelector,
+    close_column: ColumnSelector,
+    volume_column: ColumnSelector,
+    close_time_column: Option<ColumnSelector>,
+    timestamp_format: String,
+}
+
+#[derive(Debug, Clone)]
+enum ColumnSelector {
+    Index(usize),
+    Header(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HistoricalEventProfile {
+    pub config_load_ms: u128,
+    pub csv_load_ms: u128,
+    pub backtest_ms: u128,
+    pub monte_carlo_ms: u128,
+    pub candles_loaded: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoricalBotConfig {
+    pub name: String,
+    pub broker: String,
+    pub watchlist: Vec<String>,
+    pub only_best_signal: bool,
+    pub is_minimal: bool,
+    pub simulation_mode: bool,
+    pub sensitivity_buy: f64,
+    pub sensitivity_sell: f64,
+    pub threshold: f64,
+    pub quantity: f64,
+    pub position_sizing_mode: String,
+    pub balance_allocation_pct: Option<f64>,
+    pub risk_per_trade_pct: Option<f64>,
+    pub stop_loss_partial: f64,
+    pub stop_loss_lower_half_average: f64,
+    pub stop_loss_last: f64,
+    pub stop_loss_trailing_start: f64,
+    pub stop_loss_trailing_end: f64,
+    pub take_profit_partial: f64,
+    pub take_profit_lower_half_average: f64,
+    pub take_profit_last: f64,
+    pub take_profit_trailing_start: f64,
+    pub take_profit_trailing_end: f64,
+    pub ema_short_period: i32,
+    pub ema_long_period: i32,
+    pub bollinger_period: i32,
+    pub signal_period: i32,
+    pub tenkan_period: i32,
+    pub kijun_period: i32,
+    pub senkou_span_b_period: i32,
+    pub chikou_span_period: i32,
+    pub ema_exponent: f64,
+    pub bollinger_exponent: f64,
+    pub macd_exponent: f64,
+    pub rsi_exponent: f64,
+    pub vwap_exponent: f64,
+    pub ichimoku_exponent: f64,
+    pub selling_exponent: f64,
+    pub leverage: Option<i32>,
+    pub margin_type: Option<String>,
+    pub position_side: Option<String>,
+    pub indicator_config: HistoricalIndicatorConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoricalIndicatorConfig {
+    pub sma_weight: f64,
+    pub ema_weight: f64,
+    pub wma_weight: f64,
+    pub hma_weight: f64,
+    pub vwma_weight: f64,
+    pub macd_weight: f64,
+    pub adx_weight: f64,
+    pub parabolic_sar_weight: f64,
+    pub ichimoku_weight: f64,
+    pub supertrend_weight: f64,
+    pub rsi_weight: f64,
+    pub stoch_rsi_weight: f64,
+    pub mfi_weight: f64,
+    pub cci_weight: f64,
+    pub momentum_weight: f64,
+    pub roc_weight: f64,
+    pub bollinger_weight: f64,
+    pub atr_weight: f64,
+    pub keltner_weight: f64,
+    pub donchian_weight: f64,
+    pub obv_weight: f64,
+    pub vwap_weight: f64,
+    pub volume_osc_weight: f64,
+    pub cmf_weight: f64,
+    pub support_resistance_weight: f64,
+    pub pivot_points_weight: f64,
+    pub fibonacci_weight: f64,
+    pub candles_weight: f64,
+    pub ml_weight: f64,
+    pub bollinger_stddev: Option<f64>,
+    pub macd_fast: Option<usize>,
+    pub macd_slow: Option<usize>,
+    pub macd_signal: Option<usize>,
+    pub rsi_period: Option<usize>,
+    pub rsi_overbought: Option<f64>,
+    pub rsi_oversold: Option<f64>,
+    pub stoch_rsi_period: Option<usize>,
+    pub stoch_overbought: Option<f64>,
+    pub stoch_oversold: Option<f64>,
+    pub mfi_period: Option<usize>,
+    pub mfi_overbought: Option<f64>,
+    pub mfi_oversold: Option<f64>,
+    pub cci_period: Option<usize>,
+    pub cci_overbought: Option<f64>,
+    pub cci_oversold: Option<f64>,
+    pub momentum_period: Option<usize>,
+    pub roc_period: Option<usize>,
+    pub adx_period: Option<usize>,
+    pub adx_trend_threshold: Option<f64>,
+    pub supertrend_period: Option<usize>,
+    pub supertrend_multiplier: Option<f64>,
+    pub atr_period: Option<usize>,
+    pub keltner_multiplier: Option<f64>,
+    pub donchian_period: Option<usize>,
+    pub volume_osc_short: Option<usize>,
+    pub volume_osc_long: Option<usize>,
+    pub cmf_period: Option<usize>,
+    pub support_resistance_lookback: Option<usize>,
+    pub ml_config: HistoricalMlConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HistoricalMlConfig {
+    pub enabled: bool,
+    pub feature_keys: Vec<String>,
+    pub data_timeframe: Option<String>,
+    pub data_dir: Option<String>,
+    pub horizon: Option<usize>,
+    pub min_samples: Option<usize>,
+    pub epochs: Option<usize>,
+    pub learning_rate: Option<f64>,
+    pub batch_size: Option<usize>,
+    pub l2_regularization: Option<f64>,
+    pub validation_split: Option<f64>,
+    pub early_stop_patience: Option<usize>,
+    pub label_clip: Option<f64>,
+    pub prediction_threshold: Option<f64>,
+    pub signal_weight: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BacktestRunSettings {
+    pub initial_balance: f64,
+    pub broker_fee_bps: f64,
+    pub slippage_bps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonteCarloRunSettings {
+    pub initial_balance: f64,
+    pub iterations: usize,
+    pub horizon_steps: usize,
+    pub broker_fee_bps: f64,
+    pub slippage_bps: f64,
+    pub trades_per_step: f64,
+    pub mu: Option<f64>,
+    pub sigma: Option<f64>,
+}
+
+impl Default for HistoricalRunnerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: format!("{}/past_data", env!("CARGO_MANIFEST_DIR")),
+            data_path: None,
+            symbol: "BTCUSDT".to_string(),
+            timeframe: "5m".to_string(),
+            max_candles: Some(1_500),
+            csv: HistoricalCsvConfig::default(),
+            bot: HistoricalBotConfig::default(),
+            backtest: BacktestRunSettings::default(),
+            monte_carlo: MonteCarloRunSettings::default(),
+        }
+    }
+}
+
+impl Default for HistoricalCsvConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            provider: "epochalquant".to_string(),
+            has_headers: None,
+            delimiter: None,
+            open_time_column: None,
+            open_column: None,
+            high_column: None,
+            low_column: None,
+            close_column: None,
+            volume_column: None,
+            close_time_column: None,
+            timestamp_format: None,
+        }
+    }
+}
+
+impl Default for HistoricalBotConfig {
+    fn default() -> Self {
+        Self {
+            name: "Historical Test Bot".to_string(),
+            broker: "binance_spot".to_string(),
+            watchlist: Vec::new(),
+            only_best_signal: false,
+            is_minimal: false,
+            simulation_mode: true,
+            sensitivity_buy: 1.0,
+            sensitivity_sell: 1.0,
+            threshold: 0.95,
+            quantity: 100.0,
+            position_sizing_mode: "fixed_quantity".to_string(),
+            balance_allocation_pct: Some(0.10),
+            risk_per_trade_pct: Some(0.02),
+            stop_loss_partial: 0.05,
+            stop_loss_lower_half_average: 0.05,
+            stop_loss_last: 0.05,
+            stop_loss_trailing_start: 0.02,
+            stop_loss_trailing_end: 0.01,
+            take_profit_partial: 0.10,
+            take_profit_lower_half_average: 0.15,
+            take_profit_last: 0.20,
+            take_profit_trailing_start: 0.05,
+            take_profit_trailing_end: 0.03,
+            ema_short_period: 200,
+            ema_long_period: 1000,
+            bollinger_period: 250,
+            signal_period: 9,
+            tenkan_period: 9,
+            kijun_period: 26,
+            senkou_span_b_period: 52,
+            chikou_span_period: 26,
+            ema_exponent: 1.0,
+            bollinger_exponent: 1.15,
+            macd_exponent: 1.25,
+            rsi_exponent: 1.15,
+            vwap_exponent: 3.0,
+            ichimoku_exponent: 1.5,
+            selling_exponent: 2.5,
+            leverage: None,
+            margin_type: None,
+            position_side: None,
+            indicator_config: HistoricalIndicatorConfig::default(),
+        }
+    }
+}
+
+impl Default for HistoricalIndicatorConfig {
+    fn default() -> Self {
+        Self {
+            sma_weight: 0.5,
+            ema_weight: 1.0,
+            wma_weight: 0.0,
+            hma_weight: 0.0,
+            vwma_weight: 0.0,
+            macd_weight: 1.0,
+            adx_weight: 0.7,
+            parabolic_sar_weight: 0.0,
+            ichimoku_weight: 1.0,
+            supertrend_weight: 0.6,
+            rsi_weight: 1.0,
+            stoch_rsi_weight: 0.5,
+            mfi_weight: 0.4,
+            cci_weight: 0.4,
+            momentum_weight: 0.5,
+            roc_weight: 0.5,
+            bollinger_weight: 1.0,
+            atr_weight: 0.0,
+            keltner_weight: 0.4,
+            donchian_weight: 0.4,
+            obv_weight: 0.3,
+            vwap_weight: 1.0,
+            volume_osc_weight: 0.4,
+            cmf_weight: 0.4,
+            support_resistance_weight: 0.5,
+            pivot_points_weight: 0.3,
+            fibonacci_weight: 0.0,
+            candles_weight: 0.3,
+            ml_weight: 0.0,
+            bollinger_stddev: Some(2.0),
+            macd_fast: Some(12),
+            macd_slow: Some(26),
+            macd_signal: Some(9),
+            rsi_period: Some(14),
+            rsi_overbought: Some(70.0),
+            rsi_oversold: Some(30.0),
+            stoch_rsi_period: Some(14),
+            stoch_overbought: Some(80.0),
+            stoch_oversold: Some(20.0),
+            mfi_period: Some(14),
+            mfi_overbought: Some(80.0),
+            mfi_oversold: Some(20.0),
+            cci_period: Some(20),
+            cci_overbought: Some(100.0),
+            cci_oversold: Some(-100.0),
+            momentum_period: Some(10),
+            roc_period: Some(10),
+            adx_period: Some(14),
+            adx_trend_threshold: Some(20.0),
+            supertrend_period: Some(10),
+            supertrend_multiplier: Some(2.0),
+            atr_period: Some(14),
+            keltner_multiplier: Some(1.5),
+            donchian_period: Some(20),
+            volume_osc_short: Some(5),
+            volume_osc_long: Some(14),
+            cmf_period: Some(20),
+            support_resistance_lookback: Some(50),
+            ml_config: HistoricalMlConfig::default(),
+        }
+    }
+}
+
+impl Default for HistoricalMlConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            feature_keys: vec![
+                "ema_short".to_string(),
+                "ema_long".to_string(),
+                "rsi".to_string(),
+                "macd_hist".to_string(),
+                "bollinger_pct".to_string(),
+                "vwap".to_string(),
+            ],
+            data_timeframe: Some("5m".to_string()),
+            data_dir: Some(format!("{}/past_data", env!("CARGO_MANIFEST_DIR"))),
+            horizon: Some(1),
+            min_samples: Some(200),
+            epochs: Some(200),
+            learning_rate: Some(0.01),
+            batch_size: Some(64),
+            l2_regularization: Some(0.0001),
+            validation_split: Some(0.2),
+            early_stop_patience: Some(12),
+            label_clip: Some(0.2),
+            prediction_threshold: Some(0.002),
+            signal_weight: Some(1.0),
+        }
+    }
+}
+
+impl Default for BacktestRunSettings {
+    fn default() -> Self {
+        Self {
+            initial_balance: 10_000.0,
+            broker_fee_bps: 6.0,
+            slippage_bps: 10.0,
+        }
+    }
+}
+
+impl Default for MonteCarloRunSettings {
+    fn default() -> Self {
+        Self {
+            initial_balance: 10_000.0,
+            iterations: 100,
+            horizon_steps: 288,
+            broker_fee_bps: 6.0,
+            slippage_bps: 10.0,
+            trades_per_step: 0.15,
+            mu: None,
+            sigma: None,
+        }
+    }
+}
+
+impl HistoricalRunnerConfig {
+    pub fn from_path(path: &str) -> Result<Self> {
+        let contents = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&contents)?)
+    }
+
+    pub fn write_example(path: &str) -> Result<()> {
+        let template = serde_json::to_string_pretty(&Self::default())?;
+        fs::write(path, template)?;
+        Ok(())
+    }
+}
+
+impl HistoricalCsvConfig {
+    fn resolved(&self) -> Result<ResolvedCsvConfig> {
+        let provider = self.provider.trim().to_ascii_lowercase();
+        let preset = match provider.as_str() {
+            "epochalquant" | "custom" => ResolvedCsvConfig {
+                has_headers: false,
+                delimiter: b',',
+                open_time_column: ColumnSelector::Index(0),
+                open_column: ColumnSelector::Index(1),
+                high_column: ColumnSelector::Index(2),
+                low_column: ColumnSelector::Index(3),
+                close_column: ColumnSelector::Index(4),
+                volume_column: ColumnSelector::Index(5),
+                close_time_column: Some(ColumnSelector::Index(6)),
+                timestamp_format: "unix_ms".to_string(),
+            },
+            "yahoo" | "google" | "quandl" => ResolvedCsvConfig {
+                has_headers: true,
+                delimiter: b',',
+                open_time_column: ColumnSelector::Header("Date".to_string()),
+                open_column: ColumnSelector::Header("Open".to_string()),
+                high_column: ColumnSelector::Header("High".to_string()),
+                low_column: ColumnSelector::Header("Low".to_string()),
+                close_column: ColumnSelector::Header("Close".to_string()),
+                volume_column: ColumnSelector::Header("Volume".to_string()),
+                close_time_column: None,
+                timestamp_format: "%Y-%m-%d".to_string(),
+            },
+            "ninjatrader" => ResolvedCsvConfig {
+                has_headers: true,
+                delimiter: b',',
+                open_time_column: ColumnSelector::Header("Time".to_string()),
+                open_column: ColumnSelector::Header("Open".to_string()),
+                high_column: ColumnSelector::Header("High".to_string()),
+                low_column: ColumnSelector::Header("Low".to_string()),
+                close_column: ColumnSelector::Header("Close".to_string()),
+                volume_column: ColumnSelector::Header("Volume".to_string()),
+                close_time_column: None,
+                timestamp_format: "%Y-%m-%d %H:%M:%S".to_string(),
+            },
+            other => {
+                return Err(anyhow!(
+                    "Unsupported csv provider '{}'. Use epochalquant, yahoo, google, quandl, ninjatrader, or custom.",
+                    other
+                ));
+            }
+        };
+
+        Ok(ResolvedCsvConfig {
+            has_headers: self.has_headers.unwrap_or(preset.has_headers),
+            delimiter: self
+                .delimiter
+                .as_deref()
+                .and_then(|value| value.as_bytes().first().copied())
+                .unwrap_or(preset.delimiter),
+            open_time_column: self
+                .open_time_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.open_time_column),
+            open_column: self
+                .open_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.open_column),
+            high_column: self
+                .high_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.high_column),
+            low_column: self
+                .low_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.low_column),
+            close_column: self
+                .close_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.close_column),
+            volume_column: self
+                .volume_column
+                .as_deref()
+                .map(parse_column_selector)
+                .transpose()?
+                .unwrap_or(preset.volume_column),
+            close_time_column: match self.close_time_column.as_deref() {
+                Some(value) => Some(parse_column_selector(value)?),
+                None => preset.close_time_column,
+            },
+            timestamp_format: self
+                .timestamp_format
+                .clone()
+                .unwrap_or(preset.timestamp_format),
+        })
+    }
+}
+
+pub fn load_klines_from_runner_config(config: &HistoricalRunnerConfig) -> Result<Vec<Kline>> {
+    let csv = HistoricalCsvConfig {
+        path: config.data_path.clone().or_else(|| config.csv.path.clone()),
+        ..config.csv.clone()
+    };
+    load_klines_from_csv(HistoricalDataConfig {
+        data_dir: &config.data_dir,
+        timeframe: &config.timeframe,
+        symbol: &config.symbol,
+        csv: Some(&csv),
+    })
+}
+
+pub fn load_klines_from_csv(config: HistoricalDataConfig<'_>) -> Result<Vec<Kline>> {
+    let schema = config
+        .csv
+        .cloned()
+        .unwrap_or_default()
+        .resolved()?;
+    let files = resolve_csv_files(&config)?;
+    let mut candles = Vec::new();
+
+    for file in files {
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(schema.has_headers)
+            .delimiter(schema.delimiter)
+            .from_path(&file)?;
+        let header_map = if schema.has_headers {
+            Some(build_header_index(reader.headers()?))
+        } else {
+            None
+        };
+
+        for record in reader.records() {
+            let record = record?;
+            if let Some(candle) = parse_kline_record(&record, header_map.as_ref(), &schema, config.timeframe) {
+                candles.push(candle);
+            }
+        }
+    }
+
+    if candles.is_empty() {
+        Err(anyhow!(
+            "Past data was empty for {} {}",
+            config.symbol,
+            config.timeframe
+        ))
+    } else {
+        candles.sort_by_key(|candle| candle.open_time);
+        Ok(candles)
+    }
+}
+
+fn resolve_csv_files(config: &HistoricalDataConfig<'_>) -> Result<Vec<PathBuf>> {
+    if let Some(csv) = config.csv.and_then(|csv| csv.path.as_deref()) {
+        let path = PathBuf::from(csv);
+        if !path.exists() {
+            return Err(anyhow!("CSV path does not exist: {}", path.display()));
+        }
+        return Ok(vec![path]);
+    }
+
+    let symbol_dir = Path::new(config.data_dir)
+        .join(config.timeframe)
+        .join(config.symbol);
+    if !symbol_dir.exists() {
+        return Err(anyhow!("No past data found at {}", symbol_dir.display()));
+    }
+
+    let mut files: Vec<PathBuf> = fs::read_dir(&symbol_dir)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("csv"))
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+fn build_header_index(headers: &csv::StringRecord) -> HashMap<String, usize> {
+    headers
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.trim().to_ascii_lowercase(), idx))
+        .collect()
+}
+
+fn parse_column_selector(value: &str) -> Result<ColumnSelector> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("CSV column selector cannot be empty"));
+    }
+    if let Ok(index) = trimmed.parse::<usize>() {
+        Ok(ColumnSelector::Index(index))
+    } else {
+        Ok(ColumnSelector::Header(trimmed.to_string()))
+    }
+}
+
+fn get_record_value<'a>(
+    record: &'a csv::StringRecord,
+    headers: Option<&HashMap<String, usize>>,
+    selector: &ColumnSelector,
+) -> Option<&'a str> {
+    match selector {
+        ColumnSelector::Index(index) => record.get(*index),
+        ColumnSelector::Header(name) => headers
+            .and_then(|map| map.get(&name.to_ascii_lowercase()).copied())
+            .and_then(|index| record.get(index)),
+    }
+}
+
+fn parse_kline_record(
+    record: &csv::StringRecord,
+    headers: Option<&HashMap<String, usize>>,
+    schema: &ResolvedCsvConfig,
+    timeframe: &str,
+) -> Option<Kline> {
+    let open_time_raw = get_record_value(record, headers, &schema.open_time_column)?;
+    let open_time = parse_timestamp_value(open_time_raw, &schema.timestamp_format)?;
+    let open = get_record_value(record, headers, &schema.open_column).and_then(parse_decimal)?;
+    let high = get_record_value(record, headers, &schema.high_column).and_then(parse_decimal)?;
+    let low = get_record_value(record, headers, &schema.low_column).and_then(parse_decimal)?;
+    let close = get_record_value(record, headers, &schema.close_column).and_then(parse_decimal)?;
+    let volume = get_record_value(record, headers, &schema.volume_column).and_then(parse_decimal)?;
+    let close_time = schema
+        .close_time_column
+        .as_ref()
+        .and_then(|selector| get_record_value(record, headers, selector))
+        .and_then(|value| parse_timestamp_value(value, &schema.timestamp_format))
+        .unwrap_or_else(|| open_time.saturating_add(timeframe_to_millis(timeframe)));
+
+    Some(Kline {
+        open_time,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        close_time,
+    })
+}
+
+pub fn run_backtest_on_klines(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    config: BacktestConfig,
+) -> Result<BacktestReport> {
+    let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
+        run_ma_crossover_backtest(
+            klines,
+            config.initial_balance,
+            config.short_window,
+            config.long_window,
+            config.broker_fee_bps,
+            config.slippage_bps,
+        )
+        .ok_or_else(|| anyhow!("Backtest failed due to invalid inputs or insufficient data"))?;
+
+    let profit_loss = final_balance - config.initial_balance;
+    let win_rate = if total_trades > 0 {
+        winning_trades as f64 / total_trades as f64
+    } else {
+        0.0
+    };
+
+    Ok(BacktestReport {
+        symbol: symbol.to_string(),
+        timeframe: timeframe.to_string(),
+        candles: klines.len(),
+        initial_balance: config.initial_balance,
+        final_balance,
+        return_pct: ((final_balance / config.initial_balance) - 1.0) * 100.0,
+        total_trades,
+        round_trips: total_trades / 2,
+        winning_trades,
+        losing_trades,
+        win_rate,
+        profit_loss,
+        max_drawdown,
+        sharpe_ratio,
+    })
+}
+
+pub fn run_backtest_from_csv(
+    data: HistoricalDataConfig<'_>,
+    config: BacktestConfig,
+) -> Result<BacktestReport> {
+    let klines = load_klines_from_csv(data.clone())?;
+    run_backtest_on_klines(data.symbol, data.timeframe, &klines, config)
+}
+
+pub fn run_strategy_backtest_from_config(config: &HistoricalRunnerConfig) -> Result<BacktestReport> {
+    let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
+    let bot = build_trading_bot(config)?;
+    run_strategy_backtest_on_klines(
+        &config.symbol,
+        &config.timeframe,
+        &klines,
+        &bot,
+        config.backtest.initial_balance,
+        config.backtest.broker_fee_bps,
+        config.backtest.slippage_bps,
+    )
+}
+
+pub fn run_monte_carlo_on_klines(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    config: MonteCarloConfig,
+) -> Result<MonteCarloReport> {
+    let closes: Vec<f64> = klines
+        .iter()
+        .map(|k| k.close.to_f64().unwrap_or(0.0))
+        .filter(|v| *v > 0.0)
+        .collect();
+    let returns = compute_returns(&closes);
+    if returns.len() < 10 {
+        return Err(anyhow!("Not enough historical returns to calibrate Monte Carlo"));
+    }
+
+    let (hist_mu, hist_sigma) = mean_std(&returns);
+    let mu = config.mu.unwrap_or(hist_mu);
+    let sigma = config.sigma.unwrap_or(hist_sigma.abs());
+
+    let (final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, finals) =
+        run_monte_carlo(
+            config.initial_balance,
+            config.iterations,
+            config.horizon_steps,
+            mu,
+            sigma,
+            config.broker_fee_bps,
+            config.slippage_bps,
+            config.trades_per_step,
+        )
+        .ok_or_else(|| anyhow!("Monte Carlo simulation failed due to invalid inputs"))?;
+    let sorted_finals = sorted_values(&finals);
+    let histogram = histogram(&sorted_finals, 10);
+
+    Ok(MonteCarloReport {
+        symbol: symbol.to_string(),
+        timeframe: timeframe.to_string(),
+        candles: klines.len(),
+        calibrated_mu: mu,
+        calibrated_sigma: sigma,
+        iterations: config.iterations,
+        horizon_steps: config.horizon_steps,
+        initial_balance: config.initial_balance,
+        final_balance_avg,
+        final_balance_std,
+        final_balance_min: *sorted_finals.first().unwrap_or(&final_balance_avg),
+        final_balance_p05: percentile_sorted(&sorted_finals, 0.05),
+        final_balance_p25: percentile_sorted(&sorted_finals, 0.25),
+        final_balance_p50: percentile_sorted(&sorted_finals, 0.50),
+        final_balance_p75: percentile_sorted(&sorted_finals, 0.75),
+        final_balance_p95: percentile_sorted(&sorted_finals, 0.95),
+        final_balance_max: *sorted_finals.last().unwrap_or(&final_balance_avg),
+        max_drawdown,
+        win_rate,
+        loss_rate: 1.0 - win_rate,
+        sharpe_ratio,
+        outcome_histogram: histogram,
+    })
+}
+
+pub fn run_monte_carlo_from_csv(
+    data: HistoricalDataConfig<'_>,
+    config: MonteCarloConfig,
+) -> Result<MonteCarloReport> {
+    let klines = load_klines_from_csv(data.clone())?;
+    run_monte_carlo_on_klines(data.symbol, data.timeframe, &klines, config)
+}
+
+pub fn run_monte_carlo_from_runner_config(
+    config: &HistoricalRunnerConfig,
+) -> Result<MonteCarloReport> {
+    let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
+    run_monte_carlo_on_klines(
+        &config.symbol,
+        &config.timeframe,
+        &klines,
+        MonteCarloConfig {
+            initial_balance: config.monte_carlo.initial_balance,
+            iterations: config.monte_carlo.iterations,
+            horizon_steps: config.monte_carlo.horizon_steps,
+            broker_fee_bps: config.monte_carlo.broker_fee_bps,
+            slippage_bps: config.monte_carlo.slippage_bps,
+            trades_per_step: config.monte_carlo.trades_per_step,
+            mu: config.monte_carlo.mu,
+            sigma: config.monte_carlo.sigma,
+        },
+    )
+}
+
+pub fn format_backtest_report(report: &BacktestReport) -> String {
+    let outcome = if report.profit_loss >= 0.0 {
+        "Strategy made money over this test window."
+    } else {
+        "Strategy lost money over this test window."
+    };
+    format!(
+        concat!(
+            "Historical backtest\n",
+            "symbol={} timeframe={} candles={}\n",
+            "starting balance: ${:.2}\n",
+            "ending balance:   ${:.2}\n",
+            "net profit/loss:  ${:.2} ({:.2}%)\n",
+            "trade events: {} total, about {} completed trades\n",
+            "win rate: {:.2}% (wins={} losses={})\n",
+            "max drawdown: {:.2}%  |  sharpe ratio: {}\n",
+            "meaning: {}\n"
+        ),
+        report.symbol,
+        report.timeframe,
+        report.candles,
+        report.initial_balance,
+        report.final_balance,
+        report.profit_loss,
+        report.return_pct,
+        report.total_trades,
+        report.round_trips,
+        report.win_rate * 100.0,
+        report.winning_trades,
+        report.losing_trades,
+        report.max_drawdown * 100.0,
+        format_optional(report.sharpe_ratio),
+        outcome,
+    )
+}
+
+pub fn format_monte_carlo_report(report: &MonteCarloReport) -> String {
+    let histogram = format_histogram(&report.outcome_histogram);
+    format!(
+        concat!(
+            "Monte Carlo simulation\n",
+            "symbol={} timeframe={} candles={}\n",
+            "iterations={} horizon_steps={} starting balance=${:.2}\n",
+            "historical calibration: mu={:.8}, sigma={:.8}\n",
+            "average ending balance: ${:.2}\n",
+            "median ending balance:  ${:.2}\n",
+            "standard deviation:     ${:.2}\n",
+            "5th-95th percentile:    ${:.2} to ${:.2}\n",
+            "best/worst simulation:  ${:.2} / ${:.2}\n",
+            "profit probability: {:.2}%  |  loss probability: {:.2}%\n",
+            "max drawdown seen: {:.2}%  |  sharpe ratio: {}\n",
+            "meaning: This shows the spread of possible ending balances if future returns behave like the selected historical sample.\n",
+            "\n",
+            "Outcome distribution\n",
+            "{}"
+        ),
+        report.symbol,
+        report.timeframe,
+        report.candles,
+        report.iterations,
+        report.horizon_steps,
+        report.initial_balance,
+        report.calibrated_mu,
+        report.calibrated_sigma,
+        report.final_balance_avg,
+        report.final_balance_p50,
+        report.final_balance_std,
+        report.final_balance_p05,
+        report.final_balance_p95,
+        report.final_balance_max,
+        report.final_balance_min,
+        report.win_rate * 100.0,
+        report.loss_rate * 100.0,
+        report.max_drawdown * 100.0,
+        format_optional(report.sharpe_ratio),
+        histogram,
+    )
+}
+
+fn format_optional(value: Option<f64>) -> String {
+    value
+        .map(|v| format!("{v:.3}"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
+pub fn hurst_exponent_from_klines(klines: &[Kline], period: Option<usize>) -> Option<f64> {
+    let closes: Vec<f64> = klines
+        .iter()
+        .map(|k| k.close.to_f64().unwrap_or(0.0))
+        .filter(|value| *value > 0.0)
+        .collect();
+    hurst_exponent(&closes, period.unwrap_or(100))
+}
+
+pub fn format_event_profile(profile: &HistoricalEventProfile) -> String {
+    let candles_per_sec = if profile.csv_load_ms > 0 {
+        (profile.candles_loaded as f64 / profile.csv_load_ms as f64) * 1_000.0
+    } else {
+        profile.candles_loaded as f64
+    };
+
+    format!(
+        concat!(
+            "Event profiler\n",
+            "config load: {} ms\n",
+            "csv load:    {} ms ({} candles, {:.1} candles/sec)\n",
+            "backtest:    {} ms\n",
+            "monte carlo: {} ms\n"
+        ),
+        profile.config_load_ms,
+        profile.csv_load_ms,
+        profile.candles_loaded,
+        candles_per_sec,
+        profile.backtest_ms,
+        profile.monte_carlo_ms,
+    )
+}
+
+pub fn run_profiled_historical_suite(
+    config: &HistoricalRunnerConfig,
+) -> Result<(Vec<Kline>, BacktestReport, MonteCarloReport, HistoricalEventProfile)> {
+    let config_load_ms = 0;
+
+    let csv_started = std::time::Instant::now();
+    let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
+    let csv_load_ms = csv_started.elapsed().as_millis();
+
+    let bot = build_trading_bot(config)?;
+
+    let backtest_started = std::time::Instant::now();
+    let backtest = run_strategy_backtest_on_klines(
+        &config.symbol,
+        &config.timeframe,
+        &klines,
+        &bot,
+        config.backtest.initial_balance,
+        config.backtest.broker_fee_bps,
+        config.backtest.slippage_bps,
+    )?;
+    let backtest_ms = backtest_started.elapsed().as_millis();
+
+    let monte_started = std::time::Instant::now();
+    let monte_carlo = run_monte_carlo_on_klines(
+        &config.symbol,
+        &config.timeframe,
+        &klines,
+        MonteCarloConfig {
+            initial_balance: config.monte_carlo.initial_balance,
+            iterations: config.monte_carlo.iterations,
+            horizon_steps: config.monte_carlo.horizon_steps,
+            broker_fee_bps: config.monte_carlo.broker_fee_bps,
+            slippage_bps: config.monte_carlo.slippage_bps,
+            trades_per_step: config.monte_carlo.trades_per_step,
+            mu: config.monte_carlo.mu,
+            sigma: config.monte_carlo.sigma,
+        },
+    )?;
+    let monte_carlo_ms = monte_started.elapsed().as_millis();
+
+    Ok((
+        klines.clone(),
+        backtest,
+        monte_carlo,
+        HistoricalEventProfile {
+            config_load_ms,
+            csv_load_ms,
+            backtest_ms,
+            monte_carlo_ms,
+            candles_loaded: klines.len(),
+        },
+    ))
+}
+
+fn format_histogram(buckets: &[(f64, f64, usize)]) -> String {
+    if buckets.is_empty() {
+        return "no histogram data".to_string();
+    }
+    let max_count = buckets.iter().map(|(_, _, count)| *count).max().unwrap_or(1);
+    let mut lines = Vec::with_capacity(buckets.len());
+    for (start, end, count) in buckets {
+        let bar_len = if max_count == 0 {
+            0
+        } else {
+            ((*count as f64 / max_count as f64) * 24.0).round() as usize
+        };
+        let bar = "#".repeat(bar_len.max(1));
+        lines.push(format!("${start:>8.0} .. ${end:>8.0} | {:>3} {}", count, bar));
+    }
+    lines.join("\n")
+}
+
+fn parse_decimal(value: &str) -> Option<Decimal> {
+    Decimal::from_str(value).ok()
+}
+
+fn parse_timestamp_value(value: &str, format: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    match format {
+        "unix_ms" => trimmed.parse::<i64>().ok(),
+        "unix_s" => trimmed
+            .parse::<i64>()
+            .ok()
+            .map(|value| value.saturating_mul(1_000)),
+        "rfc3339" => DateTime::parse_from_rfc3339(trimmed)
+            .ok()
+            .map(|value| value.timestamp_millis()),
+        custom => {
+            if let Ok(datetime) = NaiveDateTime::parse_from_str(trimmed, custom) {
+                return Some(Utc.from_utc_datetime(&datetime).timestamp_millis());
+            }
+            if let Ok(date) = NaiveDate::parse_from_str(trimmed, custom) {
+                return date
+                    .and_hms_opt(0, 0, 0)
+                    .map(|value| Utc.from_utc_datetime(&value).timestamp_millis());
+            }
+            None
+        }
+    }
+}
+
+fn timeframe_to_millis(timeframe: &str) -> i64 {
+    let trimmed = timeframe.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+
+    let (count, unit) = trimmed.split_at(trimmed.len().saturating_sub(1));
+    let multiplier = count.parse::<i64>().unwrap_or(1).max(1);
+    let unit_millis = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 604_800_000,
+        _ => 0,
+    };
+
+    multiplier.saturating_mul(unit_millis)
+}
+
+fn limit_klines(mut klines: Vec<Kline>, max_candles: Option<usize>) -> Vec<Kline> {
+    if let Some(limit) = max_candles {
+        if klines.len() > limit {
+            let split_at = klines.len() - limit;
+            klines = klines.split_off(split_at);
+        }
+    }
+    klines
+}
+
+pub fn build_trading_bot(config: &HistoricalRunnerConfig) -> Result<TradingBot> {
+    let bot = &config.bot;
+    let now = Utc::now();
+
+    Ok(TradingBot {
+        id: Uuid::new_v4(),
+        user_id: Uuid::new_v4(),
+        org_id: None,
+        strategy_id: None,
+        name: bot.name.clone(),
+        broker: bot.broker.clone(),
+        symbol: config.symbol.clone(),
+        watchlist: if bot.watchlist.is_empty() {
+            None
+        } else {
+            Some(bot.watchlist.clone())
+        },
+        only_best_signal: bot.only_best_signal,
+        is_active: true,
+        is_minimal: bot.is_minimal,
+        simulation_mode: bot.simulation_mode,
+        sensitivity_buy: dec(bot.sensitivity_buy)?,
+        sensitivity_sell: dec(bot.sensitivity_sell)?,
+        threshold: dec(bot.threshold)?,
+        quantity: dec(bot.quantity)?,
+        position_sizing_mode: match bot.position_sizing_mode.as_str() {
+            "percent_of_equity" => PositionSizingMode::PercentOfEquity,
+            "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+            _ => PositionSizingMode::FixedQuantity,
+        },
+        balance_allocation_pct: bot.balance_allocation_pct.map(dec).transpose()?,
+        risk_per_trade_pct: bot.risk_per_trade_pct.map(dec).transpose()?,
+        stop_loss_partial: dec(bot.stop_loss_partial)?,
+        stop_loss_lower_half_average: dec(bot.stop_loss_lower_half_average)?,
+        stop_loss_last: dec(bot.stop_loss_last)?,
+        stop_loss_trailing_start: dec(bot.stop_loss_trailing_start)?,
+        stop_loss_trailing_end: dec(bot.stop_loss_trailing_end)?,
+        take_profit_partial: dec(bot.take_profit_partial)?,
+        take_profit_lower_half_average: dec(bot.take_profit_lower_half_average)?,
+        take_profit_last: dec(bot.take_profit_last)?,
+        take_profit_trailing_start: dec(bot.take_profit_trailing_start)?,
+        take_profit_trailing_end: dec(bot.take_profit_trailing_end)?,
+        ema_short_period: bot.ema_short_period,
+        ema_long_period: bot.ema_long_period,
+        bollinger_period: bot.bollinger_period,
+        signal_period: bot.signal_period,
+        tenkan_period: bot.tenkan_period,
+        kijun_period: bot.kijun_period,
+        senkou_span_b_period: bot.senkou_span_b_period,
+        chikou_span_period: bot.chikou_span_period,
+        ema_exponent: dec(bot.ema_exponent)?,
+        bollinger_exponent: dec(bot.bollinger_exponent)?,
+        macd_exponent: dec(bot.macd_exponent)?,
+        rsi_exponent: dec(bot.rsi_exponent)?,
+        vwap_exponent: dec(bot.vwap_exponent)?,
+        ichimoku_exponent: dec(bot.ichimoku_exponent)?,
+        selling_exponent: dec(bot.selling_exponent)?,
+        api_key_encrypted: None,
+        secret_key_encrypted: None,
+        passphrase_encrypted: None,
+        timeframe: config.timeframe.clone(),
+        leverage: bot.leverage,
+        margin_type: bot.margin_type.clone(),
+        position_side: bot.position_side.clone(),
+        profit: Decimal::ZERO,
+        total_trades: 0,
+        winning_trades: 0,
+        instance_id: None,
+        heartbeat_at: None,
+        lease_expires_at: None,
+        last_signal_at: None,
+        created_at: now,
+        updated_at: now,
+        indicator_config: Some(bot.indicator_config.to_model()?),
+    })
+}
+
+pub fn run_strategy_backtest_on_klines(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    bot: &TradingBot,
+    initial_balance: f64,
+    broker_fee_bps: f64,
+    slippage_bps: f64,
+) -> Result<BacktestReport> {
+    if klines.len() < 3 {
+        return Err(anyhow!("Not enough candles for strategy backtest"));
+    }
+
+    let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
+    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+
+    let mut cash = initial_balance;
+    let mut units = 0.0_f64;
+    let mut in_position = false;
+    let mut total_trades = 0_u32;
+    let mut winning_trades = 0_u32;
+    let mut losing_trades = 0_u32;
+    let mut entry_value = 0.0_f64;
+    let mut peak = initial_balance;
+    let mut max_drawdown = 0.0_f64;
+    let mut portfolio_values = Vec::with_capacity(klines.len());
+
+    for candle in klines {
+        let price = candle.close.to_f64().unwrap_or(0.0);
+        let volume = candle.volume;
+        let high = candle.high;
+        let low = candle.low;
+        let current_price = candle.close;
+
+        if price <= 0.0 {
+            continue;
+        }
+
+        let signal = strategy.analyze(bot, current_price, volume, high, low);
+
+        if matches!(signal.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
+            units = (cash * (1.0 - execution_cost_rate)) / price;
+            entry_value = cash;
+            cash = 0.0;
+            in_position = true;
+            total_trades = total_trades.saturating_add(1);
+        } else if matches!(signal.recommendation.as_str(), "STRONG_SELL" | "SELL") && in_position {
+            cash = units * price * (1.0 - execution_cost_rate);
+            units = 0.0;
+            in_position = false;
+            total_trades = total_trades.saturating_add(1);
+
+            if cash >= entry_value {
+                winning_trades = winning_trades.saturating_add(1);
+            } else {
+                losing_trades = losing_trades.saturating_add(1);
+            }
+        }
+
+        let value = if in_position { units * price } else { cash };
+        peak = peak.max(value);
+        if peak > 0.0 {
+            max_drawdown = max_drawdown.max((peak - value) / peak);
+        }
+        portfolio_values.push(value);
+    }
+
+    let final_balance = if in_position {
+        let last_price = klines
+            .last()
+            .and_then(|k| k.close.to_f64())
+            .ok_or_else(|| anyhow!("Missing last price"))?;
+        units * last_price * (1.0 - execution_cost_rate)
+    } else {
+        cash
+    };
+
+    let profit_loss = final_balance - initial_balance;
+    let win_rate = if total_trades > 0 {
+        winning_trades as f64 / total_trades as f64
+    } else {
+        0.0
+    };
+    let sharpe_ratio = sharpe_from_portfolio_values(&portfolio_values);
+
+    Ok(BacktestReport {
+        symbol: symbol.to_string(),
+        timeframe: timeframe.to_string(),
+        candles: klines.len(),
+        initial_balance,
+        final_balance,
+        return_pct: ((final_balance / initial_balance) - 1.0) * 100.0,
+        total_trades,
+        round_trips: total_trades / 2,
+        winning_trades,
+        losing_trades,
+        win_rate,
+        profit_loss,
+        max_drawdown,
+        sharpe_ratio,
+    })
+}
+
+fn bot_indicator_params(bot: &TradingBot) -> IndicatorParams {
+    let cfg = bot.indicator_config.clone().unwrap_or_default();
+    IndicatorParams {
+        bollinger_stddev: cfg.bollinger_stddev.unwrap_or(2.0),
+        macd_fast: cfg.macd_fast.unwrap_or(12),
+        macd_slow: cfg.macd_slow.unwrap_or(26),
+        macd_signal: cfg.macd_signal.unwrap_or(9),
+        rsi_period: cfg.rsi_period.unwrap_or(14),
+        rsi_overbought: cfg.rsi_overbought.unwrap_or(Decimal::from(70)),
+        rsi_oversold: cfg.rsi_oversold.unwrap_or(Decimal::from(30)),
+        stoch_rsi_period: cfg.stoch_rsi_period.unwrap_or(14),
+        stoch_overbought: cfg.stoch_overbought.unwrap_or(Decimal::from(80)),
+        stoch_oversold: cfg.stoch_oversold.unwrap_or(Decimal::from(20)),
+        mfi_period: cfg.mfi_period.unwrap_or(14),
+        mfi_overbought: cfg.mfi_overbought.unwrap_or(Decimal::from(80)),
+        mfi_oversold: cfg.mfi_oversold.unwrap_or(Decimal::from(20)),
+        cci_period: cfg.cci_period.unwrap_or(20),
+        cci_overbought: cfg.cci_overbought.unwrap_or(Decimal::from(100)),
+        cci_oversold: cfg.cci_oversold.unwrap_or(Decimal::from(-100)),
+        momentum_period: cfg.momentum_period.unwrap_or(10),
+        roc_period: cfg.roc_period.unwrap_or(10),
+        adx_period: cfg.adx_period.unwrap_or(14),
+        adx_trend_threshold: cfg.adx_trend_threshold.unwrap_or(Decimal::from(20)),
+        supertrend_period: cfg.supertrend_period.unwrap_or(10),
+        supertrend_multiplier: cfg
+            .supertrend_multiplier
+            .unwrap_or_else(|| Decimal::from_f64(2.0).unwrap_or(Decimal::from(2))),
+        atr_period: cfg.atr_period.unwrap_or(14),
+        keltner_multiplier: cfg
+            .keltner_multiplier
+            .unwrap_or_else(|| Decimal::from_f64(1.5).unwrap_or(Decimal::ONE)),
+        donchian_period: cfg.donchian_period.unwrap_or(20),
+        volume_osc_short: cfg.volume_osc_short.unwrap_or(5),
+        volume_osc_long: cfg.volume_osc_long.unwrap_or(14),
+        cmf_period: cfg.cmf_period.unwrap_or(20),
+        support_resistance_lookback: cfg.support_resistance_lookback.unwrap_or(50),
+    }
+}
+
+fn sharpe_from_portfolio_values(values: &[f64]) -> Option<f64> {
+    if values.len() < 3 {
+        return None;
+    }
+    let mut returns = Vec::new();
+    for i in 1..values.len() {
+        let prev = values[i - 1];
+        let cur = values[i];
+        if prev > 0.0 {
+            returns.push((cur / prev) - 1.0);
+        }
+    }
+    if returns.len() < 2 {
+        return None;
+    }
+    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+    let variance = returns
+        .iter()
+        .map(|r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (returns.len() as f64 - 1.0);
+    let std = variance.sqrt();
+    if std > 0.0 {
+        Some((mean / std) * (252.0_f64).sqrt())
+    } else {
+        None
+    }
+}
+
+fn hurst_exponent(values: &[f64], period: usize) -> Option<f64> {
+    if values.len() < period.max(20) {
+        return None;
+    }
+
+    let window = &values[values.len() - period..];
+    let mean = window.iter().sum::<f64>() / window.len() as f64;
+    let mut cumulative = 0.0_f64;
+    let mut min_cumulative = 0.0_f64;
+    let mut max_cumulative = 0.0_f64;
+
+    for value in window {
+        cumulative += value - mean;
+        min_cumulative = min_cumulative.min(cumulative);
+        max_cumulative = max_cumulative.max(cumulative);
+    }
+
+    let range = max_cumulative - min_cumulative;
+    let variance = window
+        .iter()
+        .map(|value| {
+            let diff = value - mean;
+            diff * diff
+        })
+        .sum::<f64>()
+        / window.len() as f64;
+    let std_dev = variance.sqrt();
+
+    if range <= 0.0 || std_dev <= 0.0 {
+        return None;
+    }
+
+    Some((range / std_dev).ln() / (window.len() as f64).ln())
+}
+
+fn dec(value: f64) -> Result<Decimal> {
+    Decimal::from_f64(value).ok_or_else(|| anyhow!("Invalid decimal value: {}", value))
+}
+
+impl HistoricalIndicatorConfig {
+    fn to_model(&self) -> Result<IndicatorConfig> {
+        Ok(IndicatorConfig {
+            sma_weight: dec(self.sma_weight)?,
+            ema_weight: dec(self.ema_weight)?,
+            wma_weight: dec(self.wma_weight)?,
+            hma_weight: dec(self.hma_weight)?,
+            vwma_weight: dec(self.vwma_weight)?,
+            macd_weight: dec(self.macd_weight)?,
+            adx_weight: dec(self.adx_weight)?,
+            parabolic_sar_weight: dec(self.parabolic_sar_weight)?,
+            ichimoku_weight: dec(self.ichimoku_weight)?,
+            supertrend_weight: dec(self.supertrend_weight)?,
+            rsi_weight: dec(self.rsi_weight)?,
+            stoch_rsi_weight: dec(self.stoch_rsi_weight)?,
+            mfi_weight: dec(self.mfi_weight)?,
+            cci_weight: dec(self.cci_weight)?,
+            momentum_weight: dec(self.momentum_weight)?,
+            roc_weight: dec(self.roc_weight)?,
+            bollinger_weight: dec(self.bollinger_weight)?,
+            atr_weight: dec(self.atr_weight)?,
+            keltner_weight: dec(self.keltner_weight)?,
+            donchian_weight: dec(self.donchian_weight)?,
+            obv_weight: dec(self.obv_weight)?,
+            vwap_weight: dec(self.vwap_weight)?,
+            volume_osc_weight: dec(self.volume_osc_weight)?,
+            cmf_weight: dec(self.cmf_weight)?,
+            support_resistance_weight: dec(self.support_resistance_weight)?,
+            pivot_points_weight: dec(self.pivot_points_weight)?,
+            fibonacci_weight: dec(self.fibonacci_weight)?,
+            candles_weight: dec(self.candles_weight)?,
+            ml_weight: dec(self.ml_weight)?,
+            bollinger_stddev: self.bollinger_stddev,
+            macd_fast: self.macd_fast,
+            macd_slow: self.macd_slow,
+            macd_signal: self.macd_signal,
+            rsi_period: self.rsi_period,
+            rsi_overbought: self.rsi_overbought.map(dec).transpose()?,
+            rsi_oversold: self.rsi_oversold.map(dec).transpose()?,
+            stoch_rsi_period: self.stoch_rsi_period,
+            stoch_overbought: self.stoch_overbought.map(dec).transpose()?,
+            stoch_oversold: self.stoch_oversold.map(dec).transpose()?,
+            mfi_period: self.mfi_period,
+            mfi_overbought: self.mfi_overbought.map(dec).transpose()?,
+            mfi_oversold: self.mfi_oversold.map(dec).transpose()?,
+            cci_period: self.cci_period,
+            cci_overbought: self.cci_overbought.map(dec).transpose()?,
+            cci_oversold: self.cci_oversold.map(dec).transpose()?,
+            momentum_period: self.momentum_period,
+            roc_period: self.roc_period,
+            adx_period: self.adx_period,
+            adx_trend_threshold: self.adx_trend_threshold.map(dec).transpose()?,
+            supertrend_period: self.supertrend_period,
+            supertrend_multiplier: self.supertrend_multiplier.map(dec).transpose()?,
+            atr_period: self.atr_period,
+            keltner_multiplier: self.keltner_multiplier.map(dec).transpose()?,
+            donchian_period: self.donchian_period,
+            volume_osc_short: self.volume_osc_short,
+            volume_osc_long: self.volume_osc_long,
+            cmf_period: self.cmf_period,
+            support_resistance_lookback: self.support_resistance_lookback,
+            ml_config: Some(self.ml_config.to_model()?),
+        })
+    }
+}
+
+impl HistoricalMlConfig {
+    fn to_model(&self) -> Result<MlConfig> {
+        Ok(MlConfig {
+            enabled: self.enabled,
+            feature_keys: self.feature_keys.clone(),
+            data_timeframe: self.data_timeframe.clone(),
+            data_dir: self.data_dir.clone(),
+            horizon: self.horizon,
+            min_samples: self.min_samples,
+            epochs: self.epochs,
+            learning_rate: self.learning_rate,
+            batch_size: self.batch_size,
+            l2_regularization: self.l2_regularization,
+            validation_split: self.validation_split,
+            early_stop_patience: self.early_stop_patience,
+            label_clip: self.label_clip,
+            prediction_threshold: self.prediction_threshold.map(dec).transpose()?,
+            signal_weight: self.signal_weight.map(dec).transpose()?,
+        })
+    }
+}
+
+fn compute_returns(closes: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(closes.len().saturating_sub(1));
+    for i in 1..closes.len() {
+        if closes[i - 1] > 0.0 {
+            out.push((closes[i] / closes[i - 1]) - 1.0);
+        }
+    }
+    out
+}
+
+fn mean_std(values: &[f64]) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mean = values.iter().sum::<f64>() / values.len() as f64;
+    if values.len() < 2 {
+        return (mean, 0.0);
+    }
+    let variance = values
+        .iter()
+        .map(|v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / (values.len() as f64 - 1.0);
+    (mean, variance.sqrt())
+}
+
+fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
+    let u1 = rng.random::<f64>().clamp(1e-12_f64, 1.0_f64);
+    let u2 = rng.random::<f64>();
+    (-2.0_f64 * u1.ln()).sqrt() * (2.0_f64 * std::f64::consts::PI * u2).cos()
+}
+
+fn run_monte_carlo(
+    initial_balance: f64,
+    iterations: usize,
+    steps: usize,
+    mu: f64,
+    sigma: f64,
+    broker_fee_bps: f64,
+    slippage_bps: f64,
+    trades_per_step: f64,
+) -> Option<(f64, f64, f64, f64, Option<f64>, Vec<f64>)> {
+    if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
+        return None;
+    }
+
+    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+    let trades_per_step = trades_per_step.max(0.0);
+
+    let mut rng = rand::rng();
+    let mut finals = Vec::with_capacity(iterations);
+    let mut max_drawdowns = Vec::with_capacity(iterations);
+
+    for _ in 0..iterations {
+        let mut balance = initial_balance;
+        let mut peak = initial_balance;
+        let mut worst_dd = 0.0_f64;
+
+        for _ in 0..steps {
+            let z = standard_normal(&mut rng);
+            let r = mu + sigma * z;
+            balance *= (1.0 + r).max(0.000001);
+            balance = apply_trade_cost(balance, execution_cost_rate, trades_per_step);
+
+            peak = peak.max(balance);
+            if peak > 0.0 {
+                worst_dd = worst_dd.max((peak - balance) / peak);
+            }
+        }
+
+        finals.push(balance);
+        max_drawdowns.push(worst_dd);
+    }
+
+    let final_avg = finals.iter().sum::<f64>() / finals.len() as f64;
+    let final_std = if finals.len() > 1 {
+        let var = finals
+            .iter()
+            .map(|v| {
+                let d = v - final_avg;
+                d * d
+            })
+            .sum::<f64>()
+            / (finals.len() as f64 - 1.0);
+        var.sqrt()
+    } else {
+        0.0
+    };
+
+    let max_drawdown = max_drawdowns.into_iter().fold(0.0_f64, f64::max);
+    let win_count = finals.iter().filter(|v| **v > initial_balance).count();
+    let win_rate = win_count as f64 / finals.len() as f64;
+
+    let returns: Vec<f64> = finals.iter().map(|v| (v / initial_balance) - 1.0).collect();
+    let (ret_mean, ret_std) = mean_std(&returns);
+    let sharpe_ratio = if ret_std > 0.0 {
+        Some((ret_mean / ret_std) * (steps as f64).sqrt())
+    } else {
+        None
+    };
+
+    Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio, finals))
+}
+
+fn sorted_values(values: &[f64]) -> Vec<f64> {
+    let mut out = values.to_vec();
+    out.sort_by(|a, b| a.total_cmp(b));
+    out
+}
+
+fn percentile_sorted(sorted: &[f64], percentile: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let pct = percentile.clamp(0.0, 1.0);
+    let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
+    sorted[idx]
+}
+
+fn histogram(sorted: &[f64], bucket_count: usize) -> Vec<(f64, f64, usize)> {
+    if sorted.is_empty() || bucket_count == 0 {
+        return Vec::new();
+    }
+    let min = *sorted.first().unwrap_or(&0.0);
+    let max = *sorted.last().unwrap_or(&0.0);
+    if (max - min).abs() < f64::EPSILON {
+        return vec![(min, max, sorted.len())];
+    }
+    let width = (max - min) / bucket_count as f64;
+    let mut counts = vec![0usize; bucket_count];
+    for value in sorted {
+        let mut idx = ((value - min) / width).floor() as usize;
+        if idx >= bucket_count {
+            idx = bucket_count - 1;
+        }
+        counts[idx] += 1;
+    }
+    counts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, count)| {
+            let start = min + idx as f64 * width;
+            let end = if idx + 1 == bucket_count {
+                max
+            } else {
+                start + width
+            };
+            (start, end, count)
+        })
+        .collect()
+}
+
+fn run_ma_crossover_backtest(
+    klines: &[Kline],
+    initial_balance: f64,
+    short_window: usize,
+    long_window: usize,
+    broker_fee_bps: f64,
+    slippage_bps: f64,
+) -> Option<(f64, u32, u32, u32, f64, Option<f64>)> {
+    if klines.len() < long_window + 2 || initial_balance <= 0.0 || short_window >= long_window {
+        return None;
+    }
+
+    let closes: Vec<f64> = klines
+        .iter()
+        .map(|k| k.close.to_f64().unwrap_or(0.0))
+        .collect();
+    if closes.iter().any(|c| *c <= 0.0) {
+        return None;
+    }
+
+    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+
+    let mut cash = initial_balance;
+    let mut units = 0.0_f64;
+    let mut in_position = false;
+    let mut total_trades = 0_u32;
+    let mut winning_trades = 0_u32;
+    let mut losing_trades = 0_u32;
+    let mut entry_value = 0.0_f64;
+    let mut portfolio_values = Vec::with_capacity(closes.len());
+    let mut peak = initial_balance;
+    let mut max_drawdown = 0.0_f64;
+
+    for i in long_window..closes.len() {
+        let price = closes[i];
+        let short_avg = closes[i - short_window..i].iter().sum::<f64>() / short_window as f64;
+        let long_avg = closes[i - long_window..i].iter().sum::<f64>() / long_window as f64;
+
+        if short_avg > long_avg && !in_position {
+            units = (cash * (1.0 - execution_cost_rate)) / price;
+            entry_value = cash;
+            cash = 0.0;
+            in_position = true;
+            total_trades = total_trades.saturating_add(1);
+        } else if short_avg < long_avg && in_position {
+            cash = units * price * (1.0 - execution_cost_rate);
+            units = 0.0;
+            in_position = false;
+            total_trades = total_trades.saturating_add(1);
+
+            if cash >= entry_value {
+                winning_trades = winning_trades.saturating_add(1);
+            } else {
+                losing_trades = losing_trades.saturating_add(1);
+            }
+        }
+
+        let value = if in_position { units * price } else { cash };
+        peak = peak.max(value);
+        let drawdown = if peak > 0.0 {
+            (peak - value) / peak
+        } else {
+            0.0
+        };
+        max_drawdown = max_drawdown.max(drawdown);
+        portfolio_values.push(value);
+    }
+
+    let final_balance = if in_position {
+        let last_price = *closes.last()?;
+        units * last_price * (1.0 - execution_cost_rate)
+    } else {
+        cash
+    };
+
+    let mut period_returns = Vec::new();
+    for i in 1..portfolio_values.len() {
+        let prev = portfolio_values[i - 1];
+        let cur = portfolio_values[i];
+        if prev > 0.0 {
+            period_returns.push((cur / prev) - 1.0);
+        }
+    }
+
+    let sharpe_ratio = if period_returns.len() >= 2 {
+        let mean = period_returns.iter().sum::<f64>() / period_returns.len() as f64;
+        let variance = period_returns
+            .iter()
+            .map(|r| {
+                let d = r - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (period_returns.len() as f64 - 1.0);
+        let std = variance.sqrt();
+        if std > 0.0 {
+            Some((mean / std) * (252.0_f64).sqrt())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Some((
+        final_balance,
+        total_trades,
+        winning_trades,
+        losing_trades,
+        max_drawdown,
+        sharpe_ratio,
+    ))
+}
+
+fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {
+    ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
+}
+
+fn apply_trade_cost(balance: f64, execution_cost_rate: f64, trades_per_step: f64) -> f64 {
+    if trades_per_step <= 0.0 || execution_cost_rate <= 0.0 {
+        return balance;
+    }
+
+    let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
+    let retained_after_costs = retained_per_trade.powf(trades_per_step);
+    balance * retained_after_costs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn data_dir() -> String {
+        format!("{}/past_data", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        std::env::temp_dir().join(format!("{prefix}-{nanos}"))
+    }
+
+    #[test]
+    fn historical_backtest_runs_from_local_csv_and_prints_report() {
+        let report = run_backtest_from_csv(
+            HistoricalDataConfig {
+                data_dir: &data_dir(),
+                timeframe: "5m",
+                symbol: "BTCUSDT",
+                csv: None,
+            },
+            BacktestConfig {
+                initial_balance: 10_000.0,
+                short_window: 12,
+                long_window: 48,
+                broker_fee_bps: 6.0,
+                slippage_bps: 10.0,
+            },
+        )
+        .expect("historical backtest should run");
+
+        println!("{}", format_backtest_report(&report));
+
+        assert!(report.candles > 1_000, "expected a real historical dataset");
+        assert!(report.total_trades > 0, "expected at least one trade signal");
+        assert!(report.final_balance.is_finite());
+        assert!(report.max_drawdown >= 0.0);
+    }
+
+    #[test]
+    fn monte_carlo_runs_from_local_csv_calibration_and_prints_report() {
+        let report = run_monte_carlo_from_csv(
+            HistoricalDataConfig {
+                data_dir: &data_dir(),
+                timeframe: "5m",
+                symbol: "BTCUSDT",
+                csv: None,
+            },
+            MonteCarloConfig {
+                initial_balance: 10_000.0,
+                iterations: 500,
+                horizon_steps: 288,
+                broker_fee_bps: 6.0,
+                slippage_bps: 10.0,
+                trades_per_step: 0.15,
+                mu: None,
+                sigma: None,
+            },
+        )
+        .expect("monte carlo should run");
+
+        println!("{}", format_monte_carlo_report(&report));
+
+        assert!(report.candles > 1_000, "expected a real historical dataset");
+        assert!(report.calibrated_sigma > 0.0);
+        assert!(report.final_balance_avg.is_finite());
+        assert!(report.final_balance_std >= 0.0);
+        assert!((0.0..=1.0).contains(&report.win_rate));
+    }
+
+    #[test]
+    fn yahoo_style_csv_is_supported() {
+        let temp_dir = unique_temp_dir("eq-yahoo");
+        fs::create_dir_all(&temp_dir).expect("temp dir");
+        let csv_path = temp_dir.join("btc.csv");
+        fs::write(
+            &csv_path,
+            "Date,Open,High,Low,Close,Volume\n2024-01-01,100,110,95,108,1000\n2024-01-02,108,114,107,112,900\n",
+        )
+        .expect("csv write");
+
+        let candles = load_klines_from_csv(HistoricalDataConfig {
+            data_dir: temp_dir.to_str().expect("temp dir str"),
+            timeframe: "1d",
+            symbol: "BTCUSD",
+            csv: Some(&HistoricalCsvConfig {
+                path: Some(csv_path.to_string_lossy().to_string()),
+                provider: "yahoo".to_string(),
+                ..HistoricalCsvConfig::default()
+            }),
+        })
+        .expect("yahoo csv should parse");
+
+        assert_eq!(candles.len(), 2);
+        assert_eq!(candles[0].close, Decimal::from(108));
+        assert!(candles[1].close_time > candles[1].open_time);
+    }
+
+    #[test]
+    fn hurst_exponent_is_available_for_price_series() {
+        let series: Vec<f64> = (1..=256).map(|value| value as f64).collect();
+        let hurst = hurst_exponent(&series, 128).expect("hurst");
+        assert!(hurst.is_finite());
+    }
+}

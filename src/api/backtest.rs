@@ -16,6 +16,7 @@ use crate::{
     api::lead_scoring,
     brokers::{BrokerFactory, BrokerType, Kline, factory::BrokerConfig},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
+    research::{HistoricalRunnerConfig, build_trading_bot, run_strategy_backtest_on_klines},
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
@@ -43,8 +44,11 @@ pub struct BacktestResponse {
     pub losing_trades: u32,
     pub win_rate: f64,
     pub profit_loss: f64,
+    pub return_pct: f64,
+    pub round_trips: u32,
     pub max_drawdown: f64,
     pub sharpe_ratio: Option<f64>,
+    pub summary: String,
     pub parameters: Value,
     pub created_at: DateTime<Utc>,
 }
@@ -242,6 +246,13 @@ pub async fn create_backtest(
             .parameters
             .get("broker_type")
             .and_then(Value::as_str)
+            .or_else(|| {
+                request
+                    .parameters
+                    .get("bot")
+                    .and_then(|bot| bot.get("broker"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("binance_spot"),
     )
     .ok_or(StatusCode::BAD_REQUEST)?;
@@ -255,11 +266,13 @@ pub async fn create_backtest(
         .parameters
         .get("interval")
         .and_then(Value::as_str)
+        .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
     let limit = request
         .parameters
         .get("limit")
         .and_then(Value::as_u64)
+        .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
         .map(|v| v.min(1000) as u32)
         .unwrap_or(1000);
 
@@ -286,48 +299,83 @@ pub async fn create_backtest(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let short_window = request
-        .parameters
-        .get("short_window")
-        .and_then(Value::as_u64)
-        .map(|v| v.max(2).min(200) as usize)
-        .unwrap_or(10);
-    let long_window = request
-        .parameters
-        .get("long_window")
-        .and_then(Value::as_u64)
-        .map(|v| v.max(3).min(400) as usize)
-        .unwrap_or(30);
-    if short_window >= long_window || filtered.len() < long_window + 1 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let full_runner_config = runner_config_from_parameters(&request.parameters, symbol, interval);
 
-    let broker_fee_bps = request
-        .parameters
-        .get("broker_fee_bps")
-        .and_then(Value::as_f64)
-        .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let slippage_bps = request
-        .parameters
-        .get("slippage_bps")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .max(0.0);
+    let (effective_initial_balance, final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
+        if let Some(config) = full_runner_config {
+            let bot = build_trading_bot(&config).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let report = run_strategy_backtest_on_klines(
+                &config.symbol,
+                &config.timeframe,
+                &filtered,
+                &bot,
+                config.backtest.initial_balance,
+                config.backtest.broker_fee_bps,
+                config.backtest.slippage_bps,
+            )
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            (
+                report.initial_balance,
+                report.final_balance,
+                report.total_trades,
+                report.winning_trades,
+                report.losing_trades,
+                report.max_drawdown,
+                report.sharpe_ratio,
+            )
+        } else {
+            let short_window = request
+                .parameters
+                .get("short_window")
+                .and_then(Value::as_u64)
+                .map(|v| v.max(2).min(200) as usize)
+                .unwrap_or(10);
+            let long_window = request
+                .parameters
+                .get("long_window")
+                .and_then(Value::as_u64)
+                .map(|v| v.max(3).min(400) as usize)
+                .unwrap_or(30);
+            if short_window >= long_window || filtered.len() < long_window + 1 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
 
-    let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
-        run_ma_crossover_backtest(
-            &filtered,
-            request.initial_balance,
-            short_window,
-            long_window,
-            broker_fee_bps,
-            slippage_bps,
-        )
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let broker_fee_bps = request
+                .parameters
+                .get("broker_fee_bps")
+                .and_then(Value::as_f64)
+                .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let slippage_bps = request
+                .parameters
+                .get("slippage_bps")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0);
 
-    let profit_loss = final_balance - request.initial_balance;
+            let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
+                run_ma_crossover_backtest(
+                    &filtered,
+                    request.initial_balance,
+                    short_window,
+                    long_window,
+                    broker_fee_bps,
+                    slippage_bps,
+                )
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            (
+                request.initial_balance,
+                final_balance,
+                total_trades,
+                winning_trades,
+                losing_trades,
+                max_drawdown,
+                sharpe_ratio,
+            )
+        };
+
+    let profit_loss = final_balance - effective_initial_balance;
     let win_rate = if total_trades > 0 {
         winning_trades as f64 / total_trades as f64
     } else {
@@ -346,7 +394,7 @@ pub async fn create_backtest(
         backtest_name: request.backtest_name.as_str(),
         start_date: start_ts,
         end_date: end_ts,
-        initial_balance: dec_to_cql(request.initial_balance)?,
+        initial_balance: dec_to_cql(effective_initial_balance)?,
         final_balance: dec_to_cql(final_balance)?,
         total_trades: total_trades as i32,
         winning_trades: winning_trades as i32,
@@ -378,13 +426,13 @@ pub async fn create_backtest(
     )
     .await;
 
-    Ok(Json(BacktestResponse {
-        id: backtest_id,
-        bot_id: request.bot_id,
-        backtest_name: request.backtest_name,
-        start_date: request.start_date,
-        end_date: request.end_date,
-        initial_balance: request.initial_balance,
+    Ok(Json(build_backtest_response(
+        backtest_id,
+        request.bot_id,
+        request.backtest_name,
+        request.start_date,
+        request.end_date,
+        effective_initial_balance,
         final_balance,
         total_trades,
         winning_trades,
@@ -393,10 +441,31 @@ pub async fn create_backtest(
         profit_loss,
         max_drawdown,
         sharpe_ratio,
-        parameters: request.parameters,
-        created_at: datetime_from_ms(created_at),
-    })
+        request.parameters,
+        datetime_from_ms(created_at),
+    ))
     .into_response())
+}
+
+fn runner_config_from_parameters(
+    parameters: &Value,
+    default_symbol: &str,
+    default_timeframe: &str,
+) -> Option<HistoricalRunnerConfig> {
+    if parameters.get("bot").is_none() {
+        return None;
+    }
+
+    let mut value = parameters.clone();
+    let object = value.as_object_mut()?;
+    object
+        .entry("symbol".to_string())
+        .or_insert_with(|| Value::String(default_symbol.to_string()));
+    object
+        .entry("timeframe".to_string())
+        .or_insert_with(|| Value::String(default_timeframe.to_string()));
+
+    serde_json::from_value(value).ok()
 }
 
 pub async fn get_backtest(
@@ -497,24 +566,86 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .unwrap_or(Value::Null);
 
-    Ok(BacktestResponse {
-        id: row.backtest_id,
-        bot_id: row.bot_id,
-        backtest_name: row.backtest_name,
-        start_date: datetime_from_ms(row.start_date).to_rfc3339(),
-        end_date: datetime_from_ms(row.end_date).to_rfc3339(),
-        initial_balance: cql_to_f64(row.initial_balance)?,
-        final_balance: cql_to_f64(row.final_balance)?,
-        total_trades: row.total_trades.max(0) as u32,
-        winning_trades: row.winning_trades.max(0) as u32,
-        losing_trades: row.losing_trades.max(0) as u32,
-        win_rate: cql_to_f64(row.win_rate)?,
-        profit_loss: cql_to_f64(row.profit_loss)?,
-        max_drawdown: cql_to_f64(row.max_drawdown)?,
-        sharpe_ratio: row.sharpe_ratio.map(cql_to_f64).transpose()?,
+    Ok(build_backtest_response(
+        row.backtest_id,
+        row.bot_id,
+        row.backtest_name,
+        datetime_from_ms(row.start_date).to_rfc3339(),
+        datetime_from_ms(row.end_date).to_rfc3339(),
+        cql_to_f64(row.initial_balance)?,
+        cql_to_f64(row.final_balance)?,
+        row.total_trades.max(0) as u32,
+        row.winning_trades.max(0) as u32,
+        row.losing_trades.max(0) as u32,
+        cql_to_f64(row.win_rate)?,
+        cql_to_f64(row.profit_loss)?,
+        cql_to_f64(row.max_drawdown)?,
+        row.sharpe_ratio.map(cql_to_f64).transpose()?,
         parameters,
-        created_at: datetime_from_ms(row.created_at),
-    })
+        datetime_from_ms(row.created_at),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_backtest_response(
+    id: Uuid,
+    bot_id: Uuid,
+    backtest_name: String,
+    start_date: String,
+    end_date: String,
+    initial_balance: f64,
+    final_balance: f64,
+    total_trades: u32,
+    winning_trades: u32,
+    losing_trades: u32,
+    win_rate: f64,
+    profit_loss: f64,
+    max_drawdown: f64,
+    sharpe_ratio: Option<f64>,
+    parameters: Value,
+    created_at: DateTime<Utc>,
+) -> BacktestResponse {
+    let return_pct = if initial_balance > 0.0 {
+        ((final_balance / initial_balance) - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    let round_trips = total_trades / 2;
+
+    BacktestResponse {
+        id,
+        bot_id,
+        backtest_name,
+        start_date,
+        end_date,
+        initial_balance,
+        final_balance,
+        total_trades,
+        winning_trades,
+        losing_trades,
+        win_rate,
+        profit_loss,
+        return_pct,
+        round_trips,
+        max_drawdown,
+        sharpe_ratio,
+        summary: summarize_backtest(profit_loss, return_pct, win_rate, max_drawdown),
+        parameters,
+        created_at,
+    }
+}
+
+fn summarize_backtest(profit_loss: f64, return_pct: f64, win_rate: f64, max_drawdown: f64) -> String {
+    let profit_phrase = if profit_loss >= 0.0 {
+        format!("The strategy finished up ${profit_loss:.2}")
+    } else {
+        format!("The strategy finished down ${:.2}", profit_loss.abs())
+    };
+    format!(
+        "{profit_phrase} ({return_pct:.2}%). Win rate was {:.2}% and worst drawdown reached {:.2}%.",
+        win_rate * 100.0,
+        max_drawdown * 100.0
+    )
 }
 
 fn run_ma_crossover_backtest(

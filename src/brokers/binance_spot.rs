@@ -1,75 +1,198 @@
+use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::*;
 use crate::brokers::websocket_manager::*;
 use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
+use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::net::TcpStream;
+use tokio::sync::Mutex;
 use tokio::sync::broadcast;
-use uuid::Uuid;
 use tokio_tungstenite::tungstenite::Message;
-use futures_util::{StreamExt, SinkExt};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use uuid::Uuid;
 
 pub struct BinanceSpotBroker {
     client: Client,
     api_key: String,
     secret_key: String,
     base_url: String,
+    ws_api_url: String,
+    order_ws: Arc<Mutex<Option<WebSocketStream<MaybeTlsStream<TcpStream>>>>>,
 }
 
 impl BinanceSpotBroker {
     pub fn new(api_key: String, secret_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_low_latency_client(),
             api_key,
             secret_key,
             base_url: "https://api.binance.com".to_string(),
+            ws_api_url: "wss://ws-api.binance.com:443/ws-api/v3".to_string(),
+            order_ws: Arc::new(Mutex::new(None)),
         }
     }
-    
+
     pub fn new_testnet(api_key: String, secret_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_low_latency_client(),
             api_key,
             secret_key,
             base_url: "https://testnet.binance.vision".to_string(),
+            ws_api_url: "wss://ws-api.testnet.binance.vision/ws-api/v3".to_string(),
+            order_ws: Arc::new(Mutex::new(None)),
         }
     }
-    
+
     fn generate_signature(&self, query_string: &str) -> String {
         use hmac::{Hmac, Mac};
         use sha2::Sha256;
-        
+
         type HmacSha256 = Hmac<Sha256>;
         let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes()).unwrap();
         mac.update(query_string.as_bytes());
         hex::encode(mac.finalize().into_bytes())
     }
-    
-    async fn signed_request(&self, endpoint: &str, params: &mut HashMap<String, String>) -> BrokerResult<Value> {
+
+    async fn signed_request(
+        &self,
+        endpoint: &str,
+        params: &mut HashMap<String, String>,
+    ) -> BrokerResult<Value> {
         let timestamp = chrono::Utc::now().timestamp_millis();
         params.insert("timestamp".to_string(), timestamp.to_string());
-        
+
         let query_string = params
             .iter()
             .map(|(k, v)| format!("{}={}", k, v))
             .collect::<Vec<_>>()
             .join("&");
-            
+
         let signature = self.generate_signature(&query_string);
         params.insert("signature".to_string(), signature);
-        
+
         let url = format!("{}/api/v3/{}", self.base_url, endpoint);
-        let response = self.client
+        let response = self
+            .client
             .post(&url)
             .header("X-MBX-APIKEY", &self.api_key)
             .form(params)
             .send()
             .await?;
-            
+
         let json: Value = response.json().await?;
         Ok(json)
+    }
+
+    fn signed_query_string(&self, params: &[(String, String)]) -> String {
+        let query_string = params
+            .iter()
+            .map(|(key, value)| format!("{}={}", key, value))
+            .collect::<Vec<_>>()
+            .join("&");
+        let signature = self.generate_signature(&query_string);
+        format!("{}&signature={}", query_string, signature)
+    }
+
+    async fn websocket_order_place(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let request_id = format!("{}-{}", order.symbol, timestamp);
+        let side = match order.side {
+            OrderSide::Buy => "BUY",
+            OrderSide::Sell => "SELL",
+        };
+
+        let mut params = vec![
+            ("apiKey".to_string(), self.api_key.clone()),
+            ("newOrderRespType".to_string(), "ACK".to_string()),
+            (
+                "price".to_string(),
+                order.price.unwrap_or(Decimal::ZERO).to_string(),
+            ),
+            ("quantity".to_string(), order.quantity.to_string()),
+            ("recvWindow".to_string(), "1000".to_string()),
+            ("side".to_string(), side.to_string()),
+            ("symbol".to_string(), order.symbol.clone()),
+            ("timeInForce".to_string(), "IOC".to_string()),
+            ("timestamp".to_string(), timestamp.to_string()),
+            ("type".to_string(), "LIMIT".to_string()),
+        ];
+        params.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let signed_params = self.signed_query_string(&params);
+        let mut payload_params = serde_json::Map::new();
+        for (key, value) in signed_params
+            .split('&')
+            .filter_map(|item| item.split_once('='))
+        {
+            payload_params.insert(key.to_string(), Value::String(value.to_string()));
+        }
+
+        let payload = json!({
+            "id": request_id,
+            "method": "order.place",
+            "params": payload_params,
+        });
+
+        let mut guard = self.order_ws.lock().await;
+        if guard.is_none() {
+            let (stream, _) = connect_async(&self.ws_api_url).await?;
+            *guard = Some(stream);
+        }
+
+        let ws = guard.as_mut().ok_or("missing Binance order websocket")?;
+        if let Err(error) = ws.send(Message::Text(payload.to_string().into())).await {
+            *guard = None;
+            return Err(error.into());
+        }
+
+        while let Some(message) = ws.next().await {
+            let text = match message {
+                Ok(Message::Text(text)) => text,
+                Ok(Message::Ping(payload)) => {
+                    ws.send(Message::Pong(payload)).await?;
+                    continue;
+                }
+                Ok(Message::Close(_)) => {
+                    *guard = None;
+                    return Err("Binance order websocket closed".into());
+                }
+                Ok(_) => continue,
+                Err(error) => {
+                    *guard = None;
+                    return Err(error.into());
+                }
+            };
+
+            let response: Value = serde_json::from_str(&text)?;
+            if response["id"].as_str() != Some(&request_id) {
+                continue;
+            }
+
+            let status = response["status"].as_i64().unwrap_or_default();
+            if status != 200 {
+                return Err(format!("Binance WebSocket order failed: {}", response).into());
+            }
+
+            let result = &response["result"];
+            return Ok(OrderResponse {
+                id: result["orderId"].to_string(),
+                symbol: order.symbol,
+                side: order.side,
+                quantity: order.quantity,
+                filled_quantity: Decimal::ZERO,
+                price: order.price.unwrap_or(Decimal::ZERO),
+                status: OrderStatus::New,
+                created_at: chrono::Utc::now(),
+            });
+        }
+
+        *guard = None;
+        Err("Binance order websocket ended".into())
     }
 }
 
@@ -78,11 +201,11 @@ impl Broker for BinanceSpotBroker {
     fn get_type(&self) -> BrokerType {
         BrokerType::BinanceSpot
     }
-    
+
     async fn get_symbols(&self) -> BrokerResult<Vec<String>> {
         let url = format!("{}/api/v3/exchangeInfo", self.base_url);
         let response: Value = self.client.get(&url).send().await?.json().await?;
-        
+
         let symbols = response["symbols"]
             .as_array()
             .unwrap()
@@ -90,14 +213,17 @@ impl Broker for BinanceSpotBroker {
             .filter_map(|symbol| symbol["symbol"].as_str())
             .map(|s| s.to_string())
             .collect();
-            
+
         Ok(symbols)
     }
-    
+
     async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
-        let url = format!("{}/api/v3/ticker/bookTicker?symbol={}", self.base_url, symbol);
+        let url = format!(
+            "{}/api/v3/ticker/bookTicker?symbol={}",
+            self.base_url, symbol
+        );
         let response: Value = self.client.get(&url).send().await?.json().await?;
-        
+
         Ok(MarketData {
             symbol: symbol.to_string(),
             price: response["price"].as_str().unwrap().parse()?,
@@ -107,27 +233,49 @@ impl Broker for BinanceSpotBroker {
             timestamp: chrono::Utc::now(),
         })
     }
-    
+
     async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
         let mut params = HashMap::new();
         params.insert("symbol".to_string(), order.symbol.clone());
-        params.insert("side".to_string(), match order.side {
-            OrderSide::Buy => "BUY".to_string(),
-            OrderSide::Sell => "SELL".to_string(),
-        });
-        params.insert("type".to_string(), match order.order_type {
-            OrderType::Market => "MARKET".to_string(),
-            OrderType::Limit => "LIMIT".to_string(),
-            _ => return Err("Unsupported order type for spot trading".into()),
-        });
+        params.insert(
+            "side".to_string(),
+            match order.side {
+                OrderSide::Buy => "BUY".to_string(),
+                OrderSide::Sell => "SELL".to_string(),
+            },
+        );
+        params.insert(
+            "type".to_string(),
+            match order.order_type {
+                OrderType::Market => "MARKET".to_string(),
+                OrderType::Limit => "LIMIT".to_string(),
+                OrderType::Stop => "STOP_LOSS".to_string(),
+                OrderType::StopLimit => "STOP_LOSS_LIMIT".to_string(),
+            },
+        );
         params.insert("quantity".to_string(), order.quantity.to_string());
-        
+
         if let Some(price) = order.price {
             params.insert("price".to_string(), price.to_string());
         }
-        
+
+        if let Some(stop_price) = order.stop_price {
+            params.insert("stopPrice".to_string(), stop_price.to_string());
+        }
+
+        if matches!(order.order_type, OrderType::Limit | OrderType::StopLimit) {
+            params.insert(
+                "timeInForce".to_string(),
+                match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                    TimeInForce::GTC => "GTC".to_string(),
+                    TimeInForce::IOC => "IOC".to_string(),
+                    TimeInForce::FOK => "FOK".to_string(),
+                },
+            );
+        }
+
         let response = self.signed_request("order", &mut params).await?;
-        
+
         Ok(OrderResponse {
             id: response["orderId"].to_string(),
             symbol: order.symbol,
@@ -139,23 +287,38 @@ impl Broker for BinanceSpotBroker {
             created_at: chrono::Utc::now(),
         })
     }
-    
+
+    async fn place_order_fast(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let is_fast_ioc_limit = matches!(order.order_type, OrderType::Limit)
+            && matches!(order.time_in_force, Some(TimeInForce::IOC))
+            && order.price.is_some();
+
+        if is_fast_ioc_limit {
+            match self.websocket_order_place(order.clone()).await {
+                Ok(response) => return Ok(response),
+                Err(_) => {}
+            }
+        }
+
+        self.place_order(order).await
+    }
+
     async fn cancel_order(&self, symbol: &str, order_id: &str) -> BrokerResult<()> {
         let mut params = HashMap::new();
         params.insert("symbol".to_string(), symbol.to_string());
         params.insert("orderId".to_string(), order_id.to_string());
-        
+
         self.signed_request("order", &mut params).await?;
         Ok(())
     }
-    
+
     async fn get_order(&self, symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
         let mut params = HashMap::new();
         params.insert("symbol".to_string(), symbol.to_string());
         params.insert("orderId".to_string(), order_id.to_string());
-        
+
         let response = self.signed_request("order", &mut params).await?;
-        
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
@@ -171,43 +334,56 @@ impl Broker for BinanceSpotBroker {
             created_at: chrono::Utc::now(),
         })
     }
-    
+
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
         let mut params = HashMap::new();
         let response = self.signed_request("account", &mut params).await?;
-        
+
         let balances = response["balances"]
             .as_array()
             .unwrap()
             .iter()
             .map(|balance| AccountBalance {
                 asset: balance["asset"].as_str().unwrap().to_string(),
-                free: balance["free"].as_str().unwrap().parse().unwrap_or(Decimal::ZERO),
-                locked: balance["locked"].as_str().unwrap().parse().unwrap_or(Decimal::ZERO),
+                free: balance["free"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap_or(Decimal::ZERO),
+                locked: balance["locked"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap_or(Decimal::ZERO),
             })
             .collect();
-            
+
         Ok(balances)
     }
-    
+
     async fn get_positions(&self) -> BrokerResult<Vec<Position>> {
         // Spot trading doesn't have positions
         Ok(vec![])
     }
-    
+
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> BrokerResult<()> {
         Err("Leverage not supported in spot trading".into())
     }
-    
-    async fn get_klines(&self, symbol: &str, interval: &str, limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
+
+    async fn get_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<u32>,
+    ) -> BrokerResult<Vec<Kline>> {
         let limit = limit.unwrap_or(500);
         let url = format!(
             "{}/api/v3/klines?symbol={}&interval={}&limit={}",
             self.base_url, symbol, interval, limit
         );
-        
+
         let response: Value = self.client.get(&url).send().await?.json().await?;
-        
+
         let klines = response
             .as_array()
             .unwrap()
@@ -225,7 +401,7 @@ impl Broker for BinanceSpotBroker {
                 }
             })
             .collect();
-            
+
         Ok(klines)
     }
 
@@ -238,23 +414,27 @@ impl Broker for BinanceSpotBroker {
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let stream_name = format!("{}@kline_{}", symbol.to_lowercase(), timeframe);
         let ws_url = format!("wss://stream.binance.com:9443/ws/{}", stream_name);
-        
-        println!("🔗 Starting Binance Spot WebSocket for {} on {} (bot: {})", symbol, timeframe, bot_id);
-        
+
+        println!(
+            "🔗 Starting Binance Spot WebSocket for {} on {} (bot: {})",
+            symbol, timeframe, bot_id
+        );
+
         let symbol = symbol.to_string();
         let timeframe = timeframe.to_string();
-        
+
         tokio::spawn(async move {
             loop {
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
                         println!("✅ Connected to Binance Spot WebSocket: {}", stream_name);
                         let (mut write, mut read) = ws_stream.split();
-                        
+
                         let mut last_ping = tokio::time::Instant::now();
-                        let mut last_send_at = tokio::time::Instant::now() - tokio::time::Duration::from_secs(1);
+                        let mut last_send_at =
+                            tokio::time::Instant::now() - tokio::time::Duration::from_secs(1);
                         let ping_interval = tokio::time::Duration::from_secs(20);
-                        
+
                         loop {
                             tokio::select! {
                                 msg = read.next() => {
@@ -269,7 +449,7 @@ impl Broker for BinanceSpotBroker {
                                                     kline,
                                                     broker_type: BrokerType::BinanceSpot,
                                                 };
-                                                
+
                                                 if signal_sender.send(signal).is_err() {
                                                     println!("❌ Signal sender closed for bot {}", bot_id);
                                                     return;
@@ -299,7 +479,7 @@ impl Broker for BinanceSpotBroker {
                                         _ => {}
                                     }
                                 }
-                                
+
                                 _ = tokio::time::sleep_until(last_ping + ping_interval) => {
                                     binance_wait_for_send_slot(&mut last_send_at).await;
                                     if let Err(e) = send_ping(&mut write).await {
@@ -310,7 +490,7 @@ impl Broker for BinanceSpotBroker {
                                 }
                             }
                         }
-                        
+
                         println!("🔄 Reconnecting Binance Spot WebSocket...");
                     }
                     Err(e) => {
@@ -320,11 +500,91 @@ impl Broker for BinanceSpotBroker {
                 }
             }
         });
-        
+
         Ok(())
     }
-    
-    async fn stop_kline_websocket(&self, bot_id: Uuid) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+
+    async fn start_quote_websocket(
+        &self,
+        symbol: &str,
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> BrokerResult<()> {
+        let stream_name = format!("{}@bookTicker", symbol.to_lowercase());
+        let ws_url = format!("wss://stream.binance.com:9443/ws/{}", stream_name);
+        let symbol = symbol.to_string();
+
+        tokio::spawn(async move {
+            loop {
+                match connect_with_retry_binance(&ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut last_ping = tokio::time::Instant::now();
+                        let mut last_send_at =
+                            tokio::time::Instant::now() - tokio::time::Duration::from_secs(1);
+                        let ping_interval = tokio::time::Duration::from_secs(20);
+
+                        loop {
+                            tokio::select! {
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(json) = serde_json::from_str::<Value>(&text) {
+                                                let bid_price = json["b"].as_str().and_then(|value| value.parse().ok());
+                                                let ask_price = json["a"].as_str().and_then(|value| value.parse().ok());
+                                                let bid_size = json["B"].as_str().and_then(|value| value.parse().ok());
+                                                let ask_size = json["A"].as_str().and_then(|value| value.parse().ok());
+
+                                                if let (Some(bid_price), Some(ask_price), Some(bid_size), Some(ask_size)) =
+                                                    (bid_price, ask_price, bid_size, ask_size)
+                                                {
+                                                    let signal = QuoteSignal {
+                                                        symbol: symbol.clone(),
+                                                        bid_price,
+                                                        ask_price,
+                                                        bid_size,
+                                                        ask_size,
+                                                        timestamp: chrono::Utc::now(),
+                                                        broker_type: BrokerType::BinanceSpot,
+                                                    };
+
+                                                    if signal_sender.send(signal).is_err() {
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            binance_wait_for_send_slot(&mut last_send_at).await;
+                                            if write.send(Message::Pong(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                        _ => {}
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(last_ping + ping_interval) => {
+                                    binance_wait_for_send_slot(&mut last_send_at).await;
+                                    if send_ping(&mut write).await.is_err() {
+                                        break;
+                                    }
+                                    last_ping = tokio::time::Instant::now();
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(tokio::time::Duration::from_secs(2)).await,
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn stop_kline_websocket(
+        &self,
+        bot_id: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("Stopping Binance Spot WebSocket for bot {}", bot_id);
         // In real implementation, close the WebSocket connection
         Ok(())

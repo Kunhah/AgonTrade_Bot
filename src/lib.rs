@@ -14,3 +14,5 @@ pub mod core;
 pub mod risk;
 pub mod observability;
 pub mod portfolio;
+pub mod research;
+pub mod event_bus;

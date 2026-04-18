@@ -57,5 +57,8 @@ pub fn validate_order_type(order_type: &str) -> bool {
 }
 
 pub fn validate_order_side(order_side: &str) -> bool {
-    matches!(order_side.to_uppercase().as_str(), "MARKET" | "LIMIT")
+    matches!(
+        order_side.to_uppercase().replace('-', "_").as_str(),
+        "MARKET" | "LIMIT" | "STOP" | "STOP_LIMIT" | "STOPLIMIT"
+    )
 }

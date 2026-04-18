@@ -34,12 +34,81 @@ else
 end
 "#;
 
-const INCR_WITH_TTL_LUA: &str = r#"
-local current = redis.call("INCR", KEYS[1])
-if current == 1 then
-    redis.call("EXPIRE", KEYS[1], ARGV[1])
+const SLIDING_WINDOW_CHECK_AND_INCREMENT_LUA: &str = r#"
+local now = tonumber(ARGV[1])
+local window_seconds = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local bucket_seconds = tonumber(ARGV[4])
+
+local bucket_start = now - (now % bucket_seconds)
+local window_start = now - window_seconds + 1
+local expire_after = window_seconds + bucket_seconds
+
+local buckets = redis.call("HGETALL", KEYS[1])
+local current_total = 0
+local stale_fields = {}
+
+for i = 1, #buckets, 2 do
+    local field = buckets[i]
+    local bucket_time = tonumber(field)
+    local count = tonumber(buckets[i + 1]) or 0
+
+    if bucket_time ~= nil and bucket_time >= window_start then
+        current_total = current_total + count
+    else
+        table.insert(stale_fields, field)
+    end
 end
-return current
+
+if #stale_fields > 0 then
+    redis.call("HDEL", KEYS[1], unpack(stale_fields))
+end
+
+if current_total >= limit then
+    redis.call("EXPIRE", KEYS[1], expire_after)
+    return {0, 0, current_total}
+end
+
+local updated_bucket_count = redis.call("HINCRBY", KEYS[1], tostring(bucket_start), 1)
+local updated_total = current_total + 1
+redis.call("EXPIRE", KEYS[1], expire_after)
+
+return {1, limit - updated_total, updated_total}
+"#;
+
+const SLIDING_WINDOW_COUNT_LUA: &str = r#"
+local now = tonumber(ARGV[1])
+local window_seconds = tonumber(ARGV[2])
+local bucket_seconds = tonumber(ARGV[3])
+
+local window_start = now - window_seconds + 1
+local expire_after = window_seconds + bucket_seconds
+
+local buckets = redis.call("HGETALL", KEYS[1])
+local current_total = 0
+local stale_fields = {}
+
+for i = 1, #buckets, 2 do
+    local field = buckets[i]
+    local bucket_time = tonumber(field)
+    local count = tonumber(buckets[i + 1]) or 0
+
+    if bucket_time ~= nil and bucket_time >= window_start then
+        current_total = current_total + count
+    else
+        table.insert(stale_fields, field)
+    end
+end
+
+if #stale_fields > 0 then
+    redis.call("HDEL", KEYS[1], unpack(stale_fields))
+end
+
+if current_total > 0 then
+    redis.call("EXPIRE", KEYS[1], expire_after)
+end
+
+return current_total
 "#;
 
 fn env_u32(key: &str, default: u32) -> u32 {
@@ -610,8 +679,16 @@ impl RateLimitCache {
         Self { valkey }
     }
 
-    fn rate_limit_key(user_id: &Uuid, action: &str, window: i64) -> String {
-        format!("ratelimit:{}:{}:{}", user_id, action, window)
+    fn rate_limit_key(user_id: &Uuid, action: &str) -> String {
+        format!("ratelimit:{}:{}", user_id, action)
+    }
+
+    fn bucket_size_seconds(window_seconds: u64) -> u64 {
+        const TARGET_BUCKETS: u64 = 24;
+        const MAX_BUCKET_SECONDS: u64 = 3_600;
+
+        let bucket_seconds = (window_seconds.saturating_add(TARGET_BUCKETS - 1)) / TARGET_BUCKETS;
+        bucket_seconds.clamp(1, MAX_BUCKET_SECONDS)
     }
 
     pub async fn check_and_increment(
@@ -625,23 +702,20 @@ impl RateLimitCache {
 
         let mut conn = self.valkey.get_conn().await?;
         let now = chrono::Utc::now().timestamp();
-        let window = now / (window_seconds as i64);
-        let key = Self::rate_limit_key(user_id, action, window);
+        let bucket_seconds = Self::bucket_size_seconds(window_seconds);
+        let key = Self::rate_limit_key(user_id, action);
 
-        let current: u64 = redis::Script::new(INCR_WITH_TTL_LUA)
+        let (allowed, remaining, _current): (u8, u64, u64) =
+            redis::Script::new(SLIDING_WINDOW_CHECK_AND_INCREMENT_LUA)
             .key(&key)
+            .arg(now)
             .arg(window_seconds)
+            .arg(limit)
+            .arg(bucket_seconds)
             .invoke_async(&mut *conn)
             .await?;
 
-        let allowed = current <= limit;
-        let remaining = if allowed {
-            limit.saturating_sub(current)
-        } else {
-            0
-        };
-
-        Ok((allowed, remaining))
+        Ok((allowed == 1, remaining))
     }
 
     pub async fn get_current_count(
@@ -654,17 +728,31 @@ impl RateLimitCache {
 
         let mut conn = self.valkey.get_conn().await?;
         let now = chrono::Utc::now().timestamp();
-        let window = now / (window_seconds as i64);
-        let key = Self::rate_limit_key(user_id, action, window);
+        let bucket_seconds = Self::bucket_size_seconds(window_seconds);
+        let key = Self::rate_limit_key(user_id, action);
 
-        let count: Option<u64> = conn.get(&key).await?;
-        Ok(count.unwrap_or(0))
+        let count: u64 = redis::Script::new(SLIDING_WINDOW_COUNT_LUA)
+            .key(&key)
+            .arg(now)
+            .arg(window_seconds)
+            .arg(bucket_seconds)
+            .invoke_async(&mut *conn)
+            .await?;
+        Ok(count)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bucket_size_scales_with_window_and_stays_bounded() {
+        assert_eq!(RateLimitCache::bucket_size_seconds(1), 1);
+        assert_eq!(RateLimitCache::bucket_size_seconds(60), 3);
+        assert_eq!(RateLimitCache::bucket_size_seconds(300), 13);
+        assert_eq!(RateLimitCache::bucket_size_seconds(86_400), 3_600);
+    }
 
     #[tokio::test]
     #[ignore]

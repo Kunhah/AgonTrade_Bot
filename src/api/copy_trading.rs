@@ -19,12 +19,19 @@ struct BotBrokerRow {
     broker: String,
 }
 
+#[derive(DeserializeRow)]
+struct BotExistsRow {
+    bot_id: Uuid,
+}
+
 #[derive(scylla::SerializeRow)]
 struct InsertCopyTradingConfigParams<'a> {
     user_id: Uuid,
     config_id: Uuid,
     bot_id: Uuid,
     broker: &'a str,
+    source_bot_id: Option<Uuid>,
+    source_strategy_id: Option<Uuid>,
     wallet_address: &'a str,
     chain: &'a str,
     is_active: bool,
@@ -39,6 +46,7 @@ struct InsertCopyTradingConfigParams<'a> {
     failed_copies: i32,
     total_profit_loss: scylla::value::CqlDecimal,
     last_copied_at: Option<i64>,
+    last_source_trade_at: Option<i64>,
     created_at: i64,
     updated_at: Option<i64>,
 }
@@ -49,6 +57,12 @@ pub async fn create_copy_trading_config(
     Json(request): Json<CreateCopyTradingConfig>,
 ) -> Result<Json<CopyTradingConfigResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let wallet_address = request.wallet_address.clone().unwrap_or_default();
+    let chain = request
+        .chain
+        .clone()
+        .unwrap_or_else(|| "bot".to_string());
+    let source_bot_id = request.source_bot_id;
 
     let bot_query = "SELECT broker FROM trading_bots WHERE user_id = ? AND bot_id = ?";
     let bot_rows: Vec<BotBrokerRow> = app_state
@@ -57,6 +71,29 @@ pub async fn create_copy_trading_config(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let bot = bot_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+
+    let has_wallet_source = !wallet_address.trim().is_empty();
+    let has_bot_source = source_bot_id.is_some();
+    if !has_wallet_source && !has_bot_source {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(source_bot_id) = source_bot_id {
+        if source_bot_id == request.bot_id {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let source_rows: Vec<BotExistsRow> = app_state
+            .cassandra
+            .execute_typed(
+                "SELECT bot_id FROM trading_bots WHERE user_id = ? AND bot_id = ?",
+                (user_id, source_bot_id),
+                Consistency::One,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if source_rows.is_empty() {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
 
     let config_id = Uuid::new_v4();
     let now = Utc::now().timestamp() * 1000;
@@ -75,12 +112,13 @@ pub async fn create_copy_trading_config(
 
     let query = r#"
         INSERT INTO copy_trading_configs (
-            user_id, config_id, bot_id, broker, wallet_address, chain, is_active,
+            user_id, config_id, bot_id, broker, source_bot_id, source_strategy_id,
+            wallet_address, chain, is_active,
             copy_percentage, max_amount_per_trade, min_amount_per_trade,
             include_tokens, exclude_tokens, slippage_tolerance,
             total_trades_copied, successful_copies, failed_copies,
-            total_profit_loss, last_copied_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            total_profit_loss, last_copied_at, last_source_trade_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
     let params = InsertCopyTradingConfigParams {
@@ -88,8 +126,10 @@ pub async fn create_copy_trading_config(
         config_id,
         bot_id: request.bot_id,
         broker: bot.broker.as_str(),
-        wallet_address: &request.wallet_address,
-        chain: &request.chain,
+        source_bot_id,
+        source_strategy_id: request.source_strategy_id,
+        wallet_address: &wallet_address,
+        chain: &chain,
         is_active: true,
         copy_percentage,
         max_amount_per_trade,
@@ -102,6 +142,7 @@ pub async fn create_copy_trading_config(
         failed_copies: 0,
         total_profit_loss: zero_decimal,
         last_copied_at: None,
+        last_source_trade_at: None,
         created_at: now,
         updated_at: None,
     };
@@ -124,8 +165,10 @@ pub async fn create_copy_trading_config(
     Ok(Json(CopyTradingConfigResponse {
         config_id,
         bot_id: request.bot_id,
-        wallet_address: request.wallet_address,
-        chain: request.chain,
+        source_bot_id,
+        source_strategy_id: request.source_strategy_id,
+        wallet_address,
+        chain,
         is_active: true,
         copy_percentage: request.copy_percentage,
         max_amount_per_trade: request.max_amount_per_trade,
@@ -161,6 +204,8 @@ pub async fn list_copy_trading_configs(
         configs.push(CopyTradingConfigResponse {
             config_id: row.config_id,
             bot_id: row.bot_id,
+            source_bot_id: row.source_bot_id,
+            source_strategy_id: row.source_strategy_id,
             wallet_address: row.wallet_address,
             chain: row.chain,
             is_active: row.is_active,
@@ -209,6 +254,8 @@ pub async fn get_copy_trading_config(
     Ok(Json(CopyTradingConfigResponse {
         config_id: row.config_id,
         bot_id: row.bot_id,
+        source_bot_id: row.source_bot_id,
+        source_strategy_id: row.source_strategy_id,
         wallet_address: row.wallet_address,
         chain: row.chain,
         is_active: row.is_active,

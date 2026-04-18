@@ -1,19 +1,22 @@
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 use scylla::statement::Consistency;
+use rust_decimal::Decimal;
 
 use crate::workers::WorkerContext;
 use uuid::Uuid;
 
-use crate::database::cassandra_helpers::{SniperConfigRow, SniperSignalRow};
+use crate::database::cassandra_helpers::{from_cassandra_decimal, SniperConfigRow, SniperSignalRow};
+use crate::event_bus::EventBus;
 
 /// Token launch detector worker for Sniper feature
 /// Monitors DEX pair creation events and executes snipes based on safety criteria
 pub async fn run_launch_detector(context: Arc<WorkerContext>) {
     tracing::info!("Token launch detector worker started");
+    let event_bus = EventBus::from_env("epochalquant-bot.token-launch-detector").ok();
     
     loop {
-        match detect_launches(&context).await {
+        match detect_launches(&context, event_bus.as_ref()).await {
             Ok(_) => {
                 tracing::debug!("Launch detection cycle completed");
             }
@@ -27,7 +30,10 @@ pub async fn run_launch_detector(context: Arc<WorkerContext>) {
     }
 }
 
-async fn detect_launches(context: &WorkerContext) -> anyhow::Result<()> {
+async fn detect_launches(
+    context: &WorkerContext,
+    event_bus: Option<&EventBus>,
+) -> anyhow::Result<()> {
     // Fetch all active sniper configs from Cassandra
     // Note: ALLOW FILTERING needed for background job to scan all active configs
     let query = "SELECT * FROM sniper_configs WHERE is_active = true ALLOW FILTERING";
@@ -46,33 +52,27 @@ async fn detect_launches(context: &WorkerContext) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     for signal in signals {
-        let task_id = Uuid::new_v4();
-        let now = chrono::Utc::now().timestamp_millis();
-        let insert_task = r#"
-            INSERT INTO trade_tasks (
-                task_id, user_id, bot_id, source_type, source_id, symbol, side,
-                quantity, status, error_message, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#;
-
-        let _ = context.cassandra.execute_void(
-            insert_task,
-            (
-                task_id,
-                signal.user_id,
-                signal.bot_id,
-                "sniper",
-                signal.sniper_id,
-                signal.symbol.as_str(),
-                signal.side.as_str(),
-                signal.quantity,
-                "PENDING",
-                Option::<String>::None,
-                now,
-                now,
-            ),
-            Consistency::One,
-        ).await;
+        let quantity = match from_cassandra_decimal(signal.quantity.clone()) {
+            Ok(quantity) => quantity,
+            Err(_) => continue,
+        };
+        let Some(event_bus) = event_bus else {
+            tracing::warn!(
+                "sniper signal {} is pending but event bus is unavailable",
+                signal.signal_id
+            );
+            continue;
+        };
+        publish_trade_execution_requested(
+            event_bus,
+            signal.user_id,
+            signal.bot_id,
+            signal.sniper_id,
+            &signal.symbol,
+            &signal.side,
+            quantity,
+        )
+        .await?;
 
         let mark_processed = "UPDATE sniper_signals SET processed = ? WHERE sniper_id = ? AND signal_id = ?";
         let _ = context.cassandra.execute_void(
@@ -91,5 +91,36 @@ async fn detect_launches(context: &WorkerContext) -> anyhow::Result<()> {
         );
     }
     
+    Ok(())
+}
+
+async fn publish_trade_execution_requested(
+    event_bus: &EventBus,
+    user_id: Uuid,
+    bot_id: Uuid,
+    sniper_id: Uuid,
+    symbol: &str,
+    side: &str,
+    quantity: Decimal,
+) -> anyhow::Result<()> {
+    let payload = serde_json::json!({
+        "user_id": user_id,
+        "bot_id": bot_id,
+        "source_type": "sniper",
+        "source_id": sniper_id,
+        "symbol": symbol,
+        "side": side,
+        "quantity": quantity.to_string(),
+    });
+    event_bus
+        .publish(
+            "trade.execution_requested",
+            Uuid::new_v4(),
+            Some(user_id),
+            None,
+            None,
+            payload,
+        )
+        .await?;
     Ok(())
 }

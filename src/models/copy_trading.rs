@@ -6,8 +6,10 @@ use chrono::{DateTime, Utc};
 #[derive(Debug, Deserialize)]
 pub struct CreateCopyTradingConfig {
     pub bot_id: Uuid,
-    pub wallet_address: String,
-    pub chain: String,
+    pub wallet_address: Option<String>,
+    pub chain: Option<String>,
+    pub source_bot_id: Option<Uuid>,
+    pub source_strategy_id: Option<Uuid>,
     
     pub copy_percentage: Decimal,
     pub max_amount_per_trade: Decimal,
@@ -33,6 +35,8 @@ pub struct UpdateCopyTradingConfig {
 pub struct CopyTradingConfigResponse {
     pub config_id: Uuid,
     pub bot_id: Uuid,
+    pub source_bot_id: Option<Uuid>,
+    pub source_strategy_id: Option<Uuid>,
     pub wallet_address: String,
     pub chain: String,
     pub is_active: bool,

@@ -1,9 +1,13 @@
 use anyhow::Result;
+use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::event_bus::EventBus;
+
 pub struct AuditService {
     pg_pool: PgPool,
+    event_bus: Option<EventBus>,
 }
 
 impl AuditService {
@@ -13,7 +17,8 @@ impl AuditService {
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
         let pg_pool = crate::database::create_pool_disabled(&database_url)
             .expect("Failed to initialize Postgres pool for AuditService");
-        Self { pg_pool }
+        let event_bus = EventBus::from_env("epochalquant-bot.audit").ok();
+        Self { pg_pool, event_bus }
     }
 
     pub async fn record_event(
@@ -25,6 +30,7 @@ impl AuditService {
         resource: &str,
         metadata: serde_json::Value,
     ) -> Result<()> {
+        let event_id = Uuid::new_v4();
         if let Some(org_id) = org_id {
             sqlx::query(
                 r#"
@@ -33,11 +39,11 @@ impl AuditService {
                 "#,
             )
             .bind(org_id)
-            .bind(Uuid::new_v4())
+            .bind(event_id)
             .bind(actor_id)
             .bind(action)
             .bind(resource)
-            .bind(metadata)
+            .bind(&metadata)
             .execute(&self.pg_pool)
             .await?;
         } else {
@@ -48,13 +54,34 @@ impl AuditService {
                 "#,
             )
             .bind(user_id)
-            .bind(Uuid::new_v4())
+            .bind(event_id)
             .bind(actor_id)
             .bind(action)
             .bind(resource)
-            .bind(metadata)
+            .bind(&metadata)
             .execute(&self.pg_pool)
             .await?;
+        }
+
+        if let Some(event_bus) = &self.event_bus {
+            let payload = json!({
+                "action": action,
+                "resource": resource,
+                "metadata": metadata,
+            });
+            if let Err(err) = event_bus
+                .publish(
+                    "audit.event_recorded",
+                    event_id,
+                    Some(user_id),
+                    org_id,
+                    None,
+                    payload,
+                )
+                .await
+            {
+                tracing::warn!("failed to publish audit event {event_id}: {err:?}");
+            }
         }
 
         Ok(())
@@ -63,6 +90,7 @@ impl AuditService {
 
 pub struct OrderLifecycleService {
     pg_pool: PgPool,
+    event_bus: Option<EventBus>,
 }
 
 impl OrderLifecycleService {
@@ -72,7 +100,8 @@ impl OrderLifecycleService {
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
         let pg_pool = crate::database::create_pool_disabled(&database_url)
             .expect("Failed to initialize Postgres pool for OrderLifecycleService");
-        Self { pg_pool }
+        let event_bus = EventBus::from_env("epochalquant-bot.order-lifecycle").ok();
+        Self { pg_pool, event_bus }
     }
 
     pub async fn record_event(
@@ -84,6 +113,7 @@ impl OrderLifecycleService {
         reason: Option<&str>,
         metadata: serde_json::Value,
     ) -> Result<()> {
+        let event_id = Uuid::new_v4();
         if let Some(org_id) = org_id {
             sqlx::query(
                 r#"
@@ -93,10 +123,10 @@ impl OrderLifecycleService {
             )
             .bind(org_id)
             .bind(order_id)
-            .bind(Uuid::new_v4())
+            .bind(event_id)
             .bind(status)
             .bind(reason)
-            .bind(metadata)
+            .bind(&metadata)
             .execute(&self.pg_pool)
             .await?;
         } else {
@@ -108,12 +138,34 @@ impl OrderLifecycleService {
             )
             .bind(user_id)
             .bind(order_id)
-            .bind(Uuid::new_v4())
+            .bind(event_id)
             .bind(status)
             .bind(reason)
-            .bind(metadata)
+            .bind(&metadata)
             .execute(&self.pg_pool)
             .await?;
+        }
+
+        if let Some(event_bus) = &self.event_bus {
+            let payload = json!({
+                "order_id": order_id,
+                "status": status,
+                "reason": reason,
+                "metadata": metadata,
+            });
+            if let Err(err) = event_bus
+                .publish(
+                    "order.lifecycle_changed",
+                    event_id,
+                    Some(user_id),
+                    org_id,
+                    None,
+                    payload,
+                )
+                .await
+            {
+                tracing::warn!("failed to publish order lifecycle event {event_id}: {err:?}");
+            }
         }
 
         Ok(())

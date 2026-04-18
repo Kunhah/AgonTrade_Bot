@@ -191,6 +191,8 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             allowed_payment_methods JSONB NOT NULL DEFAULT '[]'::jsonb,
             performance_fee_bps INTEGER NOT NULL DEFAULT 0,
             performance_fees_accrued DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+            performance_net_realized_pnl DECIMAL(15,2) NOT NULL DEFAULT 0.00,
+            performance_fee_high_water_mark DECIMAL(15,2) NOT NULL DEFAULT 0.00,
             enterprise_config JSONB,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
             email_verified BOOLEAN NOT NULL DEFAULT FALSE,
@@ -270,6 +272,12 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_fees_accrued DECIMAL(15,2) NOT NULL DEFAULT 0.00")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_net_realized_pnl DECIMAL(15,2) NOT NULL DEFAULT 0.00")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_fee_high_water_mark DECIMAL(15,2) NOT NULL DEFAULT 0.00")
         .execute(pool)
         .await?;
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS monthly_volume_addon DECIMAL(15,2) NOT NULL DEFAULT 0.00")

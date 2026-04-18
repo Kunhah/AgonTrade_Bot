@@ -1,19 +1,37 @@
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 use scylla::statement::Consistency;
+use rust_decimal::Decimal;
 
 use crate::workers::WorkerContext;
 use uuid::Uuid;
 
-use crate::database::cassandra_helpers::{CopyTradingConfigRow, CopyTradeSignalRow};
+use crate::database::cassandra_helpers::{
+    CopyTradingConfigRow, CopyTradeSignalRow, from_cassandra_decimal,
+};
+use crate::event_bus::EventBus;
+
+#[derive(scylla::DeserializeRow)]
+struct BotTradeRow {
+    timestamp: i64,
+    trade_id: Uuid,
+    order_type: String,
+    quantity: scylla::value::CqlDecimal,
+}
+
+#[derive(scylla::DeserializeRow)]
+struct BotSymbolRow {
+    symbol: String,
+}
 
 /// Wallet monitoring worker for Copy Trading feature
 /// Monitors on-chain transactions for tracked wallets and replicates trades
 pub async fn run_wallet_monitor(context: Arc<WorkerContext>) {
     tracing::info!("Wallet monitor worker started");
+    let event_bus = EventBus::from_env("epochalquant-bot.wallet-monitor").ok();
     
     loop {
-        match monitor_wallets(&context).await {
+        match monitor_wallets(&context, event_bus.as_ref()).await {
             Ok(_) => {
                 tracing::debug!("Wallet monitoring cycle completed");
             }
@@ -27,7 +45,10 @@ pub async fn run_wallet_monitor(context: Arc<WorkerContext>) {
     }
 }
 
-async fn monitor_wallets(context: &WorkerContext) -> anyhow::Result<()> {
+async fn monitor_wallets(
+    context: &WorkerContext,
+    event_bus: Option<&EventBus>,
+) -> anyhow::Result<()> {
     // Fetch all active copy trading configs from Cassandra
     // Note: ALLOW FILTERING needed here since we're scanning for all active configs
     // This is acceptable for background jobs (not user-facing queries)
@@ -47,33 +68,28 @@ async fn monitor_wallets(context: &WorkerContext) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     for signal in signals {
-        let task_id = Uuid::new_v4();
-        let now = chrono::Utc::now().timestamp_millis();
-        let insert_task = r#"
-            INSERT INTO trade_tasks (
-                task_id, user_id, bot_id, source_type, source_id, symbol, side,
-                quantity, status, error_message, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        "#;
-
-        let _ = context.cassandra.execute_void(
-            insert_task,
-            (
-                task_id,
-                signal.user_id,
-                signal.bot_id,
-                "copy_trading",
-                signal.config_id,
-                signal.symbol.as_str(),
-                signal.side.as_str(),
-                signal.quantity,
-                "PENDING",
-                Option::<String>::None,
-                now,
-                now,
-            ),
-            Consistency::One,
-        ).await;
+        let quantity = match from_cassandra_decimal(signal.quantity.clone()) {
+            Ok(quantity) => quantity,
+            Err(_) => continue,
+        };
+        let Some(event_bus) = event_bus else {
+            tracing::warn!(
+                "copy trade signal {} is pending but event bus is unavailable",
+                signal.signal_id
+            );
+            continue;
+        };
+        publish_trade_execution_requested(
+            event_bus,
+            signal.user_id,
+            signal.bot_id,
+            "copy_trading",
+            signal.config_id,
+            &signal.symbol,
+            &signal.side,
+            quantity,
+        )
+        .await?;
 
         let mark_processed = "UPDATE copy_trade_signals SET processed = ? WHERE config_id = ? AND signal_id = ?";
         let _ = context.cassandra.execute_void(
@@ -84,13 +100,141 @@ async fn monitor_wallets(context: &WorkerContext) -> anyhow::Result<()> {
     }
 
     for config in configs {
-        tracing::trace!(
-            "Monitoring wallet {} on chain {} for user {}",
-            config.wallet_address,
-            config.chain,
-            config.user_id
-        );
+        if let Some(source_bot_id) = config.source_bot_id {
+            enqueue_source_bot_trades(context, event_bus, &config, source_bot_id).await?;
+        } else {
+            tracing::trace!(
+                "Monitoring wallet {} on chain {} for user {}",
+                config.wallet_address,
+                config.chain,
+                config.user_id
+            );
+        }
     }
     
+    Ok(())
+}
+
+async fn enqueue_source_bot_trades(
+    context: &WorkerContext,
+    event_bus: Option<&EventBus>,
+    config: &CopyTradingConfigRow,
+    source_bot_id: Uuid,
+) -> anyhow::Result<()> {
+    let trades: Vec<BotTradeRow> = context
+        .cassandra
+        .execute_typed(
+            "SELECT timestamp, trade_id, order_type, quantity FROM trading_history WHERE bot_id = ? LIMIT ?",
+            (source_bot_id, 25_i32),
+            Consistency::One,
+        )
+        .await
+        .unwrap_or_default();
+
+    if trades.is_empty() {
+        return Ok(());
+    }
+
+    let last_seen = config.last_source_trade_at.unwrap_or_default();
+    let target_symbol_rows: Vec<BotSymbolRow> = context
+        .cassandra
+        .execute_typed(
+            "SELECT symbol FROM trading_bots WHERE user_id = ? AND bot_id = ?",
+            (config.user_id, config.bot_id),
+            Consistency::One,
+        )
+        .await
+        .unwrap_or_default();
+    let Some(target_symbol) = target_symbol_rows.into_iter().next().map(|row| row.symbol) else {
+        return Ok(());
+    };
+
+    let copy_percentage = from_cassandra_decimal(config.copy_percentage.clone())?;
+    let max_amount_per_trade = from_cassandra_decimal(config.max_amount_per_trade.clone())?;
+    let min_amount_per_trade = from_cassandra_decimal(config.min_amount_per_trade.clone())?;
+    let mut newest_seen = last_seen;
+
+    for trade in trades.into_iter().rev() {
+        if trade.timestamp <= last_seen {
+            continue;
+        }
+        let original_quantity = match from_cassandra_decimal(trade.quantity) {
+            Ok(quantity) => quantity,
+            Err(_) => continue,
+        };
+        let mut copied_quantity = original_quantity * copy_percentage;
+        if copied_quantity <= Decimal::ZERO {
+            continue;
+        }
+        if copied_quantity < min_amount_per_trade {
+            copied_quantity = min_amount_per_trade;
+        }
+        if max_amount_per_trade > Decimal::ZERO && copied_quantity > max_amount_per_trade {
+            copied_quantity = max_amount_per_trade;
+        }
+        let Some(event_bus) = event_bus else {
+            tracing::warn!(
+                "source bot trade {} is ready to copy but event bus is unavailable",
+                trade.trade_id
+            );
+            continue;
+        };
+        publish_trade_execution_requested(
+            event_bus,
+            config.user_id,
+            config.bot_id,
+            "copy_trading",
+            config.config_id,
+            &target_symbol,
+            &trade.order_type.to_lowercase(),
+            copied_quantity,
+        )
+        .await?;
+        newest_seen = newest_seen.max(trade.timestamp);
+    }
+
+    if newest_seen > last_seen {
+        let _ = context
+            .cassandra
+            .execute_void(
+                "UPDATE copy_trading_configs SET last_source_trade_at = ?, updated_at = ? WHERE user_id = ? AND config_id = ?",
+                (newest_seen, chrono::Utc::now().timestamp_millis(), config.user_id, config.config_id),
+                Consistency::One,
+            )
+            .await;
+    }
+
+    Ok(())
+}
+
+async fn publish_trade_execution_requested(
+    event_bus: &EventBus,
+    user_id: Uuid,
+    bot_id: Uuid,
+    source_type: &str,
+    source_id: Uuid,
+    symbol: &str,
+    side: &str,
+    quantity: Decimal,
+) -> anyhow::Result<()> {
+    let payload = serde_json::json!({
+        "user_id": user_id,
+        "bot_id": bot_id,
+        "source_type": source_type,
+        "source_id": source_id,
+        "symbol": symbol,
+        "side": side,
+        "quantity": quantity.to_string(),
+    });
+    event_bus
+        .publish(
+            "trade.execution_requested",
+            Uuid::new_v4(),
+            Some(user_id),
+            None,
+            None,
+            payload,
+        )
+        .await?;
     Ok(())
 }

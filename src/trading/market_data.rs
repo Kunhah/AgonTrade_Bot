@@ -21,7 +21,7 @@ pub struct MarketDataUpdate {
 pub struct MarketDataManager {
     pub broadcast_tx: broadcast::Sender<MarketDataUpdate>,
     pub bot_calculators: Arc<RwLock<HashMap<Uuid, TechnicalIndicatorCalculator>>>,
-    pub broker_instances: Arc<RwLock<HashMap<String, Box<dyn Broker>>>>,
+    pub broker_instances: Arc<RwLock<HashMap<String, Arc<dyn Broker>>>>,
 }
 
 impl MarketDataManager {
@@ -54,14 +54,13 @@ impl MarketDataManager {
         Ok(())
     }
 
-    pub async fn get_broker_for_bot(&self, bot: &TradingBot) -> Result<Box<dyn Broker>, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn get_broker_for_bot(&self, bot: &TradingBot) -> Result<Arc<dyn Broker>, Box<dyn std::error::Error + Send + Sync>> {
         let broker_key = format!("{}_{}", bot.broker, bot.id);
         
         {
             let brokers = self.broker_instances.read().await;
             if let Some(broker) = brokers.get(&broker_key) {
-                // Note: This is simplified - in reality you'd need to clone or return a reference
-                // For now, we'll create a new instance each time
+                return Ok(Arc::clone(broker));
             }
         }
         
@@ -70,34 +69,21 @@ impl MarketDataManager {
         let secret_key = bot.secret_key_encrypted.clone().unwrap_or_default();
         let passphrase = bot.passphrase_encrypted.clone();
         
-        let broker: Box<dyn Broker> = match bot.broker.as_str() {
-            "binance_spot" => Box::new(BinanceSpot::new(api_key.clone(), secret_key.clone())),
-            "binance_futures" => Box::new(BinanceFutures::new(api_key.clone(), secret_key.clone())),
-            "coinbase" => Box::new(CoinbasePro::new(api_key.clone(), secret_key.clone(), passphrase.clone().unwrap_or_default())),
-            "kraken" => Box::new(Kraken::new(api_key.clone(), secret_key.clone())),
-            "kucoin" => Box::new(KuCoin::new(api_key.clone(), secret_key.clone())),
-            "coinex" => Box::new(CoinEx::new(api_key.clone(), secret_key.clone())),
-            "pancakeswap" => Box::new(PancakeSwap::new()),
-            "sushiswap" => Box::new(SushiSwap::new()),
+        let broker: Arc<dyn Broker> = match bot.broker.as_str() {
+            "binance_spot" => Arc::new(BinanceSpot::new(api_key, secret_key)),
+            "binance_futures" => Arc::new(BinanceFutures::new(api_key, secret_key)),
+            "coinbase" => Arc::new(CoinbasePro::new(api_key, secret_key, passphrase.unwrap_or_default())),
+            "kraken" => Arc::new(Kraken::new(api_key, secret_key)),
+            "kucoin" => Arc::new(KuCoin::new(api_key, secret_key)),
+            "coinex" => Arc::new(CoinEx::new(api_key, secret_key)),
+            "pancakeswap" => Arc::new(PancakeSwap::new()),
+            "sushiswap" => Arc::new(SushiSwap::new()),
             _ => return Err("Unsupported broker".into()),
         };
         
         // Cache the broker instance
         let mut brokers = self.broker_instances.write().await;
-        brokers.insert(broker_key, broker);
-        
-        // Return a new instance (this is a simplified approach)
-        let broker: Box<dyn Broker> = match bot.broker.as_str() {
-            "binance_spot" => Box::new(BinanceSpot::new(api_key, secret_key)),
-            "binance_futures" => Box::new(BinanceFutures::new(api_key, secret_key)),
-            "coinbase" => Box::new(CoinbasePro::new(api_key, secret_key, passphrase.unwrap_or_default())),
-            "kraken" => Box::new(Kraken::new(api_key, secret_key)),
-            "kucoin" => Box::new(KuCoin::new(api_key, secret_key)),
-            "coinex" => Box::new(CoinEx::new(api_key, secret_key)),
-            "pancakeswap" => Box::new(PancakeSwap::new()),
-            "sushiswap" => Box::new(SushiSwap::new()),
-            _ => return Err("Unsupported broker".into()),
-        };
+        brokers.insert(broker_key, Arc::clone(&broker));
         
         Ok(broker)
     }
@@ -133,32 +119,41 @@ impl MarketDataManager {
 
     // Start WebSocket connections for real-time data
     pub async fn start_websocket_streams(&self, bots: Vec<TradingBot>) -> Result<(), Box<dyn std::error::Error>> {
-        // Group bots by broker and symbol+timeframe
-        let mut broker_streams: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        // Group unique streams by broker and precompute the interested bots per stream.
+        let mut broker_streams: HashMap<String, HashMap<(String, String), Vec<Uuid>>> = HashMap::new();
         
         for bot in &bots {
             let broker_key = bot.broker.clone();
-            let stream_key = format!("{}@{}", bot.symbol.to_lowercase(), bot.timeframe);
-            
-            broker_streams.entry(broker_key)
-                .or_insert_with(Vec::new)
-                .push((bot.symbol.clone(), bot.timeframe.clone()));
+            let stream_key = (bot.symbol.clone(), bot.timeframe.clone());
+            broker_streams
+                .entry(broker_key)
+                .or_default()
+                .entry(stream_key)
+                .or_default()
+                .push(bot.id);
         }
         
         // Start WebSocket for each broker
-        for (broker_type, streams) in broker_streams {
+        for (broker_type, stream_map) in broker_streams {
             let manager = self.clone();
             let bots_clone = bots.clone();
+            let streams: Vec<(String, String)> = stream_map.keys().cloned().collect();
             
             tokio::spawn(async move {
-                manager.start_broker_websocket(broker_type, streams, bots_clone).await;
+                manager.start_broker_websocket(broker_type, streams, bots_clone, stream_map).await;
             });
         }
         
         Ok(())
     }
 
-    async fn start_broker_websocket(&self, broker_type: String, streams: Vec<(String, String)>, bots: Vec<TradingBot>) {
+    async fn start_broker_websocket(
+        &self,
+        broker_type: String,
+        streams: Vec<(String, String)>,
+        bots: Vec<TradingBot>,
+        stream_map: HashMap<(String, String), Vec<Uuid>>,
+    ) {
         // This would implement actual WebSocket connections per broker
         // For now, we'll simulate with periodic updates
         let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
@@ -167,18 +162,18 @@ impl MarketDataManager {
             interval.tick().await;
             
             for (symbol, timeframe) in &streams {
-                // Find bots that match this symbol and timeframe
-                let matching_bots: Vec<Uuid> = bots.iter()
-                    .filter(|bot| bot.symbol == *symbol && bot.timeframe == *timeframe && bot.broker == broker_type)
-                    .map(|bot| bot.id)
-                    .collect();
+                let Some(matching_bots) = stream_map.get(&(symbol.clone(), timeframe.clone())) else {
+                    continue;
+                };
                 
                 if !matching_bots.is_empty() {
                     // Simulate getting latest kline data
-                    if let Some(bot) = bots.iter().find(|b| b.symbol == *symbol && b.timeframe == *timeframe) {
+                    if let Some(bot) = bots.iter().find(|b| {
+                        b.symbol == *symbol && b.timeframe == *timeframe && b.broker == broker_type
+                    }) {
                         if let Ok(kline) = self.get_latest_kline(bot).await {
                             // Update calculators for all matching bots
-                            for bot_id in &matching_bots {
+                            for bot_id in matching_bots {
                                 let _ = self.update_bot_calculator(*bot_id, &kline).await;
                             }
                             

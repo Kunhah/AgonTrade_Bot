@@ -95,10 +95,19 @@ struct UserBillingSnapshot {
     tier: i32,
     billing_model: String,
     performance_fee_bps: i32,
+    performance_net_realized_pnl: Decimal,
+    performance_fee_high_water_mark: Decimal,
     amount_traded: Decimal,
     amount_tradeable: Decimal,
     monthly_volume_addon: Decimal,
     reset_timestamp: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PerformanceFeeComputation {
+    fee_cost: Decimal,
+    next_net_realized_pnl: Decimal,
+    next_high_water_mark: Decimal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -191,6 +200,87 @@ fn is_onchain_like_broker(broker_type: &BrokerType) -> bool {
 
 fn decimal_abs(value: Decimal) -> Decimal {
     if value < Decimal::ZERO { -value } else { value }
+}
+
+fn normalize_exit_reason(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let normalized = raw
+        .trim()
+        .to_ascii_lowercase()
+        .replace([' ', '-'], "_");
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+
+    match normalized.as_str() {
+        "stop_loss" | "sl" | "loss_exit" | "defensive_exit" => Ok(Some("stop_loss")),
+        "take_profit" | "tp" | "profit_target" | "target_profit" => Ok(Some("take_profit")),
+        "trailing_stop" | "trailing_loss" | "trailing_exit" => Ok(Some("trailing_stop")),
+        "manual" | "manual_exit" => Ok(Some("manual")),
+        "signal" | "strategy_signal" | "sell_signal" => Ok(Some("signal")),
+        "risk" | "risk_exit" | "risk_limit" => Ok(Some("risk")),
+        _ => Err(format!(
+            "Invalid exit_reason '{}'. Use one of: stop_loss, take_profit, trailing_stop, manual, signal, risk.",
+            raw
+        )),
+    }
+}
+
+fn exit_event_for_reason(exit_reason: &str) -> &'static str {
+    match exit_reason {
+        "stop_loss" => "stop_loss_triggered",
+        "take_profit" => "take_profit_hit",
+        "trailing_stop" => "trailing_stop_triggered",
+        "manual" => "manual_exit",
+        "signal" => "strategy_signal_exit",
+        "risk" => "risk_exit",
+        _ => "sell_exit",
+    }
+}
+
+fn parse_execution_order_type(raw: &str) -> Result<OrderType, String> {
+    OrderType::parse(raw).ok_or_else(|| {
+        "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT.".to_string()
+    })
+}
+
+fn validate_execution_order_fields(
+    order_type: OrderType,
+    request: &CreateTradeOrder,
+) -> Result<(), String> {
+    if order_type.requires_price() && request.price.is_none() {
+        return Err("This order type requires `price`.".to_string());
+    }
+    if order_type.requires_stop_price() && request.stop_price.is_none() {
+        return Err("This order type requires `stop_price`.".to_string());
+    }
+    if matches!(order_type, OrderType::Market) && (request.price.is_some() || request.stop_price.is_some()) {
+        return Err("Market orders must not set `price` or `stop_price`.".to_string());
+    }
+    Ok(())
+}
+
+fn build_order_request(
+    symbol: &str,
+    side: OrderSide,
+    request: &CreateTradeOrder,
+    leverage: Option<i32>,
+) -> Result<OrderRequest, String> {
+    let order_type = parse_execution_order_type(request.execution_type())?;
+    validate_execution_order_fields(order_type, request)?;
+
+    Ok(OrderRequest {
+        symbol: symbol.to_string(),
+        side,
+        order_type,
+        quantity: request.quantity,
+        price: request.price,
+        stop_price: request.stop_price,
+        time_in_force: None,
+        leverage: leverage.map(|value| value as u32),
+    })
 }
 
 fn build_advanced_execution_config(
@@ -301,22 +391,13 @@ fn adverse_move_exceeded(
 
 async fn execute_order_with_advanced_controls(
     broker: &Arc<dyn Broker>,
-    symbol: &str,
-    side: OrderSide,
-    quantity: Decimal,
+    order_request: OrderRequest,
     config: Option<AdvancedExecutionConfig>,
 ) -> Result<ExecutionSummary, String> {
+    let symbol = order_request.symbol.clone();
+    let side = order_request.side;
+    let quantity = order_request.quantity;
     let Some(config) = config else {
-        let order_request = OrderRequest {
-            symbol: symbol.to_string(),
-            side,
-            order_type: OrderType::Market,
-            quantity,
-            price: None,
-            stop_price: None,
-            time_in_force: None,
-            leverage: None,
-        };
         let order_response = broker
             .place_order(order_request)
             .await
@@ -342,7 +423,7 @@ async fn execute_order_with_advanced_controls(
         }
 
         let market = broker
-            .get_market_data(symbol)
+            .get_market_data(&symbol)
             .await
             .map_err(|e| format!("Failed to fetch market data for advanced execution: {}", e))?;
         let quote_price = match side {
@@ -383,19 +464,14 @@ async fn execute_order_with_advanced_controls(
             }
         }
 
-        let order_request = OrderRequest {
-            symbol: symbol.to_string(),
-            side,
-            order_type: OrderType::Market,
-            quantity: chunk,
-            price: None,
-            stop_price: None,
-            time_in_force: None,
-            leverage: None,
-        };
+        let mut chunked_request = order_request.clone();
+        chunked_request.quantity = chunk;
+        chunked_request.order_type = OrderType::Market;
+        chunked_request.price = None;
+        chunked_request.stop_price = None;
 
         let order_response = broker
-            .place_order(order_request)
+            .place_order(chunked_request)
             .await
             .map_err(|e| e.to_string())?;
         filled_quantity += order_response.filled_quantity;
@@ -519,8 +595,8 @@ async fn load_user_billing_snapshot(
     pg_pool: &PgPool,
     user_id: Uuid,
 ) -> Result<UserBillingSnapshot, AxumStatusCode> {
-    let row: Option<(i32, String, i32, Decimal, Decimal, Decimal, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT tier, billing_model, performance_fee_bps, amount_traded, amount_tradeable, monthly_volume_addon, reset_timestamp FROM users WHERE id = $1",
+    let row: Option<(i32, String, i32, Decimal, Decimal, Decimal, Decimal, Decimal, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT tier, billing_model, performance_fee_bps, performance_net_realized_pnl, performance_fee_high_water_mark, amount_traded, amount_tradeable, monthly_volume_addon, reset_timestamp FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pg_pool)
@@ -532,6 +608,8 @@ async fn load_user_billing_snapshot(
             tier,
             billing_model,
             performance_fee_bps,
+            performance_net_realized_pnl,
+            performance_fee_high_water_mark,
             amount_traded,
             amount_tradeable,
             monthly_volume_addon,
@@ -540,6 +618,8 @@ async fn load_user_billing_snapshot(
             tier,
             billing_model,
             performance_fee_bps,
+            performance_net_realized_pnl,
+            performance_fee_high_water_mark,
             amount_traded,
             amount_tradeable,
             monthly_volume_addon,
@@ -549,6 +629,8 @@ async fn load_user_billing_snapshot(
             tier: 0,
             billing_model: billing_model_default_for_tier(0).to_string(),
             performance_fee_bps: DEFAULT_FREE_PERFORMANCE_FEE_BPS as i32,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
             amount_traded: Decimal::ZERO,
             amount_tradeable: Decimal::ZERO,
             monthly_volume_addon: Decimal::ZERO,
@@ -603,18 +685,43 @@ async fn increment_monthly_traded_amount(
     Ok(())
 }
 
-fn calculate_performance_fee_cost(
+fn calculate_performance_fee_state(
     net_before_performance_fee: Decimal,
+    current_net_realized_pnl: Decimal,
+    current_high_water_mark: Decimal,
     effective_bps: i32,
     performance_mode_selected: bool,
     is_cex: bool,
-) -> Decimal {
-    if performance_mode_selected && is_cex && net_before_performance_fee > Decimal::ZERO {
-        net_before_performance_fee
-            * (Decimal::from_i32(effective_bps).unwrap_or(Decimal::ZERO)
-                / Decimal::from_i32(10_000).unwrap_or(Decimal::ONE))
-    } else {
-        Decimal::ZERO
+) -> PerformanceFeeComputation {
+    let provisional_net_realized_pnl = current_net_realized_pnl + net_before_performance_fee;
+    if !(performance_mode_selected && is_cex) {
+        return PerformanceFeeComputation {
+            fee_cost: Decimal::ZERO,
+            next_net_realized_pnl: provisional_net_realized_pnl,
+            next_high_water_mark: current_high_water_mark,
+        };
+    }
+
+    let incremental_gain_above_hwm =
+        (provisional_net_realized_pnl - current_high_water_mark).max(Decimal::ZERO);
+    if incremental_gain_above_hwm <= Decimal::ZERO {
+        return PerformanceFeeComputation {
+            fee_cost: Decimal::ZERO,
+            next_net_realized_pnl: provisional_net_realized_pnl,
+            next_high_water_mark: current_high_water_mark,
+        };
+    }
+
+    let fee_cost = incremental_gain_above_hwm
+        * (Decimal::from_i32(effective_bps).unwrap_or(Decimal::ZERO)
+            / Decimal::from_i32(10_000).unwrap_or(Decimal::ONE));
+    let next_net_realized_pnl = provisional_net_realized_pnl - fee_cost;
+    let next_high_water_mark = current_high_water_mark.max(next_net_realized_pnl);
+
+    PerformanceFeeComputation {
+        fee_cost,
+        next_net_realized_pnl,
+        next_high_water_mark,
     }
 }
 
@@ -636,10 +743,22 @@ pub async fn buy_order(
         }));
     }
 
-    if !validate_order_side(&request.order_side) {
+    if !validate_order_side(request.execution_type()) {
         return Ok(Json(TradeOrderResponse {
             success: false,
-            message: "Invalid order side. Must be MARKET or LIMIT".to_string(),
+            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT".to_string(),
+            trade_id: None,
+            executed_price: None,
+            executed_quantity: None,
+        }));
+    }
+    if let Err(message) = validate_execution_order_fields(
+        parse_execution_order_type(request.execution_type()).map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        &request,
+    ) {
+        return Ok(Json(TradeOrderResponse {
+            success: false,
+            message,
             trade_id: None,
             executed_price: None,
             executed_quantity: None,
@@ -804,13 +923,35 @@ pub async fn buy_order(
                         }
                     };
 
-                match execute_order_with_advanced_controls(
-                    &broker,
+                let order_request = match build_order_request(
                     &symbol,
                     OrderSide::Buy,
-                    request.quantity,
-                    advanced_config,
-                )
+                    &request,
+                    bot_row.leverage,
+                ) {
+                    Ok(order_request) => order_request,
+                    Err(message) => {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message,
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                };
+
+                if advanced_config.is_some() && !matches!(order_request.order_type, OrderType::Market) {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
+
+                match execute_order_with_advanced_controls(&broker, order_request, advanced_config)
                 .await
                 {
                     Ok(summary) => {
@@ -963,7 +1104,8 @@ pub async fn buy_order(
         "bot_id": request.bot_id,
         "symbol": symbol,
         "order_type": "BUY",
-        "order_side": request.order_side,
+        "execution_type": request.execution_type(),
+        "order_side": request.execution_type(),
         "simulation_mode": simulation_mode,
         "quantity": executed_quantity.to_string(),
         "executed_price": executed_price.to_string(),
@@ -1022,15 +1164,40 @@ pub async fn sell_order(
             executed_quantity: None,
         }));
     }
-    if !validate_order_side(&request.order_side) {
+    if !validate_order_side(request.execution_type()) {
         return Ok(Json(TradeOrderResponse {
             success: false,
-            message: "Invalid order side. Must be MARKET or LIMIT".to_string(),
+            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT".to_string(),
             trade_id: None,
             executed_price: None,
             executed_quantity: None,
         }));
     }
+    if let Err(message) = validate_execution_order_fields(
+        parse_execution_order_type(request.execution_type()).map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        &request,
+    ) {
+        return Ok(Json(TradeOrderResponse {
+            success: false,
+            message,
+            trade_id: None,
+            executed_price: None,
+            executed_quantity: None,
+        }));
+    }
+    let exit_reason = match normalize_exit_reason(request.exit_reason.as_deref()) {
+        Ok(exit_reason) => exit_reason,
+        Err(message) => {
+            return Ok(Json(TradeOrderResponse {
+                success: false,
+                message,
+                trade_id: None,
+                executed_price: None,
+                executed_quantity: None,
+            }));
+        }
+    };
+    let exit_event = exit_reason.map(exit_event_for_reason);
 
     // Fetch bot using execute_typed
     let select_bot_q = r#"
@@ -1187,13 +1354,33 @@ pub async fn sell_order(
                             }));
                         }
                     };
-                match execute_order_with_advanced_controls(
-                    &broker,
+                let order_request = match build_order_request(
                     &symbol,
                     OrderSide::Sell,
-                    request.quantity,
-                    advanced_config,
-                )
+                    &request,
+                    bot_row.leverage,
+                ) {
+                    Ok(order_request) => order_request,
+                    Err(message) => {
+                        return Ok(Json(TradeOrderResponse {
+                            success: false,
+                            message,
+                            trade_id: None,
+                            executed_price: None,
+                            executed_quantity: None,
+                        }));
+                    }
+                };
+                if advanced_config.is_some() && !matches!(order_request.order_type, OrderType::Market) {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
+                match execute_order_with_advanced_controls(&broker, order_request, advanced_config)
                 .await
                 {
                     Ok(summary) => {
@@ -1209,7 +1396,12 @@ pub async fn sell_order(
                                 "unknown",
                                 "rejected",
                                 Some(&e),
-                                json!({ "bot_id": bot_row.id.to_string(), "symbol": symbol }),
+                                json!({
+                                    "bot_id": bot_row.id.to_string(),
+                                    "symbol": symbol,
+                                    "exit_reason": exit_reason,
+                                    "exit_event": exit_event,
+                                }),
                             )
                             .await;
                         return Ok(Json(TradeOrderResponse {
@@ -1297,30 +1489,35 @@ pub async fn sell_order(
     let performance_mode_selected =
         effective_bps > 0 && is_performance_billing_model(user_billing.billing_model.as_str());
 
-    let performance_fee_cost = calculate_performance_fee_cost(
+    let performance_fee_state = calculate_performance_fee_state(
         net_before_performance_fee,
+        user_billing.performance_net_realized_pnl,
+        user_billing.performance_fee_high_water_mark,
         effective_bps,
         performance_mode_selected,
         is_cex_broker(&broker_type),
     );
+    let performance_fee_cost = performance_fee_state.fee_cost;
 
     let profit_loss = net_before_performance_fee - performance_fee_cost;
 
-    if performance_fee_cost > Decimal::ZERO {
-        sqlx::query(
-            r#"
-            UPDATE users
-            SET performance_fees_accrued = performance_fees_accrued + $1,
-                updated_at = NOW()
-            WHERE id = $2
-            "#,
-        )
-        .bind(performance_fee_cost)
-        .bind(bot_row.user_id)
-        .execute(&app_state.pg_pool)
-        .await
-        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    }
+    sqlx::query(
+        r#"
+        UPDATE users
+        SET performance_fees_accrued = performance_fees_accrued + $1,
+            performance_net_realized_pnl = $2,
+            performance_fee_high_water_mark = $3,
+            updated_at = NOW()
+        WHERE id = $4
+        "#,
+    )
+    .bind(performance_fee_cost)
+    .bind(performance_fee_state.next_net_realized_pnl)
+    .bind(performance_fee_state.next_high_water_mark)
+    .bind(bot_row.user_id)
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
     let insert_trade_q = r#"
         INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
@@ -1454,13 +1651,18 @@ pub async fn sell_order(
         "bot_id": request.bot_id,
         "symbol": symbol,
         "order_type": "SELL",
-        "order_side": request.order_side,
+        "execution_type": request.execution_type(),
+        "order_side": request.execution_type(),
         "simulation_mode": simulation_mode,
         "quantity": executed_quantity.to_string(),
         "executed_price": executed_price.to_string(),
         "total_amount": total_amount.to_string(),
         "net_profit_loss": profit_loss.to_string(),
         "performance_fee_cost": performance_fee_cost.to_string(),
+        "exit_reason": exit_reason,
+        "exit_event": exit_event,
+        "is_stop_loss": exit_reason == Some("stop_loss"),
+        "is_take_profit": exit_reason == Some("take_profit"),
     });
     let _ = audit
         .record_event(
@@ -1480,7 +1682,7 @@ pub async fn sell_order(
             bot_row.org_id,
             &trade_id.to_string(),
             "executed",
-            None,
+            exit_event,
             audit_metadata,
         )
         .await;
@@ -1628,27 +1830,63 @@ mod tests {
     }
 
     #[test]
-    fn performance_fee_cost_matches_bps_formula() {
+    fn performance_fee_cost_matches_hwm_formula() {
         let pnl = Decimal::new(2500, 0); // 2500
-        let fee = calculate_performance_fee_cost(pnl, 1590, true, true);
-        assert_eq!(fee, Decimal::new(39750, 2)); // 397.50
+        let fee_state =
+            calculate_performance_fee_state(pnl, Decimal::ZERO, Decimal::ZERO, 1590, true, true);
+        assert_eq!(fee_state.fee_cost, Decimal::new(39750, 2)); // 397.50
+        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(210250, 2));
+        assert_eq!(fee_state.next_high_water_mark, Decimal::new(210250, 2));
     }
 
     #[test]
     fn performance_fee_cost_is_zero_for_losses_or_disabled_mode() {
         let losing = Decimal::new(-2500, 0);
         assert_eq!(
-            calculate_performance_fee_cost(losing, 1590, true, true),
+            calculate_performance_fee_state(losing, Decimal::ZERO, Decimal::ZERO, 1590, true, true)
+                .fee_cost,
             Decimal::ZERO
         );
         assert_eq!(
-            calculate_performance_fee_cost(Decimal::new(1000, 0), 1590, false, true),
+            calculate_performance_fee_state(
+                Decimal::new(1000, 0),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                1590,
+                false,
+                true,
+            )
+            .fee_cost,
             Decimal::ZERO
         );
         assert_eq!(
-            calculate_performance_fee_cost(Decimal::new(1000, 0), 1590, true, false),
+            calculate_performance_fee_state(
+                Decimal::new(1000, 0),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                1590,
+                true,
+                false,
+            )
+            .fee_cost,
             Decimal::ZERO
         );
+    }
+
+    #[test]
+    fn performance_fee_only_charges_new_gains_above_high_water_mark() {
+        let fee_state = calculate_performance_fee_state(
+            Decimal::new(600, 0),
+            Decimal::new(300, 0),
+            Decimal::new(800, 0),
+            2000,
+            true,
+            true,
+        );
+
+        assert_eq!(fee_state.fee_cost, Decimal::new(20, 0));
+        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(880, 0));
+        assert_eq!(fee_state.next_high_water_mark, Decimal::new(880, 0));
     }
 
     #[test]
@@ -1657,6 +1895,8 @@ mod tests {
             tier: 1,
             billing_model: "monthly".to_string(),
             performance_fee_bps: 1390,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
             amount_traded: Decimal::ZERO,
             amount_tradeable: Decimal::from(5000),
             monthly_volume_addon: Decimal::ZERO,
@@ -1677,6 +1917,8 @@ mod tests {
             tier: 2,
             billing_model: "monthly".to_string(),
             performance_fee_bps: 1590,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
             amount_traded: Decimal::from(9000),
             amount_tradeable: Decimal::from(10000),
             monthly_volume_addon: Decimal::ZERO,
@@ -1693,6 +1935,8 @@ mod tests {
             tier: 5,
             billing_model: "enterprise_custom".to_string(),
             performance_fee_bps: 0,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
             amount_traded: Decimal::from(999999),
             amount_tradeable: Decimal::from(1000),
             monthly_volume_addon: Decimal::ZERO,
@@ -1708,6 +1952,8 @@ mod tests {
             tier: 1,
             billing_model: "monthly".to_string(),
             performance_fee_bps: 1390,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
             amount_traded: Decimal::from(12000),
             amount_tradeable: Decimal::from(5000),
             monthly_volume_addon: Decimal::from(10000),
@@ -1729,7 +1975,10 @@ mod tests {
             bot_id: Uuid::new_v4(),
             order_type: "BUY".to_string(),
             quantity: Decimal::ONE,
-            order_side: "MARKET".to_string(),
+            execution_type: "MARKET".to_string(),
+            price: None,
+            stop_price: None,
+            exit_reason: None,
             enable_mev_protection: Some(true),
             enable_slippage_minimization: Some(true),
             max_slippage_bps: None,
@@ -1748,7 +1997,10 @@ mod tests {
             bot_id: Uuid::new_v4(),
             order_type: "BUY".to_string(),
             quantity: Decimal::ONE,
-            order_side: "MARKET".to_string(),
+            execution_type: "MARKET".to_string(),
+            price: None,
+            stop_price: None,
+            exit_reason: None,
             enable_mev_protection: Some(true),
             enable_slippage_minimization: Some(false),
             max_slippage_bps: None,
@@ -1767,7 +2019,10 @@ mod tests {
             bot_id: Uuid::new_v4(),
             order_type: "BUY".to_string(),
             quantity: Decimal::ONE,
-            order_side: "MARKET".to_string(),
+            execution_type: "MARKET".to_string(),
+            price: None,
+            stop_price: None,
+            exit_reason: None,
             enable_mev_protection: None,
             enable_slippage_minimization: None,
             max_slippage_bps: None,
@@ -1781,5 +2036,21 @@ mod tests {
         assert!(config.slippage_minimization);
         assert!(config.mev_aware_execution);
         assert_eq!(config.execution_slices, DEFAULT_ADVANCED_EXEC_SLICES);
+    }
+
+    #[test]
+    fn exit_reason_aliases_are_normalized() {
+        assert_eq!(
+            normalize_exit_reason(Some("stop-loss")).unwrap(),
+            Some("stop_loss")
+        );
+        assert_eq!(
+            normalize_exit_reason(Some("TP")).unwrap(),
+            Some("take_profit")
+        );
+        assert_eq!(
+            normalize_exit_reason(Some("trailing stop")).unwrap(),
+            Some("trailing_stop")
+        );
     }
 }

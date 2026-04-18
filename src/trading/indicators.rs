@@ -52,6 +52,18 @@ impl Default for TechnicalIndicatorCalculator {
 }
 
 impl TechnicalIndicatorCalculator {
+    fn latest_window<'a>(
+        deque: &'a VecDeque<Decimal>,
+        period: usize,
+    ) -> Option<impl Iterator<Item = Decimal> + Clone + 'a> {
+        if deque.len() < period {
+            return None;
+        }
+
+        let start = deque.len() - period;
+        Some(deque.range(start..).copied())
+    }
+
     pub fn add_price_data(&mut self, price: Decimal, volume: Decimal, high: Decimal, low: Decimal) {
         self.prices.push_back(price);
         self.volumes.push_back(volume);
@@ -152,15 +164,11 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn calculate_bollinger_bands(&self, period: usize, std_dev: f64) -> Option<(Decimal, Decimal, Decimal)> {
-        if self.prices.len() < period {
-            return None;
-        }
-
-        let recent_prices: Vec<Decimal> = self.prices.iter().rev().take(period).cloned().collect();
-        let sma: Decimal = recent_prices.iter().sum::<Decimal>() / Decimal::from(period);
+        let recent_prices = Self::latest_window(&self.prices, period)?;
+        let sma: Decimal = recent_prices.clone().sum::<Decimal>() / Decimal::from(period);
 
         // Calculate standard deviation
-        let variance: f64 = recent_prices.iter()
+        let variance: f64 = recent_prices
             .map(|price| {
                 let diff = (price - sma).to_f64().unwrap_or(0.0);
                 diff * diff
@@ -254,15 +262,8 @@ impl TechnicalIndicatorCalculator {
     }
 
     fn calculate_midpoint(&self, period: usize) -> Option<Decimal> {
-        if self.highs.len() < period || self.lows.len() < period {
-            return None;
-        }
-
-        let recent_highs: Vec<Decimal> = self.highs.iter().rev().take(period).cloned().collect();
-        let recent_lows: Vec<Decimal> = self.lows.iter().rev().take(period).cloned().collect();
-
-        let highest_high = recent_highs.iter().max()?;
-        let lowest_low = recent_lows.iter().min()?;
+        let highest_high = Self::latest_window(&self.highs, period)?.max()?;
+        let lowest_low = Self::latest_window(&self.lows, period)?.min()?;
 
         Some((highest_high + lowest_low) / Decimal::from(2))
     }
@@ -370,6 +371,54 @@ impl TechnicalIndicatorCalculator {
         if total_vol == Decimal::ZERO { None } else { Some(total_price_vol / total_vol) }
     }
 
+    pub fn calculate_hurst_exponent(&self, period: usize) -> Option<Decimal> {
+        if self.prices.len() < period.max(20) {
+            return None;
+        }
+
+        let window: Vec<f64> = self
+            .prices
+            .iter()
+            .rev()
+            .take(period)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|value| value.to_f64().unwrap_or(0.0))
+            .filter(|value| *value > 0.0)
+            .collect();
+        if window.len() < period.max(20) {
+            return None;
+        }
+
+        let mean = window.iter().sum::<f64>() / window.len() as f64;
+        let mut cumulative = 0.0_f64;
+        let mut min_cumulative = 0.0_f64;
+        let mut max_cumulative = 0.0_f64;
+
+        for value in &window {
+            cumulative += *value - mean;
+            min_cumulative = min_cumulative.min(cumulative);
+            max_cumulative = max_cumulative.max(cumulative);
+        }
+
+        let range = max_cumulative - min_cumulative;
+        let variance = window
+            .iter()
+            .map(|value| {
+                let diff = *value - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            / window.len() as f64;
+        let std_dev = variance.sqrt();
+        if range <= 0.0 || std_dev <= 0.0 {
+            return None;
+        }
+
+        Decimal::from_f64((range / std_dev).ln() / (window.len() as f64).ln())
+    }
+
     pub fn calculate_adx(&self, period: usize) -> Option<Decimal> {
         if self.highs.len() < period + 1 || self.lows.len() < period + 1 || self.prices.len() < period + 1 {
             return None;
@@ -431,17 +480,14 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn calculate_stochastic_rsi(&self, period: usize) -> Option<Decimal> {
-        if self.rsi_values.len() < period {
-            return None;
-        }
-        let recent: Vec<Decimal> = self.rsi_values.iter().rev().take(period).cloned().collect();
-        let min = recent.iter().min()?;
-        let max = recent.iter().max()?;
+        let recent = Self::latest_window(&self.rsi_values, period)?;
+        let min = recent.clone().min()?;
+        let max = recent.max()?;
         if max == min {
             return None;
         }
         let current = *self.rsi_values.back()?;
-        Some((current - *min) / (*max - *min) * Decimal::from(100))
+        Some((current - min) / (max - min) * Decimal::from(100))
     }
 
     pub fn calculate_mfi(&self, period: usize) -> Option<Decimal> {
@@ -607,12 +653,9 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn detect_support_resistance(&self, lookback: usize) -> Option<(Decimal, Decimal)> {
-        if self.prices.len() < lookback {
-            return None;
-        }
-        let recent: Vec<Decimal> = self.prices.iter().rev().take(lookback).cloned().collect();
-        let support = *recent.iter().min()?;
-        let resistance = *recent.iter().max()?;
+        let recent = Self::latest_window(&self.prices, lookback)?;
+        let support = recent.clone().min()?;
+        let resistance = recent.max()?;
         Some((support, resistance))
     }
 

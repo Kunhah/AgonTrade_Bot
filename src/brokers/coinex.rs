@@ -1,17 +1,18 @@
+use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
-    AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest, OrderResponse, OrderSide,
-    OrderStatus, OrderType, Position, TimeInForce, WebSocketSignal,
+    AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
+    OrderResponse, Position, QuoteSignal, WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use std::time::Duration;
 
 pub struct CoinExBroker {
     client: Client,
@@ -23,7 +24,7 @@ pub struct CoinExBroker {
 impl CoinExBroker {
     pub fn new(api_key: String, secret_key: String) -> Self {
         Self {
-            client: Client::new(),
+            client: build_low_latency_client(),
             api_key,
             secret_key,
             base_url: "https://api.coinex.com".to_string(),
@@ -80,7 +81,10 @@ impl Broker for CoinExBroker {
     async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
         let url = format!("{}/v1/market/ticker?market={}", self.base_url, symbol);
         let resp: Value = self.client.get(url).send().await?.json().await?;
-        let ticker = resp.get("data").and_then(|d| d.get("ticker")).ok_or("Missing ticker")?;
+        let ticker = resp
+            .get("data")
+            .and_then(|d| d.get("ticker"))
+            .ok_or("Missing ticker")?;
 
         Ok(MarketData {
             symbol: symbol.to_string(),
@@ -116,7 +120,12 @@ impl Broker for CoinExBroker {
         Err("CoinEx leverage not implemented".into())
     }
 
-    async fn get_klines(&self, symbol: &str, interval: &str, limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
+    async fn get_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<u32>,
+    ) -> BrokerResult<Vec<Kline>> {
         let mapped = Self::map_interval(interval);
         let url = format!(
             "{}/v1/market/kline?market={}&type={}&limit={}",
@@ -180,7 +189,8 @@ impl Broker for CoinExBroker {
                         });
                         msg_id += 1;
 
-                        if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await {
+                        if let Err(e) = write.send(Message::Text(sub_msg.to_string().into())).await
+                        {
                             println!("⚠️ CoinEx subscribe failed: {}", e);
                             continue;
                         }
@@ -275,6 +285,114 @@ impl Broker for CoinExBroker {
                         println!("❌ CoinEx WebSocket connection failed: {}", e);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    async fn start_quote_websocket(
+        &self,
+        symbol: &str,
+        signal_sender: broadcast::Sender<QuoteSignal>,
+    ) -> BrokerResult<()> {
+        let ws_url = "wss://socket.coinex.com/v2/market";
+        let symbol = symbol.to_string();
+
+        tokio::spawn(async move {
+            loop {
+                match connect_with_retry(ws_url).await {
+                    Ok((ws_stream, _)) => {
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut msg_id: u64 = 1;
+
+                        let sub_msg = json!({
+                            "method": "state.subscribe",
+                            "params": [symbol.clone()],
+                            "id": msg_id
+                        });
+                        msg_id += 1;
+
+                        if write
+                            .send(Message::Text(sub_msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
+
+                        let mut ping_timer = tokio::time::interval(Duration::from_secs(20));
+
+                        loop {
+                            tokio::select! {
+                                _ = ping_timer.tick() => {
+                                    let ping = json!({"method": "server.ping", "id": msg_id});
+                                    msg_id += 1;
+                                    if write.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                msg = read.next() => {
+                                    match msg {
+                                        Some(Ok(Message::Text(text))) => {
+                                            if let Ok(json_msg) = serde_json::from_str::<Value>(&text) {
+                                                if json_msg.get("method").and_then(|value| value.as_str()) == Some("state.update") {
+                                                    let Some(params) = json_msg.get("params").and_then(|value| value.as_array()) else {
+                                                        continue;
+                                                    };
+                                                    if params.len() < 2 {
+                                                        continue;
+                                                    }
+
+                                                    let market = params[0].as_str().unwrap_or_default();
+                                                    if market != symbol {
+                                                        continue;
+                                                    }
+
+                                                    let Some(state) = params[1].as_object() else {
+                                                        continue;
+                                                    };
+
+                                                    let bid_price = state.get("buy").and_then(|value| value.as_str()).and_then(|value| value.parse().ok());
+                                                    let ask_price = state.get("sell").and_then(|value| value.as_str()).and_then(|value| value.parse().ok());
+                                                    let bid_size = state.get("buy_amount").and_then(|value| value.as_str()).and_then(|value| value.parse().ok()).unwrap_or(Decimal::ONE);
+                                                    let ask_size = state.get("sell_amount").and_then(|value| value.as_str()).and_then(|value| value.parse().ok()).unwrap_or(Decimal::ONE);
+
+                                                    if let (Some(bid_price), Some(ask_price)) = (bid_price, ask_price) {
+                                                        let signal = QuoteSignal {
+                                                            symbol: symbol.clone(),
+                                                            bid_price,
+                                                            ask_price,
+                                                            bid_size,
+                                                            ask_size,
+                                                            timestamp: chrono::Utc::now(),
+                                                            broker_type: BrokerType::CoinEx,
+                                                        };
+
+                                                        if signal_sender.send(signal).is_err() {
+                                                            return;
+                                                        }
+                                                    }
+                                                } else if json_msg.get("method").and_then(|value| value.as_str()) == Some("server.ping") {
+                                                    let pong = json!({"method": "server.pong", "id": json_msg.get("id").and_then(|value| value.as_u64()).unwrap_or(msg_id)});
+                                                    let _ = write.send(Message::Text(pong.to_string().into())).await;
+                                                }
+                                            }
+                                        }
+                                        Some(Ok(Message::Ping(payload))) => {
+                                            if write.send(Message::Pong(payload)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
                 }
             }
         });

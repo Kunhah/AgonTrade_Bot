@@ -409,6 +409,8 @@ impl CassandraClient {
                 config_id uuid,
                 bot_id uuid,
                 broker text,
+                source_bot_id uuid,
+                source_strategy_id uuid,
                 wallet_address text,
                 chain text,
                 is_active boolean,
@@ -429,6 +431,7 @@ impl CassandraClient {
                 failed_copies int,
                 total_profit_loss decimal,
                 last_copied_at timestamp,
+                last_source_trade_at timestamp,
                 
                 created_at timestamp,
                 updated_at timestamp,
@@ -946,6 +949,7 @@ impl CassandraClient {
 
         self.ensure_portfolio_onchain_columns().await?;
         self.ensure_portfolio_source_columns().await?;
+        self.ensure_copy_trading_columns().await?;
         self.optimize_table_options().await?;
 
         // Create index on id for single-column lookups.
@@ -1056,6 +1060,32 @@ impl CassandraClient {
                 return Err(err).context("Failed to add chain column to portfolio_sources");
             }
             info!("portfolio_sources.chain column already exists, skipping alter");
+        }
+        Ok(())
+    }
+
+    async fn ensure_copy_trading_columns(&self) -> Result<()> {
+        for (column, column_type) in [
+            ("source_bot_id", "uuid"),
+            ("source_strategy_id", "uuid"),
+            ("last_source_trade_at", "timestamp"),
+        ] {
+            let query = format!("ALTER TABLE copy_trading_configs ADD {column} {column_type}");
+            if let Err(err) = self.session.query_unpaged(query, &[]).await {
+                let msg = err.to_string();
+                let already_exists = msg.contains("already exists")
+                    || msg.contains("conflicts")
+                    || msg.contains("was already defined");
+                if !already_exists {
+                    return Err(err).context(format!(
+                        "Failed to add {column} column to copy_trading_configs"
+                    ));
+                }
+                info!(
+                    "copy_trading_configs.{} column already exists, skipping alter",
+                    column
+                );
+            }
         }
         Ok(())
     }

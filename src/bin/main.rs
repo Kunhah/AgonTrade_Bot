@@ -12,7 +12,7 @@ use dotenv::dotenv;
 use std::{env, sync::Arc};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{info, error};
+use tracing::{error, info, warn};
 use tracing_subscriber::fmt;
 use tonic::transport::Server;
 
@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
             error!("Failed to connect to Postgres: {:?}", e);
             e
         })?;
-    let (pg_read_pool, replica_is_configured) = if let Ok(replica_url) = env::var("POSTGRES_READ_REPLICA_URL")
+    let (mut pg_read_pool, replica_is_configured) = if let Ok(replica_url) = env::var("POSTGRES_READ_REPLICA_URL")
         .or_else(|_| env::var("POSTGRES_REPLICA_DATABASE_URL"))
     {
         info!("🔎 Connecting to Postgres read replica");
@@ -76,12 +76,22 @@ async fn main() -> Result<()> {
         let strict_sync = env::var("POSTGRES_STRICT_REPLICA_CONSISTENCY")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        crate::database::validate_replication_topology(&pg_pool, &pg_read_pool, strict_sync)
+        match crate::database::validate_replication_topology(&pg_pool, &pg_read_pool, strict_sync)
             .await
-            .map_err(|e| {
-                error!("Postgres replication topology validation failed: {:?}", e);
-                e
-            })?;
+        {
+            Ok(()) => {}
+            Err(err) if !strict_sync => {
+                warn!(
+                    "Postgres replication topology validation failed in non-strict mode: {:?}. Falling back to primary pool for reads.",
+                    err
+                );
+                pg_read_pool = pg_pool.clone();
+            }
+            Err(err) => {
+                error!("Postgres replication topology validation failed: {:?}", err);
+                return Err(err);
+            }
+        }
     }
     if migrations_only {
         info!("✅ Postgres schema initialized, exiting due to RUN_MIGRATIONS_ONLY");

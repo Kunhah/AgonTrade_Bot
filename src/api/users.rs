@@ -11,6 +11,7 @@ use scylla::statement::Consistency;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::FromRow;
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::{AppState, lead_scoring};
@@ -101,6 +102,8 @@ pub struct AdminUserSummary {
     pub allowed_payment_methods: Value,
     pub performance_fee_bps: i32,
     pub performance_fees_accrued: rust_decimal::Decimal,
+    pub performance_net_realized_pnl: rust_decimal::Decimal,
+    pub performance_fee_high_water_mark: rust_decimal::Decimal,
     pub enterprise_config: Option<Value>,
     pub is_active: bool,
     pub email_verified: bool,
@@ -554,8 +557,8 @@ pub async fn get_current_user(
     Extension(claims): Extension<Claims>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let billing_row: Option<(String, String, String, Value, i32, rust_decimal::Decimal, Option<Value>, Decimal, Decimal, Decimal, i32)> = sqlx::query_as(
-        "SELECT billing_model, payment_mode, default_payment_method, allowed_payment_methods, performance_fee_bps, performance_fees_accrued, enterprise_config, amount_tradeable, amount_traded, monthly_volume_addon, tier FROM users WHERE id = $1",
+    let billing_row: Option<(String, String, String, Value, i32, rust_decimal::Decimal, rust_decimal::Decimal, rust_decimal::Decimal, Option<Value>, Decimal, Decimal, Decimal, i32)> = sqlx::query_as(
+        "SELECT billing_model, payment_mode, default_payment_method, allowed_payment_methods, performance_fee_bps, performance_fees_accrued, performance_net_realized_pnl, performance_fee_high_water_mark, enterprise_config, amount_tradeable, amount_traded, monthly_volume_addon, tier FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(app_state.pg_reader())
@@ -569,6 +572,8 @@ pub async fn get_current_user(
         allowed_payment_methods,
         performance_fee_bps,
         performance_fees_accrued,
+        performance_net_realized_pnl,
+        performance_fee_high_water_mark,
         enterprise_config,
         amount_tradeable,
         amount_traded,
@@ -581,6 +586,8 @@ pub async fn get_current_user(
             "none".to_string(),
             json!([]),
             0,
+            rust_decimal::Decimal::ZERO,
+            rust_decimal::Decimal::ZERO,
             rust_decimal::Decimal::ZERO,
             None,
             Decimal::ZERO,
@@ -616,6 +623,8 @@ pub async fn get_current_user(
         "allowed_payment_methods": allowed_payment_methods,
         "performance_fee_bps": performance_fee_bps,
         "performance_fees_accrued": performance_fees_accrued,
+        "performance_net_realized_pnl": performance_net_realized_pnl,
+        "performance_fee_high_water_mark": performance_fee_high_water_mark,
         "enterprise_config": enterprise_config,
         "trade_volume": {
             "base_monthly_cap": base_monthly_volume_cap,
@@ -801,6 +810,28 @@ pub async fn update_current_user(
     })))
 }
 
+pub async fn delete_current_user(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    cleanup_user_cassandra_data(&app_state, user_id).await;
+
+    let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(user_id)
+        .execute(&app_state.pg_pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if deleted.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    Ok(Json(json!({
+        "success": true,
+        "message": "Account deleted successfully"
+    })))
+}
+
 pub async fn admin_list_users(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
@@ -827,6 +858,8 @@ pub async fn admin_list_users(
             allowed_payment_methods,
             performance_fee_bps,
             performance_fees_accrued,
+            performance_net_realized_pnl,
+            performance_fee_high_water_mark,
             enterprise_config,
             is_active,
             email_verified,
@@ -883,6 +916,8 @@ pub async fn admin_get_user(
             allowed_payment_methods,
             performance_fee_bps,
             performance_fees_accrued,
+            performance_net_realized_pnl,
+            performance_fee_high_water_mark,
             enterprise_config,
             is_active,
             email_verified,
@@ -1289,7 +1324,7 @@ pub async fn admin_delete_user(
     if exists.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
-    cleanup_user_cassandra_data(&app_state, user_id).await?;
+    cleanup_user_cassandra_data(&app_state, user_id).await;
 
     let deleted = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
@@ -1583,8 +1618,8 @@ pub async fn internal_upsert_mirror_user(
 async fn cleanup_user_cassandra_data(
     app_state: &AppState,
     user_id: Uuid,
-) -> Result<(), StatusCode> {
-    let bot_ids: Vec<(Uuid,)> = app_state
+) {
+    let bot_ids: Vec<(Uuid,)> = match app_state
         .cassandra
         .execute_typed(
             "SELECT bot_id FROM trading_bots WHERE user_id = ?",
@@ -1592,11 +1627,17 @@ async fn cleanup_user_cassandra_data(
             Consistency::Quorum,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!("failed to load Cassandra bot rows for user {}: {:?}", user_id, err);
+            Vec::new()
+        }
+    };
 
     for (bot_id,) in &bot_ids {
         let _ = app_state.bot_cache.delete_bot(bot_id, &user_id).await;
-        app_state
+        if let Err(err) = app_state
             .cassandra
             .execute_write(
                 "DELETE FROM trading_history WHERE bot_id = ?",
@@ -1604,10 +1645,15 @@ async fn cleanup_user_cassandra_data(
                 Consistency::Quorum,
             )
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        {
+            warn!(
+                "failed to delete Cassandra trading history for bot {} user {}: {:?}",
+                bot_id, user_id, err
+            );
+        }
     }
 
-    let lead_rows: Vec<(Option<String>, Option<i32>)> = app_state
+    let lead_rows: Vec<(Option<String>, Option<i32>)> = match app_state
         .cassandra
         .execute_typed(
             "SELECT lead_bucket, lead_score FROM lead_user_metrics WHERE user_id = ?",
@@ -1615,7 +1661,16 @@ async fn cleanup_user_cassandra_data(
             Consistency::Quorum,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            warn!(
+                "failed to load Cassandra lead metrics for user {}: {:?}",
+                user_id, err
+            );
+            Vec::new()
+        }
+    };
 
     for query in [
         "DELETE FROM trading_bots WHERE user_id = ?",
@@ -1628,16 +1683,21 @@ async fn cleanup_user_cassandra_data(
         "DELETE FROM lead_events_by_user WHERE user_id = ?",
         "DELETE FROM lead_user_metrics WHERE user_id = ?",
     ] {
-        app_state
+        if let Err(err) = app_state
             .cassandra
             .execute_write(query, (user_id,), Consistency::Quorum)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        {
+            warn!(
+                "failed to delete Cassandra user-scoped row for user {} using query `{}`: {:?}",
+                user_id, query, err
+            );
+        }
     }
 
     for (lead_bucket, lead_score) in lead_rows {
         if let (Some(bucket), Some(score)) = (lead_bucket, lead_score) {
-            app_state
+            if let Err(err) = app_state
                 .cassandra
                 .execute_write(
                     "DELETE FROM lead_user_scores_by_bucket WHERE lead_bucket = ? AND lead_score = ? AND user_id = ?",
@@ -1645,11 +1705,14 @@ async fn cleanup_user_cassandra_data(
                     Consistency::Quorum,
                 )
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            {
+                warn!(
+                    "failed to delete Cassandra bucketed lead score for user {}: {:?}",
+                    user_id, err
+                );
+            }
         }
     }
-
-    Ok(())
 }
 
 fn tier_to_label(tier: i32) -> &'static str {

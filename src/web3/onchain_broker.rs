@@ -187,8 +187,8 @@ impl OnChainBroker {
 impl Broker for OnChainBroker {
     async fn place_order(&self, order: OrderRequest) -> Result<OrderResponse, Box<dyn std::error::Error + Send + Sync>> {
         // On-chain trading only supports market orders for now
-        if matches!(order.order_type, OrderType::Limit) {
-            return Err("Limit orders not supported for on-chain trading yet".into());
+        if !matches!(order.order_type, OrderType::Market) {
+            return Err("Only MARKET orders are supported for on-chain trading right now".into());
         }
         
         let swap = self.create_swap_from_order(&order.symbol, order.side, order.quantity).await

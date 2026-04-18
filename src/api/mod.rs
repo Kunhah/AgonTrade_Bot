@@ -146,8 +146,12 @@ pub fn create_router(
         )
         // User management endpoints
         .route("/api/users", post(users::create_user))
-        .route("/api/users/me", get(users::get_current_user))
-        .route("/api/users/me", put(users::update_current_user))
+        .route(
+            "/api/users/me",
+            get(users::get_current_user)
+                .put(users::update_current_user)
+                .delete(users::delete_current_user),
+        )
         .route(
             "/api/users/me/volume-addons",
             get(users::get_volume_addon_options),

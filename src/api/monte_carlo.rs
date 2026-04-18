@@ -17,6 +17,7 @@ use crate::{
     api::lead_scoring,
     brokers::{BrokerFactory, BrokerType, factory::BrokerConfig},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
+    research::HistoricalRunnerConfig,
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
@@ -38,11 +39,47 @@ pub struct SimulationResponse {
     pub initial_balance: f64,
     pub final_balance_avg: f64,
     pub final_balance_std: f64,
+    pub calibrated_mu: Option<f64>,
+    pub calibrated_sigma: Option<f64>,
+    pub final_balance_min: Option<f64>,
+    pub final_balance_p05: Option<f64>,
+    pub final_balance_p25: Option<f64>,
+    pub final_balance_p50: Option<f64>,
+    pub final_balance_p75: Option<f64>,
+    pub final_balance_p95: Option<f64>,
+    pub final_balance_max: Option<f64>,
     pub max_drawdown: f64,
     pub win_rate: f64,
+    pub loss_rate: f64,
     pub sharpe_ratio: Option<f64>,
+    pub outcome_histogram: Vec<HistogramBucket>,
+    pub summary: String,
     pub parameters: Value,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct HistogramBucket {
+    pub start: f64,
+    pub end: f64,
+    pub count: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct MonteCarloAnalysis {
+    calibrated_mu: Option<f64>,
+    calibrated_sigma: Option<f64>,
+    final_balance_min: Option<f64>,
+    final_balance_p05: Option<f64>,
+    final_balance_p25: Option<f64>,
+    final_balance_p50: Option<f64>,
+    final_balance_p75: Option<f64>,
+    final_balance_p95: Option<f64>,
+    final_balance_max: Option<f64>,
+    loss_rate: Option<f64>,
+    #[serde(default)]
+    outcome_histogram: Vec<HistogramBucket>,
+    summary: Option<String>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -197,22 +234,28 @@ pub async fn create_simulation(
             .into_response());
     }
 
-    let steps = request
-        .parameters
-        .get("horizon_steps")
-        .and_then(Value::as_u64)
-        .map(|v| v.max(2).min(2000) as usize)
-        .unwrap_or(252);
+    let full_runner_config = runner_config_from_parameters(&request.parameters);
+    let steps = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.horizon_steps.max(2).min(2000))
+        .unwrap_or_else(|| {
+            request
+                .parameters
+                .get("horizon_steps")
+                .and_then(Value::as_u64)
+                .map(|v| v.max(2).min(2000) as usize)
+                .unwrap_or(252)
+        });
 
-    let mut mu = request
-        .parameters
-        .get("mu")
-        .and_then(Value::as_f64)
+    let mut mu = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.mu)
+        .or_else(|| request.parameters.get("mu").and_then(Value::as_f64))
         .unwrap_or(0.0005);
-    let mut sigma = request
-        .parameters
-        .get("sigma")
-        .and_then(Value::as_f64)
+    let mut sigma = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.sigma)
+        .or_else(|| request.parameters.get("sigma").and_then(Value::as_f64))
         .unwrap_or(0.02)
         .abs();
 
@@ -220,6 +263,7 @@ pub async fn create_simulation(
         .parameters
         .get("use_historical_calibration")
         .and_then(Value::as_bool)
+        .or_else(|| full_runner_config.as_ref().map(|_| true))
         .unwrap_or(false)
     {
         let broker_type = parse_broker_type(
@@ -227,6 +271,13 @@ pub async fn create_simulation(
                 .parameters
                 .get("broker_type")
                 .and_then(Value::as_str)
+                .or_else(|| {
+                    request
+                        .parameters
+                        .get("bot")
+                        .and_then(|bot| bot.get("broker"))
+                        .and_then(Value::as_str)
+                })
                 .unwrap_or("binance_spot"),
         )
         .ok_or(StatusCode::BAD_REQUEST)?;
@@ -234,16 +285,25 @@ pub async fn create_simulation(
             .parameters
             .get("symbol")
             .and_then(Value::as_str)
+            .or_else(|| full_runner_config.as_ref().map(|config| config.symbol.as_str()))
             .unwrap_or("BTCUSDT");
         let interval = request
             .parameters
             .get("interval")
             .and_then(Value::as_str)
+            .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
+            .or_else(|| full_runner_config.as_ref().map(|config| config.timeframe.as_str()))
             .unwrap_or("1h");
         let limit = request
             .parameters
             .get("limit")
             .and_then(Value::as_u64)
+            .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
+            .or_else(|| {
+                full_runner_config
+                    .as_ref()
+                    .and_then(|config| config.max_candles.map(|value| value as u64))
+            })
             .map(|v| v.min(1000) as u32)
             .unwrap_or(500);
 
@@ -279,30 +339,50 @@ pub async fn create_simulation(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let broker_fee_bps = request
-        .parameters
-        .get("broker_fee_bps")
-        .and_then(Value::as_f64)
-        .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
+    let effective_initial_balance = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.initial_balance)
+        .unwrap_or(request.initial_balance);
+    let effective_iterations = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.iterations as u32)
+        .unwrap_or(request.iterations);
+    let broker_fee_bps = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.broker_fee_bps)
+        .or_else(|| {
+            request
+                .parameters
+                .get("broker_fee_bps")
+                .and_then(Value::as_f64)
+                .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
+        })
         .unwrap_or(0.0)
         .max(0.0);
-    let slippage_bps = request
-        .parameters
-        .get("slippage_bps")
-        .and_then(Value::as_f64)
+    let slippage_bps = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.slippage_bps)
+        .or_else(|| request.parameters.get("slippage_bps").and_then(Value::as_f64))
         .unwrap_or(0.0)
         .max(0.0);
-    let trades_per_step = request
-        .parameters
-        .get("trades_per_step")
-        .and_then(Value::as_f64)
+    let trades_per_step = full_runner_config
+        .as_ref()
+        .map(|config| config.monte_carlo.trades_per_step)
+        .or_else(|| request.parameters.get("trades_per_step").and_then(Value::as_f64))
         .unwrap_or(1.0)
         .clamp(0.0, 100.0);
 
-    let (final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio) =
+    let (
+        final_balance_avg,
+        final_balance_std,
+        max_drawdown,
+        win_rate,
+        sharpe_ratio,
+        finals,
+    ) =
         run_monte_carlo(
-            request.initial_balance,
-            request.iterations as usize,
+            effective_initial_balance,
+            effective_iterations as usize,
             steps,
             mu,
             sigma,
@@ -311,11 +391,23 @@ pub async fn create_simulation(
             trades_per_step,
         )
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let analysis = monte_carlo_analysis_from_finals(
+        mu,
+        sigma,
+        effective_initial_balance,
+        final_balance_avg,
+        final_balance_std,
+        max_drawdown,
+        win_rate,
+        sharpe_ratio,
+        &finals,
+    );
 
     let simulation_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
+    let stored_parameters = monte_parameters_with_analysis(request.parameters.clone(), &analysis);
     let parameters_text =
-        serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+        serde_json::to_string(&stored_parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     app_state
         .cassandra
@@ -326,8 +418,8 @@ pub async fn create_simulation(
                 request.bot_id,
                 simulation_id,
                 request.simulation_name.clone(),
-                request.iterations as i32,
-                dec_to_cql(request.initial_balance)?,
+                effective_iterations as i32,
+                dec_to_cql(effective_initial_balance)?,
                 dec_to_cql(final_balance_avg)?,
                 dec_to_cql(final_balance_std)?,
                 dec_to_cql(max_drawdown)?,
@@ -350,21 +442,29 @@ pub async fn create_simulation(
     )
     .await;
 
-    Ok(Json(SimulationResponse {
-        id: simulation_id,
-        bot_id: request.bot_id,
-        simulation_name: request.simulation_name,
-        iterations: request.iterations,
-        initial_balance: request.initial_balance,
+    Ok(Json(build_simulation_response(
+        simulation_id,
+        request.bot_id,
+        request.simulation_name,
+        effective_iterations,
+        effective_initial_balance,
         final_balance_avg,
         final_balance_std,
         max_drawdown,
         win_rate,
         sharpe_ratio,
-        parameters: request.parameters,
-        created_at: datetime_from_ms(created_at),
-    })
+        request.parameters,
+        analysis,
+        datetime_from_ms(created_at),
+    ))
     .into_response())
+}
+
+fn runner_config_from_parameters(parameters: &Value) -> Option<HistoricalRunnerConfig> {
+    if parameters.get("bot").is_none() {
+        return None;
+    }
+    serde_json::from_value(parameters.clone()).ok()
 }
 
 pub async fn get_simulation(
@@ -451,21 +551,29 @@ fn monte_row_to_response(row: MonteCarloRow) -> Result<SimulationResponse, Statu
         .transpose()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .unwrap_or(Value::Null);
+    let analysis = parameters
+        .get("_analysis")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .unwrap_or_default();
 
-    Ok(SimulationResponse {
-        id: row.simulation_id,
-        bot_id: row.bot_id,
-        simulation_name: row.simulation_name,
-        iterations: row.iterations.max(0) as u32,
-        initial_balance: cql_to_f64(row.initial_balance)?,
-        final_balance_avg: cql_to_f64(row.final_balance_avg)?,
-        final_balance_std: cql_to_f64(row.final_balance_std)?,
-        max_drawdown: cql_to_f64(row.max_drawdown)?,
-        win_rate: cql_to_f64(row.win_rate)?,
-        sharpe_ratio: row.sharpe_ratio.map(cql_to_f64).transpose()?,
-        parameters,
-        created_at: datetime_from_ms(row.created_at),
-    })
+    Ok(build_simulation_response(
+        row.simulation_id,
+        row.bot_id,
+        row.simulation_name,
+        row.iterations.max(0) as u32,
+        cql_to_f64(row.initial_balance)?,
+        cql_to_f64(row.final_balance_avg)?,
+        cql_to_f64(row.final_balance_std)?,
+        cql_to_f64(row.max_drawdown)?,
+        cql_to_f64(row.win_rate)?,
+        row.sharpe_ratio.map(cql_to_f64).transpose()?,
+        sanitize_simulation_parameters(parameters),
+        analysis,
+        datetime_from_ms(row.created_at),
+    ))
 }
 
 fn compute_returns(closes: &[f64]) -> Vec<f64> {
@@ -512,7 +620,7 @@ fn run_monte_carlo(
     broker_fee_bps: f64,
     slippage_bps: f64,
     trades_per_step: f64,
-) -> Option<(f64, f64, f64, f64, Option<f64>)> {
+) -> Option<(f64, f64, f64, f64, Option<f64>, Vec<f64>)> {
     if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
         return None;
     }
@@ -573,7 +681,198 @@ fn run_monte_carlo(
         None
     };
 
-    Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio))
+    Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio, finals))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_simulation_response(
+    id: Uuid,
+    bot_id: Uuid,
+    simulation_name: String,
+    iterations: u32,
+    initial_balance: f64,
+    final_balance_avg: f64,
+    final_balance_std: f64,
+    max_drawdown: f64,
+    win_rate: f64,
+    sharpe_ratio: Option<f64>,
+    parameters: Value,
+    analysis: MonteCarloAnalysis,
+    created_at: DateTime<Utc>,
+) -> SimulationResponse {
+    let loss_rate = analysis.loss_rate.unwrap_or((1.0 - win_rate).clamp(0.0, 1.0));
+    let summary = analysis.summary.unwrap_or_else(|| {
+        summarize_monte_carlo(
+            final_balance_avg,
+            initial_balance,
+            win_rate,
+            loss_rate,
+            max_drawdown,
+        )
+    });
+
+    SimulationResponse {
+        id,
+        bot_id,
+        simulation_name,
+        iterations,
+        initial_balance,
+        final_balance_avg,
+        final_balance_std,
+        calibrated_mu: analysis.calibrated_mu,
+        calibrated_sigma: analysis.calibrated_sigma,
+        final_balance_min: analysis.final_balance_min,
+        final_balance_p05: analysis.final_balance_p05,
+        final_balance_p25: analysis.final_balance_p25,
+        final_balance_p50: analysis.final_balance_p50,
+        final_balance_p75: analysis.final_balance_p75,
+        final_balance_p95: analysis.final_balance_p95,
+        final_balance_max: analysis.final_balance_max,
+        max_drawdown,
+        win_rate,
+        loss_rate,
+        sharpe_ratio,
+        outcome_histogram: analysis.outcome_histogram,
+        summary,
+        parameters,
+        created_at,
+    }
+}
+
+fn monte_parameters_with_analysis(mut parameters: Value, analysis: &MonteCarloAnalysis) -> Value {
+    if !parameters.is_object() {
+        parameters = json!({});
+    }
+    if let Some(object) = parameters.as_object_mut() {
+        object.insert(
+            "_analysis".to_string(),
+            serde_json::to_value(analysis).unwrap_or(Value::Null),
+        );
+    }
+    parameters
+}
+
+fn sanitize_simulation_parameters(mut parameters: Value) -> Value {
+    if let Some(object) = parameters.as_object_mut() {
+        object.remove("_analysis");
+    }
+    parameters
+}
+
+#[allow(clippy::too_many_arguments)]
+fn monte_carlo_analysis_from_finals(
+    calibrated_mu: f64,
+    calibrated_sigma: f64,
+    initial_balance: f64,
+    final_balance_avg: f64,
+    _final_balance_std: f64,
+    max_drawdown: f64,
+    win_rate: f64,
+    _sharpe_ratio: Option<f64>,
+    finals: &[f64],
+) -> MonteCarloAnalysis {
+    let sorted = sorted_values(finals);
+    let loss_rate = (1.0 - win_rate).clamp(0.0, 1.0);
+    MonteCarloAnalysis {
+        calibrated_mu: Some(calibrated_mu),
+        calibrated_sigma: Some(calibrated_sigma),
+        final_balance_min: sorted.first().copied(),
+        final_balance_p05: percentile_sorted(&sorted, 0.05),
+        final_balance_p25: percentile_sorted(&sorted, 0.25),
+        final_balance_p50: percentile_sorted(&sorted, 0.50),
+        final_balance_p75: percentile_sorted(&sorted, 0.75),
+        final_balance_p95: percentile_sorted(&sorted, 0.95),
+        final_balance_max: sorted.last().copied(),
+        loss_rate: Some(loss_rate),
+        outcome_histogram: histogram(&sorted, 10),
+        summary: Some(summarize_monte_carlo(
+            final_balance_avg,
+            initial_balance,
+            win_rate,
+            loss_rate,
+            max_drawdown,
+        )),
+    }
+}
+
+fn summarize_monte_carlo(
+    final_balance_avg: f64,
+    initial_balance: f64,
+    win_rate: f64,
+    loss_rate: f64,
+    max_drawdown: f64,
+) -> String {
+    let avg_delta = final_balance_avg - initial_balance;
+    let balance_phrase = if avg_delta >= 0.0 {
+        format!("Average simulation ended up ${avg_delta:.2}")
+    } else {
+        format!("Average simulation ended down ${:.2}", avg_delta.abs())
+    };
+    format!(
+        "{balance_phrase}. Profit probability was {:.2}%, loss probability {:.2}%, and worst drawdown reached {:.2}%.",
+        win_rate * 100.0,
+        loss_rate * 100.0,
+        max_drawdown * 100.0
+    )
+}
+
+fn sorted_values(values: &[f64]) -> Vec<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted
+}
+
+fn percentile_sorted(sorted: &[f64], percentile: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let idx = ((sorted.len() - 1) as f64 * percentile.clamp(0.0, 1.0)).round() as usize;
+    sorted.get(idx).copied()
+}
+
+fn histogram(sorted: &[f64], bucket_count: usize) -> Vec<HistogramBucket> {
+    if sorted.is_empty() || bucket_count == 0 {
+        return Vec::new();
+    }
+
+    let min = sorted[0];
+    let max = *sorted.last().unwrap_or(&min);
+    if (max - min).abs() < f64::EPSILON {
+        return vec![HistogramBucket {
+            start: min,
+            end: max,
+            count: sorted.len() as u32,
+        }];
+    }
+
+    let width = (max - min) / bucket_count as f64;
+    let mut buckets = vec![
+        HistogramBucket {
+            start: 0.0,
+            end: 0.0,
+            count: 0,
+        };
+        bucket_count
+    ];
+
+    for (idx, bucket) in buckets.iter_mut().enumerate() {
+        bucket.start = min + width * idx as f64;
+        bucket.end = if idx + 1 == bucket_count {
+            max
+        } else {
+            min + width * (idx + 1) as f64
+        };
+    }
+
+    for value in sorted {
+        let mut idx = ((value - min) / width).floor() as usize;
+        if idx >= bucket_count {
+            idx = bucket_count - 1;
+        }
+        buckets[idx].count = buckets[idx].count.saturating_add(1);
+    }
+
+    buckets
 }
 
 fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {

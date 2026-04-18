@@ -152,6 +152,8 @@ pub struct CopyTradingConfigRow {
     pub config_id: Uuid,
     pub bot_id: Uuid,
     pub broker: String,
+    pub source_bot_id: Option<Uuid>,
+    pub source_strategy_id: Option<Uuid>,
     pub wallet_address: String,
     pub chain: String,
     pub is_active: bool,
@@ -166,6 +168,7 @@ pub struct CopyTradingConfigRow {
     pub failed_copies: i32,
     pub total_profit_loss: CqlDecimal,
     pub last_copied_at: Option<i64>,
+    pub last_source_trade_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: Option<i64>,
 }

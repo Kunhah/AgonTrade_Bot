@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use anyhow::Result;
+use serde_json::json;
 use scylla::statement::unprepared::Statement;
 use scylla::statement::Consistency;
 
@@ -25,6 +26,7 @@ use crate::brokers::pancakeswap::PancakeSwapBroker;
 use crate::brokers::sushiswap::SushiSwapBroker;
 use crate::utils::InstanceManager;
 use crate::database::{BotCacheValkey, CassandraClient};
+use crate::event_bus::EventBus;
 
 // Broker instance identifier
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -62,6 +64,7 @@ pub struct TradingEngine {
     pub bot_distributor: BotDistributor,
     pub instance_manager: InstanceManager,
     pub bot_cache: Arc<BotCacheValkey>,
+    pub event_bus: Option<EventBus>,
 }
 
 impl TradingEngine {
@@ -75,6 +78,7 @@ impl TradingEngine {
         let instance_manager = InstanceManager::new()?;
         let bot_distributor =
             BotDistributor::new(cassandra.clone(), bot_cache.clone(), instance_manager.clone());
+        let event_bus = EventBus::from_env("epochalquant-bot.trading-engine").ok();
         
         Ok(Self {
             broadcast_tx,
@@ -90,6 +94,7 @@ impl TradingEngine {
             bot_distributor,
             instance_manager,
             bot_cache,
+            event_bus,
         })
     }
 
@@ -449,6 +454,28 @@ impl TradingEngine {
     }
 
     async fn process_websocket_signal(&self, signal: WebSocketSignal) -> Result<()> {
+        if let Some(event_bus) = &self.event_bus {
+            let payload = json!({
+                "broker_type": format!("{:?}", signal.broker_type),
+                "symbol": signal.symbol.clone(),
+                "timeframe": signal.timeframe.clone(),
+                "kline": signal.kline.clone(),
+            });
+            if let Err(err) = event_bus
+                .publish(
+                    "market.kline_closed",
+                    Uuid::new_v4(),
+                    None,
+                    None,
+                    None,
+                    payload,
+                )
+                .await
+            {
+                tracing::warn!("failed to publish market kline event: {err:?}");
+            }
+        }
+
         // Find all bots that should receive this signal
         let broker_key = BrokerInstanceKey {
             broker_type: signal.broker_type.clone(),
@@ -505,6 +532,35 @@ impl TradingEngine {
 
         // Execute trade if signal is strong enough
         if let Some(trading_signal) = trading_signal.as_ref() {
+            if let Some(event_bus) = &self.event_bus {
+                let payload = json!({
+                    "bot_id": bot.id,
+                    "symbol": signal.symbol.clone(),
+                    "price": signal.kline.close,
+                    "volume": signal.kline.volume,
+                    "recommendation": trading_signal.recommendation.clone(),
+                    "confidence": trading_signal.confidence,
+                    "buy_strength": trading_signal.buy_strength,
+                    "sell_strength": trading_signal.sell_strength,
+                    "reasons": trading_signal.reasons.clone(),
+                });
+                if let Err(err) = event_bus
+                    .publish(
+                        "strategy.signal_generated",
+                        Uuid::new_v4(),
+                        Some(bot.user_id),
+                        None,
+                        None,
+                        payload,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "failed to publish strategy signal event for bot {}: {err:?}",
+                        bot.id
+                    );
+                }
+            }
             let strategies = self.strategies.read().await;
             if let Some(strategy) = strategies.get(&key) {
                 if self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
@@ -721,6 +777,7 @@ impl Clone for TradingEngine {
             bot_distributor: self.bot_distributor.clone(),
             instance_manager: self.instance_manager.clone(),
             bot_cache: self.bot_cache.clone(),
+            event_bus: self.event_bus.clone(),
         }
     }
 }
