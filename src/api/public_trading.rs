@@ -1,4 +1,5 @@
 use axum::{extract::State, http::StatusCode, response::Json};
+use once_cell::sync::Lazy;
 use reqwest::Client;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -82,6 +83,9 @@ const PUBLIC_MARKET_SYMBOLS: &[&str] = &[
     "DOTUSDT",
     "MATICUSDT",
 ];
+
+static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> =
+    Lazy::new(|| serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes"));
 
 pub async fn get_fee_info() -> Json<FeeInfo> {
     Json(FeeInfo {
@@ -196,10 +200,9 @@ pub async fn estimate_transaction_cost(
 async fn fetch_public_market_snapshots() -> Result<Vec<PublicMarketPrice>, reqwest::Error> {
     let client = Client::new();
     let url = "https://api.binance.com/api/v3/ticker/24hr";
-    let symbols = serde_json::to_string(PUBLIC_MARKET_SYMBOLS).unwrap_or_else(|_| "[]".to_string());
     let tickers = client
         .get(url)
-        .query(&[("symbols", symbols)])
+        .query(&[("symbols", PUBLIC_MARKET_SYMBOLS_JSON.as_str())])
         .send()
         .await?
         .error_for_status()?

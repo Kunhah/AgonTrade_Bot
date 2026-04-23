@@ -44,7 +44,8 @@ impl User {
             2 => TierLimits::pro(),
             3 => TierLimits::advanced(),
             4 => TierLimits::vip(),
-            5 => TierLimits::enterprise(),
+            5 => TierLimits::fund(),
+            6 => TierLimits::enterprise(),
             _ => TierLimits::free(),
         }
     }
@@ -70,7 +71,7 @@ impl TierLimits {
 
     pub fn basic() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(5000),
+            amount_tradeable: rust_decimal::Decimal::from(10000),
             max_active_bots: 3,
             max_active_bots_full: 1,
             max_online_backtests: 1,
@@ -79,7 +80,7 @@ impl TierLimits {
 
     pub fn pro() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(8000),
+            amount_tradeable: rust_decimal::Decimal::from(35000),
             max_active_bots: 10,
             max_active_bots_full: 3,
             max_online_backtests: 2,
@@ -88,7 +89,7 @@ impl TierLimits {
 
     pub fn advanced() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(60000),
+            amount_tradeable: rust_decimal::Decimal::from(100000),
             max_active_bots: 25,
             max_active_bots_full: 8,
             max_online_backtests: 5,
@@ -97,10 +98,19 @@ impl TierLimits {
 
     pub fn vip() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(250000),
+            amount_tradeable: rust_decimal::Decimal::from(350000),
             max_active_bots: 50,
             max_active_bots_full: 15,
             max_online_backtests: 10,
+        }
+    }
+
+    pub fn fund() -> Self {
+        Self {
+            amount_tradeable: rust_decimal::Decimal::from(800000),
+            max_active_bots: 100,
+            max_active_bots_full: 30,
+            max_online_backtests: 25,
         }
     }
 

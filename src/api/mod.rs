@@ -105,6 +105,10 @@ pub fn create_router(
         )
         .route("/api/public/prices", get(public_trading::get_market_prices))
         .route("/api/public/gas", get(public_trading::get_gas_prices))
+        .route(
+            "/api/public/copy-trading/sources",
+            get(copy_trading::list_public_copy_trading_sources_public),
+        )
         .route("/api/public/quote", post(public_trading::get_quick_quote))
         .route(
             "/api/public/estimate",
@@ -213,6 +217,13 @@ pub fn create_router(
                 create_rate_limit_middleware("ml_predict"),
             )),
         )
+        .route(
+            "/api/bots/{id}/ml/status",
+            get(trading_bots::get_ml_status).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("ml_access"),
+            )),
+        )
         .route("/api/bots/{id}", get(trading_bots::get_bot))
         .route("/api/bots/{id}", put(trading_bots::update_bot))
         .route(
@@ -231,6 +242,13 @@ pub fn create_router(
         .route(
             "/api/bots/{id}/performance",
             get(trading_bots::get_bot_performance),
+        )
+        .route(
+            "/api/bots/manual-order",
+            post(trading_bots::manual_order).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("manual_order"),
+            )),
         )
         // Trading endpoints with strict tier-based limits
         .route(
@@ -408,6 +426,14 @@ pub fn create_router(
         .route(
             "/api/copy-trading",
             get(copy_trading::list_copy_trading_configs),
+        )
+        .route(
+            "/api/copy-trading/sources",
+            get(copy_trading::list_public_copy_trading_sources),
+        )
+        .route(
+            "/api/copy-trading/sources/{source_bot_id}/follow",
+            post(copy_trading::follow_public_copy_trading_source),
         )
         .route(
             "/api/copy-trading/{id}",

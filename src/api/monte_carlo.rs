@@ -17,7 +17,7 @@ use crate::{
     api::lead_scoring,
     brokers::{BrokerFactory, BrokerType, factory::BrokerConfig},
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    research::HistoricalRunnerConfig,
+    research::{HistoricalRunnerConfig, load_klines_from_runner_config},
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
@@ -266,21 +266,6 @@ pub async fn create_simulation(
         .or_else(|| full_runner_config.as_ref().map(|_| true))
         .unwrap_or(false)
     {
-        let broker_type = parse_broker_type(
-            request
-                .parameters
-                .get("broker_type")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    request
-                        .parameters
-                        .get("bot")
-                        .and_then(|bot| bot.get("broker"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("binance_spot"),
-        )
-        .ok_or(StatusCode::BAD_REQUEST)?;
         let symbol = request
             .parameters
             .get("symbol")
@@ -294,32 +279,59 @@ pub async fn create_simulation(
             .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
             .or_else(|| full_runner_config.as_ref().map(|config| config.timeframe.as_str()))
             .unwrap_or("1h");
-        let limit = request
-            .parameters
-            .get("limit")
-            .and_then(Value::as_u64)
-            .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
-            .or_else(|| {
-                full_runner_config
-                    .as_ref()
-                    .and_then(|config| config.max_candles.map(|value| value as u64))
+        let klines = if let Some(config) = full_runner_config.as_ref() {
+            let mut klines = load_klines_from_runner_config(config).map_err(|_| StatusCode::BAD_REQUEST)?;
+            if let Some(limit) = config.max_candles {
+                if klines.len() > limit {
+                    let split_at = klines.len() - limit;
+                    klines = klines.split_off(split_at);
+                }
+            }
+            klines
+        } else {
+            let broker_type = parse_broker_type(
+                request
+                    .parameters
+                    .get("broker_type")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        request
+                            .parameters
+                            .get("bot")
+                            .and_then(|bot| bot.get("broker"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("binance_spot"),
+            )
+            .ok_or(StatusCode::BAD_REQUEST)?;
+            let limit = request
+                .parameters
+                .get("limit")
+                .and_then(Value::as_u64)
+                .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
+                .or_else(|| {
+                    full_runner_config
+                        .as_ref()
+                        .and_then(|config| config.max_candles.map(|value| value as u64))
+                })
+                .map(|v| v.min(1000) as u32)
+                .unwrap_or(500);
+
+            let broker = BrokerFactory::create_broker(BrokerConfig {
+                broker_type,
+                api_key: "public_data".to_string(),
+                secret_key: "public_data".to_string(),
+                passphrase: Some("public_data".to_string()),
+                is_testnet: false,
+                onchain: None,
             })
-            .map(|v| v.min(1000) as u32)
-            .unwrap_or(500);
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let broker = BrokerFactory::create_broker(BrokerConfig {
-            broker_type,
-            api_key: "public_data".to_string(),
-            secret_key: "public_data".to_string(),
-            passphrase: Some("public_data".to_string()),
-            is_testnet: false,
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        let klines = broker
-            .get_klines(symbol, interval, Some(limit))
-            .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            broker
+                .get_klines(symbol, interval, Some(limit))
+                .await
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+        };
 
         let closes: Vec<f64> = klines
             .iter()

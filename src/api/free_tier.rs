@@ -3,14 +3,18 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Json,
 };
+use chrono::Utc;
 use redis::AsyncCommands;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use scylla::statement::Consistency;
 use tracing::warn;
 use uuid::Uuid;
 
 use super::{AppState, lead_scoring};
 use crate::api::auth::persist_refresh_token;
+use crate::database::cassandra_helpers::to_cassandra_decimal;
 use crate::security::auth::{TierLimits, UserInfo, UserTier, generate_jwt_token};
 use crate::security::crypto::hash_password_secure;
 use crate::utils::validation::{validate_email, validate_password, validate_username};
@@ -505,6 +509,11 @@ pub async fn register_free_tier(
     )
     .await;
 
+    if provision_starter_bot(&state, user_id).await.is_err() {
+        cleanup_failed_registration(&state, user_id).await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     let tokens = match generate_jwt_token(user_id, &username, UserTier::Free) {
         Ok(tokens) => tokens,
         Err(_) => {
@@ -531,6 +540,10 @@ pub async fn register_free_tier(
 }
 
 async fn cleanup_failed_registration(state: &AppState, user_id: Uuid) {
+    let _ = state
+        .cassandra
+        .execute_void("DELETE FROM trading_bots WHERE user_id = ?", (user_id,), Consistency::One)
+        .await;
     if let Err(err) = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
         .execute(&state.pg_pool)
@@ -603,6 +616,194 @@ async fn resolve_registration_username(
     }
 
     Err(StatusCode::CONFLICT)
+}
+
+#[derive(scylla::SerializeRow)]
+struct StarterBotInsertParams<'a> {
+    id: Uuid,
+    user_id: Uuid,
+    bot_id: Uuid,
+    strategy_id: Option<Uuid>,
+    org_id: Option<Uuid>,
+    name: &'a str,
+    broker: &'a str,
+    symbol: &'a str,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: bool,
+    is_minimal: bool,
+    simulation_mode: bool,
+    sensitivity_buy: scylla::value::CqlDecimal,
+    sensitivity_sell: scylla::value::CqlDecimal,
+    threshold: scylla::value::CqlDecimal,
+    quantity: scylla::value::CqlDecimal,
+    position_sizing_mode: &'a str,
+    balance_allocation_pct: Option<scylla::value::CqlDecimal>,
+    risk_per_trade_pct: Option<scylla::value::CqlDecimal>,
+    stop_loss_partial: scylla::value::CqlDecimal,
+    stop_loss_lower_half_average: scylla::value::CqlDecimal,
+    stop_loss_last: scylla::value::CqlDecimal,
+    stop_loss_trailing_start: scylla::value::CqlDecimal,
+    stop_loss_trailing_end: scylla::value::CqlDecimal,
+    take_profit_partial: scylla::value::CqlDecimal,
+    take_profit_lower_half_average: scylla::value::CqlDecimal,
+    take_profit_last: scylla::value::CqlDecimal,
+    take_profit_trailing_start: scylla::value::CqlDecimal,
+    take_profit_trailing_end: scylla::value::CqlDecimal,
+    ema_short_period: i32,
+    ema_long_period: i32,
+    bollinger_period: i32,
+    signal_period: i32,
+    tenkan_period: i32,
+    kijun_period: i32,
+    senkou_span_b_period: i32,
+    chikou_span_period: i32,
+    ema_exponent: scylla::value::CqlDecimal,
+    bollinger_exponent: scylla::value::CqlDecimal,
+    macd_exponent: scylla::value::CqlDecimal,
+    rsi_exponent: scylla::value::CqlDecimal,
+    vwap_exponent: scylla::value::CqlDecimal,
+    ichimoku_exponent: scylla::value::CqlDecimal,
+    selling_exponent: scylla::value::CqlDecimal,
+    api_key_encrypted: Option<String>,
+    secret_key_encrypted: Option<String>,
+    passphrase_encrypted: Option<String>,
+    credential_id: Option<Uuid>,
+    timeframe: &'a str,
+    leverage: Option<i32>,
+    margin_type: Option<&'a str>,
+    position_side: Option<&'a str>,
+    indicator_config: Option<&'a str>,
+    profit: scylla::value::CqlDecimal,
+    total_trades: i32,
+    winning_trades: i32,
+    created_at: i64,
+    updated_at: i64,
+    is_active: bool,
+}
+
+async fn provision_starter_bot(state: &AppState, user_id: Uuid) -> Result<(), StatusCode> {
+    let bot_id = Uuid::new_v4();
+    let now_ms = Utc::now().timestamp_millis();
+    let symbol = "BTCUSDT";
+    let params = StarterBotInsertParams {
+        id: bot_id,
+        user_id,
+        bot_id,
+        strategy_id: None,
+        org_id: None,
+        name: "Starter Copy Strategy",
+        broker: "binance_spot",
+        symbol,
+        watchlist: Some(vec![symbol.to_string()]),
+        only_best_signal: false,
+        is_minimal: true,
+        simulation_mode: true,
+        sensitivity_buy: to_cassandra_decimal(&Decimal::ONE)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_sell: to_cassandra_decimal(&Decimal::ONE)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        threshold: to_cassandra_decimal(&Decimal::new(95, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        quantity: to_cassandra_decimal(&Decimal::new(1, 3))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        position_sizing_mode: "fixed_quantity",
+        balance_allocation_pct: None,
+        risk_per_trade_pct: None,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::new(5, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::new(5, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::new(5, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::new(2, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::new(1, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::new(1, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::new(15, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::new(2, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::new(5, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::new(3, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ema_short_period: 55,
+        ema_long_period: 200,
+        bollinger_period: 250,
+        signal_period: 9,
+        tenkan_period: 9,
+        kijun_period: 26,
+        senkou_span_b_period: 52,
+        chikou_span_period: 26,
+        ema_exponent: to_cassandra_decimal(&Decimal::ONE)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        vwap_exponent: to_cassandra_decimal(&Decimal::new(3, 0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(15, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        selling_exponent: to_cassandra_decimal(&Decimal::new(25, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        api_key_encrypted: None,
+        secret_key_encrypted: None,
+        passphrase_encrypted: None,
+        credential_id: None,
+        timeframe: "1m",
+        leverage: None,
+        margin_type: None,
+        position_side: None,
+        indicator_config: None,
+        profit: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        total_trades: 0,
+        winning_trades: 0,
+        created_at: now_ms,
+        updated_at: now_ms,
+        is_active: true,
+    };
+
+    let insert_q = r#"
+        INSERT INTO trading_bots (
+            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
+            sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
+            stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+            stop_loss_trailing_start, stop_loss_trailing_end,
+            take_profit_partial, take_profit_lower_half_average, take_profit_last,
+            take_profit_trailing_start, take_profit_trailing_end,
+            ema_short_period, ema_long_period, bollinger_period, signal_period,
+            tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
+            ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+            vwap_exponent, ichimoku_exponent, selling_exponent,
+            api_key_encrypted, secret_key_encrypted, passphrase_encrypted, credential_id,
+            timeframe, leverage, margin_type, position_side, indicator_config,
+            profit, total_trades, winning_trades,
+            created_at, updated_at, isVolumeBased, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+    "#;
+
+    state
+        .cassandra
+        .execute_rows(insert_q, params, Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    lead_scoring::track_user_event_best_effort(
+        state,
+        user_id,
+        None,
+        Some("starter".to_string()),
+        "bot_created",
+    )
+    .await;
+
+    Ok(())
 }
 
 pub async fn get_free_tier_usage(

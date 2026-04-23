@@ -12,8 +12,10 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 use std::sync::Arc;
 
+use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::models::{MarketData, TechnicalIndicatorsWebSocket};
 use crate::database::CassandraClient;
+use crate::api::copy_trading::PUBLIC_COPY_SOURCE_USER_ID;
 use crate::security::auth::{Claims, InternalAdminAccess};
 use crate::brokers::factory::{BrokerConfig, BrokerFactory};
 use crate::brokers::traits::BrokerType;
@@ -45,6 +47,24 @@ struct BotOwnerRow {
     user_id: Uuid,
 }
 
+#[derive(DeserializeRow)]
+struct TechnicalIndicatorSnapshotRow {
+    timestamp: i64,
+    price: scylla::value::CqlDecimal,
+    volume: scylla::value::CqlDecimal,
+    short_ema: Option<scylla::value::CqlDecimal>,
+    upper_band: Option<scylla::value::CqlDecimal>,
+    lower_band: Option<scylla::value::CqlDecimal>,
+    macd: Option<scylla::value::CqlDecimal>,
+    signal: Option<scylla::value::CqlDecimal>,
+    rsi: Option<scylla::value::CqlDecimal>,
+    vwap: Option<scylla::value::CqlDecimal>,
+    tenkan_sen: Option<scylla::value::CqlDecimal>,
+    kijun_sen: Option<scylla::value::CqlDecimal>,
+    senkou_span_a: Option<scylla::value::CqlDecimal>,
+    senkou_span_b: Option<scylla::value::CqlDecimal>,
+}
+
 pub type BroadcastTx = broadcast::Sender<String>;
 
 pub async fn websocket_handler(
@@ -56,13 +76,6 @@ pub async fn websocket_handler(
     Path(bot_id): Path<Uuid>,
     Query(params): Query<WsConnectParams>,
 ) -> Response {
-    if params.external != Some(true) {
-        return Response::builder()
-            .status(axum::http::StatusCode::FORBIDDEN)
-            .body(axum::body::Body::from("websocket not enabled"))
-            .unwrap();
-    }
-
     let requester_id = match Uuid::parse_str(&claims.sub) {
         Ok(v) => v,
         Err(_) => {
@@ -93,7 +106,9 @@ pub async fn websocket_handler(
                 .unwrap();
         }
     };
-    if owner.user_id != requester_id && !internal_admin.0 {
+    let public_copy_source_owner =
+        Uuid::parse_str(PUBLIC_COPY_SOURCE_USER_ID).ok() == Some(owner.user_id);
+    if owner.user_id != requester_id && !internal_admin.0 && !public_copy_source_owner {
         return Response::builder()
             .status(axum::http::StatusCode::FORBIDDEN)
             .body(axum::body::Body::from("forbidden"))
@@ -115,6 +130,42 @@ pub async fn market_data_ws_handler(
     }
 
     ws.on_upgrade(move |socket| market_data_ws_connection(socket, params))
+}
+
+pub async fn public_copy_source_ws_handler(
+    ws: WebSocketUpgrade,
+    Extension(cassandra): Extension<Arc<CassandraClient>>,
+    Extension(tx): Extension<BroadcastTx>,
+    Path(bot_id): Path<Uuid>,
+) -> Response {
+    let owner_rows: Vec<BotOwnerRow> = match cassandra
+        .execute_typed("SELECT user_id FROM trading_bots WHERE id = ?", (bot_id,), Consistency::Quorum)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Response::builder()
+                .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(axum::body::Body::from("failed to load bot"))
+                .unwrap();
+        }
+    };
+    let Some(owner) = owner_rows.into_iter().next() else {
+        return Response::builder()
+            .status(axum::http::StatusCode::NOT_FOUND)
+            .body(axum::body::Body::from("bot not found"))
+            .unwrap();
+    };
+    let public_copy_source_owner =
+        Uuid::parse_str(PUBLIC_COPY_SOURCE_USER_ID).ok() == Some(owner.user_id);
+    if !public_copy_source_owner {
+        return Response::builder()
+            .status(axum::http::StatusCode::FORBIDDEN)
+            .body(axum::body::Body::from("public copy source required"))
+            .unwrap();
+    }
+
+    ws.on_upgrade(move |socket| websocket_connection(socket, cassandra, tx, bot_id))
 }
 
 async fn websocket_connection(
@@ -178,6 +229,14 @@ async fn websocket_connection(
         return;
     }
 
+    if send_historical_candles(&mut socket, &cassandra, &bot).await.is_err() {
+        return;
+    }
+
+    if send_latest_indicator_snapshot(&mut socket, &cassandra, &bot).await.is_err() {
+        return;
+    }
+
     // Subscribe to broadcasts for this bot
     let mut rx = tx.subscribe();
 
@@ -232,6 +291,174 @@ async fn websocket_connection(
     println!("WebSocket connection closed for bot: {}", bot_id);
 }
 
+#[derive(DeserializeRow)]
+struct HistoricalTickRow {
+    timestamp: i64,
+    price: scylla::value::CqlDecimal,
+    volume: scylla::value::CqlDecimal,
+}
+
+async fn send_historical_candles(
+    socket: &mut WebSocket,
+    cassandra: &Arc<CassandraClient>,
+    bot: &BotRow,
+) -> Result<(), ()> {
+    const BUCKET_SECS: i64 = 60;
+    const MAX_CANDLES: usize = 72;
+    const MAX_TICKS: usize = 2000;
+
+    let history_q = r#"
+        SELECT timestamp, price, volume
+        FROM technical_indicators
+        WHERE bot_id = ?
+        LIMIT 2000
+    "#;
+    let rows: Vec<HistoricalTickRow> = match cassandra
+        .execute_typed(history_q, (bot.id,), Consistency::One)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return Ok(()),
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    // Aggregate tick rows into minute-bucketed OHLC candles.
+    // Cassandra returns DESC by clustering order; process from oldest to newest.
+    let mut ticks: Vec<(i64, f64, f64)> = rows
+        .into_iter()
+        .take(MAX_TICKS)
+        .filter_map(|row| {
+            use rust_decimal::prelude::ToPrimitive;
+            let price = from_cassandra_decimal(row.price).ok()?.to_f64()?;
+            let volume = from_cassandra_decimal(row.volume)
+                .ok()
+                .and_then(|d| d.to_f64())
+                .unwrap_or(0.0);
+            Some((row.timestamp, price, volume))
+        })
+        .collect();
+    ticks.sort_by_key(|(ts, _, _)| *ts);
+
+    let mut buckets: Vec<(i64, f64, f64, f64, f64, f64)> = Vec::new();
+    for (ts_ms, price, volume) in ticks {
+        let bucket_ms = (ts_ms / (BUCKET_SECS * 1000)) * (BUCKET_SECS * 1000);
+        if let Some(last) = buckets.last_mut() {
+            if last.0 == bucket_ms {
+                if price > last.2 { last.2 = price; }
+                if price < last.3 { last.3 = price; }
+                last.4 = price;
+                last.5 += volume;
+                continue;
+            }
+        }
+        buckets.push((bucket_ms, price, price, price, price, volume));
+    }
+
+    if buckets.len() > MAX_CANDLES {
+        let skip = buckets.len() - MAX_CANDLES;
+        buckets.drain(0..skip);
+    }
+
+    let candles: Vec<serde_json::Value> = buckets
+        .into_iter()
+        .map(|(bucket_ms, open, high, low, close, volume)| {
+            let secs = bucket_ms / 1000;
+            let mins = (secs / 60) % 60;
+            let hours = (secs / 3600) % 24;
+            let label = format!("{:02}:{:02}", hours, mins);
+            json!({
+                "time": label,
+                "open": open,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+            })
+        })
+        .collect();
+
+    if candles.is_empty() {
+        return Ok(());
+    }
+
+    let message = json!({
+        "type": "historical_candles",
+        "bot_id": bot.id.to_string(),
+        "bot_name": bot.name,
+        "symbol": bot.symbol,
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "candles": candles,
+    });
+
+    socket
+        .send(Message::Text(message.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
+async fn send_latest_indicator_snapshot(
+    socket: &mut WebSocket,
+    cassandra: &Arc<CassandraClient>,
+    bot: &BotRow,
+) -> Result<(), ()> {
+    let latest_q = r#"
+        SELECT timestamp, price, volume, short_ema, upper_band, lower_band,
+               macd, signal, rsi, vwap, tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
+        FROM technical_indicators
+        WHERE bot_id = ?
+        LIMIT 1
+    "#;
+    let rows: Vec<TechnicalIndicatorSnapshotRow> = match cassandra
+        .execute_typed(latest_q, (bot.id,), Consistency::One)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return Ok(()),
+    };
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(());
+    };
+
+    let message = json!({
+        "type": "technical_indicators",
+        "bot_id": bot.id.to_string(),
+        "bot_name": bot.name,
+        "symbol": bot.symbol,
+        "timestamp": chrono::DateTime::from_timestamp(row.timestamp / 1000, 0)
+            .map(|ts| ts.to_rfc3339())
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+        "data": {
+            "price": from_cassandra_decimal(row.price).ok(),
+            "volume": from_cassandra_decimal(row.volume).ok(),
+            "rsi": row.rsi.and_then(|v| from_cassandra_decimal(v).ok()),
+            "vwap": row.vwap.and_then(|v| from_cassandra_decimal(v).ok()),
+            "macd": row.macd.and_then(|v| from_cassandra_decimal(v).ok()),
+            "signal": row.signal.and_then(|v| from_cassandra_decimal(v).ok()),
+            "ema_short": row.short_ema.and_then(|v| from_cassandra_decimal(v).ok()),
+            "bollinger_upper": row.upper_band.and_then(|v| from_cassandra_decimal(v).ok()),
+            "bollinger_lower": row.lower_band.and_then(|v| from_cassandra_decimal(v).ok()),
+            "ichimoku": {
+                "tenkan_sen": row.tenkan_sen.and_then(|v| from_cassandra_decimal(v).ok()),
+                "kijun_sen": row.kijun_sen.and_then(|v| from_cassandra_decimal(v).ok()),
+                "senkou_span_a": row.senkou_span_a.and_then(|v| from_cassandra_decimal(v).ok()),
+                "senkou_span_b": row.senkou_span_b.and_then(|v| from_cassandra_decimal(v).ok())
+            },
+            "signals": {
+                "buy_strength": serde_json::Value::Null,
+                "sell_strength": serde_json::Value::Null,
+                "recommendation": serde_json::Value::Null
+            }
+        }
+    });
+
+    socket
+        .send(Message::Text(message.to_string().into()))
+        .await
+        .map_err(|_| ())
+}
+
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
     match broker.trim().to_lowercase().as_str() {
         "binance_spot" => Some(BrokerType::BinanceSpot),
@@ -272,6 +499,7 @@ async fn market_data_ws_connection(mut socket: WebSocket, params: MarketDataWsPa
         secret_key: String::new(),
         passphrase: None,
         is_testnet: false,
+        onchain: None,
     }) {
         Ok(broker) => broker,
         Err(_) => {

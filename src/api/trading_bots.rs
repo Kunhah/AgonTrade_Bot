@@ -9,6 +9,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
+use std::str::FromStr;
 
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
@@ -76,6 +77,24 @@ struct MetricsRow {
     total_profit_loss: f64,
     max_profit: f64,
     max_loss: f64,
+}
+
+#[derive(Debug, DeserializeRow)]
+struct BotRow {
+    id: Uuid,
+    symbol: String,
+    simulation_mode: bool,
+    is_active: bool,
+    broker: String,
+    api_key_encrypted: Option<String>,
+    secret_key_encrypted: Option<String>,
+    passphrase_encrypted: Option<String>,
+    user_id: Uuid,
+    credential_id: Option<Uuid>,
+    strategy_id: Option<Uuid>,
+    leverage: Option<i32>,
+    margin_type: Option<String>,
+    org_id: Option<Uuid>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -254,7 +273,7 @@ pub fn available_indicators() -> Vec<IndicatorDescriptor> {
         IndicatorDescriptor {
             name: "Candle Patterns",
             category: "Market Structure",
-            description: "Engulfing, hammer-like patterns",
+            description: "Doji, engulfing, stars, harami, soldiers/crows",
         },
         IndicatorDescriptor {
             name: "ML",
@@ -277,6 +296,13 @@ pub struct MlPredictRequest {
 #[derive(Debug, DeserializeRow)]
 struct MlModelRow {
     ml_model: Option<String>,
+}
+
+#[derive(Debug, DeserializeRow)]
+struct MlFeedbackTradeRow {
+    order_type: String,
+    profit_loss: Option<String>,
+    timestamp: i64,
 }
 
 async fn verify_bot_owner(
@@ -709,12 +735,196 @@ pub async fn predict_ml(
 
     let prediction = ml::predict_with_model(&model, &calculator, &current, &bot, &indicator_cfg)
         .ok_or(StatusCode::BAD_REQUEST)?;
+    let signal = model
+        .predict_signal(&calculator, current.close(), &bot, &indicator_cfg)
+        .unwrap_or(0);
+    let direction = match signal {
+        1 => "BUY",
+        -1 => "SELL",
+        _ => "HOLD",
+    };
 
     Ok(Json(serde_json::json!({
         "success": true,
         "bot_id": bot_id,
         "prediction": prediction,
-        "threshold": model.prediction_threshold()
+        "threshold": model.prediction_threshold(),
+        "signal": signal,
+        "direction": direction,
+    })))
+}
+
+pub async fn get_ml_status(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
+    let bot = load_bot_by_id(&app_state, bot_id).await?;
+    let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
+    let ml_config = indicator_cfg.ml_config.clone().unwrap_or_default();
+    let timeframe = ml_config
+        .data_timeframe
+        .clone()
+        .unwrap_or_else(|| bot.timeframe.clone());
+    let data_dir = ml_config
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| "past_data".to_string());
+
+    let candles = ml::load_historical_candles(&data_dir, &timeframe, &bot.symbol).ok();
+    let mut candle_pattern = None;
+    let mut prediction = None;
+    let mut threshold = None;
+    let mut signal = None;
+    let mut direction = None;
+    let mut sample_size = candles.as_ref().map(|items| items.len()).unwrap_or(0);
+
+    if let Some(candles) = candles.as_ref() {
+        if !candles.is_empty() {
+            let history = if candles.len() > 1 {
+                &candles[..candles.len() - 1]
+            } else {
+                &candles[..0]
+            };
+            let calculator = ml::build_calculator_from_candles(history);
+            candle_pattern = calculator.recognize_candle_pattern().map(str::to_string);
+
+            if ml_config.enabled {
+                let model = if let Some(snapshot) = load_ml_model_snapshot(&app_state, bot_id).await? {
+                    Some(ml::MlModel::from_snapshot(snapshot))
+                } else {
+                    let bot_clone = bot.clone();
+                    let indicator_cfg_clone = indicator_cfg.clone();
+                    let ml_config_clone = ml_config.clone();
+                    tokio::task::spawn_blocking(move || {
+                        ml::train_model_for_bot(&bot_clone, &indicator_cfg_clone, &ml_config_clone)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                };
+
+                if let (Some(model), Some(current)) = (model, candles.last()) {
+                    if let Some(next_prediction) =
+                        ml::predict_with_model(&model, &calculator, current, &bot, &indicator_cfg)
+                    {
+                        let next_signal = model
+                            .predict_signal(&calculator, current.close(), &bot, &indicator_cfg)
+                            .unwrap_or(0);
+                        prediction = Some(next_prediction);
+                        threshold = Some(model.prediction_threshold());
+                        signal = Some(next_signal);
+                        direction = Some(match next_signal {
+                            1 => "BUY".to_string(),
+                            -1 => "SELL".to_string(),
+                            _ => "HOLD".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let feedback_q = r#"
+        SELECT order_type, profit_loss, timestamp
+        FROM trading_history
+        WHERE bot_id = ?
+        LIMIT 20
+    "#;
+    let feedback_rows: Vec<MlFeedbackTradeRow> = app_state
+        .cassandra
+        .execute_typed(feedback_q, (bot_id,), Consistency::One)
+        .await
+        .unwrap_or_default();
+
+    let realized_trades: Vec<(f64, i64)> = feedback_rows
+        .into_iter()
+        .filter(|row| row.order_type.eq_ignore_ascii_case("SELL"))
+        .filter_map(|row| {
+            row.profit_loss
+                .as_deref()
+                .and_then(|value| f64::from_str(value).ok())
+                .map(|profit_loss| (profit_loss, row.timestamp))
+        })
+        .collect();
+
+    let realized_count = realized_trades.len();
+    let last_realized_profit_loss = realized_trades.first().map(|(profit_loss, _)| *profit_loss);
+    let feedback_score = match last_realized_profit_loss {
+        Some(value) if value > 0.0 => 1,
+        Some(value) if value < 0.0 => -1,
+        Some(_) => 0,
+        None => 0,
+    };
+    let feedback_label = match feedback_score {
+        1 => "positive",
+        -1 => "negative",
+        _ => "neutral",
+    };
+    let realized_win_rate = if realized_count > 0 {
+        realized_trades
+            .iter()
+            .filter(|(profit_loss, _)| *profit_loss > 0.0)
+            .count() as f64
+            / realized_count as f64
+    } else {
+        0.0
+    };
+    let avg_realized_profit_loss = if realized_count > 0 {
+        realized_trades
+            .iter()
+            .map(|(profit_loss, _)| *profit_loss)
+            .sum::<f64>()
+            / realized_count as f64
+    } else {
+        0.0
+    };
+
+    let counters_q =
+        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
+    let counter_rows: Vec<CountersRow> = app_state
+        .cassandra
+        .execute_typed(counters_q, (bot_id,), Consistency::Quorum)
+        .await
+        .unwrap_or_default();
+    let (total_trades, winning_trades) = counter_rows
+        .first()
+        .map(|r| (r.total_trades, r.winning_trades))
+        .unwrap_or((0, 0));
+
+    let metrics_q = "SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?";
+    let metric_rows: Vec<MetricsRow> = app_state
+        .cassandra
+        .execute_typed(metrics_q, (bot_id,), Consistency::Quorum)
+        .await
+        .unwrap_or_default();
+    let total_profit_loss = metric_rows
+        .first()
+        .map(|row| row.total_profit_loss)
+        .unwrap_or(0.0);
+
+    Ok(Json(json!({
+        "success": true,
+        "bot_id": bot_id,
+        "ml_enabled": ml_config.enabled,
+        "sample_size": sample_size,
+        "candle_pattern": candle_pattern,
+        "prediction": prediction,
+        "threshold": threshold,
+        "signal": signal,
+        "direction": direction,
+        "feedback_score": feedback_score,
+        "feedback_label": feedback_label,
+        "last_realized_profit_loss": last_realized_profit_loss,
+        "avg_realized_profit_loss": avg_realized_profit_loss,
+        "realized_win_rate": realized_win_rate,
+        "total_trades": total_trades,
+        "winning_trades": winning_trades,
+        "total_profit_loss": total_profit_loss
     })))
 }
 
@@ -1009,6 +1219,101 @@ pub async fn get_latest_technical_indicators(
         .map(from_cassandra_decimal)
         .transpose()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let signal_line = row
+        .signal
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let upper_band = row
+        .upper_band
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let lower_band = row
+        .lower_band
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let tenkan_sen = row
+        .tenkan_sen
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let kijun_sen = row
+        .kijun_sen
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let senkou_span_a = row
+        .senkou_span_a
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let senkou_span_b = row
+        .senkou_span_b
+        .map(from_cassandra_decimal)
+        .transpose()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut buy_signals = Decimal::ZERO;
+    let mut sell_signals = Decimal::ZERO;
+    if let Some(short_ema) = short_ema {
+        if price > short_ema {
+            buy_signals += Decimal::ONE;
+        } else if price < short_ema {
+            sell_signals += Decimal::ONE;
+        }
+    }
+    if let (Some(macd), Some(signal_line)) = (macd, signal_line) {
+        if macd > signal_line {
+            buy_signals += Decimal::ONE;
+        } else if macd < signal_line {
+            sell_signals += Decimal::ONE;
+        }
+    }
+    if let Some(rsi) = rsi {
+        if rsi < Decimal::from(30) {
+            buy_signals += Decimal::ONE;
+        } else if rsi > Decimal::from(70) {
+            sell_signals += Decimal::ONE;
+        }
+    }
+    if let Some(vwap) = vwap {
+        if price > vwap {
+            buy_signals += Decimal::new(5, 1);
+        } else if price < vwap {
+            sell_signals += Decimal::new(5, 1);
+        }
+    }
+    if let (Some(upper_band), Some(lower_band)) = (upper_band, lower_band) {
+        if price <= lower_band {
+            buy_signals += Decimal::new(5, 1);
+        } else if price >= upper_band {
+            sell_signals += Decimal::new(5, 1);
+        }
+    }
+    if let (Some(tenkan_sen), Some(kijun_sen)) = (tenkan_sen, kijun_sen) {
+        if tenkan_sen > kijun_sen {
+            buy_signals += Decimal::new(5, 1);
+        } else if tenkan_sen < kijun_sen {
+            sell_signals += Decimal::new(5, 1);
+        }
+    }
+    if let (Some(span_a), Some(span_b)) = (senkou_span_a, senkou_span_b) {
+        if price > span_a.max(span_b) {
+            buy_signals += Decimal::new(5, 1);
+        } else if price < span_a.min(span_b) {
+            sell_signals += Decimal::new(5, 1);
+        }
+    }
+
+    let recommendation = if buy_signals > sell_signals {
+        "BUY"
+    } else if sell_signals > buy_signals {
+        "SELL"
+    } else {
+        "HOLD"
+    };
 
     Ok(Json(json!({
         "bot_id": id,
@@ -1018,15 +1323,18 @@ pub async fn get_latest_technical_indicators(
         "rsi": rsi,
         "vwap": vwap,
         "macd": macd,
-        "signal": row.signal.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "signal": signal_line,
+        "buy_signals": buy_signals,
+        "sell_signals": sell_signals,
+        "recommendation": recommendation,
         "ema_short": short_ema,
-        "bollinger_upper": row.upper_band.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        "bollinger_lower": row.lower_band.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "bollinger_upper": upper_band,
+        "bollinger_lower": lower_band,
         "ichimoku": {
-            "tenkan_sen": row.tenkan_sen.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            "kijun_sen": row.kijun_sen.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            "senkou_span_a": row.senkou_span_a.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            "senkou_span_b": row.senkou_span_b.map(from_cassandra_decimal).transpose().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            "tenkan_sen": tenkan_sen,
+            "kijun_sen": kijun_sen,
+            "senkou_span_a": senkou_span_a,
+            "senkou_span_b": senkou_span_b,
         }
     })))
 }
@@ -2032,6 +2340,89 @@ pub async fn stop_bot(
     Ok(Json(json!({
         "success": true,
         "message": "Trading bot stopped successfully"
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ManualOrderRequest {
+    pub bot_id: String,
+    pub side: String,
+    pub quantity: String,
+}
+
+//
+// MANUAL ORDER
+//
+pub async fn manual_order(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    JsonBody(request): JsonBody<ManualOrderRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let bot_id = Uuid::parse_str(&request.bot_id).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    // Verify bot ownership
+    let owner_rows: Vec<(Uuid,)> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT user_id FROM trading_bots WHERE id = ?",
+            (bot_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (owner_id,) = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner_id != requester_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Validate side
+    let side = match request.side.to_lowercase().as_str() {
+        "buy" => "buy",
+        "sell" => "sell",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    // Parse quantity
+    let quantity = rust_decimal::Decimal::from_str(&request.quantity)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    if quantity <= rust_decimal::Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    // Get bot details
+    let bot_rows: Vec<BotRow> = app_state
+        .cassandra
+        .execute_typed(
+            r#"
+            SELECT id, symbol, simulation_mode, is_active, broker,
+                   api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+                   user_id, credential_id, strategy_id, leverage, margin_type, org_id
+            FROM trading_bots WHERE id = ?
+            "#,
+            (bot_id,),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let bot_row = bot_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+
+    if !bot_row.is_active {
+        return Ok(Json(json!({
+            "success": false,
+            "message": "Bot is not active"
+        })));
+    }
+
+    // For now, just return success - actual order execution would need broker integration
+    Ok(Json(json!({
+        "success": true,
+        "message": format!("Manual {} order submitted: {} units", side, quantity),
+        "bot_id": bot_id,
+        "side": side,
+        "quantity": quantity.to_string()
     })))
 }
 

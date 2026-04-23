@@ -9,7 +9,7 @@ use crate::web3::types::{Swap, SwapResult, OnChainConfig};
 
 /// Interface for interacting with the Swap.sol smart contract
 pub struct SwapContract {
-    contract: Contract<SignerMiddleware<Provider<Ws>, LocalWallet>>,
+    contract: Contract<SignerMiddleware<Provider<Http>, LocalWallet>>,
     config: OnChainConfig,
 }
 
@@ -19,8 +19,18 @@ impl SwapContract {
         config: OnChainConfig,
         private_key: &str,
     ) -> Result<Self> {
-        // Connect to WebSocket provider
-        let provider = Provider::<Ws>::connect(&config.rpc_url).await?;
+        // Select a private RPC endpoint if configured, otherwise fallback to the default public RPC.
+        let rpc_endpoint = config.private_rpc_url.as_ref().unwrap_or(&config.rpc_url);
+        let rpc_endpoint = if rpc_endpoint.starts_with("ws://") {
+            rpc_endpoint.replacen("ws://", "http://", 1)
+        } else if rpc_endpoint.starts_with("wss://") {
+            rpc_endpoint.replacen("wss://", "https://", 1)
+        } else {
+            rpc_endpoint.to_string()
+        };
+
+        // Connect to HTTP JSON-RPC provider
+        let provider = Provider::<Http>::try_from(rpc_endpoint.as_str())?;
         let chain_id = config.chain_id;
         
         // Create wallet from private key

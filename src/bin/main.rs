@@ -19,7 +19,7 @@ use tonic::transport::Server;
 use crate::{
     api::create_router,
     trading::engine::TradingEngine,
-    websocket::{websocket_handler, market_data_ws_handler},
+    websocket::{websocket_handler, market_data_ws_handler, public_copy_source_ws_handler},
     security::auth::{jwt_auth_middleware, AuthService},
     database::{cassandra::CassandraClient, ValkeyClient, BotCacheValkey},
     grpc,
@@ -161,6 +161,24 @@ async fn main() -> Result<()> {
     let (broadcast_tx, _) = broadcast::channel(1000);
 
     let bot_cache = Arc::new(BotCacheValkey::new(valkey.clone()));
+    let app_state = AppState {
+        auth_service: auth_service.clone(),
+        cassandra: cassandra.clone(),
+        pg_pool: pg_pool.clone(),
+        pg_read_pool: pg_read_pool.clone(),
+        bot_cache: bot_cache.clone(),
+    };
+
+    match crate::api::copy_trading::ensure_public_copy_source_bots(&app_state).await {
+        Ok(sources) => info!(
+            "✅ Public copy-trading source bots ready: {} active predefined bots",
+            sources.len()
+        ),
+        Err(status) => warn!(
+            "⚠️ Public copy-trading source bot seeding failed with status {}",
+            status.as_u16()
+        ),
+    }
 
     // Initialize trading engine
     info!("🤖 Initializing trading engine...");
@@ -200,6 +218,9 @@ async fn main() -> Result<()> {
         .layer(Extension(broadcast_tx.clone()));
 
     let public_ws_router = Router::new()
+        .route("/ws/public-copy/{bot_id}", get(public_copy_source_ws_handler))
+        .layer(Extension(cassandra.clone()))
+        .layer(Extension(broadcast_tx.clone()))
         .route("/ws/market-data", get(market_data_ws_handler));
 
     // GraphQL routes (optional)
@@ -223,15 +244,8 @@ async fn main() -> Result<()> {
     let grpc_addr = format!("0.0.0.0:{}", grpc_port)
         .parse()
         .expect("Invalid gRPC address");
-    let grpc_state = AppState {
-        auth_service: auth_service.clone(),
-        cassandra: cassandra.clone(),
-        pg_pool: pg_pool.clone(),
-        pg_read_pool: pg_read_pool.clone(),
-        bot_cache: bot_cache.clone(),
-    };
     let grpc_cors = build_grpc_cors();
-    let grpc_service = grpc::grpc_service(grpc_state, broadcast_tx.clone());
+    let grpc_service = grpc::grpc_service(app_state, broadcast_tx.clone());
     tokio::spawn(async move {
         info!("🧠 gRPC server listening on port {}", grpc_port);
         if let Err(err) = Server::builder()

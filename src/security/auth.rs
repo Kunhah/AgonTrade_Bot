@@ -846,38 +846,18 @@ pub async fn jwt_auth_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let internal_admin = internal_admin_access_from_headers(&headers);
-    // Extract JWT token from Authorization header
-    let auth_header = match headers.get("authorization") {
-        Some(header) => match header.to_str() {
-            Ok(h) => h,
-            Err(_) => {
-                return Ok(Json(json!({
-                    "error": "Authentication required",
-                    "message": "Invalid Authorization header format"
-                })).into_response());
-            }
-        },
-        None => {
-            return Ok(Json(json!({
-                "error": "Authentication required", 
-                "message": "Authorization header required with valid JWT token"
-            })).into_response());
-        }
-    };
-    
-    // Extract Bearer token
-    let token = match extract_bearer_token(auth_header) {
+    let token = match bearer_or_cookie_access_token(&headers) {
         Ok(token) => token,
-        Err(_) => {
+        Err(message) => {
             return Ok(Json(json!({
                 "error": "Authentication required",
-                "message": "Authorization header must start with 'Bearer '"
+                "message": message
             })).into_response());
         }
     };
     
     // Validate JWT token
-    let claims = match validate_access_token(token) {
+    let claims = match validate_access_token(&token) {
         Ok(claims) => claims,
         Err(e) => {
             return Ok(Json(json!({
@@ -904,6 +884,46 @@ pub async fn jwt_auth_middleware(
     request.extensions_mut().insert(internal_admin);
     
     Ok(next.run(request).await)
+}
+
+fn bearer_or_cookie_access_token(headers: &HeaderMap) -> Result<String, &'static str> {
+    if let Some(header) = headers.get("authorization") {
+        let auth_header = header
+            .to_str()
+            .map_err(|_| "Invalid Authorization header format")?;
+        return extract_bearer_token(auth_header)
+            .map(|token| token.to_string())
+            .map_err(|_| "Authorization header must start with 'Bearer '");
+    }
+
+    let cookies = parse_cookie_header(headers);
+    cookies
+        .get("access_token")
+        .or_else(|| cookies.get("access_token_public"))
+        .cloned()
+        .ok_or("Authorization header or access token cookie required")
+}
+
+fn parse_cookie_header(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut cookies = HashMap::new();
+    let Some(raw_cookie) = headers.get(axum::http::header::COOKIE) else {
+        return cookies;
+    };
+    let Ok(raw_cookie) = raw_cookie.to_str() else {
+        return cookies;
+    };
+
+    for part in raw_cookie.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=') {
+            cookies.insert(name.trim().to_string(), value.trim().to_string());
+        }
+    }
+
+    cookies
 }
 
 /// Rate limiting middleware for specific actions - checks tier limits

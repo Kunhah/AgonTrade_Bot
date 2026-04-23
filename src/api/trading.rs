@@ -847,6 +847,7 @@ pub async fn buy_order(
             secret_key,
             passphrase,
             is_testnet: false,
+            onchain: None,
         };
 
         if let Err(e) = BrokerFactory::validate_config(&broker_config) {
@@ -1280,6 +1281,7 @@ pub async fn sell_order(
             secret_key,
             passphrase,
             is_testnet: false,
+            onchain: None,
         };
         if let Err(e) = BrokerFactory::validate_config(&broker_config) {
             return Ok(Json(TradeOrderResponse {

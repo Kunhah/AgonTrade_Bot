@@ -148,6 +148,7 @@ pub async fn get_broker_symbols(
         secret_key: "dummy".to_string(),
         passphrase: Some("dummy".to_string()),
         is_testnet: query.is_testnet.unwrap_or(false),
+        onchain: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -188,6 +189,7 @@ pub async fn get_market_data(
         secret_key: "dummy".to_string(),
         passphrase: Some("dummy".to_string()),
         is_testnet: query.is_testnet.unwrap_or(false),
+        onchain: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -234,6 +236,7 @@ pub async fn set_leverage(
         secret_key: "user_secret_key".to_string(), // Get from database
         passphrase: None,
         is_testnet: request.is_testnet.unwrap_or(false),
+        onchain: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -271,6 +274,7 @@ pub async fn get_positions(
         secret_key: "user_secret_key".to_string(), // Get from database
         passphrase: None,
         is_testnet: query.is_testnet.unwrap_or(false),
+        onchain: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {

@@ -42,6 +42,7 @@ pub struct Swap {
 pub struct OnChainConfig {
     pub swap_contract_address: Address,
     pub rpc_url: String,
+    pub private_rpc_url: Option<String>,
     pub chain_id: u64,
     pub gas_limit: U256,
     pub max_gas_price: U256,

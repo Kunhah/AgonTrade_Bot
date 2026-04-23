@@ -154,12 +154,26 @@ impl TradingEngine {
     fn start_heartbeat_task(&self) {
         let bot_distributor = self.bot_distributor.clone();
         let instance_id = self.instance_manager.get_instance_id().to_string();
+        let engine = self.clone();
         
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
             
             loop {
                 interval.tick().await;
+
+                match bot_distributor.claim_available_bots().await {
+                    Ok(claimed_bots) => {
+                        for bot in claimed_bots {
+                            if let Err(err) = engine.add_bot_internal(bot).await {
+                                eprintln!("❌ Failed to add newly claimed bot on instance {}: {}", instance_id, err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("❌ Failed to claim newly active bots for instance {}: {}", instance_id, err);
+                    }
+                }
                 
                 if let Err(e) = bot_distributor.heartbeat_assigned_bots().await {
                     eprintln!("❌ Heartbeat failed for instance {}: {}", instance_id, e);

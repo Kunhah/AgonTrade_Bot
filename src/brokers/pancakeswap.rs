@@ -1,14 +1,35 @@
+use crate::brokers::onchain::{OnChainConfig, OnChainDexBroker};
 use crate::brokers::traits::*;
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-/// Placeholder PancakeSwap broker. Uses public endpoints only; trading is not wired yet.
-pub struct PancakeSwapBroker;
+pub struct PancakeSwapBroker {
+    inner: Option<OnChainDexBroker>,
+}
 
 impl PancakeSwapBroker {
     pub fn new() -> Self {
-        Self
+        Self {
+            inner: OnChainDexBroker::from_env("PANCAKESWAP", "PancakeSwap", BrokerType::PancakeSwap)
+                .ok(),
+        }
+    }
+
+    pub fn with_config(config: OnChainConfig) -> BrokerResult<Self> {
+        Ok(Self {
+            inner: Some(OnChainDexBroker::new(
+                "PancakeSwap",
+                BrokerType::PancakeSwap,
+                config,
+            )?),
+        })
+    }
+
+    fn inner(&self) -> BrokerResult<&OnChainDexBroker> {
+        self.inner.as_ref().ok_or_else(|| {
+            "PancakeSwap on-chain broker is not configured. Supply BrokerConfig.onchain or PANCAKESWAP_/ONCHAIN_ environment variables.".into()
+        })
     }
 }
 
@@ -19,54 +40,63 @@ impl Broker for PancakeSwapBroker {
     }
 
     async fn get_symbols(&self) -> BrokerResult<Vec<String>> {
-        Ok(vec![])
+        self.inner()?.get_symbols().await
     }
 
-    async fn get_market_data(&self, _symbol: &str) -> BrokerResult<MarketData> {
-        Err("PancakeSwap market data not implemented yet".into())
+    async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
+        self.inner()?.get_market_data(symbol).await
     }
 
-    async fn place_order(&self, _order: OrderRequest) -> BrokerResult<OrderResponse> {
-        Err("On-chain trading is not implemented for PancakeSwap".into())
+    async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        self.inner()?.place_order(order).await
     }
 
-    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
-        Err("On-chain trading is not implemented for PancakeSwap".into())
+    async fn place_order_fast(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        self.inner()?.place_order_fast(order).await
     }
 
-    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
-        Err("On-chain trading is not implemented for PancakeSwap".into())
+    async fn cancel_order(&self, symbol: &str, order_id: &str) -> BrokerResult<()> {
+        self.inner()?.cancel_order(symbol, order_id).await
+    }
+
+    async fn get_order(&self, symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        self.inner()?.get_order(symbol, order_id).await
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
-        Err("Wallet balance lookup not implemented for PancakeSwap".into())
+        self.inner()?.get_balances().await
     }
 
     async fn get_positions(&self) -> BrokerResult<Vec<Position>> {
-        Ok(vec![]) // Spot DEX has no positions
+        self.inner()?.get_positions().await
     }
 
-    async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> BrokerResult<()> {
-        Err("Leverage not supported on PancakeSwap".into())
+    async fn set_leverage(&self, symbol: &str, leverage: u32) -> BrokerResult<()> {
+        self.inner()?.set_leverage(symbol, leverage).await
     }
 
-    async fn get_klines(&self, _symbol: &str, _interval: &str, _limit: Option<u32>) -> BrokerResult<Vec<Kline>> {
-        Err("PancakeSwap historical data not implemented yet".into())
+    async fn get_klines(
+        &self,
+        symbol: &str,
+        interval: &str,
+        limit: Option<u32>,
+    ) -> BrokerResult<Vec<Kline>> {
+        self.inner()?.get_klines(symbol, interval, limit).await
     }
 
     async fn start_kline_websocket(
         &self,
-        _symbol: &str,
-        _timeframe: &str,
+        symbol: &str,
+        timeframe: &str,
         bot_id: Uuid,
-        _signal_sender: broadcast::Sender<WebSocketSignal>,
+        signal_sender: broadcast::Sender<WebSocketSignal>,
     ) -> BrokerResult<()> {
-        println!("PancakeSwap WebSocket streaming not implemented; bot {} will rely on HTTP polling when available", bot_id);
-        Ok(())
+        self.inner()?
+            .start_kline_websocket(symbol, timeframe, bot_id, signal_sender)
+            .await
     }
 
     async fn stop_kline_websocket(&self, bot_id: Uuid) -> BrokerResult<()> {
-        println!("Stopping PancakeSwap stream for bot {}", bot_id);
-        Ok(())
+        self.inner()?.stop_kline_websocket(bot_id).await
     }
 }

@@ -415,6 +415,7 @@ async fn load_bot_and_broker(
         secret_key,
         passphrase,
         is_testnet: false,
+        onchain: None,
     })
     .map_err(|e| anyhow!(e.to_string()))?;
 

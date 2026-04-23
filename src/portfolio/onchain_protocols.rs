@@ -751,8 +751,11 @@ async fn token_price_usd_from_oracle(
 }
 
 fn provider_for_chain(chain: &str) -> Result<Arc<Provider<Http>>> {
-    let env_key = format!("RPC_URL_{}", chain.to_uppercase());
-    let url = env::var(&env_key).unwrap_or_else(|_| default_rpc_url(chain).to_string());
+    let private_env_key = format!("RPC_PRIVATE_URL_{}", chain.to_uppercase());
+    let public_env_key = format!("RPC_URL_{}", chain.to_uppercase());
+    let url = env::var(&private_env_key)
+        .or_else(|_| env::var(&public_env_key))
+        .unwrap_or_else(|_| default_rpc_url(chain).to_string());
 
     let provider = Provider::<Http>::try_from(url.as_str())
         .with_context(|| format!("invalid RPC URL '{}' for chain {}", url, chain))?

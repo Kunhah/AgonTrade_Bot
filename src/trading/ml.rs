@@ -1,5 +1,4 @@
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::str::FromStr;
 
 use anyhow::{anyhow, Result};
@@ -9,6 +8,7 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::models::{IndicatorConfig, MlConfig, TradingBot};
+use crate::research::{HistoricalDataConfig, load_klines_from_csv};
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 
 #[derive(Debug, Clone)]
@@ -44,6 +44,23 @@ impl MlModel {
 
     pub fn prediction_threshold(&self) -> f64 {
         self.prediction_threshold
+    }
+
+    pub fn predict_signal(
+        &self,
+        calculator: &TechnicalIndicatorCalculator,
+        current_price: Decimal,
+        bot: &TradingBot,
+        indicator_cfg: &IndicatorConfig,
+    ) -> Option<i32> {
+        let prediction = self.predict_return(calculator, current_price, bot, indicator_cfg)?;
+        if prediction > self.prediction_threshold {
+            Some(1)
+        } else if prediction < -self.prediction_threshold {
+            Some(-1)
+        } else {
+            Some(0)
+        }
     }
 
     pub fn to_snapshot(&self) -> MlModelSnapshot {
@@ -601,45 +618,55 @@ fn mse_loss_subset(
 }
 
 fn load_candles(data_dir: &str, timeframe: &str, symbol: &str) -> Result<Vec<MlCandleInput>> {
-    let symbol_dir = Path::new(data_dir).join(timeframe).join(symbol);
-    if !symbol_dir.exists() {
-        return Err(anyhow!(
-            "No past data found at {}",
-            symbol_dir.display()
-        ));
-    }
-
-    let mut files: Vec<PathBuf> = fs::read_dir(&symbol_dir)?
-        .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("csv"))
-        .collect();
-    files.sort();
-
-    let mut candles = Vec::new();
-    for file in files {
-        let mut reader = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .from_path(&file)?;
-        for record in reader.records() {
-            let record = record?;
-            let close = record.get(4).and_then(|value| Decimal::from_str(value).ok());
-            let high = record.get(2).and_then(|value| Decimal::from_str(value).ok());
-            let low = record.get(3).and_then(|value| Decimal::from_str(value).ok());
-            let volume = record.get(5).and_then(|value| Decimal::from_str(value).ok());
-            if let (Some(close), Some(high), Some(low), Some(volume)) = (close, high, low, volume) {
-                candles.push(MlCandleInput {
-                    close,
-                    high,
-                    low,
-                    volume,
-                });
-            }
+    let direct_dir = Path::new(data_dir).join(symbol).join(timeframe);
+    let base_timeframe = if direct_dir.exists() {
+        timeframe.to_string()
+    } else if is_supported_multiple_of_five_minutes(timeframe) {
+        let fallback_dir = Path::new(data_dir).join(symbol).join("5m");
+        if fallback_dir.exists() {
+            "5m".to_string()
+        } else {
+            timeframe.to_string()
         }
-    }
+    } else {
+        timeframe.to_string()
+    };
+
+    let klines = load_klines_from_csv(HistoricalDataConfig {
+        data_dir,
+        timeframe,
+        symbol,
+        data_timeframe: Some(&base_timeframe),
+        csv: None,
+    })?;
+
+    let candles: Vec<MlCandleInput> = klines
+        .into_iter()
+        .map(|kline| MlCandleInput {
+            close: kline.close,
+            high: kline.high,
+            low: kline.low,
+            volume: kline.volume,
+        })
+        .collect();
 
     if candles.is_empty() {
         Err(anyhow!("Past data was empty for {}", symbol))
     } else {
         Ok(candles)
+    }
+}
+
+fn is_supported_multiple_of_five_minutes(timeframe: &str) -> bool {
+    let trimmed = timeframe.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (count, unit) = trimmed.split_at(trimmed.len().saturating_sub(1));
+    let value = count.parse::<i64>().unwrap_or(0);
+    match unit {
+        "m" => value >= 5 && value % 5 == 0,
+        "h" | "d" | "w" => value > 0,
+        _ => false,
     }
 }

@@ -21,6 +21,7 @@ pub struct HistoricalDataConfig<'a> {
     pub data_dir: &'a str,
     pub timeframe: &'a str,
     pub symbol: &'a str,
+    pub data_timeframe: Option<&'a str>,
     pub csv: Option<&'a HistoricalCsvConfig>,
 }
 
@@ -94,6 +95,7 @@ pub struct MonteCarloReport {
 pub struct HistoricalRunnerConfig {
     pub data_dir: String,
     pub data_path: Option<String>,
+    pub data_timeframe: Option<String>,
     pub symbol: String,
     pub timeframe: String,
     pub max_candles: Option<usize>,
@@ -306,6 +308,7 @@ impl Default for HistoricalRunnerConfig {
         Self {
             data_dir: format!("{}/past_data", env!("CARGO_MANIFEST_DIR")),
             data_path: None,
+            data_timeframe: None,
             symbol: "BTCUSDT".to_string(),
             timeframe: "5m".to_string(),
             max_candles: Some(1_500),
@@ -626,15 +629,29 @@ pub fn load_klines_from_runner_config(config: &HistoricalRunnerConfig) -> Result
         path: config.data_path.clone().or_else(|| config.csv.path.clone()),
         ..config.csv.clone()
     };
-    load_klines_from_csv(HistoricalDataConfig {
+    let data_timeframe = config
+        .data_timeframe
+        .as_deref()
+        .unwrap_or(&config.timeframe);
+    let mut klines = load_klines_from_csv(HistoricalDataConfig {
         data_dir: &config.data_dir,
-        timeframe: &config.timeframe,
+        timeframe: data_timeframe,
         symbol: &config.symbol,
+        data_timeframe: Some(data_timeframe),
         csv: Some(&csv),
-    })
+    })?;
+
+    if data_timeframe != config.timeframe {
+        klines = resample_klines(&klines, data_timeframe, &config.timeframe)?;
+    }
+
+    Ok(klines)
 }
 
 pub fn load_klines_from_csv(config: HistoricalDataConfig<'_>) -> Result<Vec<Kline>> {
+    let base_timeframe = config
+        .data_timeframe
+        .unwrap_or(config.timeframe);
     let schema = config
         .csv
         .cloned()
@@ -656,7 +673,7 @@ pub fn load_klines_from_csv(config: HistoricalDataConfig<'_>) -> Result<Vec<Klin
 
         for record in reader.records() {
             let record = record?;
-            if let Some(candle) = parse_kline_record(&record, header_map.as_ref(), &schema, config.timeframe) {
+            if let Some(candle) = parse_kline_record(&record, header_map.as_ref(), &schema, base_timeframe) {
                 candles.push(candle);
             }
         }
@@ -670,7 +687,124 @@ pub fn load_klines_from_csv(config: HistoricalDataConfig<'_>) -> Result<Vec<Klin
         ))
     } else {
         candles.sort_by_key(|candle| candle.open_time);
+        let candles = if base_timeframe != config.timeframe {
+            resample_klines(&candles, base_timeframe, config.timeframe)?
+        } else {
+            candles
+        };
         Ok(candles)
+    }
+}
+
+fn resample_klines(
+    klines: &[Kline],
+    base_timeframe: &str,
+    target_timeframe: &str,
+) -> Result<Vec<Kline>> {
+    let base_ms = timeframe_to_millis(base_timeframe);
+    let target_ms = timeframe_to_millis(target_timeframe);
+
+    if base_ms == 0 || target_ms == 0 {
+        return Err(anyhow!(
+            "Invalid timeframe(s): base={} target={}",
+            base_timeframe,
+            target_timeframe
+        ));
+    }
+    if target_ms < base_ms {
+        return Err(anyhow!(
+            "Target timeframe {} must be greater than or equal to base timeframe {}",
+            target_timeframe,
+            base_timeframe
+        ));
+    }
+    if target_ms % base_ms != 0 {
+        return Err(anyhow!(
+            "Target timeframe {} must be a multiple of base timeframe {}",
+            target_timeframe,
+            base_timeframe
+        ));
+    }
+    if target_ms == base_ms {
+        return Ok(klines.to_vec());
+    }
+
+    let expected_count = (target_ms / base_ms) as usize;
+    let mut aggregated = Vec::new();
+    let mut current_group: Vec<Kline> = Vec::new();
+    let mut current_group_start: Option<i64> = None;
+
+    for candle in klines.iter() {
+        let group_start = candle.open_time - (candle.open_time % target_ms);
+        if current_group_start != Some(group_start) {
+            if let Some(start) = current_group_start {
+                if current_group.len() == expected_count
+                    && current_group[0].open_time == start
+                    && current_group
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, candle)| {
+                            candle.open_time == start + (idx as i64) * base_ms
+                        })
+                {
+                    aggregated.push(aggregate_klines_group(start, target_ms, &current_group));
+                }
+            }
+            current_group.clear();
+            current_group_start = Some(group_start);
+        }
+        current_group.push(candle.clone());
+    }
+
+    if let Some(start) = current_group_start {
+        if current_group.len() == expected_count
+            && current_group[0].open_time == start
+            && current_group
+                .iter()
+                .enumerate()
+                .all(|(idx, candle)| candle.open_time == start + (idx as i64) * base_ms)
+        {
+            aggregated.push(aggregate_klines_group(start, target_ms, &current_group));
+        }
+    }
+
+    if aggregated.is_empty() {
+        return Err(anyhow!(
+            "No candles could be aggregated from {} into {}",
+            base_timeframe,
+            target_timeframe
+        ));
+    }
+
+    Ok(aggregated)
+}
+
+fn aggregate_klines_group(start: i64, target_ms: i64, group: &[Kline]) -> Kline {
+    let open = group.first().unwrap().open;
+    let high = group
+        .iter()
+        .map(|c| c.high)
+        .max()
+        .unwrap_or(open);
+    let low = group
+        .iter()
+        .map(|c| c.low)
+        .min()
+        .unwrap_or(open);
+    let close = group.last().unwrap().close;
+    let volume = group
+        .iter()
+        .map(|c| c.volume)
+        .fold(Decimal::ZERO, |sum, value| sum + value);
+
+    Kline {
+        open_time: start,
+        open,
+        high,
+        low,
+        close,
+        volume,
+        close_time: start + target_ms,
     }
 }
 
@@ -683,9 +817,12 @@ fn resolve_csv_files(config: &HistoricalDataConfig<'_>) -> Result<Vec<PathBuf>> 
         return Ok(vec![path]);
     }
 
+    let base_timeframe = config
+        .data_timeframe
+        .unwrap_or(config.timeframe);
     let symbol_dir = Path::new(config.data_dir)
-        .join(config.timeframe)
-        .join(config.symbol);
+        .join(config.symbol)
+        .join(base_timeframe);
     if !symbol_dir.exists() {
         return Err(anyhow!("No past data found at {}", symbol_dir.display()));
     }
@@ -1854,6 +1991,7 @@ mod tests {
             HistoricalDataConfig {
                 data_dir: &data_dir(),
                 timeframe: "5m",
+                data_timeframe: None,
                 symbol: "BTCUSDT",
                 csv: None,
             },
@@ -1881,6 +2019,7 @@ mod tests {
             HistoricalDataConfig {
                 data_dir: &data_dir(),
                 timeframe: "5m",
+                data_timeframe: None,
                 symbol: "BTCUSDT",
                 csv: None,
             },
@@ -1920,6 +2059,7 @@ mod tests {
         let candles = load_klines_from_csv(HistoricalDataConfig {
             data_dir: temp_dir.to_str().expect("temp dir str"),
             timeframe: "1d",
+            data_timeframe: None,
             symbol: "BTCUSD",
             csv: Some(&HistoricalCsvConfig {
                 path: Some(csv_path.to_string_lossy().to_string()),
@@ -1932,6 +2072,81 @@ mod tests {
         assert_eq!(candles.len(), 2);
         assert_eq!(candles[0].close, Decimal::from(108));
         assert!(candles[1].close_time > candles[1].open_time);
+    }
+
+    #[test]
+    fn resamples_5m_past_data_into_15m_candles() {
+        let candles = vec![
+            Kline {
+                open_time: 0,
+                open: Decimal::from(1),
+                high: Decimal::from(2),
+                low: Decimal::from(1),
+                close: Decimal::from(2),
+                volume: Decimal::from(1),
+                close_time: 300_000,
+            },
+            Kline {
+                open_time: 300_000,
+                open: Decimal::from(2),
+                high: Decimal::from(3),
+                low: Decimal::from(2),
+                close: Decimal::from(3),
+                volume: Decimal::from(2),
+                close_time: 600_000,
+            },
+            Kline {
+                open_time: 600_000,
+                open: Decimal::from(3),
+                high: Decimal::from(4),
+                low: Decimal::from(3),
+                close: Decimal::from(4),
+                volume: Decimal::from(3),
+                close_time: 900_000,
+            },
+            Kline {
+                open_time: 900_000,
+                open: Decimal::from(4),
+                high: Decimal::from(5),
+                low: Decimal::from(4),
+                close: Decimal::from(5),
+                volume: Decimal::from(4),
+                close_time: 1_200_000,
+            },
+            Kline {
+                open_time: 1_200_000,
+                open: Decimal::from(5),
+                high: Decimal::from(6),
+                low: Decimal::from(5),
+                close: Decimal::from(6),
+                volume: Decimal::from(5),
+                close_time: 1_500_000,
+            },
+            Kline {
+                open_time: 1_500_000,
+                open: Decimal::from(6),
+                high: Decimal::from(7),
+                low: Decimal::from(6),
+                close: Decimal::from(7),
+                volume: Decimal::from(6),
+                close_time: 1_800_000,
+            },
+        ];
+
+        let resampled = resample_klines(&candles, "5m", "15m").expect("resample 5m to 15m");
+        assert_eq!(resampled.len(), 2);
+        assert_eq!(resampled[0].open_time, 0);
+        assert_eq!(resampled[0].open, Decimal::from(1));
+        assert_eq!(resampled[0].high, Decimal::from(4));
+        assert_eq!(resampled[0].low, Decimal::from(1));
+        assert_eq!(resampled[0].close, Decimal::from(4));
+        assert_eq!(resampled[0].volume, Decimal::from(6));
+        assert_eq!(resampled[0].close_time, 900_000);
+
+        assert_eq!(resampled[1].open_time, 900_000);
+        assert_eq!(resampled[1].open, Decimal::from(4));
+        assert_eq!(resampled[1].close, Decimal::from(7));
+        assert_eq!(resampled[1].close_time, 1_800_000);
     }
 
     #[test]

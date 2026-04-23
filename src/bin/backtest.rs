@@ -774,7 +774,7 @@ async fn main() {
         let price_history: Arc<RwLock<ArrayDeque<f64, MAX_SIZE_PRICE_HISTORY>>> = Arc::new(RwLock::new(ArrayDeque::new()));
         let volume_history: Arc<RwLock<ArrayDeque<f64, MAX_SIZE_PRICE_HISTORY>>> = Arc::new(RwLock::new(ArrayDeque::new()));
 
-        let file_path = format!("./past_data/{}{}/{}/{}-{}{}-2024-07.csv", interval, interval_measurament, symbol, symbol, interval, interval_measurament); 
+        let file_path = format!("./past_data/{}/{}{}/{}-{}{}-2024-07.csv", symbol, interval, interval_measurament, symbol, interval, interval_measurament); 
         print!("Reading data from:\n {}\n", file_path);
         let mut reader = ReaderBuilder::new()
             .trim(Trim::All)
@@ -857,7 +857,7 @@ async fn main() {
 
             let month_string = format!("{:02}", i);
 
-            let file_path = format!("./past_data/{}{}/{}/{}-{}{}-2024-{}.csv", interval, interval_measurament, symbol, symbol, interval, interval_measurament, month_string); // replace with your file path
+            let file_path = format!("./past_data/{}/{}{}/{}-{}{}-2024-{}.csv", symbol, interval, interval_measurament, symbol, interval, interval_measurament, month_string); // replace with your file path
             let mut reader = ReaderBuilder::new()
                 .trim(Trim::All)
                 .from_path(file_path)

@@ -33,7 +33,11 @@ impl OnChainBroker {
         wallet_address: Address,
     ) -> Result<Self> {
         let swap_contract = Arc::new(SwapContract::new(config.clone(), private_key).await?);
-        let aggregator = SwapAggregator::new(false, config.chain_id, config.rpc_url.clone()); // Start without external aggregator
+        let rpc_endpoint = config
+            .private_rpc_url
+            .clone()
+            .unwrap_or_else(|| config.rpc_url.clone());
+        let aggregator = SwapAggregator::new(false, config.chain_id, rpc_endpoint); // Use private RPC for quote reads too when available
         
         Ok(OnChainBroker {
             swap_contract,

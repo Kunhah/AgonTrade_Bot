@@ -56,3 +56,27 @@ pub struct CopyTradingConfigResponse {
     pub last_copied_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicCopyTradingSourceResponse {
+    pub bot_id: Uuid,
+    pub name: String,
+    pub symbol: String,
+    pub broker: String,
+    pub description: String,
+    pub is_active: bool,
+    pub simulation_mode: bool,
+    pub total_trades: i32,
+    pub winning_trades: i32,
+    pub win_rate: Decimal,
+    pub profit: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FollowCopyTradingSourceResponse {
+    pub config_id: Uuid,
+    pub bot_id: Uuid,
+    pub source_bot_id: Uuid,
+    pub created_new_bot: bool,
+    pub message: String,
+}

@@ -699,24 +699,126 @@ impl TechnicalIndicatorCalculator {
         if self.prices.len() < 2 || self.highs.len() < 2 || self.lows.len() < 2 {
             return None;
         }
-        let close = *self.prices.back()?;
-        let prev_close = *self.prices.get(self.prices.len() - 2)?;
+
+        let len = self.prices.len();
+        let close = *self.prices.get(len - 1)?;
+        let open = *self.prices.get(len - 2)?;
         let high = *self.highs.back()?;
         let low = *self.lows.back()?;
-        let body = (close - prev_close).abs();
-        let range = high - low;
-        let upper_shadow = high - close.max(prev_close);
-        let lower_shadow = close.min(prev_close) - low;
+        let body = (close - open).abs();
+        let range = (high - low).max(Decimal::from_f64(0.00000001).unwrap_or(Decimal::ONE));
+        let upper_shadow = high - close.max(open);
+        let lower_shadow = close.min(open) - low;
+        let small_body = body <= range * Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
+        let long_body = body >= range * Decimal::from_f64(0.55).unwrap_or(Decimal::ZERO);
 
-        if body < range * Decimal::from_f64(0.25).unwrap_or(Decimal::ZERO) && upper_shadow > body * Decimal::from(2) {
-            return Some("ShootingStar/Hammer");
+        let prev_close = *self.prices.get(len - 2)?;
+        let prev_open = if len >= 3 {
+            *self.prices.get(len - 3)?
+        } else {
+            prev_close
+        };
+        let prev_high = *self.highs.get(self.highs.len() - 2)?;
+        let prev_low = *self.lows.get(self.lows.len() - 2)?;
+        let prev_body = (prev_close - prev_open).abs();
+        let prev_range =
+            (prev_high - prev_low).max(Decimal::from_f64(0.00000001).unwrap_or(Decimal::ONE));
+        let prev_small_body = prev_body <= prev_range * Decimal::from_f64(0.25).unwrap_or(Decimal::ZERO);
+        let bullish = close > open;
+        let bearish = close < open;
+        let prev_bullish = prev_close > prev_open;
+        let prev_bearish = prev_close < prev_open;
+
+        if small_body && upper_shadow <= range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)
+            && lower_shadow <= range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)
+        {
+            return Some("Doji");
         }
-        if body > range * Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO) && close > prev_close {
+
+        if small_body && lower_shadow >= body * Decimal::from(2) && upper_shadow <= body.max(range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)) {
+            return Some("HammerLike");
+        }
+
+        if small_body && upper_shadow >= body * Decimal::from(2) && lower_shadow <= body.max(range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)) {
+            return Some("ShootingStarLike");
+        }
+
+        if bullish && small_body && lower_shadow >= body * Decimal::from(2) && prev_bullish {
+            return Some("HangingManLike");
+        }
+
+        if bullish && long_body && prev_bearish && open <= prev_close && close >= prev_open {
             return Some("BullishEngulfingLike");
         }
-        if body > range * Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO) && close < prev_close {
+
+        if bearish && long_body && prev_bullish && open >= prev_close && close <= prev_open {
             return Some("BearishEngulfingLike");
         }
+
+        if bullish && prev_bearish && close > (prev_open + prev_close) / Decimal::from(2) && open < prev_close {
+            return Some("PiercingLineLike");
+        }
+
+        if bearish && prev_bullish && close < (prev_open + prev_close) / Decimal::from(2) && open > prev_close {
+            return Some("DarkCloudCoverLike");
+        }
+
+        if prev_small_body && bullish && close > prev_high {
+            return Some("BullishHaramiLike");
+        }
+
+        if prev_small_body && bearish && close < prev_low {
+            return Some("BearishHaramiLike");
+        }
+
+        if len >= 4 {
+            let first_close = *self.prices.get(len - 3)?;
+            let first_open = *self.prices.get(len - 4)?;
+            let second_close = prev_close;
+            let second_open = prev_open;
+            let first_body = (first_close - first_open).abs();
+            let second_body = (second_close - second_open).abs();
+            let first_bearish = first_close < first_open;
+            let first_bullish = first_close > first_open;
+            let second_small = second_body
+                <= (first_body.max(body)) * Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO);
+
+            if first_bearish && second_small && bullish && close > (first_open + first_close) / Decimal::from(2) {
+                return Some("MorningStarLike");
+            }
+
+            if first_bullish && second_small && bearish && close < (first_open + first_close) / Decimal::from(2) {
+                return Some("EveningStarLike");
+            }
+
+            if len >= 5 {
+                let c1_open = *self.prices.get(len - 5)?;
+                let c1_close = *self.prices.get(len - 4)?;
+                let c2_open = *self.prices.get(len - 4)?;
+                let c2_close = *self.prices.get(len - 3)?;
+                let c3_open = *self.prices.get(len - 3)?;
+                let c3_close = *self.prices.get(len - 2)?;
+                let three_bullish = c1_close > c1_open
+                    && c2_close > c2_open
+                    && c3_close > c3_open
+                    && c2_close > c1_close
+                    && c3_close > c2_close
+                    && close > prev_close;
+                let three_bearish = c1_close < c1_open
+                    && c2_close < c2_open
+                    && c3_close < c3_open
+                    && c2_close < c1_close
+                    && c3_close < c2_close
+                    && close < prev_close;
+                if three_bullish && bullish {
+                    return Some("ThreeWhiteSoldiersLike");
+                }
+                if three_bearish && bearish {
+                    return Some("ThreeBlackCrowsLike");
+                }
+            }
+        }
+
         None
     }
 }

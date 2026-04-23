@@ -3,6 +3,7 @@ use crate::brokers::{
     binance_spot::BinanceSpotBroker,
     binance_futures::BinanceFuturesBroker,
     coinbase::CoinbaseBroker,
+    onchain::OnChainConfig,
     kraken::KrakenBroker,
     kucoin::KuCoinBroker,
     coinex::CoinExBroker,
@@ -19,6 +20,7 @@ pub struct BrokerConfig {
     pub secret_key: String,
     pub passphrase: Option<String>, // For Coinbase
     pub is_testnet: bool,
+    pub onchain: Option<OnChainConfig>,
 }
 
 pub struct BrokerFactory;
@@ -64,10 +66,16 @@ impl BrokerFactory {
                 Arc::new(CoinExBroker::new(config.api_key, config.secret_key))
             },
             BrokerType::PancakeSwap => {
-                Arc::new(PancakeSwapBroker::new())
+                match config.onchain {
+                    Some(onchain) => Arc::new(PancakeSwapBroker::with_config(onchain)?),
+                    None => Arc::new(PancakeSwapBroker::new()),
+                }
             },
             BrokerType::SushiSwap => {
-                Arc::new(SushiSwapBroker::new())
+                match config.onchain {
+                    Some(onchain) => Arc::new(SushiSwapBroker::with_config(onchain)?),
+                    None => Arc::new(SushiSwapBroker::new()),
+                }
             },
             BrokerType::OnChain => {
                 return Err("OnChain broker requires additional configuration".into());
@@ -114,7 +122,17 @@ impl BrokerFactory {
     pub fn validate_config(config: &BrokerConfig) -> Result<(), String> {
         match config.broker_type {
             BrokerType::PancakeSwap | BrokerType::SushiSwap => {
-                // Public DEX endpoints do not require keys
+                if let Some(onchain) = config.onchain.as_ref() {
+                    if onchain.rpc_url.trim().is_empty() {
+                        return Err("RPC URL is required for DEX brokers".to_string());
+                    }
+                    if onchain.wallet_private_key.trim().is_empty() {
+                        return Err("Wallet private key is required for DEX brokers".to_string());
+                    }
+                    if onchain.router_address.trim().is_empty() {
+                        return Err("Router address is required for DEX brokers".to_string());
+                    }
+                }
             }
             _ => {
                 if config.api_key.is_empty() {

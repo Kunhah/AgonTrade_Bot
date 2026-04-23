@@ -835,16 +835,26 @@ impl EnhancedTradingStrategy {
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         match pattern {
-            "ShootingStar/Hammer" => {
+            "HammerLike" | "MorningStarLike" | "BullishEngulfingLike" | "PiercingLineLike"
+            | "BullishHaramiLike" | "ThreeWhiteSoldiersLike" => {
+                buy += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO)
+            }
+            "ShootingStarLike" | "EveningStarLike" | "BearishEngulfingLike"
+            | "DarkCloudCoverLike" | "BearishHaramiLike" | "ThreeBlackCrowsLike"
+            | "HangingManLike" => {
+                sell += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO)
+            }
+            "Doji" => {
+                buy += Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO);
+                sell += Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO);
+            }
+            _ => {
                 if current_price < *self.calculator.prices.back().unwrap_or(&current_price) {
-                    buy += Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+                    buy += Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
                 } else {
-                    sell += Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+                    sell += Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
                 }
             }
-            "BullishEngulfingLike" => buy += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO),
-            "BearishEngulfingLike" => sell += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO),
-            _ => {}
         }
         Some((buy, sell))
     }
