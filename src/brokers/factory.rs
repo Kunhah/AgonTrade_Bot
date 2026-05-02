@@ -2,11 +2,16 @@ use crate::brokers::{
     traits::*,
     binance_spot::BinanceSpotBroker,
     binance_futures::BinanceFuturesBroker,
+    bybit::BybitBroker,
     coinbase::CoinbaseBroker,
     onchain::OnChainConfig,
     kraken::KrakenBroker,
     kucoin::KuCoinBroker,
     coinex::CoinExBroker,
+    coinw::CoinWBroker,
+    mexc::MexcBroker,
+    okx::OkxBroker,
+    gmx_v2::GmxV2Broker,
     pancakeswap::PancakeSwapBroker,
     sushiswap::SushiSwapBroker,
 };
@@ -21,6 +26,8 @@ pub struct BrokerConfig {
     pub passphrase: Option<String>, // For Coinbase
     pub is_testnet: bool,
     pub onchain: Option<OnChainConfig>,
+    /// For GMX V2: which EVM chain (Arbitrum=42161, Avalanche=43114). Defaults to Arbitrum.
+    pub gmx_chain_id: Option<u64>,
 }
 
 pub struct BrokerFactory;
@@ -60,10 +67,34 @@ impl BrokerFactory {
                 return Err("Kraken Futures not yet implemented".into());
             },
             BrokerType::KuCoin => {
-                Arc::new(KuCoinBroker::new(config.api_key, config.secret_key))
+                let passphrase = config.passphrase
+                    .ok_or("Passphrase required for KuCoin")?;
+                Arc::new(KuCoinBroker::new(config.api_key, config.secret_key, passphrase))
             },
             BrokerType::CoinEx => {
                 Arc::new(CoinExBroker::new(config.api_key, config.secret_key))
+            },
+            BrokerType::CoinW => {
+                Arc::new(CoinWBroker::new(config.api_key, config.secret_key))
+            },
+            BrokerType::MEXC => {
+                Arc::new(MexcBroker::new(config.api_key, config.secret_key))
+            },
+            BrokerType::OKX => {
+                let passphrase = config.passphrase
+                    .ok_or("Passphrase required for OKX")?;
+                Arc::new(OkxBroker::new(config.api_key, config.secret_key, passphrase))
+            },
+            BrokerType::Bybit => {
+                if config.is_testnet {
+                    Arc::new(BybitBroker::new_testnet(config.api_key, config.secret_key))
+                } else {
+                    Arc::new(BybitBroker::new(config.api_key, config.secret_key))
+                }
+            },
+            BrokerType::GmxV2 => {
+                let chain_id = config.gmx_chain_id.unwrap_or(42161);
+                Arc::new(GmxV2Broker::new(chain_id))
             },
             BrokerType::PancakeSwap => {
                 match config.onchain {
@@ -78,13 +109,18 @@ impl BrokerFactory {
                 }
             },
             BrokerType::OnChain => {
-                return Err("OnChain broker requires additional configuration".into());
+                // OnChain bots are user-funded: the bot wallet signs `BatchSwap()` on the
+                // chain's Swap.sol contract, which pulls user-approved tokens. Per-bot
+                // construction (chain selection + user-wallet lookup) happens in
+                // `trading::execution::build_onchain_broker`, so this factory path is
+                // only reached for catalog/symbol queries with no chain context.
+                return Err("OnChain broker is constructed per-bot from execution::build_onchain_broker".into());
             },
         };
-        
+
         Ok(broker)
     }
-    
+
     /// Get supported broker types
     pub fn get_supported_brokers() -> Vec<BrokerType> {
         vec![
@@ -94,26 +130,40 @@ impl BrokerFactory {
             BrokerType::Kraken,
             BrokerType::KuCoin,
             BrokerType::CoinEx,
+            BrokerType::CoinW,
+            BrokerType::MEXC,
+            BrokerType::OKX,
+            BrokerType::Bybit,
+            BrokerType::OnChain,
             BrokerType::PancakeSwap,
             BrokerType::SushiSwap,
+            BrokerType::GmxV2,
         ]
     }
-    
+
     /// Check if a broker supports futures trading
     pub fn supports_futures(broker_type: &BrokerType) -> bool {
-        matches!(broker_type, BrokerType::BinanceFutures | BrokerType::KrakenFutures)
+        matches!(
+            broker_type,
+            BrokerType::BinanceFutures
+                | BrokerType::KrakenFutures
+                | BrokerType::Bybit
+                | BrokerType::GmxV2
+        )
     }
-    
+
     /// Check if a broker supports leverage
     pub fn supports_leverage(broker_type: &BrokerType) -> bool {
         Self::supports_futures(broker_type)
     }
-    
+
     /// Get default leverage limits for a broker
     pub fn get_leverage_limits(broker_type: &BrokerType) -> Option<(u32, u32)> {
         match broker_type {
             BrokerType::BinanceFutures => Some((1, 125)), // Min: 1x, Max: 125x
             BrokerType::KrakenFutures => Some((1, 50)),   // Min: 1x, Max: 50x
+            BrokerType::Bybit => Some((1, 100)),          // Bybit perp linear: 1x – 100x
+            BrokerType::GmxV2 => Some((1, 50)),           // GMX V2 caps vary per market; 50x is the practical ceiling
             _ => None, // Spot trading doesn't support leverage
         }
     }
@@ -121,6 +171,17 @@ impl BrokerFactory {
     /// Validate broker configuration
     pub fn validate_config(config: &BrokerConfig) -> Result<(), String> {
         match config.broker_type {
+            BrokerType::GmxV2 => {
+                // GMX V2 signs on the user's wallet (frontend MetaMask/WalletConnect),
+                // so the bot does not need an API key/secret. Just validate the chain.
+                match config.gmx_chain_id.unwrap_or(42161) {
+                    42161 | 43114 => Ok(()),
+                    other => Err(format!(
+                        "GMX V2 supports Arbitrum (42161) and Avalanche (43114), got chain_id={}",
+                        other
+                    )),
+                }?;
+            }
             BrokerType::PancakeSwap | BrokerType::SushiSwap => {
                 if let Some(onchain) = config.onchain.as_ref() {
                     if onchain.rpc_url.trim().is_empty() {
@@ -143,9 +204,12 @@ impl BrokerFactory {
                     return Err("Secret key is required".to_string());
                 }
                 
-                if matches!(config.broker_type, BrokerType::Coinbase) {
+                if matches!(
+                    config.broker_type,
+                    BrokerType::Coinbase | BrokerType::KuCoin | BrokerType::OKX
+                ) {
                     if config.passphrase.is_none() || config.passphrase.as_ref().unwrap().is_empty() {
-                        return Err("Passphrase is required for Coinbase".to_string());
+                        return Err("Passphrase is required for this broker".to_string());
                     }
                 }
             }

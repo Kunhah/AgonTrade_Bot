@@ -1421,7 +1421,7 @@ pub fn run_strategy_backtest_on_klines(
             continue;
         }
 
-        let signal = strategy.analyze(bot, current_price, volume, high, low);
+        let signal = strategy.analyze(bot, candle.open, current_price, volume, high, low);
 
         if matches!(signal.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
             units = (cash * (1.0 - execution_cost_rate)) / price;
@@ -1658,6 +1658,8 @@ impl HistoricalIndicatorConfig {
             cmf_period: self.cmf_period,
             support_resistance_lookback: self.support_resistance_lookback,
             ml_config: Some(self.ml_config.to_model()?),
+            bot_type: None,
+            grid_config: None,
         })
     }
 }

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod market_data;
 pub mod bot_distributor;
 pub mod execution;
+pub mod grid;
 pub mod ml;
 pub mod talib_compat;
 
@@ -13,5 +14,6 @@ pub use engine::*;
 pub use market_data::*;
 pub use bot_distributor::*;
 pub use execution::*;
+pub use grid::*;
 pub use ml::*;
 pub use talib_compat::*;

@@ -154,7 +154,13 @@ contract Swap is ReferralSystem {
             referralRewards[user][tokens[i]] = 0;
 
             if (tokens[i] != usdt) {
-                (, uint256 amountOut) = SwapTokens.UniswapV3(tokens[i], usdt, amount, user);
+                // WARNING: `amountIn * 99/100` is only a safe floor when tokenIn and tokenOut
+                // have the same USD value *and* matching decimals (e.g. stable→stable, 1:1
+                // wrapped pairs). For any other pair, replace this with an off-chain-computed
+                // minimum derived from a price oracle or quoter plus the user's slippage
+                // tolerance, otherwise the swap still accepts sandwich attacks.
+                uint256 minAmountOut = (amount * 9_900) / 10_000; // 1% max slippage placeholder
+                (, uint256 amountOut) = SwapTokens.UniswapV3(tokens[i], usdt, amount, minAmountOut, user);
             } else {
                 IERC20(usdt).safeTransfer(referral, user);
             }
@@ -170,22 +176,26 @@ contract Swap is ReferralSystem {
     * @param receiver The recipient address for the output tokens.
     */
     function _SwapTokens(address tokenIn, address tokenOut, uint256 amountIn, address receiver, PayTypes.DEX dex, bytes calldata extraData) internal returns(bool success, uint256 result) {
+        // WARNING: `amountIn * 99/100` is only a safe floor when tokenIn and tokenOut have the
+        // same USD value *and* matching decimals. For general pairs, replace with an oracle /
+        // quoter-derived expected output times (10_000 - slippageBps) / 10_000. See SwapLib.sol.
+        uint256 minAmountOut = (amountIn * 9_900) / 10_000; // 1% max slippage placeholder
 
         if (dex == PayTypes.DEX.UniswapV3) {
-            return SwapTokens.UniswapV3(tokenIn, tokenOut, amountIn, receiver);
+            return SwapTokens.UniswapV3(tokenIn, tokenOut, amountIn, minAmountOut, receiver);
         }
         else if (dex == PayTypes.DEX.UniswapV2) {
-            return SwapTokens.UniswapV2(tokenIn, tokenOut, amountIn, receiver);
+            return SwapTokens.UniswapV2(tokenIn, tokenOut, amountIn, minAmountOut, receiver);
         }
         else if (dex == PayTypes.DEX.Sushiswap) {
-            return SwapTokens.Sushiswap(tokenIn, tokenOut, amountIn, receiver);
+            return SwapTokens.Sushiswap(tokenIn, tokenOut, amountIn, minAmountOut, receiver);
         }
         else if (dex == PayTypes.DEX.Pancakeswap) {
-            return SwapTokens.Pancakeswap(tokenIn, tokenOut, amountIn, receiver);
+            return SwapTokens.Pancakeswap(tokenIn, tokenOut, amountIn, minAmountOut, receiver);
         }
         else if (dex == PayTypes.DEX.Curve) {
             (int128 i, int128 j, address pool) = abi.decode(extraData, (address));
-            return SwapTokens.Curve(i, j, pool, tokenIn, tokenOut, amountIn, receiver);
+            return SwapTokens.Curve(i, j, pool, tokenIn, tokenOut, amountIn, minAmountOut, receiver);
         }
         else {
             revert PayTypes.UnsupportedDEX(dex);

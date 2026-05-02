@@ -103,12 +103,20 @@ impl OnChainDexBroker {
         })
     }
 
-    async fn router_get_amounts_out(&self, amount_in: u128, path: &[[u8; 20]]) -> BrokerResult<u128> {
+    async fn router_get_amounts_out(
+        &self,
+        amount_in: u128,
+        path: &[[u8; 20]],
+    ) -> BrokerResult<u128> {
         self.router_amount_call(ROUTER_GET_AMOUNTS_OUT_SELECTOR, amount_in, path)
             .await
     }
 
-    async fn router_get_amounts_in(&self, amount_out: u128, path: &[[u8; 20]]) -> BrokerResult<u128> {
+    async fn router_get_amounts_in(
+        &self,
+        amount_out: u128,
+        path: &[[u8; 20]],
+    ) -> BrokerResult<u128> {
         self.router_amount_call(ROUTER_GET_AMOUNTS_IN_SELECTOR, amount_out, path)
             .await
     }
@@ -143,7 +151,10 @@ impl OnChainDexBroker {
 
     async fn eth_get_balance(&self, address: [u8; 20]) -> BrokerResult<u128> {
         let response = self
-            .rpc("eth_getBalance", json!([to_prefixed_hex(&address), "latest"]))
+            .rpc(
+                "eth_getBalance",
+                json!([to_prefixed_hex(&address), "latest"]),
+            )
             .await?;
         parse_hex_u128(
             response
@@ -359,13 +370,8 @@ impl OnChainDexBroker {
         match &self.config.mev_protection {
             MevProtection::FlashbotsBundle { relay_url, .. } => {
                 let target_block_number = self.current_block_number().await? + 1;
-                self.send_signed_bundle(
-                    relay_url,
-                    "eth_sendBundle",
-                    raw_txs,
-                    target_block_number,
-                )
-                .await
+                self.send_signed_bundle(relay_url, "eth_sendBundle", raw_txs, target_block_number)
+                    .await
             }
             MevProtection::SignedBundleRelay {
                 relay_url,
@@ -585,7 +591,11 @@ impl Broker for OnChainDexBroker {
         _interval: &str,
         _limit: Option<u32>,
     ) -> BrokerResult<Vec<Kline>> {
-        Err(format!("{} does not expose kline history through this adapter", self.dex_name).into())
+        Err(format!(
+            "{} does not expose kline history through this adapter",
+            self.dex_name
+        )
+        .into())
     }
 
     async fn start_kline_websocket(
@@ -611,7 +621,9 @@ fn mev_signer_from_config(
     config: &OnChainConfig,
 ) -> BrokerResult<(Option<SecretKey>, Option<[u8; 20]>)> {
     match &config.mev_protection {
-        MevProtection::FlashbotsBundle { signer_private_key, .. } => {
+        MevProtection::FlashbotsBundle {
+            signer_private_key, ..
+        } => {
             let signer_private_key = signer_private_key
                 .as_deref()
                 .unwrap_or(&config.wallet_private_key);

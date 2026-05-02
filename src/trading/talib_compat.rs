@@ -5,7 +5,7 @@ use crate::trading::indicators::{Bands, TechnicalIndicatorCalculator};
 fn build_calculator(values: &[Decimal]) -> TechnicalIndicatorCalculator {
     let mut calculator = TechnicalIndicatorCalculator::default();
     for value in values {
-        calculator.add_price_data(*value, Decimal::ONE, *value, *value);
+        calculator.add_price_data(*value, *value, Decimal::ONE, *value, *value);
     }
     calculator
 }

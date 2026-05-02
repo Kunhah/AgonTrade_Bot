@@ -1637,6 +1637,11 @@ async fn cleanup_user_cassandra_data(
 
     for (bot_id,) in &bot_ids {
         let _ = app_state.bot_cache.delete_bot(bot_id, &user_id).await;
+        let _ = app_state
+            .bot_cache
+            .valkey()
+            .publish_bot_changed(bot_id)
+            .await;
         if let Err(err) = app_state
             .cassandra
             .execute_write(

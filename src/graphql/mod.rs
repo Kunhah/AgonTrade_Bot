@@ -231,6 +231,8 @@ async fn set_bot_active_state(
         .await
         .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
+    let _ = cache.valkey().publish_bot_changed(&bot_id).await;
+
     match get_bot_from_cassandra(cassandra, cache, bot_id).await? {
         Some(_) => Ok(true),
         None => Err(async_graphql::Error::new("Bot not found after update")),

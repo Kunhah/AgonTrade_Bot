@@ -6,7 +6,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use anyhow::Result;
 use serde_json::json;
-use scylla::statement::unprepared::Statement;
 use scylla::statement::Consistency;
 
 use crate::database::cassandra_helpers::to_cassandra_decimal;
@@ -15,6 +14,7 @@ use crate::trading::strategies::{EnhancedTradingStrategy, TradingSignal};
 use crate::trading::ml;
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 use crate::trading::bot_distributor::BotDistributor;
+use crate::trading::grid::{self, GridAction, GridOrderStatus, GridSide, GridState};
 use crate::brokers::traits::{Broker, WebSocketSignal, BrokerType};
 use crate::brokers::binance_spot::BinanceSpotBroker;
 use crate::brokers::binance_futures::BinanceFuturesBroker;
@@ -22,11 +22,16 @@ use crate::brokers::coinbase::CoinbaseBroker;
 use crate::brokers::kraken::KrakenBroker;
 use crate::brokers::kucoin::KuCoinBroker;
 use crate::brokers::coinex::CoinExBroker;
+use crate::brokers::coinw::CoinWBroker;
+use crate::brokers::mexc::MexcBroker;
+use crate::brokers::okx::OkxBroker;
 use crate::brokers::pancakeswap::PancakeSwapBroker;
 use crate::brokers::sushiswap::SushiSwapBroker;
-use crate::utils::InstanceManager;
+use crate::utils::{InstanceManager, InstanceMembership};
 use crate::database::{BotCacheValkey, CassandraClient};
 use crate::event_bus::EventBus;
+
+const RECONCILE_INTERVAL_SECS: u64 = 300;
 
 // Broker instance identifier
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -63,6 +68,7 @@ pub struct TradingEngine {
     pub use_predefined: bool,
     pub bot_distributor: BotDistributor,
     pub instance_manager: InstanceManager,
+    pub membership: InstanceMembership,
     pub bot_cache: Arc<BotCacheValkey>,
     pub event_bus: Option<EventBus>,
 }
@@ -76,10 +82,13 @@ impl TradingEngine {
     ) -> Result<Self> {
         let (websocket_tx, websocket_rx) = broadcast::channel(1000);
         let instance_manager = InstanceManager::new()?;
-        let bot_distributor =
-            BotDistributor::new(cassandra.clone(), bot_cache.clone(), instance_manager.clone());
+        let membership = InstanceMembership::new(
+            bot_cache.valkey().clone(),
+            instance_manager.get_instance_id().to_string(),
+        );
+        let bot_distributor = BotDistributor::new(cassandra.clone(), membership.clone());
         let event_bus = EventBus::from_env("epochalquant-bot.trading-engine").ok();
-        
+
         Ok(Self {
             broadcast_tx,
             cassandra,
@@ -93,6 +102,7 @@ impl TradingEngine {
             use_predefined,
             bot_distributor,
             instance_manager,
+            membership,
             bot_cache,
             event_bus,
         })
@@ -117,10 +127,20 @@ impl TradingEngine {
     }
 
     pub async fn start(&self) -> Result<()> {
-        // Load active bots from database
-        tracing::info!("🚦 Trading engine: loading active bots and reclaiming leases");
-        self.load_active_bots().await?;
-        
+        tracing::info!(
+            "🚦 Trading engine: registering instance {} and reconciling owned bots",
+            self.instance_manager.get_instance_id()
+        );
+
+        // Register membership and start the heartbeat before reconciling so
+        // other instances see us in the live set immediately.
+        self.membership.heartbeat().await?;
+        self.membership.start_heartbeat_task();
+
+        self.reconcile().await?;
+        self.start_reconcile_task();
+        self.start_bot_changes_subscriber();
+
         // Start the main WebSocket signal processing loop
         let engine = self.clone();
         tokio::spawn(async move {
@@ -131,55 +151,90 @@ impl TradingEngine {
         Ok(())
     }
 
-    async fn load_active_bots(&self) -> Result<()> {
-        // Reclaim orphaned bots from dead instances
-        self.bot_distributor.reclaim_orphaned_bots().await?;
-        
-        // Claim available bots for this instance
-        let claimed_bots = self.bot_distributor.claim_available_bots().await?;
+    /// Diff the desired set (HRW-owned active bots from Cassandra) against
+    /// what's currently running on this instance and apply the difference.
+    pub async fn reconcile(&self) -> Result<()> {
+        let desired = self.bot_distributor.desired_bot_ids().await?;
+        let current: std::collections::HashSet<Uuid> = {
+            let active = self.active_bots.read().await;
+            active.keys().copied().collect()
+        };
 
-        for bot in claimed_bots {
-            self.add_bot_internal(bot).await?;
+        let to_remove: Vec<Uuid> = current.difference(&desired).copied().collect();
+        let to_add: Vec<Uuid> = desired.difference(&current).copied().collect();
+
+        for bot_id in &to_remove {
+            if let Err(err) = self.remove_bot_internal(*bot_id).await {
+                tracing::warn!("reconcile: failed to drop bot {}: {err:?}", bot_id);
+            }
         }
 
-        // Start heartbeat task for bot lease management
-        self.start_heartbeat_task();
+        if !to_add.is_empty() {
+            let bots = self.bot_distributor.fetch_bots(&to_add).await?;
+            for bot in bots {
+                if let Err(err) = self.add_bot_internal(bot).await {
+                    tracing::warn!("reconcile: failed to add bot: {err:?}");
+                }
+            }
+        }
 
-        println!("Loaded {} bots for instance {}", 
-                self.active_bots.read().await.len(), 
-                self.instance_manager.get_instance_id());
+        tracing::info!(
+            "🔁 Reconciled instance {}: +{} -{} (running={})",
+            self.instance_manager.get_instance_id(),
+            to_add.len(),
+            to_remove.len(),
+            self.active_bots.read().await.len()
+        );
         Ok(())
     }
-    
-    fn start_heartbeat_task(&self) {
-        let bot_distributor = self.bot_distributor.clone();
-        let instance_id = self.instance_manager.get_instance_id().to_string();
+
+    fn start_reconcile_task(&self) {
         let engine = self.clone();
-        
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
-            
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(
+                RECONCILE_INTERVAL_SECS,
+            ));
+            interval.tick().await; // skip the immediate fire; we already reconciled
             loop {
                 interval.tick().await;
-
-                match bot_distributor.claim_available_bots().await {
-                    Ok(claimed_bots) => {
-                        for bot in claimed_bots {
-                            if let Err(err) = engine.add_bot_internal(bot).await {
-                                eprintln!("❌ Failed to add newly claimed bot on instance {}: {}", instance_id, err);
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("❌ Failed to claim newly active bots for instance {}: {}", instance_id, err);
-                    }
-                }
-                
-                if let Err(e) = bot_distributor.heartbeat_assigned_bots().await {
-                    eprintln!("❌ Heartbeat failed for instance {}: {}", instance_id, e);
+                if let Err(err) = engine.reconcile().await {
+                    tracing::warn!("periodic reconcile failed: {err:?}");
                 }
             }
         });
+    }
+
+    fn start_bot_changes_subscriber(&self) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Uuid>(256);
+        let _handle = self.bot_cache.valkey().spawn_bot_changes_subscriber(tx);
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(bot_id) = rx.recv().await {
+                if let Err(err) = engine.apply_bot_change(bot_id).await {
+                    tracing::warn!("bot_change apply failed for {}: {err:?}", bot_id);
+                }
+            }
+        });
+    }
+
+    /// Process a single bot lifecycle event: figure out whether this instance
+    /// should now be running it, and add or remove accordingly. Idempotent.
+    async fn apply_bot_change(&self, bot_id: Uuid) -> Result<()> {
+        let should_own = self.bot_distributor.should_own(&bot_id).await.unwrap_or(false);
+        let currently_running = self.active_bots.read().await.contains_key(&bot_id);
+
+        match (should_own, currently_running) {
+            (true, false) => {
+                if let Some(bot) = self.bot_distributor.fetch_bot(&bot_id).await? {
+                    self.add_bot_internal(bot).await?;
+                }
+            }
+            (false, true) => {
+                self.remove_bot_internal(bot_id).await?;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn add_bot_internal(&self, bot: TradingBot) -> Result<()> {
@@ -227,10 +282,14 @@ impl TradingEngine {
             // Start WebSocket if not already started
             if let Some(instance) = broker_instances.get_mut(&broker_key) {
                 if !instance.websocket_started {
-                    instance.broker.start_kline_websocket(
+                    let venue_symbol = crate::brokers::canonical_broker_symbol(
+                        instance.broker.get_type(),
                         &broker_key.symbol,
+                    );
+                    instance.broker.start_kline_websocket(
+                        &venue_symbol,
                         &timeframe,
-                        bot.id, // Use any bot ID for the WebSocket, signals will be sent to all bots
+                        bot.id,
                         self.websocket_tx.clone(),
                     ).await.map_err(|e| anyhow::anyhow!("{}", e))?;
                     instance.websocket_started = true;
@@ -304,22 +363,7 @@ impl TradingEngine {
         Ok(())
     }
     
-    pub async fn add_bot(&self, bot: TradingBot) -> Result<()> {
-        // This is called from the API to add a new bot
-        // The bot will be picked up by claim_available_bots in the next cycle
-        println!("New bot added: {} - will be assigned to an instance", bot.name);
-        Ok(())
-    }
-
     pub async fn remove_bot(&self, bot_id: Uuid) -> Result<()> {
-        // Update database to release the bot
-        let mut query = Statement::new(
-            "UPDATE trading_bots SET instance_id = null, heartbeat_at = null, lease_expires_at = null WHERE bot_id = ?"
-        );
-        query.set_consistency(Consistency::Quorum);
-        // TODO: Needs Cassandra session integration
-        // self.session.execute(&query, (bot_id,)).await?;
-
         self.remove_bot_internal(bot_id).await
     }
     
@@ -395,15 +439,15 @@ impl TradingEngine {
 
     async fn initialize_calculator_for_bot(&self, bot: &TradingBot, symbol: &str, timeframe: &str) -> Result<TechnicalIndicatorCalculator> {
         let broker = self.create_broker_for_bot(bot)?;
-        
-        // Get historical data to initialize calculator
-        let klines = broker.get_klines(symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+        let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), symbol);
+
+        let klines = broker.get_klines(&venue_symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
         
         let mut calculator = TechnicalIndicatorCalculator::default();
         for kline in klines {
-            calculator.add_price_data(kline.close, kline.volume, kline.high, kline.low);
+            calculator.add_price_data(kline.open, kline.close, kline.volume, kline.high, kline.low);
         }
-        
+
         Ok(calculator)
     }
 
@@ -415,6 +459,9 @@ impl TradingEngine {
             "kraken" => BrokerType::Kraken,
             "kucoin" => BrokerType::KuCoin,
             "coinex" => BrokerType::CoinEx,
+            "coinw" => BrokerType::CoinW,
+            "mexc" => BrokerType::MEXC,
+            "okx" => BrokerType::OKX,
             "pancakeswap" => BrokerType::PancakeSwap,
             "sushiswap" => BrokerType::SushiSwap,
             _ => BrokerType::BinanceSpot, // Default fallback
@@ -433,8 +480,11 @@ impl TradingEngine {
                 "binance_futures" => Box::new(BinanceFuturesBroker::new("demo_key".to_string(), "demo_secret".to_string())),
                 "coinbase" => Box::new(CoinbaseBroker::new("demo_key".to_string(), "demo_secret".to_string(), "demo_passphrase".to_string())),
                 "kraken" => Box::new(KrakenBroker::new("demo_key".to_string(), "demo_secret".to_string())),
-                "kucoin" => Box::new(KuCoinBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "kucoin" => Box::new(KuCoinBroker::new("demo_key".to_string(), "demo_secret".to_string(), "demo_passphrase".to_string())),
                 "coinex" => Box::new(CoinExBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "coinw" => Box::new(CoinWBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "mexc" => Box::new(MexcBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "okx" => Box::new(OkxBroker::new("demo_key".to_string(), "demo_secret".to_string(), "demo_passphrase".to_string())),
                 "pancakeswap" => Box::new(PancakeSwapBroker::new()),
                 "sushiswap" => Box::new(SushiSwapBroker::new()),
                 _ => return Err(anyhow::anyhow!("Unsupported broker for simple engine")),
@@ -447,8 +497,11 @@ impl TradingEngine {
                 "binance_futures" => Box::new(BinanceFuturesBroker::new(api_key, secret_key)),
                 "coinbase" => Box::new(CoinbaseBroker::new(api_key, secret_key, passphrase)),
                 "kraken" => Box::new(KrakenBroker::new(api_key, secret_key)),
-                "kucoin" => Box::new(KuCoinBroker::new(api_key, secret_key)),
+                "kucoin" => Box::new(KuCoinBroker::new(api_key, secret_key, passphrase)),
                 "coinex" => Box::new(CoinExBroker::new(api_key, secret_key)),
+                "coinw" => Box::new(CoinWBroker::new(api_key, secret_key)),
+                "mexc" => Box::new(MexcBroker::new(api_key, secret_key)),
+                "okx" => Box::new(OkxBroker::new(api_key, secret_key, passphrase)),
                 "pancakeswap" => Box::new(PancakeSwapBroker::new()),
                 "sushiswap" => Box::new(SushiSwapBroker::new()),
                 _ => return Err(anyhow::anyhow!("Unsupported broker")),
@@ -520,6 +573,15 @@ impl TradingEngine {
                 None => return Ok(()), // Bot no longer active
             }
         };
+
+        // Grid bots take a completely different path — no indicator strategy, no signal scoring.
+        if matches!(bot_type_of(&bot), Some("grid")) {
+            if let Err(err) = self.process_grid_for_bot(&bot, signal.kline.close).await {
+                tracing::warn!("grid tick failed for bot {}: {err:?}", bot.id);
+            }
+            return Ok(());
+        }
+
         let key = BotSymbolKey {
             bot_id,
             symbol: signal.symbol.clone(),
@@ -529,7 +591,7 @@ impl TradingEngine {
         {
             let mut calculators = self.calculators.write().await;
             if let Some(calculator) = calculators.get_mut(&key) {
-                calculator.add_price_data(signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low);
+                calculator.add_price_data(signal.kline.open, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low);
             }
         }
 
@@ -538,7 +600,7 @@ impl TradingEngine {
             let mut strategies = self.strategies.write().await;
             
             if let Some(strategy) = strategies.get_mut(&key) {
-                Some(strategy.analyze(&bot, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low))
+                Some(strategy.analyze(&bot, signal.kline.open, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low))
             } else {
                 None
             }
@@ -773,6 +835,215 @@ impl TradingEngine {
         let broker_instances = self.broker_instances.read().await;
         broker_instances.len()
     }
+
+    /// Drive one tick of a grid-trading bot. Called from `process_signal_for_bot` when
+    /// `bot.indicator_config.bot_type == "grid"`.
+    ///
+    /// Per tick:
+    ///   1. Load (or initialize) grid state from Valkey.
+    ///   2. If price has breached a stop bound — cancel everything and halt.
+    ///   3. If uninitialized — bootstrap the grid (place buys at-or-below current price).
+    ///   4. Otherwise — poll each open order's status and place opposing orders for any fills.
+    ///
+    /// Polling open orders every kline tick is rate-limit-friendly enough for typical 1m+
+    /// timeframes; switching to a fill-event websocket is a future optimization.
+    async fn process_grid_for_bot(&self, bot: &TradingBot, current_price: Decimal) -> Result<()> {
+        let cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.grid_config.clone())
+            .ok_or_else(|| anyhow::anyhow!("grid bot {} has no grid_config", bot.id))?;
+
+        let mut state = self
+            .bot_cache
+            .get_grid_state(&bot.id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        if state.halted {
+            return Ok(());
+        }
+
+        // Stop-bounds check.
+        if let Some(GridAction::CancelAll) = grid::check_stops(&state, &cfg, current_price) {
+            self.cancel_all_grid_orders(bot, &mut state).await;
+            state.halted = true;
+            self.bot_cache.set_grid_state(&bot.id, &state).await?;
+            tracing::info!(
+                "grid bot {} halted: price {} outside [{:?}, {:?}]",
+                bot.id,
+                current_price,
+                cfg.stop_lower,
+                cfg.stop_upper
+            );
+            return Ok(());
+        }
+
+        if !state.initialized {
+            let actions = grid::bootstrap(&mut state, &cfg, current_price);
+            self.bot_cache.set_grid_state(&bot.id, &state).await?;
+            self.apply_grid_actions(bot, &mut state, actions).await;
+            self.bot_cache.set_grid_state(&bot.id, &state).await?;
+            return Ok(());
+        }
+
+        // Poll every Open order; treat status == Filled as a fill event.
+        let pending_followups = self.poll_and_record_fills(bot, &mut state).await;
+        if !pending_followups.is_empty() {
+            self.apply_grid_actions(bot, &mut state, pending_followups).await;
+        }
+        self.bot_cache.set_grid_state(&bot.id, &state).await?;
+        Ok(())
+    }
+
+    /// Sends each `PlaceLimit` action to the broker and stores the resulting order id back
+    /// onto the matching pending entry in `state.orders`. Marks failures as Canceled so the
+    /// runner doesn't keep retrying forever.
+    async fn apply_grid_actions(
+        &self,
+        bot: &TradingBot,
+        state: &mut GridState,
+        actions: Vec<GridAction>,
+    ) {
+        for action in actions {
+            match action {
+                GridAction::PlaceLimit { level_index, side, price, quantity } => {
+                    let order_side = match side {
+                        GridSide::Buy => crate::brokers::traits::OrderSide::Buy,
+                        GridSide::Sell => crate::brokers::traits::OrderSide::Sell,
+                    };
+                    let result = crate::trading::execution::place_limit_order_for_bot(
+                        &self.cassandra,
+                        bot.user_id,
+                        bot.id,
+                        order_side,
+                        price,
+                        quantity,
+                    )
+                    .await;
+                    // Find the most recent matching pending entry for this level+side and
+                    // attach the broker order id (or mark canceled on failure).
+                    if let Some(entry) = state
+                        .orders
+                        .iter_mut()
+                        .rev()
+                        .find(|o| {
+                            o.level_index == level_index
+                                && o.side == side
+                                && o.status == GridOrderStatus::Pending
+                        })
+                    {
+                        match result {
+                            Ok(resp) => {
+                                entry.broker_order_id = Some(resp.id);
+                                entry.status = GridOrderStatus::Open;
+                            }
+                            Err(err) => {
+                                entry.status = GridOrderStatus::Canceled;
+                                tracing::warn!(
+                                    "grid bot {} failed to place {:?} at {}: {err:?}",
+                                    bot.id,
+                                    side,
+                                    price
+                                );
+                            }
+                        }
+                    }
+                }
+                GridAction::CancelAll => {
+                    self.cancel_all_grid_orders(bot, state).await;
+                }
+            }
+        }
+    }
+
+    async fn cancel_all_grid_orders(&self, bot: &TradingBot, state: &mut GridState) {
+        for order in state.orders.iter_mut() {
+            if order.status != GridOrderStatus::Open {
+                continue;
+            }
+            if let Some(id) = order.broker_order_id.as_deref() {
+                if let Err(err) = crate::trading::execution::cancel_order_for_bot(
+                    &self.cassandra,
+                    bot.user_id,
+                    bot.id,
+                    id,
+                )
+                .await
+                {
+                    tracing::warn!("grid bot {} cancel failed for {}: {err:?}", bot.id, id);
+                }
+            }
+            order.status = GridOrderStatus::Canceled;
+        }
+    }
+
+    /// Poll each Open order's broker status. For each one that has filled, mutate the state
+    /// and accumulate the follow-up `PlaceLimit` actions. Returns those follow-ups so the
+    /// caller can apply them through `apply_grid_actions` (which attaches broker order ids).
+    async fn poll_and_record_fills(
+        &self,
+        bot: &TradingBot,
+        state: &mut GridState,
+    ) -> Vec<GridAction> {
+        let open_indices: Vec<usize> = state
+            .orders
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.status == GridOrderStatus::Open && o.broker_order_id.is_some())
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut followups = Vec::new();
+        for idx in open_indices {
+            let order_id = match state.orders[idx].broker_order_id.clone() {
+                Some(id) => id,
+                None => continue,
+            };
+            let resp = match crate::trading::execution::get_order_status_for_bot(
+                &self.cassandra,
+                bot.user_id,
+                bot.id,
+                &order_id,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::debug!(
+                        "grid bot {} status poll failed for order {}: {err:?}",
+                        bot.id,
+                        order_id
+                    );
+                    continue;
+                }
+            };
+            match resp.status {
+                crate::brokers::traits::OrderStatus::Filled => {
+                    state.orders[idx].status = GridOrderStatus::Filled;
+                    if let Some(action) = grid::on_fill(state, idx) {
+                        followups.push(action);
+                    }
+                }
+                crate::brokers::traits::OrderStatus::Canceled
+                | crate::brokers::traits::OrderStatus::Rejected
+                | crate::brokers::traits::OrderStatus::Expired => {
+                    state.orders[idx].status = GridOrderStatus::Canceled;
+                }
+                _ => {}
+            }
+        }
+        followups
+    }
+}
+
+/// Pull the bot type discriminator out of the indicator-config JSON blob. `None` or
+/// `Some("signal")` use the indicator strategy engine; `Some("grid")` activates grid mode.
+fn bot_type_of(bot: &TradingBot) -> Option<&str> {
+    bot.indicator_config
+        .as_ref()
+        .and_then(|c| c.bot_type.as_deref())
 }
 
 impl Clone for TradingEngine {
@@ -790,6 +1061,7 @@ impl Clone for TradingEngine {
             use_predefined: self.use_predefined,
             bot_distributor: self.bot_distributor.clone(),
             instance_manager: self.instance_manager.clone(),
+            membership: self.membership.clone(),
             bot_cache: self.bot_cache.clone(),
             event_bus: self.event_bus.clone(),
         }

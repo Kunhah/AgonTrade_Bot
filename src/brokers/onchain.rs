@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::env;
 use tokio::sync::broadcast;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 const ERC20_BALANCE_OF_SELECTOR: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 const ERC20_ALLOWANCE_SELECTOR: [u8; 4] = [0xdd, 0x62, 0xed, 0x3e];
@@ -94,7 +95,7 @@ impl OnChainDexBroker {
     pub fn new(
         dex_name: &'static str,
         broker_type: BrokerType,
-        config: OnChainConfig,
+        mut config: OnChainConfig,
     ) -> BrokerResult<Self> {
         let wallet_secret_key = parse_secret_key(&config.wallet_private_key)?;
         let wallet_address = secret_key_to_address(&wallet_secret_key);
@@ -105,6 +106,12 @@ impl OnChainDexBroker {
             .cloned()
             .map(|token| (normalize_token_symbol(&token.symbol), token))
             .collect();
+
+        // Wipe the raw hex-string key material we no longer need. secp256k1::SecretKey zeros its
+        // own bytes on drop, but the env-derived `String` copies would otherwise linger in the
+        // heap for the bot's lifetime and be recoverable from core dumps or swap.
+        config.wallet_private_key.zeroize();
+        zeroize_mev_signer_private_keys(&mut config.mev_protection);
 
         Ok(Self {
             dex_name,
@@ -812,6 +819,29 @@ fn env_bool(prefix: &str, suffix: &str, fallback: &str, default: bool) -> bool {
     env_optional(prefix, suffix, fallback)
         .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(default)
+}
+
+/// Wipes any raw hex-string private keys carried in the MEV protection config. The parsed
+/// `SecretKey` values live on the broker struct; these `String`s are only needed during parsing.
+fn zeroize_mev_signer_private_keys(mev: &mut MevProtection) {
+    match mev {
+        MevProtection::Auto {
+            signer_private_key, ..
+        }
+        | MevProtection::FlashbotsBundle {
+            signer_private_key, ..
+        } => {
+            if let Some(key) = signer_private_key.as_mut() {
+                key.zeroize();
+            }
+        }
+        MevProtection::SignedBundleRelay {
+            signer_private_key, ..
+        } => {
+            signer_private_key.zeroize();
+        }
+        MevProtection::PrivateTxRpc { .. } | MevProtection::PublicMempoolGuard => {}
+    }
 }
 
 fn mev_signer_from_config(

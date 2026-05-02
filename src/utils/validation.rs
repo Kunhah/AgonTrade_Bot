@@ -49,6 +49,7 @@ pub fn validate_broker(broker: &str) -> bool {
             | "coinex"
             | "pancakeswap"
             | "sushiswap"
+            | "onchain"
     )
 }
 

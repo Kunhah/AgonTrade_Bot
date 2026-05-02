@@ -23,15 +23,24 @@ library SwapTokens {
    IUniswapV2Router02 public constant pancakeswapRouter = IUniswapV2Router02(0x10ED43C718714eb63d5aA57B78B54704E256024E); // PancakeSwap Router ([docs.pancakeswap.finance](https://docs.pancakeswap.finance/to-delete/smart-contracts/pancakeswap-exchange/v2-contracts/router-v2))
    //ICurveFi public constant curvePool = ICurveFi(0x0000000000000000000000000000000000000000); //
 
+   // Slippage guardrail: the caller MUST pass a non-zero `minAmountOut` computed off-chain
+   // (via a quoter/oracle + user-chosen tolerance). A zero minimum is the classic sandwich-
+   // attack signature and is rejected here.
+   error MinAmountOutRequired();
+
    /**
     * @dev Swap tokens using Uniswap V3.
+    * @param minAmountOut Minimum tokenOut required; caller computes this off-chain as
+    *                     `expectedOut * (10_000 - slippageBps) / 10_000`. MUST be > 0.
     */
    function UniswapV3(
        address tokenIn,
        address tokenOut,
        uint256 amountIn,
+       uint256 minAmountOut,
        address receiver
    ) internal returns (bool, uint256) {
+       if (minAmountOut == 0) revert MinAmountOutRequired();
        //IERC20(tokenIn).safeIncreaseAllowance(address(uniswapV3Router), amountIn);
 
        ISwapRouter.ExactInputSingleParams memory params = ISwapRouter.ExactInputSingleParams({
@@ -41,7 +50,7 @@ library SwapTokens {
            recipient: receiver,
            deadline: block.timestamp + 300,
            amountIn: amountIn,
-           amountOutMinimum: 1,
+           amountOutMinimum: minAmountOut,
            sqrtPriceLimitX96: 0
        });
 
@@ -51,13 +60,16 @@ library SwapTokens {
 
    /**
     * @dev Swap tokens using Uniswap V2.
+    * @param minAmountOut See `UniswapV3`. MUST be > 0.
     */
    function UniswapV2(
        address tokenIn,
        address tokenOut,
        uint256 amountIn,
+       uint256 minAmountOut,
        address receiver
    ) internal returns (bool, uint256) {
+       if (minAmountOut == 0) revert MinAmountOutRequired();
        address[] memory path = new address[](2);
        path[0] = tokenIn;
        path[1] = tokenOut;
@@ -66,7 +78,7 @@ library SwapTokens {
 
        uint256[] memory amounts = uniswapV2Router.swapExactTokensForTokens(
            amountIn,
-           1,
+           minAmountOut,
            path,
            receiver,
            block.timestamp + 300
@@ -77,13 +89,16 @@ library SwapTokens {
 
    /**
     * @dev Swap tokens using SushiSwap.
+    * @param minAmountOut See `UniswapV3`. MUST be > 0.
     */
    function Sushiswap(
        address tokenIn,
        address tokenOut,
        uint256 amountIn,
+       uint256 minAmountOut,
        address receiver
    ) internal returns (bool, uint256) {
+       if (minAmountOut == 0) revert MinAmountOutRequired();
        address[] memory path = new address[](2);
        path[0] = tokenIn;
        path[1] = tokenOut;
@@ -91,7 +106,7 @@ library SwapTokens {
        //IERC20(tokenIn).safeIncreaseAllowance(address(sushiswapRouter), amountIn);
        uint256[] memory amounts = sushiswapRouter.swapExactTokensForTokens(
            amountIn,
-           1,
+           minAmountOut,
            path,
            receiver,
            block.timestamp + 300
@@ -102,13 +117,16 @@ library SwapTokens {
 
    /**
     * @dev Swap tokens using PancakeSwap.
+    * @param minAmountOut See `UniswapV3`. MUST be > 0.
     */
    function Pancakeswap(
        address tokenIn,
        address tokenOut,
        uint256 amountIn,
+       uint256 minAmountOut,
        address receiver
    ) internal returns (bool, uint256) {
+       if (minAmountOut == 0) revert MinAmountOutRequired();
        address[] memory path = new address[](2);
        path[0] = tokenIn;
        path[1] = tokenOut;
@@ -116,7 +134,7 @@ library SwapTokens {
        //IERC20(tokenIn).safeIncreaseAllowance(address(pancakeswapRouter), amountIn);
        uint256[] memory amounts = pancakeswapRouter.swapExactTokensForTokens(
            amountIn,
-           1,
+           minAmountOut,
            path,
            receiver,
            block.timestamp + 300
@@ -127,18 +145,21 @@ library SwapTokens {
 
    /**
     * @dev Swap tokens using a Curve pool.
+    * @param minAmountOut See `UniswapV3`. MUST be > 0.
     */
    function Curve(
        address curvePool,
        address tokenIn,
        address tokenOut,
        uint256 amountIn,
+       uint256 minAmountOut,
        address receiver
    ) internal returns (bool, uint256) {
+       if (minAmountOut == 0) revert MinAmountOutRequired();
        (int128 i, int128 j) = getCurveTokenIndicesAsm(curvePool, tokenIn, tokenOut);
        IERC20(tokenIn).safeIncreaseAllowance(address(curvePool), amountIn);
 
-       uint256 amountOut = ICurveFi(curvePool).exchange(i, j, amountIn, 1);
+       uint256 amountOut = ICurveFi(curvePool).exchange(i, j, amountIn, minAmountOut);
        IERC20(ICurveFi(curvePool).coins(uint256(uint128(j)))).safeTransfer(receiver, amountOut);
 
        return (true, amountOut);

@@ -76,7 +76,10 @@ impl BrokerFactory {
             }
             BrokerType::Kraken => Arc::new(KrakenBroker::new(config.api_key, config.secret_key)),
             BrokerType::KrakenFutures => {
-                return Err("Kraken Futures not yet implemented".into());
+                return Err(
+                    "KrakenFutures broker is not implemented. Use Kraken (spot) or BinanceFutures."
+                        .into(),
+                );
             }
             BrokerType::KuCoin => {
                 let passphrase = config.passphrase.ok_or("Passphrase required for KuCoin")?;
@@ -108,8 +111,9 @@ impl BrokerFactory {
         Ok(broker)
     }
 
-    /// Get supported broker types
-    pub fn get_supported_brokers() -> Vec<BrokerType> {
+    /// Every broker type we know how to instantiate — including ones that
+    /// can't trade yet. Use [`Self::trading_brokers`] for the user-facing list.
+    pub fn all_brokers() -> Vec<BrokerType> {
         vec![
             BrokerType::BinanceSpot,
             BrokerType::BinanceFutures,
@@ -126,12 +130,144 @@ impl BrokerFactory {
         ]
     }
 
+    /// Brokers whose place/cancel/balances triad is implemented — i.e. those
+    /// the dashboard can offer as live or simulated trading targets.
+    pub fn trading_brokers() -> Vec<BrokerType> {
+        Self::all_brokers()
+            .into_iter()
+            .filter(|t| Self::capabilities(t).can_trade())
+            .collect()
+    }
+
+    /// Backwards-compatible alias. The "supported" surface area now means
+    /// "supported for trading" — half-implemented adapters are hidden.
+    pub fn get_supported_brokers() -> Vec<BrokerType> {
+        Self::trading_brokers()
+    }
+
+    /// Static capability table. Update this when implementing or removing
+    /// a method on a broker adapter.
+    pub fn capabilities(broker_type: &BrokerType) -> BrokerCapabilities {
+        let futures = Self::supports_futures(broker_type);
+
+        match broker_type {
+            BrokerType::BinanceSpot
+            | BrokerType::BinanceFutures
+            | BrokerType::Coinbase
+            | BrokerType::Kraken => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: futures,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: matches!(broker_type, BrokerType::BinanceSpot),
+                futures,
+                leverage: futures,
+            },
+            BrokerType::Bybit => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::KuCoin => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::OKX => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::MEXC => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::CoinW => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::CoinEx => BrokerCapabilities {
+                place_order: true,
+                cancel_order: true,
+                get_order: true,
+                get_balances: true,
+                get_positions: false,
+                klines: true,
+                kline_websocket: true,
+                quote_websocket: true,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::PancakeSwap | BrokerType::SushiSwap => BrokerCapabilities {
+                place_order: true,
+                cancel_order: false,
+                get_order: false,
+                get_balances: true,
+                get_positions: false,
+                klines: false,
+                kline_websocket: false,
+                quote_websocket: false,
+                futures: false,
+                leverage: false,
+            },
+            BrokerType::OnChain | BrokerType::KrakenFutures => BrokerCapabilities {
+                place_order: false,
+                cancel_order: false,
+                get_order: false,
+                get_balances: false,
+                get_positions: false,
+                klines: false,
+                kline_websocket: false,
+                quote_websocket: false,
+                futures: false,
+                leverage: false,
+            },
+        }
+    }
+
     /// Check if a broker supports futures trading
     pub fn supports_futures(broker_type: &BrokerType) -> bool {
-        matches!(
-            broker_type,
-            BrokerType::BinanceFutures | BrokerType::KrakenFutures
-        )
+        matches!(broker_type, BrokerType::BinanceFutures)
     }
 
     /// Check if a broker supports leverage
@@ -142,9 +278,8 @@ impl BrokerFactory {
     /// Get default leverage limits for a broker
     pub fn get_leverage_limits(broker_type: &BrokerType) -> Option<(u32, u32)> {
         match broker_type {
-            BrokerType::BinanceFutures => Some((1, 125)), // Min: 1x, Max: 125x
-            BrokerType::KrakenFutures => Some((1, 50)),   // Min: 1x, Max: 50x
-            _ => None,                                    // Spot trading doesn't support leverage
+            BrokerType::BinanceFutures => Some((1, 125)),
+            _ => None,
         }
     }
 

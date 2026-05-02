@@ -1,10 +1,12 @@
 use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
     AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
-    OrderResponse, Position, QuoteSignal, WebSocketSignal,
+    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
+    WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
@@ -18,15 +20,17 @@ pub struct KuCoinBroker {
     client: Client,
     api_key: String,
     secret_key: String,
+    passphrase: String,
     base_url: String,
 }
 
 impl KuCoinBroker {
-    pub fn new(api_key: String, secret_key: String) -> Self {
+    pub fn new(api_key: String, secret_key: String, passphrase: String) -> Self {
         Self {
             client: build_low_latency_client(),
             api_key,
             secret_key,
+            passphrase,
             base_url: "https://api.kucoin.com".to_string(),
         }
     }
@@ -101,6 +105,77 @@ impl KuCoinBroker {
 
         Ok((endpoint, token, ping_interval))
     }
+
+    /// KuCoin V2 signature: HMAC-SHA256 over `timestamp + method + endpoint + body`,
+    /// base64-encoded. Endpoint must include the query string for GET requests.
+    fn sign(&self, timestamp: &str, method: &str, endpoint: &str, body: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        type HmacSha256 = Hmac<Sha256>;
+        let payload = format!("{timestamp}{method}{endpoint}{body}");
+        let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(payload.as_bytes());
+        general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    /// KuCoin V2 requires the passphrase itself to be HMAC-SHA256-signed and base64-encoded.
+    fn signed_passphrase(&self) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(self.passphrase.as_bytes());
+        general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+    }
+
+    async fn signed_request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        body: Option<&str>,
+    ) -> BrokerResult<Value> {
+        let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let body_str = body.unwrap_or("");
+        let signature = self.sign(&timestamp, method, endpoint, body_str);
+        let passphrase = self.signed_passphrase();
+        let url = format!("{}{}", self.base_url, endpoint);
+
+        let req = match method {
+            "GET" => self.client.get(&url),
+            "POST" => self.client.post(&url),
+            "DELETE" => self.client.delete(&url),
+            _ => return Err(format!("Unsupported HTTP method: {method}").into()),
+        };
+
+        let req = req
+            .header("KC-API-KEY", &self.api_key)
+            .header("KC-API-SIGN", signature)
+            .header("KC-API-TIMESTAMP", timestamp)
+            .header("KC-API-PASSPHRASE", passphrase)
+            .header("KC-API-KEY-VERSION", "2")
+            .header("Content-Type", "application/json");
+
+        let resp: Value = if let Some(body_str) = body {
+            req.body(body_str.to_string()).send().await?.json().await?
+        } else {
+            req.send().await?.json().await?
+        };
+
+        let code = resp.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        if code != "200000" && !code.is_empty() {
+            let msg = resp
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Err(format!("KuCoin error {code}: {msg}").into());
+        }
+        Ok(resp)
+    }
+
 }
 
 #[async_trait]
@@ -127,40 +202,201 @@ impl Broker for KuCoinBroker {
             self.base_url, symbol
         );
         let resp: Value = self.client.get(url).send().await?.json().await?;
-        let data = resp.get("data").ok_or("Missing market data")?;
+        let data = resp.get("data").and_then(|d| {
+            // KuCoin returns `data: null` when the symbol is unknown — a
+            // bare `is_null` check beats accepting that and producing zeros.
+            if d.is_null() { None } else { Some(d) }
+        }).ok_or_else(|| {
+            let msg = resp
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("missing or null data");
+            format!("KuCoin level1: {msg} (symbol={symbol})")
+        })?;
+
+        let price = data
+            .get("price")
+            .and_then(Value::as_str)
+            .ok_or("KuCoin level1: missing price")?
+            .parse()?;
+        let bid_price = data
+            .get("bestBid")
+            .and_then(Value::as_str)
+            .ok_or("KuCoin level1: missing bestBid")?
+            .parse()?;
+        let ask_price = data
+            .get("bestAsk")
+            .and_then(Value::as_str)
+            .ok_or("KuCoin level1: missing bestAsk")?
+            .parse()?;
 
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: data["price"].as_str().unwrap_or("0").parse()?,
-            bid_price: data["bestBid"].as_str().unwrap_or("0").parse()?,
-            ask_price: data["bestAsk"].as_str().unwrap_or("0").parse()?,
-            volume: data["size"].as_str().unwrap_or("0").parse()?,
+            price,
+            bid_price,
+            ask_price,
+            volume: data
+                .get("size")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(Decimal::ZERO),
             timestamp: chrono::Utc::now(),
         })
     }
 
-    async fn place_order(&self, _order: OrderRequest) -> BrokerResult<OrderResponse> {
-        Err("KuCoin trading is not implemented yet".into())
+    async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let endpoint = "/api/v1/orders";
+        let order_type_str = match order.order_type {
+            OrderType::Market => "market",
+            OrderType::Limit => "limit",
+            OrderType::Stop | OrderType::StopLimit => "limit",
+        };
+
+        let mut body = json!({
+            "clientOid": Uuid::new_v4().to_string(),
+            "symbol": order.symbol,
+            "type": order_type_str,
+            "side": match order.side {
+                OrderSide::Buy => "buy",
+                OrderSide::Sell => "sell",
+            },
+            "size": order.quantity.to_string(),
+        });
+
+        if matches!(order.order_type, OrderType::Limit | OrderType::StopLimit) {
+            let price = order
+                .price
+                .ok_or("KuCoin limit orders require a price")?;
+            body["price"] = json!(price.to_string());
+            body["timeInForce"] = json!(match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                TimeInForce::GTC => "GTC",
+                TimeInForce::IOC => "IOC",
+                TimeInForce::FOK => "FOK",
+            });
+        }
+
+        if matches!(order.order_type, OrderType::Stop | OrderType::StopLimit) {
+            let stop_price = order
+                .stop_price
+                .ok_or("KuCoin stop orders require a stop_price")?;
+            body["stop"] = json!(match order.side {
+                OrderSide::Buy => "entry",
+                OrderSide::Sell => "loss",
+            });
+            body["stopPrice"] = json!(stop_price.to_string());
+        }
+
+        let body_str = body.to_string();
+        let response = self
+            .signed_request("POST", endpoint, Some(&body_str))
+            .await?;
+
+        let id = response["data"]["orderId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+
+        Ok(OrderResponse {
+            id,
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            filled_quantity: Decimal::ZERO,
+            price: order.price.unwrap_or(Decimal::ZERO),
+            status: OrderStatus::New,
+            created_at: chrono::Utc::now(),
+        })
     }
 
-    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
-        Err("KuCoin cancel order not implemented yet".into())
+    async fn cancel_order(&self, _symbol: &str, order_id: &str) -> BrokerResult<()> {
+        let endpoint = format!("/api/v1/orders/{order_id}");
+        self.signed_request("DELETE", &endpoint, None).await?;
+        Ok(())
     }
 
-    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
-        Err("KuCoin get order not implemented yet".into())
+    async fn get_order(&self, _symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        let endpoint = format!("/api/v1/orders/{order_id}");
+        let response = self.signed_request("GET", &endpoint, None).await?;
+        let data = response.get("data").ok_or("Missing order data")?;
+
+        let symbol = data["symbol"].as_str().unwrap_or_default().to_string();
+        let side = match data["side"].as_str().unwrap_or("buy") {
+            "sell" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+        let quantity: Decimal = data["size"].as_str().unwrap_or("0").parse().unwrap_or(Decimal::ZERO);
+        let filled_quantity: Decimal = data["dealSize"]
+            .as_str()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(Decimal::ZERO);
+        let price: Decimal = data["price"].as_str().unwrap_or("0").parse().unwrap_or(Decimal::ZERO);
+
+        let cancelled = data["cancelExist"].as_bool().unwrap_or(false);
+        let is_active = data["isActive"].as_bool().unwrap_or(false);
+        let status = if cancelled {
+            OrderStatus::Canceled
+        } else if is_active {
+            if filled_quantity > Decimal::ZERO {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::New
+            }
+        } else {
+            OrderStatus::Filled
+        };
+
+        let created_at = data["createdAt"]
+            .as_i64()
+            .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms))
+            .unwrap_or_else(chrono::Utc::now);
+
+        Ok(OrderResponse {
+            id: order_id.to_string(),
+            symbol,
+            side,
+            quantity,
+            filled_quantity,
+            price,
+            status,
+            created_at,
+        })
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
-        Err("KuCoin balances not implemented yet".into())
+        let endpoint = "/api/v1/accounts";
+        let response = self.signed_request("GET", endpoint, None).await?;
+
+        Ok(response["data"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            // The /accounts endpoint returns one row per (currency, account-type).
+            // We surface the trade-account balance to the bot; main/margin live elsewhere.
+            .filter(|entry| entry["type"].as_str() == Some("trade"))
+            .map(|entry| AccountBalance {
+                asset: entry["currency"].as_str().unwrap_or_default().to_string(),
+                free: entry["available"]
+                    .as_str()
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(Decimal::ZERO),
+                locked: entry["holds"]
+                    .as_str()
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(Decimal::ZERO),
+            })
+            .collect())
     }
 
     async fn get_positions(&self) -> BrokerResult<Vec<Position>> {
-        Err("KuCoin positions not supported for spot".into())
+        // Spot has no positions; KuCoin Futures lives on a different host.
+        Ok(vec![])
     }
 
     async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> BrokerResult<()> {
-        Err("KuCoin leverage not implemented".into())
+        Err("KuCoin spot does not support leverage; use KuCoin Futures".into())
     }
 
     async fn get_klines(

@@ -90,6 +90,34 @@ pub struct Position {
     pub leverage: Option<u32>,
 }
 
+/// Static description of which trait methods a broker actually implements.
+/// Used to gate the dashboard so users don't see exchanges whose trading path
+/// silently returns "not implemented" at runtime.
+///
+/// Source of truth lives in `BrokerFactory::capabilities`; keep it in sync
+/// when implementing or removing a broker method.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrokerCapabilities {
+    pub place_order: bool,
+    pub cancel_order: bool,
+    pub get_order: bool,
+    pub get_balances: bool,
+    pub get_positions: bool,
+    pub klines: bool,
+    pub kline_websocket: bool,
+    pub quote_websocket: bool,
+    pub futures: bool,
+    pub leverage: bool,
+}
+
+impl BrokerCapabilities {
+    /// True when the broker can actually run a live trading loop —
+    /// place an order, cancel it, and read balances.
+    pub fn can_trade(&self) -> bool {
+        self.place_order && self.cancel_order && self.get_balances
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub enum BrokerType {
     BinanceSpot,

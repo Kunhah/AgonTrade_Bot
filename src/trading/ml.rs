@@ -88,6 +88,8 @@ impl MlModel {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MlCandleInput {
+    #[serde(default)]
+    open: Decimal,
     close: Decimal,
     high: Decimal,
     low: Decimal,
@@ -171,7 +173,7 @@ pub fn train_model_for_bot(
 
     for idx in 0..candles.len() - horizon {
         let candle = &candles[idx];
-        calculator.add_price_data(candle.close, candle.volume, candle.high, candle.low);
+        calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
 
         let future = &candles[idx + horizon];
         let label = future_return(candle.close, future.close, label_clip);
@@ -301,7 +303,7 @@ fn indicator_params(cfg: &IndicatorConfig) -> MlIndicatorParams {
 pub fn build_calculator_from_candles(candles: &[MlCandleInput]) -> TechnicalIndicatorCalculator {
     let mut calculator = TechnicalIndicatorCalculator::default();
     for candle in candles {
-        calculator.add_price_data(candle.close, candle.volume, candle.high, candle.low);
+        calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
     }
     calculator
 }
@@ -323,6 +325,7 @@ pub fn predict_with_model(
 ) -> Option<f64> {
     let mut calc = calculator.clone();
     calc.add_price_data(
+        current_candle.open,
         current_candle.close,
         current_candle.volume,
         current_candle.high,
@@ -643,6 +646,7 @@ fn load_candles(data_dir: &str, timeframe: &str, symbol: &str) -> Result<Vec<MlC
     let candles: Vec<MlCandleInput> = klines
         .into_iter()
         .map(|kline| MlCandleInput {
+            open: kline.open,
             close: kline.close,
             high: kline.high,
             low: kline.low,

@@ -3,6 +3,7 @@ pub mod token_launch_detector;
 pub mod limit_order_evaluator;
 pub mod dca_scheduler;
 pub mod trade_executor;
+pub mod rebalance_scheduler;
 
 use std::sync::Arc;
 
@@ -61,6 +62,12 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     tokio::spawn(async move {
         trade_executor::run_trade_executor(executor_context).await;
     });
-    
+
+    // Spawn rebalance scheduler
+    let rebalance_context = context.clone();
+    tokio::spawn(async move {
+        rebalance_scheduler::run_rebalance_scheduler(rebalance_context).await;
+    });
+
     tracing::info!("All background workers started");
 }

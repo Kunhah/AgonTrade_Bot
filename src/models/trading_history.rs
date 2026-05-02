@@ -33,6 +33,20 @@ pub struct CreateTradeOrder {
     pub max_slippage_bps: Option<u16>,
     pub execution_slices: Option<u8>,
     pub mev_price_guard_bps: Option<u16>,
+    /// Contract type: "spot" (default), "linear_perpetual" (perp), or "linear_futures".
+    /// Determines whether the bot uses spot, perpetual, or dated-futures venues.
+    #[serde(alias = "contractType")]
+    pub contract_type: Option<String>,
+    /// Margin mode for derivatives: "isolated" (default) or "cross".
+    #[serde(alias = "marginMode")]
+    pub margin_mode: Option<String>,
+    /// Per-trade leverage override. Capped server-side at the broker's max
+    /// (and at the bot row's leverage column if set).
+    pub leverage: Option<u32>,
+    /// Quote-asset collateral (e.g. USDC) for on-chain perps where position
+    /// size = collateral × leverage. Ignored for CEX brokers that derive size
+    /// from `quantity`.
+    pub collateral: Option<Decimal>,
 }
 
 impl CreateTradeOrder {

@@ -105,10 +105,14 @@ pub async fn export_trades_csv(
     }
 
     let mut headers = HeaderMap::new();
-    headers.insert("content-type", "text/csv".parse().unwrap());
+    // `from_static` is infallible for these ASCII literals — no unwrap path left to panic.
+    headers.insert(
+        "content-type",
+        axum::http::HeaderValue::from_static("text/csv"),
+    );
     headers.insert(
         "content-disposition",
-        "attachment; filename=trades.csv".parse().unwrap(),
+        axum::http::HeaderValue::from_static("attachment; filename=trades.csv"),
     );
 
     Ok((headers, csv).into_response())

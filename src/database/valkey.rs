@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use bb8_redis::{RedisConnectionManager, bb8, redis};
+use futures_util::StreamExt;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use std::{env, sync::Arc, time::Duration};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -16,23 +18,8 @@ const DEFAULT_POOL_CONN_TIMEOUT_SECS: u64 = 5;
 const DEFAULT_BOT_ACTIVE_TTL_SECS: u64 = 1_800;
 const DEFAULT_BOT_INACTIVE_TTL_SECS: u64 = 21_600;
 const DEFAULT_SIGNAL_TTL_SECS: u64 = 180;
-const DEFAULT_INSTANCE_BOTS_TTL_SECS: u64 = 1_800;
 
-const RELEASE_LOCK_LUA: &str = r#"
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-    return redis.call("DEL", KEYS[1])
-else
-    return 0
-end
-"#;
-
-const EXTEND_LOCK_LUA: &str = r#"
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-    return redis.call("EXPIRE", KEYS[1], ARGV[2])
-else
-    return 0
-end
-"#;
+pub const BOT_CHANGES_CHANNEL: &str = "epoch:bot:changed";
 
 const SLIDING_WINDOW_CHECK_AND_INCREMENT_LUA: &str = r#"
 local now = tonumber(ARGV[1])
@@ -140,6 +127,7 @@ fn env_u64(key: &str, default: u64) -> u64 {
 #[derive(Clone)]
 pub struct ValkeyClient {
     pool: ValkeyPool,
+    url: Arc<String>,
 }
 
 impl ValkeyClient {
@@ -168,7 +156,10 @@ impl ValkeyClient {
             .context("Failed to create Valkey connection pool")?;
 
         info!("Connected to Valkey");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            url: Arc::new(valkey_url.to_string()),
+        })
     }
 
     pub async fn from_env() -> Result<Self> {
@@ -181,12 +172,85 @@ impl ValkeyClient {
         &self.pool
     }
 
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     pub async fn get_conn(&self) -> Result<bb8::PooledConnection<'_, RedisConnectionManager>> {
         self.pool
             .get()
             .await
             .context("Failed to get Valkey connection from pool")
     }
+
+    /// Publish a bot-changed notification. Receivers re-fetch the bot from
+    /// Cassandra and recompute ownership; the payload only carries the bot id.
+    pub async fn publish_bot_changed(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.get_conn().await?;
+        let _: i64 = redis::cmd("PUBLISH")
+            .arg(BOT_CHANGES_CHANNEL)
+            .arg(bot_id.to_string())
+            .query_async(&mut *conn)
+            .await
+            .context("Failed publishing bot change event")?;
+        Ok(())
+    }
+
+    /// Spawn a long-lived task that subscribes to bot-changed notifications
+    /// and forwards parsed UUIDs onto `tx`. Reconnects on failure.
+    pub fn spawn_bot_changes_subscriber(
+        &self,
+        tx: tokio::sync::mpsc::Sender<Uuid>,
+    ) -> JoinHandle<()> {
+        let url = self.url.clone();
+        tokio::spawn(async move {
+            loop {
+                match run_bot_changes_subscriber(&url, &tx).await {
+                    Ok(()) => {
+                        debug!("bot_changes subscriber exited cleanly; reconnecting");
+                    }
+                    Err(err) => {
+                        warn!("bot_changes subscriber error: {err:?}; reconnecting in 1s");
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    }
+}
+
+async fn run_bot_changes_subscriber(
+    url: &str,
+    tx: &tokio::sync::mpsc::Sender<Uuid>,
+) -> Result<()> {
+    let client = redis::Client::open(url).context("Failed creating pub/sub Valkey client")?;
+    let mut pubsub = client
+        .get_async_pubsub()
+        .await
+        .context("Failed opening Valkey pub/sub connection")?;
+    pubsub
+        .subscribe(BOT_CHANGES_CHANNEL)
+        .await
+        .context("Failed subscribing to bot_changes")?;
+    let mut stream = pubsub.on_message();
+    while let Some(msg) = stream.next().await {
+        let payload: String = match msg.get_payload() {
+            Ok(p) => p,
+            Err(err) => {
+                warn!("invalid bot_changes payload: {err:?}");
+                continue;
+            }
+        };
+        match Uuid::parse_str(payload.trim()) {
+            Ok(bot_id) => {
+                if tx.send(bot_id).await.is_err() {
+                    return Ok(());
+                }
+            }
+            Err(err) => warn!("non-uuid bot_changes payload {payload:?}: {err:?}"),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,7 +292,6 @@ pub struct BotCacheValkey {
     bot_active_ttl_seconds: u64,
     bot_inactive_ttl_seconds: u64,
     signal_ttl_seconds: u64,
-    instance_bots_ttl_seconds: u64,
 }
 
 impl BotCacheValkey {
@@ -244,11 +307,11 @@ impl BotCacheValkey {
                 DEFAULT_BOT_INACTIVE_TTL_SECS,
             ),
             signal_ttl_seconds: env_u64("VALKEY_SIGNAL_TTL_SECS", DEFAULT_SIGNAL_TTL_SECS),
-            instance_bots_ttl_seconds: env_u64(
-                "VALKEY_INSTANCE_BOTS_TTL_SECS",
-                DEFAULT_INSTANCE_BOTS_TTL_SECS,
-            ),
         }
+    }
+
+    pub fn valkey(&self) -> &Arc<ValkeyClient> {
+        &self.valkey
     }
 
     fn bot_key(bot_id: &Uuid) -> String {
@@ -263,12 +326,41 @@ impl BotCacheValkey {
         "bots:active".to_string()
     }
 
-    fn instance_bots_key(instance_id: &str) -> String {
-        format!("instance:{}:bots", instance_id)
+    fn grid_state_key(bot_id: &Uuid) -> String {
+        format!("grid:state:{}", bot_id)
     }
 
-    fn bot_lock_key(bot_id: &Uuid) -> String {
-        format!("lock:bot:{}", bot_id)
+    pub async fn set_grid_state(
+        &self,
+        bot_id: &Uuid,
+        state: &crate::trading::grid::GridState,
+    ) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::grid_state_key(bot_id);
+        let value = serde_json::to_string(state)?;
+        // Persist without TTL — grid state is long-lived and must survive bot inactivity.
+        let _: () = conn.set(&key, value).await?;
+        Ok(())
+    }
+
+    pub async fn get_grid_state(
+        &self,
+        bot_id: &Uuid,
+    ) -> Result<Option<crate::trading::grid::GridState>> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::grid_state_key(bot_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_grid_state(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::grid_state_key(bot_id);
+        let _: i64 = conn.del(&key).await?;
+        Ok(())
     }
 
     async fn get_indexed_bots(&self, index_key: &str, only_active: bool) -> Result<Vec<BotState>> {
@@ -395,145 +487,6 @@ impl BotCacheValkey {
         self.get_indexed_bots(&key, true).await
     }
 
-    pub async fn acquire_bot_lock(
-        &self,
-        bot_id: &Uuid,
-        instance_id: &str,
-        ttl_seconds: u64,
-    ) -> Result<bool> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::bot_lock_key(bot_id);
-
-        let result: Option<String> = redis::cmd("SET")
-            .arg(&key)
-            .arg(instance_id)
-            .arg("NX")
-            .arg("EX")
-            .arg(ttl_seconds)
-            .query_async(&mut *conn)
-            .await?;
-
-        let acquired = result.is_some();
-        if acquired {
-            debug!(
-                "Acquired lock for bot {} by instance {}",
-                bot_id, instance_id
-            );
-        }
-
-        Ok(acquired)
-    }
-
-    pub async fn release_bot_lock(&self, bot_id: &Uuid, instance_id: &str) -> Result<bool> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::bot_lock_key(bot_id);
-
-        let result: i32 = redis::Script::new(RELEASE_LOCK_LUA)
-            .key(&key)
-            .arg(instance_id)
-            .invoke_async(&mut *conn)
-            .await?;
-
-        let released = result == 1;
-        if released {
-            debug!(
-                "Released lock for bot {} by instance {}",
-                bot_id, instance_id
-            );
-        }
-
-        Ok(released)
-    }
-
-    pub async fn extend_bot_lock(
-        &self,
-        bot_id: &Uuid,
-        instance_id: &str,
-        ttl_seconds: u64,
-    ) -> Result<bool> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::bot_lock_key(bot_id);
-
-        let result: i32 = redis::Script::new(EXTEND_LOCK_LUA)
-            .key(&key)
-            .arg(instance_id)
-            .arg(ttl_seconds)
-            .invoke_async(&mut *conn)
-            .await?;
-
-        Ok(result == 1)
-    }
-
-    pub async fn update_bot_heartbeat(&self, bot_id: &Uuid) -> Result<()> {
-        self.update_bot_lease(bot_id, None, chrono::Utc::now().timestamp_millis(), None)
-            .await
-    }
-
-    pub async fn update_bot_lease(
-        &self,
-        bot_id: &Uuid,
-        instance_id: Option<String>,
-        heartbeat_at_ms: i64,
-        lease_expires_at_ms: Option<i64>,
-    ) -> Result<()> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::bot_key(bot_id);
-
-        if let Some(value) = conn.get::<_, Option<String>>(&key).await? {
-            if let Ok(mut bot) = serde_json::from_str::<BotState>(&value) {
-                if let Some(instance_id) = instance_id {
-                    bot.instance_id = Some(instance_id);
-                }
-                bot.heartbeat_at = Some(heartbeat_at_ms);
-                if let Some(lease_expires_at_ms) = lease_expires_at_ms {
-                    bot.lease_expires_at = Some(lease_expires_at_ms);
-                }
-                let new_value = serde_json::to_string(&bot)?;
-                if bot.is_active {
-                    let _: () = conn
-                        .set_ex(&key, &new_value, self.bot_active_ttl_seconds)
-                        .await?;
-                } else {
-                    let _: () = redis::cmd("SET")
-                        .arg(&key)
-                        .arg(&new_value)
-                        .arg("KEEPTTL")
-                        .query_async(&mut *conn)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn clear_bot_lease(&self, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::bot_key(bot_id);
-
-        if let Some(value) = conn.get::<_, Option<String>>(&key).await? {
-            if let Ok(mut bot) = serde_json::from_str::<BotState>(&value) {
-                bot.instance_id = None;
-                bot.heartbeat_at = None;
-                bot.lease_expires_at = None;
-                let new_value = serde_json::to_string(&bot)?;
-                if bot.is_active {
-                    let _: () = conn
-                        .set_ex(&key, &new_value, self.bot_active_ttl_seconds)
-                        .await?;
-                } else {
-                    let _: () = redis::cmd("SET")
-                        .arg(&key)
-                        .arg(&new_value)
-                        .arg("KEEPTTL")
-                        .query_async(&mut *conn)
-                        .await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     pub async fn set_bot_signal(&self, bot_id: &Uuid, signal_type: &str) -> Result<()> {
         if let Some(mut bot) = self.get_bot(bot_id).await? {
             bot.last_signal_at = Some(chrono::Utc::now().timestamp_millis());
@@ -547,52 +500,6 @@ impl BotCacheValkey {
             .await?;
 
         Ok(())
-    }
-
-    pub async fn add_instance_bot(&self, instance_id: &str, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::instance_bots_key(instance_id);
-        let mut pipe = redis::pipe();
-        pipe.atomic()
-            .cmd("SADD")
-            .arg(&key)
-            .arg(bot_id.to_string())
-            .cmd("EXPIRE")
-            .arg(&key)
-            .arg(self.instance_bots_ttl_seconds);
-        let _: () = pipe.query_async(&mut *conn).await?;
-        Ok(())
-    }
-
-    pub async fn remove_instance_bot(&self, instance_id: &str, bot_id: &Uuid) -> Result<()> {
-        let mut conn = self.valkey.get_conn().await?;
-        let _: () = conn
-            .srem(Self::instance_bots_key(instance_id), bot_id.to_string())
-            .await?;
-        Ok(())
-    }
-
-    pub async fn get_instance_bots(&self, instance_id: &str) -> Result<Vec<Uuid>> {
-        let mut conn = self.valkey.get_conn().await?;
-        let key = Self::instance_bots_key(instance_id);
-        let ids: Vec<String> = conn.smembers(&key).await?;
-        let mut parsed = Vec::new();
-        let mut invalid = Vec::new();
-        for id_str in ids {
-            if let Ok(id) = Uuid::parse_str(&id_str) {
-                parsed.push(id);
-            } else {
-                invalid.push(id_str);
-            }
-        }
-        if !invalid.is_empty() {
-            let _: i32 = redis::cmd("SREM")
-                .arg(&key)
-                .arg(&invalid)
-                .query_async(&mut *conn)
-                .await?;
-        }
-        Ok(parsed)
     }
 }
 

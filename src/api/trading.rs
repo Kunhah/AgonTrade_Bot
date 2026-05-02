@@ -21,7 +21,7 @@ use scylla::statement::Consistency;
 use crate::api::{AppState, lead_scoring};
 use crate::brokers::{
     factory::{BrokerConfig, BrokerFactory},
-    traits::{Broker, BrokerType, OrderRequest, OrderSide, OrderType},
+    traits::{Broker, BrokerType, ContractType, MarginMode, OrderRequest, OrderSide, OrderType},
 };
 use crate::database::cassandra_helpers::to_cassandra_decimal;
 use crate::models::{CreateTradeOrder, TradeOrderResponse, TradingHistory};
@@ -134,11 +134,90 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "kraken_futures" => Some(BrokerType::KrakenFutures),
         "kucoin" => Some(BrokerType::KuCoin),
         "coinex" => Some(BrokerType::CoinEx),
+        "coinw" => Some(BrokerType::CoinW),
+        "mexc" => Some(BrokerType::MEXC),
+        "okx" => Some(BrokerType::OKX),
+        "bybit" => Some(BrokerType::Bybit),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
+        "gmx" | "gmx_v2" | "gmxv2" => Some(BrokerType::GmxV2),
         _ => None,
     }
+}
+
+fn parse_contract_type(raw: Option<&str>) -> Result<ContractType, String> {
+    let Some(raw) = raw else {
+        return Ok(ContractType::Spot);
+    };
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "" | "spot" => Ok(ContractType::Spot),
+        "perp" | "perpetual" | "linear" | "linear_perp" | "linear_perpetual" => {
+            Ok(ContractType::LinearPerpetual)
+        }
+        "futures" | "linear_futures" | "dated_futures" => Ok(ContractType::LinearFutures),
+        other => Err(format!(
+            "Invalid contract_type '{}'. Use spot, linear_perpetual, or linear_futures.",
+            other
+        )),
+    }
+}
+
+fn parse_margin_mode(raw: Option<&str>) -> Result<Option<MarginMode>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(None),
+        "isolated" => Ok(Some(MarginMode::Isolated)),
+        "cross" | "crossed" => Ok(Some(MarginMode::Cross)),
+        other => Err(format!(
+            "Invalid margin_mode '{}'. Use 'isolated' or 'cross'.",
+            other
+        )),
+    }
+}
+
+/// Resolve effective leverage from (per-request override, bot default) and cap it
+/// at the broker's max. Returns Err if the user requests leverage beyond what the
+/// broker supports or beyond what the bot row authorises.
+fn resolve_leverage(
+    contract_type: ContractType,
+    request_leverage: Option<u32>,
+    bot_leverage: Option<i32>,
+    broker_type: &BrokerType,
+) -> Result<Option<u32>, String> {
+    if !contract_type.is_derivative() {
+        if request_leverage.unwrap_or(1) > 1 {
+            return Err(
+                "Leverage > 1 is only valid for linear_perpetual or linear_futures contracts."
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+
+    let Some((broker_min, broker_max)) = BrokerFactory::get_leverage_limits(broker_type) else {
+        return Err(format!(
+            "Broker {:?} does not support leveraged trading.",
+            broker_type
+        ));
+    };
+
+    let bot_cap = bot_leverage
+        .filter(|v| *v > 0)
+        .map(|v| (v as u32).min(broker_max))
+        .unwrap_or(broker_max);
+    let requested = request_leverage.unwrap_or_else(|| {
+        bot_leverage.filter(|v| *v > 0).map(|v| v as u32).unwrap_or(1)
+    });
+    let requested = requested.max(broker_min);
+
+    if requested > bot_cap {
+        return Err(format!(
+            "Requested leverage {}x exceeds the maximum allowed for this bot/broker ({}x).",
+            requested, bot_cap
+        ));
+    }
+    Ok(Some(requested))
 }
 
 async fn load_bot_credentials(
@@ -176,7 +255,8 @@ async fn load_bot_credentials(
 }
 
 fn decimal_from_bps(bps: i64) -> Decimal {
-    Decimal::from_i64(bps).unwrap_or(Decimal::ZERO) / Decimal::from_i64(10_000).unwrap()
+    Decimal::from_i64(bps).unwrap_or(Decimal::ZERO)
+        / Decimal::from_i64(10_000).unwrap_or(Decimal::ONE)
 }
 
 fn decimal_from_u16_bps(bps: u16) -> Decimal {
@@ -266,21 +346,76 @@ fn build_order_request(
     symbol: &str,
     side: OrderSide,
     request: &CreateTradeOrder,
-    leverage: Option<i32>,
+    bot_leverage: Option<i32>,
+    bot_margin_type: Option<&str>,
+    broker_type: &BrokerType,
 ) -> Result<OrderRequest, String> {
     let order_type = parse_execution_order_type(request.execution_type())?;
     validate_execution_order_fields(order_type, request)?;
 
+    let contract_type = parse_contract_type(request.contract_type.as_deref())?;
+    let margin_mode = parse_margin_mode(request.margin_mode.as_deref())?
+        .or_else(|| {
+            bot_margin_type.and_then(|m| match m.to_ascii_lowercase().as_str() {
+                "isolated" => Some(MarginMode::Isolated),
+                "cross" | "crossed" => Some(MarginMode::Cross),
+                _ => None,
+            })
+        })
+        .or(if contract_type.is_derivative() {
+            Some(MarginMode::Isolated)
+        } else {
+            None
+        });
+    let leverage = resolve_leverage(contract_type, request.leverage, bot_leverage, broker_type)?;
+
     Ok(OrderRequest {
-        symbol: symbol.to_string(),
+        symbol: crate::brokers::canonical_broker_symbol(broker_type.clone(), symbol),
         side,
         order_type,
         quantity: request.quantity,
         price: request.price,
         stop_price: request.stop_price,
         time_in_force: None,
-        leverage: leverage.map(|value| value as u32),
+        leverage,
+        contract_type,
+        margin_mode,
+        collateral: request.collateral,
     })
+}
+
+/// For derivatives orders, ensure the broker has the requested leverage and
+/// margin mode set on the symbol *before* we submit. CEX brokers like Bybit
+/// and Binance Futures require these as separate calls.
+async fn apply_pre_trade_settings(
+    broker: &Arc<dyn Broker>,
+    order: &OrderRequest,
+) -> Result<(), String> {
+    if !order.contract_type.is_derivative() {
+        return Ok(());
+    }
+    if let Some(margin_mode) = order.margin_mode {
+        if let Err(e) = broker.set_margin_mode(&order.symbol, margin_mode).await {
+            // Many venues reject set_margin_mode when the position already uses
+            // that mode (e.g. Bybit returns "leverage not modified"); treat as
+            // soft-warning rather than hard failure when the message says so.
+            let msg = e.to_string();
+            if !msg.to_lowercase().contains("not modified") {
+                return Err(format!("Failed to set margin mode: {}", msg));
+            }
+        }
+    }
+    if let Some(leverage) = order.leverage {
+        if leverage > 1 {
+            if let Err(e) = broker.set_leverage(&order.symbol, leverage).await {
+                let msg = e.to_string();
+                if !msg.to_lowercase().contains("not modified") {
+                    return Err(format!("Failed to set leverage to {}x: {}", leverage, msg));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn build_advanced_execution_config(
@@ -848,6 +983,7 @@ pub async fn buy_order(
             passphrase,
             is_testnet: false,
             onchain: None,
+            gmx_chain_id: None,
         };
 
         if let Err(e) = BrokerFactory::validate_config(&broker_config) {
@@ -862,8 +998,10 @@ pub async fn buy_order(
 
         match BrokerFactory::create_broker(broker_config) {
             Ok(broker) => {
+                let venue_symbol =
+                    crate::brokers::canonical_broker_symbol(broker.get_type(), &symbol);
                 let market_data = broker
-                    .get_market_data(&symbol)
+                    .get_market_data(&venue_symbol)
                     .await
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
@@ -929,6 +1067,8 @@ pub async fn buy_order(
                     OrderSide::Buy,
                     &request,
                     bot_row.leverage,
+                    bot_row.margin_type.as_deref(),
+                    &broker_type,
                 ) {
                     Ok(order_request) => order_request,
                     Err(message) => {
@@ -946,6 +1086,16 @@ pub async fn buy_order(
                     return Ok(Json(TradeOrderResponse {
                         success: false,
                         message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
+
+                if let Err(message) = apply_pre_trade_settings(&broker, &order_request).await {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message,
                         trade_id: None,
                         executed_price: None,
                         executed_quantity: None,
@@ -1282,6 +1432,7 @@ pub async fn sell_order(
             passphrase,
             is_testnet: false,
             onchain: None,
+            gmx_chain_id: None,
         };
         if let Err(e) = BrokerFactory::validate_config(&broker_config) {
             return Ok(Json(TradeOrderResponse {
@@ -1295,8 +1446,10 @@ pub async fn sell_order(
 
         match BrokerFactory::create_broker(broker_config) {
             Ok(broker) => {
+                let venue_symbol =
+                    crate::brokers::canonical_broker_symbol(broker.get_type(), &symbol);
                 let market_data = broker
-                    .get_market_data(&symbol)
+                    .get_market_data(&venue_symbol)
                     .await
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
@@ -1361,6 +1514,8 @@ pub async fn sell_order(
                     OrderSide::Sell,
                     &request,
                     bot_row.leverage,
+                    bot_row.margin_type.as_deref(),
+                    &broker_type,
                 ) {
                     Ok(order_request) => order_request,
                     Err(message) => {
@@ -1377,6 +1532,15 @@ pub async fn sell_order(
                     return Ok(Json(TradeOrderResponse {
                         success: false,
                         message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
+                if let Err(message) = apply_pre_trade_settings(&broker, &order_request).await {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message,
                         trade_id: None,
                         executed_price: None,
                         executed_quantity: None,
@@ -1806,6 +1970,284 @@ async fn can_access_bot_read(
     Err(AxumStatusCode::FORBIDDEN)
 }
 
+// ───────── GMX V2 (on-chain perps) endpoints ─────────
+//
+// GMX V2 signing happens on the user's wallet via MetaMask / WalletConnect on the
+// frontend — the bot never touches the user's private key. The flow is:
+//
+//   1. Frontend POST /api/trading/gmx/prepare with bot_id + leverage + collateral.
+//      Backend validates the bot, caps leverage at the broker max, and returns
+//      an UnsignedEvmOrder containing (a) the GMX ExchangeRouter address, (b) a
+//      structured `intent` for the frontend's GMX SDK to ABI-encode, and (c) a
+//      human-readable description for the wallet UI.
+//   2. Frontend asks the wallet to sign + broadcast the resulting transaction.
+//   3. Frontend POST /api/trading/gmx/confirm with the resulting tx_hash so we
+//      can persist the trade intent and start tracking the position.
+
+#[derive(Debug, Deserialize)]
+pub struct GmxPrepareRequest {
+    pub bot_id: Uuid,
+    pub side: String, // "buy" / "sell" (long / short)
+    pub quantity: Decimal,
+    pub collateral: Decimal,
+    pub leverage: Option<u32>,
+    pub price: Option<Decimal>,
+    pub wallet_address: String,
+    #[serde(default)]
+    pub contract_type: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct GmxPrepareResponse {
+    pub success: bool,
+    pub message: String,
+    pub trade_intent_id: Option<Uuid>,
+    pub unsigned_order: Option<crate::brokers::traits::UnsignedEvmOrder>,
+}
+
+#[axum::debug_handler]
+pub async fn gmx_prepare_order(
+    axum::extract::State(app_state): axum::extract::State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<GmxPrepareRequest>,
+) -> Result<Json<GmxPrepareResponse>, AxumStatusCode> {
+    let select_bot_q = r#"
+        SELECT id, symbol, simulation_mode, is_active, broker,
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id, credential_id,
+               strategy_id, leverage, margin_type, org_id
+        FROM trading_bots WHERE id = ?
+    "#;
+    let bot_rows: Vec<BotRow> = app_state
+        .cassandra
+        .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    let bot_row = bot_rows.into_iter().next().ok_or(AxumStatusCode::NOT_FOUND)?;
+
+    if bot_row.user_id.to_string() != user.id {
+        return Ok(Json(GmxPrepareResponse {
+            success: false,
+            message: "Trading bot not found or access denied".to_string(),
+            trade_intent_id: None,
+            unsigned_order: None,
+        }));
+    }
+    if !bot_row.is_active {
+        return Ok(Json(GmxPrepareResponse {
+            success: false,
+            message: "Trading bot is not active".to_string(),
+            trade_intent_id: None,
+            unsigned_order: None,
+        }));
+    }
+
+    let broker_type = match broker_type_from_str(&bot_row.broker) {
+        Some(BrokerType::GmxV2) => BrokerType::GmxV2,
+        _ => {
+            return Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: "This endpoint is only valid for GMX V2 bots".to_string(),
+                trade_intent_id: None,
+                unsigned_order: None,
+            }));
+        }
+    };
+
+    let side = match request.side.trim().to_ascii_lowercase().as_str() {
+        "buy" | "long" => OrderSide::Buy,
+        "sell" | "short" => OrderSide::Sell,
+        other => {
+            return Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: format!("Invalid side '{}'. Use 'buy' or 'sell'.", other),
+                trade_intent_id: None,
+                unsigned_order: None,
+            }));
+        }
+    };
+
+    let contract_type = match parse_contract_type(request.contract_type.as_deref()) {
+        Ok(ct) if ct.is_derivative() => ct,
+        Ok(_) => ContractType::LinearPerpetual,
+        Err(e) => {
+            return Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: e,
+                trade_intent_id: None,
+                unsigned_order: None,
+            }));
+        }
+    };
+
+    let leverage =
+        match resolve_leverage(contract_type, request.leverage, bot_row.leverage, &broker_type) {
+            Ok(Some(l)) => Some(l),
+            Ok(None) => Some(1),
+            Err(e) => {
+                return Ok(Json(GmxPrepareResponse {
+                    success: false,
+                    message: e,
+                    trade_intent_id: None,
+                    unsigned_order: None,
+                }));
+            }
+        };
+
+    let order_request = OrderRequest {
+        symbol: crate::brokers::canonical_broker_symbol(broker_type.clone(), &bot_row.symbol),
+        side,
+        order_type: if request.price.is_some() {
+            OrderType::Limit
+        } else {
+            OrderType::Market
+        },
+        quantity: request.quantity,
+        price: request.price,
+        stop_price: None,
+        time_in_force: None,
+        leverage,
+        contract_type,
+        margin_mode: Some(MarginMode::Isolated),
+        collateral: Some(request.collateral),
+    };
+
+    let broker_config = BrokerConfig {
+        broker_type: broker_type.clone(),
+        api_key: String::new(),
+        secret_key: String::new(),
+        passphrase: None,
+        is_testnet: false,
+        onchain: None,
+        gmx_chain_id: None,
+    };
+    if let Err(e) = BrokerFactory::validate_config(&broker_config) {
+        return Ok(Json(GmxPrepareResponse {
+            success: false,
+            message: format!("Invalid broker configuration: {}", e),
+            trade_intent_id: None,
+            unsigned_order: None,
+        }));
+    }
+    let broker = match BrokerFactory::create_broker(broker_config) {
+        Ok(b) => b,
+        Err(e) => {
+            return Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: format!("Failed to create broker: {}", e),
+                trade_intent_id: None,
+                unsigned_order: None,
+            }));
+        }
+    };
+
+    match broker
+        .prepare_evm_order(order_request, &request.wallet_address)
+        .await
+    {
+        Ok(unsigned) => {
+            let trade_intent_id = Uuid::new_v4();
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    bot_row.user_id,
+                    bot_row.org_id,
+                    &trade_intent_id.to_string(),
+                    "gmx_intent_prepared",
+                    None,
+                    json!({
+                        "bot_id": bot_row.id.to_string(),
+                        "symbol": bot_row.symbol,
+                        "leverage": leverage,
+                        "wallet_address": request.wallet_address,
+                    }),
+                )
+                .await;
+            Ok(Json(GmxPrepareResponse {
+                success: true,
+                message: "Unsigned GMX order prepared. Sign with the user's wallet on the frontend.".to_string(),
+                trade_intent_id: Some(trade_intent_id),
+                unsigned_order: Some(unsigned),
+            }))
+        }
+        Err(e) => Ok(Json(GmxPrepareResponse {
+            success: false,
+            message: format!("Failed to prepare GMX order: {}", e),
+            trade_intent_id: None,
+            unsigned_order: None,
+        })),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GmxConfirmRequest {
+    pub bot_id: Uuid,
+    pub trade_intent_id: Uuid,
+    pub tx_hash: String,
+    pub chain_id: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct GmxConfirmResponse {
+    pub success: bool,
+    pub message: String,
+}
+
+#[axum::debug_handler]
+pub async fn gmx_confirm_order(
+    axum::extract::State(app_state): axum::extract::State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<GmxConfirmRequest>,
+) -> Result<Json<GmxConfirmResponse>, AxumStatusCode> {
+    if !request.tx_hash.starts_with("0x") || request.tx_hash.len() != 66 {
+        return Ok(Json(GmxConfirmResponse {
+            success: false,
+            message: "Malformed tx_hash (expected 0x-prefixed 32-byte hex)".to_string(),
+        }));
+    }
+    let select_bot_q = r#"
+        SELECT id, symbol, simulation_mode, is_active, broker,
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, user_id, credential_id,
+               strategy_id, leverage, margin_type, org_id
+        FROM trading_bots WHERE id = ?
+    "#;
+    let bot_rows: Vec<BotRow> = app_state
+        .cassandra
+        .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+    let bot_row = bot_rows.into_iter().next().ok_or(AxumStatusCode::NOT_FOUND)?;
+    if bot_row.user_id.to_string() != user.id {
+        return Ok(Json(GmxConfirmResponse {
+            success: false,
+            message: "Trading bot not found or access denied".to_string(),
+        }));
+    }
+
+    let lifecycle = OrderLifecycleService::new();
+    let _ = lifecycle
+        .record_event(
+            bot_row.user_id,
+            bot_row.org_id,
+            &request.trade_intent_id.to_string(),
+            "gmx_intent_broadcast",
+            None,
+            json!({
+                "bot_id": bot_row.id.to_string(),
+                "tx_hash": request.tx_hash,
+                "chain_id": request.chain_id,
+            }),
+        )
+        .await;
+
+    Ok(Json(GmxConfirmResponse {
+        success: true,
+        message: format!(
+            "Recorded broadcast tx {} on chain {} for trade intent {}",
+            request.tx_hash, request.chain_id, request.trade_intent_id
+        ),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1986,6 +2428,10 @@ mod tests {
             max_slippage_bps: None,
             execution_slices: None,
             mev_price_guard_bps: None,
+            contract_type: None,
+            margin_mode: None,
+            leverage: None,
+            collateral: None,
         };
         let user = user_for_tier(UserTier::Pro);
         assert!(
@@ -2008,6 +2454,10 @@ mod tests {
             max_slippage_bps: None,
             execution_slices: None,
             mev_price_guard_bps: None,
+            contract_type: None,
+            margin_mode: None,
+            leverage: None,
+            collateral: None,
         };
         let user = user_for_tier(UserTier::Advanced);
         assert!(
@@ -2030,6 +2480,10 @@ mod tests {
             max_slippage_bps: None,
             execution_slices: None,
             mev_price_guard_bps: None,
+            contract_type: None,
+            margin_mode: None,
+            leverage: None,
+            collateral: None,
         };
         let user = user_for_tier(UserTier::VIP);
         let config = build_advanced_execution_config(&user, &BrokerType::SushiSwap, &request)

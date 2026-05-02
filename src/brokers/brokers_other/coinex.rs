@@ -10,10 +10,41 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+fn coinex_check_code(response: &Value) -> BrokerResult<()> {
+    if let Some(code) = response.get("code").and_then(Value::as_i64) {
+        if code != 0 {
+            let msg = response.get("message").and_then(Value::as_str).unwrap_or("");
+            return Err(format!("CoinEx error {code}: {msg}").into());
+        }
+    }
+    Ok(())
+}
+
+fn coinex_decimal(value: &Value, key: &str) -> Decimal {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|raw| Decimal::from_str(raw).ok())
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn coinex_order_status(text: &str) -> OrderStatus {
+    match text {
+        "open" | "active" | "new" => OrderStatus::New,
+        "part_filled" | "partial_filled" | "partially_filled" => OrderStatus::PartiallyFilled,
+        "filled" | "done" => OrderStatus::Filled,
+        "cancel" | "cancelled" | "canceled" | "part_canceled" | "part_cancelled" => {
+            OrderStatus::Canceled
+        }
+        _ => OrderStatus::Filled,
+    }
+}
 
 pub struct CoinExBroker {
     client: Client,
@@ -30,6 +61,52 @@ impl CoinExBroker {
             secret_key,
             base_url: "https://api.coinex.com".to_string(),
         }
+    }
+
+    fn sign(&self, payload: &str) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        type HmacSha256 = Hmac<Sha256>;
+        let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes()).unwrap();
+        mac.update(payload.as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
+    /// CoinEx V2 signs `METHOD + request_path + body + timestamp` with HMAC-SHA256;
+    /// signature is hex lowercase. `body` is the literal JSON for POST or empty for GET.
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        request_path: &str,
+        body: Option<&Value>,
+    ) -> BrokerResult<Value> {
+        let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let body_str = body.map(|v| v.to_string()).unwrap_or_default();
+        let payload = format!(
+            "{}{}{}{}",
+            method.as_str(),
+            request_path,
+            body_str,
+            timestamp
+        );
+        let signature = self.sign(&payload);
+        let url = format!("{}{}", self.base_url, request_path);
+
+        let mut request = self
+            .client
+            .request(method.clone(), url)
+            .header("X-COINEX-KEY", &self.api_key)
+            .header("X-COINEX-SIGN", signature)
+            .header("X-COINEX-TIMESTAMP", timestamp)
+            .header("Content-Type", "application/json");
+
+        if !body_str.is_empty() {
+            request = request.body(body_str);
+        }
+
+        let response: Value = request.send().await?.json().await?;
+        coinex_check_code(&response)?;
+        Ok(response)
     }
 
     fn map_interval(interval: &str) -> &str {
@@ -97,20 +174,111 @@ impl Broker for CoinExBroker {
         })
     }
 
-    async fn place_order(&self, _order: OrderRequest) -> BrokerResult<OrderResponse> {
-        Err("CoinEx trading not implemented yet".into())
+    async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let order_type = match (order.order_type.clone(), order.time_in_force.clone()) {
+            (OrderType::Market, _) => "market",
+            (_, Some(TimeInForce::IOC)) => "ioc",
+            (_, Some(TimeInForce::FOK)) => "fok",
+            _ => "limit",
+        };
+        let mut body = json!({
+            "market": order.symbol,
+            "market_type": "SPOT",
+            "side": match order.side { OrderSide::Buy => "buy", OrderSide::Sell => "sell" },
+            "type": order_type,
+            "amount": order.quantity.to_string(),
+        });
+        if let Some(price) = order.price {
+            body["price"] = json!(price.to_string());
+        }
+        let response = self
+            .signed_request(reqwest::Method::POST, "/v2/spot/order", Some(&body))
+            .await?;
+        let data = response.get("data").ok_or("CoinEx place_order: missing data")?;
+        let order_id = data
+            .get("order_id")
+            .map(|v| {
+                v.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| v.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if order_id.is_empty() {
+            return Err("CoinEx place_order: missing order_id".into());
+        }
+        Ok(OrderResponse {
+            id: order_id,
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            filled_quantity: coinex_decimal(data, "filled_amount"),
+            price: coinex_decimal(data, "price").max(order.price.unwrap_or(Decimal::ZERO)),
+            status: coinex_order_status(data["status"].as_str().unwrap_or("")),
+            created_at: chrono::Utc::now(),
+        })
     }
 
-    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
-        Err("CoinEx cancel order not implemented yet".into())
+    async fn cancel_order(&self, symbol: &str, order_id: &str) -> BrokerResult<()> {
+        // CoinEx accepts order_id as integer; fall back to passing the raw string
+        // when it doesn't parse so any future ID format still flows through.
+        let order_id_value = order_id
+            .parse::<i64>()
+            .map(|n| Value::from(n))
+            .unwrap_or_else(|_| Value::from(order_id));
+        let body = json!({
+            "market": symbol,
+            "market_type": "SPOT",
+            "order_id": order_id_value,
+        });
+        self.signed_request(reqwest::Method::POST, "/v2/spot/cancel-order", Some(&body))
+            .await?;
+        Ok(())
     }
 
-    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
-        Err("CoinEx get order not implemented yet".into())
+    async fn get_order(&self, symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        let path = format!("/v2/spot/order-status?market={symbol}&order_id={order_id}");
+        let response = self
+            .signed_request(reqwest::Method::GET, &path, None)
+            .await?;
+        let data = response.get("data").ok_or("CoinEx get_order: missing data")?;
+        Ok(OrderResponse {
+            id: data
+                .get("order_id")
+                .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(str::to_string)))
+                .unwrap_or_else(|| order_id.to_string()),
+            symbol: symbol.to_string(),
+            side: match data["side"].as_str() {
+                Some("sell") => OrderSide::Sell,
+                _ => OrderSide::Buy,
+            },
+            quantity: coinex_decimal(data, "amount"),
+            filled_quantity: coinex_decimal(data, "filled_amount"),
+            price: coinex_decimal(data, "price"),
+            status: coinex_order_status(data["status"].as_str().unwrap_or("")),
+            created_at: chrono::Utc::now(),
+        })
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
-        Err("CoinEx balances not implemented yet".into())
+        let response = self
+            .signed_request(reqwest::Method::GET, "/v2/assets/spot/balance", None)
+            .await?;
+        let mut out = Vec::new();
+        if let Some(rows) = response["data"].as_array() {
+            for row in rows {
+                let asset = row["ccy"].as_str().unwrap_or("").to_string();
+                if asset.is_empty() {
+                    continue;
+                }
+                out.push(AccountBalance {
+                    asset,
+                    free: coinex_decimal(row, "available"),
+                    locked: coinex_decimal(row, "frozen"),
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn get_positions(&self) -> BrokerResult<Vec<Position>> {

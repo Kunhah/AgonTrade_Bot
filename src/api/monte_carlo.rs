@@ -324,6 +324,7 @@ pub async fn create_simulation(
                 passphrase: Some("public_data".to_string()),
                 is_testnet: false,
                 onchain: None,
+                gmx_chain_id: None,
             })
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -535,6 +536,9 @@ fn parse_broker_type(value: &str) -> Option<BrokerType> {
         "kraken" => Some(BrokerType::Kraken),
         "kucoin" => Some(BrokerType::KuCoin),
         "coinex" => Some(BrokerType::CoinEx),
+        "coinw" => Some(BrokerType::CoinW),
+        "mexc" => Some(BrokerType::MEXC),
+        "okx" => Some(BrokerType::OKX),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         _ => None,

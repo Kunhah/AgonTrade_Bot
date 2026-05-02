@@ -13,7 +13,93 @@ pub struct OrderRequest {
     pub price: Option<Decimal>,
     pub stop_price: Option<Decimal>,
     pub time_in_force: Option<TimeInForce>,
-    pub leverage: Option<u32>, // For futures trading
+    pub leverage: Option<u32>,
+    #[serde(default)]
+    pub contract_type: ContractType,
+    pub margin_mode: Option<MarginMode>,
+    /// Optional collateral amount (in quote asset) for on-chain perps where the
+    /// position size is determined by collateral × leverage rather than `quantity`.
+    pub collateral: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractType {
+    #[default]
+    #[serde(alias = "SPOT", alias = "spot")]
+    Spot,
+    #[serde(
+        alias = "PERP",
+        alias = "perp",
+        alias = "PERPETUAL",
+        alias = "perpetual",
+        alias = "LINEAR",
+        alias = "linear",
+        alias = "LINEAR_PERPETUAL"
+    )]
+    LinearPerpetual,
+    #[serde(
+        alias = "FUTURES",
+        alias = "futures",
+        alias = "LINEAR_FUTURES"
+    )]
+    LinearFutures,
+}
+
+impl ContractType {
+    pub fn is_derivative(self) -> bool {
+        !matches!(self, ContractType::Spot)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ContractType::Spot => "spot",
+            ContractType::LinearPerpetual => "linear_perpetual",
+            ContractType::LinearFutures => "linear_futures",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginMode {
+    #[serde(alias = "ISOLATED", alias = "isolated")]
+    Isolated,
+    #[serde(alias = "CROSS", alias = "CROSSED", alias = "cross")]
+    Cross,
+}
+
+impl Default for MarginMode {
+    fn default() -> Self {
+        MarginMode::Isolated
+    }
+}
+
+impl MarginMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MarginMode::Isolated => "isolated",
+            MarginMode::Cross => "cross",
+        }
+    }
+}
+
+/// Unsigned EVM transaction payload returned to the frontend for wallet signing.
+/// Used by on-chain brokers that delegate signing to the user's MetaMask / WalletConnect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnsignedEvmOrder {
+    pub chain_id: u64,
+    pub to: String,
+    /// Hex-encoded calldata (with 0x prefix).
+    pub data: String,
+    /// Decimal-string wei amount to send with the call (0 if none).
+    pub value: String,
+    /// Optional gas hint (caller-side wallets usually estimate).
+    pub gas_limit: Option<u64>,
+    /// Human-readable description of what the user is about to sign — surfaced in the UI.
+    pub description: String,
+    /// Echo of the order intent so the UI can confirm details before signing.
+    pub intent: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,9 +233,14 @@ pub enum BrokerType {
     KrakenFutures,
     KuCoin,
     CoinEx,
+    CoinW,
+    MEXC,
+    OKX,
+    Bybit,
     PancakeSwap,
     SushiSwap,
     OnChain,
+    GmxV2,
 }
 
 #[async_trait]
@@ -210,6 +301,28 @@ pub trait Broker: Send + Sync {
         symbol: &str,
         leverage: u32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Set margin mode (isolated / cross) for a symbol on derivatives venues.
+    /// Default no-op so spot brokers don't need to implement it.
+    async fn set_margin_mode(
+        &self,
+        _symbol: &str,
+        _margin_mode: MarginMode,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+
+    /// On-chain brokers that defer signing to the user's wallet (e.g. GMX V2 via
+    /// MetaMask/WalletConnect on the frontend) build an unsigned transaction here.
+    /// Returns the calldata payload the frontend should ask the wallet to sign and
+    /// broadcast. Default is "not supported" for CEX brokers.
+    async fn prepare_evm_order(
+        &self,
+        _order: OrderRequest,
+        _wallet_address: &str,
+    ) -> Result<UnsignedEvmOrder, Box<dyn std::error::Error + Send + Sync>> {
+        Err("This broker does not support unsigned EVM order preparation".into())
+    }
 
     /// Get historical kline data
     async fn get_klines(

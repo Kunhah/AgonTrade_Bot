@@ -33,7 +33,7 @@ futures = "0.3.32"
 # Web framework and HTTP
 axum = { version = "0.8.8", features = ["ws", "macros"] }
 tower = "0.5.3"
-tower-http = { version = "0.6.8", features = ["fs", "cors"] }
+tower-http = { version = "0.6.8", features = ["fs", "cors", "catch-panic"] }
 hyper = { version = "1.8.1", features = ["server"] }
 
 # HTTP client
@@ -55,6 +55,9 @@ hmac = "0.12"
 sha2 = "0.10"
 sha3 = "0.10.8"
 secp256k1 = { version = "0.31.1", features = ["recovery"] }
+# Used to wipe raw private-key bytes and env-derived String material from memory once parsed
+# into SecretKey/LocalWallet (those crates zero their own key material on drop).
+zeroize = "1.8"
 rlp = "0.6.1"
 hex = "0.4"
 base64 = "0.22.1"

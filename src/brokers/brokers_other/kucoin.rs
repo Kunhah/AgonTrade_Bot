@@ -11,10 +11,44 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
+
+fn kucoin_decimal(value: &Value, key: &str) -> Decimal {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|raw| Decimal::from_str(raw).ok())
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn kucoin_check_code(response: &Value) -> BrokerResult<()> {
+    match response.get("code").and_then(Value::as_str) {
+        Some("200000") | None => Ok(()),
+        Some(code) => {
+            let msg = response.get("msg").and_then(Value::as_str).unwrap_or("");
+            Err(format!("KuCoin error {code}: {msg}").into())
+        }
+    }
+}
+
+fn kucoin_order_status(text: &str, active: Option<bool>) -> OrderStatus {
+    // KuCoin HF responses use a mix: `active`/`inOrderBook` booleans plus a
+    // `status` string. Map both into the shared enum so partial fills surface.
+    if let Some(true) = active {
+        return OrderStatus::New;
+    }
+    match text {
+        "open" | "new" | "active" => OrderStatus::New,
+        "match" | "partial" | "partially_filled" => OrderStatus::PartiallyFilled,
+        "done" | "filled" => OrderStatus::Filled,
+        "cancel" | "canceled" | "cancelled" => OrderStatus::Canceled,
+        _ => OrderStatus::Filled,
+    }
+}
 
 pub struct KuCoinBroker {
     client: Client,
@@ -199,12 +233,16 @@ impl Broker for KuCoinBroker {
             .await?
             .json()
             .await?;
-
+        kucoin_check_code(&response)?;
+        let order_id = response["data"]["orderId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if order_id.is_empty() {
+            return Err("KuCoin place_order: missing orderId".into());
+        }
         Ok(OrderResponse {
-            id: response["data"]["orderId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
@@ -215,12 +253,64 @@ impl Broker for KuCoinBroker {
         })
     }
 
-    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
-        Err("KuCoin cancel order not implemented yet".into())
+    async fn cancel_order(&self, symbol: &str, order_id: &str) -> BrokerResult<()> {
+        let endpoint = format!("/api/v1/hf/orders/{order_id}?symbol={symbol}");
+        let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let signature = self.sign(&timestamp, "DELETE", &endpoint, "");
+        let passphrase = self.signed_passphrase();
+        let url = format!("{}{}", self.base_url, endpoint);
+        let response: Value = self
+            .client
+            .delete(url)
+            .header("KC-API-KEY", &self.api_key)
+            .header("KC-API-SIGN", signature)
+            .header("KC-API-TIMESTAMP", timestamp)
+            .header("KC-API-PASSPHRASE", passphrase)
+            .header("KC-API-KEY-VERSION", "2")
+            .send()
+            .await?
+            .json()
+            .await?;
+        kucoin_check_code(&response)?;
+        Ok(())
     }
 
-    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
-        Err("KuCoin get order not implemented yet".into())
+    async fn get_order(&self, symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        let endpoint = format!("/api/v1/hf/orders/{order_id}?symbol={symbol}");
+        let timestamp = chrono::Utc::now().timestamp_millis().to_string();
+        let signature = self.sign(&timestamp, "GET", &endpoint, "");
+        let passphrase = self.signed_passphrase();
+        let url = format!("{}{}", self.base_url, endpoint);
+        let response: Value = self
+            .client
+            .get(url)
+            .header("KC-API-KEY", &self.api_key)
+            .header("KC-API-SIGN", signature)
+            .header("KC-API-TIMESTAMP", timestamp)
+            .header("KC-API-PASSPHRASE", passphrase)
+            .header("KC-API-KEY-VERSION", "2")
+            .send()
+            .await?
+            .json()
+            .await?;
+        kucoin_check_code(&response)?;
+        let item = response
+            .get("data")
+            .ok_or("KuCoin get_order: missing data")?;
+        let active = item.get("active").and_then(Value::as_bool);
+        Ok(OrderResponse {
+            id: item["id"].as_str().unwrap_or(order_id).to_string(),
+            symbol: symbol.to_string(),
+            side: match item["side"].as_str() {
+                Some("sell") => OrderSide::Sell,
+                _ => OrderSide::Buy,
+            },
+            quantity: kucoin_decimal(item, "size"),
+            filled_quantity: kucoin_decimal(item, "dealSize"),
+            price: kucoin_decimal(item, "price").max(kucoin_decimal(item, "dealFunds")),
+            status: kucoin_order_status(item["status"].as_str().unwrap_or(""), active),
+            created_at: chrono::Utc::now(),
+        })
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
@@ -241,7 +331,7 @@ impl Broker for KuCoinBroker {
             .await?
             .json()
             .await?;
-
+        kucoin_check_code(&response)?;
         Ok(response["data"]
             .as_array()
             .unwrap_or(&vec![])

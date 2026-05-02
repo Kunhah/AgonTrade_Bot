@@ -80,6 +80,15 @@ pub struct IndicatorConfig {
     pub cmf_period: Option<usize>,
     pub support_resistance_lookback: Option<usize>,
     pub ml_config: Option<MlConfig>,
+
+    /// Bot execution mode. `None` or `Some("signal")` (default) uses the indicator-driven
+    /// strategy engine. `Some("grid")` switches the engine to grid-trading mode and
+    /// requires `grid_config` to be set. Lives inside `IndicatorConfig` so it rides on the
+    /// existing JSON column without a Cassandra schema change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_config: Option<crate::trading::grid::GridConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +289,9 @@ pub struct CreateTradingBot {
     pub position_side: Option<String>, // BOTH, LONG, SHORT
     pub timeframe: Option<String>,
     pub indicator_config: Option<IndicatorConfig>,
+
+    // EVM chain (e.g. "ethereum", "polygon", "bsc") - required for `broker == "onchain"`.
+    pub chain: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

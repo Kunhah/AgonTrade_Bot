@@ -29,6 +29,13 @@ use crate::{
     utils::validation::*,
 };
 
+/// Converts a `Decimal` into Cassandra's `CqlDecimal` and surfaces conversion errors as a
+/// `400 Bad Request` instead of a panic. Used in bot-creation/update handlers where the
+/// `Decimal` values come from user JSON and may (rarely) be out of range for Cassandra.
+fn to_cass_dec_or_400(d: &Decimal) -> Result<CqlDecimal, StatusCode> {
+    to_cassandra_decimal(d).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 #[derive(Deserialize)]
 pub struct ListBotsQuery {
     pub user_id: Option<Uuid>,
@@ -535,36 +542,13 @@ async fn cache_bot_preserving_live_state(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if let Some(existing) = live_state.as_ref() {
-        if !bot.is_active {
-            if let Some(instance_id) = existing.instance_id.as_deref() {
-                let _ = app_state
-                    .bot_cache
-                    .release_bot_lock(&bot.id, instance_id)
-                    .await;
-                let _ = app_state
-                    .bot_cache
-                    .remove_instance_bot(instance_id, &bot.id)
-                    .await;
-            }
-            let _ = app_state.bot_cache.clear_bot_lease(&bot.id).await;
-        }
-    }
-
     let state = if let Some(existing) = live_state {
         BotState {
-            instance_id: if bot.is_active { existing.instance_id } else { None },
-            heartbeat_at: if bot.is_active { existing.heartbeat_at } else { None },
-            lease_expires_at: if bot.is_active {
-                existing.lease_expires_at
-            } else {
-                None
-            },
             last_signal_at: existing.last_signal_at,
             ..BotState::from_trading_bot(bot, None)
         }
     } else {
-        BotState::from_trading_bot(bot, bot.instance_id.clone())
+        BotState::from_trading_bot(bot, None)
     };
 
     app_state
@@ -1010,6 +994,59 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> Result<PositionSizingMode, S
     }
 }
 
+/// Reject grid bots whose config is missing or self-inconsistent. Returns `Some(reason)`
+/// to surface as a 400-style error to the user; `None` means the config is acceptable
+/// (including the common "this isn't a grid bot" case).
+fn validate_grid_bot_config(
+    indicator_config: Option<&crate::models::trading_bot::IndicatorConfig>,
+) -> Option<String> {
+    let cfg = indicator_config?;
+    let bot_type = cfg.bot_type.as_deref().unwrap_or("signal");
+    if bot_type == "signal" {
+        return None;
+    }
+    if bot_type != "grid" {
+        return Some(format!(
+            "Unknown bot_type '{}': expected 'signal' or 'grid'",
+            bot_type
+        ));
+    }
+    let grid = match cfg.grid_config.as_ref() {
+        Some(g) => g,
+        None => return Some("grid bot requires grid_config".to_string()),
+    };
+    if grid.lower_price <= Decimal::ZERO {
+        return Some("grid_config.lower_price must be > 0".to_string());
+    }
+    if grid.upper_price <= grid.lower_price {
+        return Some("grid_config.upper_price must be greater than lower_price".to_string());
+    }
+    if grid.grid_count < 2 {
+        return Some("grid_config.grid_count must be at least 2".to_string());
+    }
+    if grid.grid_count > 500 {
+        return Some("grid_config.grid_count must not exceed 500".to_string());
+    }
+    if grid.total_quote <= Decimal::ZERO {
+        return Some("grid_config.total_quote must be > 0".to_string());
+    }
+    if let Some(stop) = grid.stop_lower {
+        if stop >= grid.lower_price {
+            return Some(
+                "grid_config.stop_lower must be strictly below lower_price".to_string(),
+            );
+        }
+    }
+    if let Some(stop) = grid.stop_upper {
+        if stop <= grid.upper_price {
+            return Some(
+                "grid_config.stop_upper must be strictly above upper_price".to_string(),
+            );
+        }
+    }
+    None
+}
+
 fn validate_percentage_field(
     value: Option<Decimal>,
     field_name: &str,
@@ -1130,6 +1167,7 @@ struct InsertTradingBotParams<'a> {
     updated_at: i64,
     is_active: bool,
     indicator_config: Option<&'a str>,
+    chain: Option<&'a str>,
 }
 
 // Update params struct to avoid large tuple inference issues
@@ -1554,6 +1592,20 @@ pub async fn create_bot(
         })));
     }
 
+    if request.broker.eq_ignore_ascii_case("onchain") {
+        let chain = request
+            .chain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if chain.is_none() {
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "error": "On-chain bots require a chain (e.g. \"polygon\")."
+            })));
+        }
+    }
+
     if request.quantity <= Decimal::ZERO {
         return Ok(Json(serde_json::json!({
             "success": false,
@@ -1609,6 +1661,13 @@ pub async fn create_bot(
         })));
     }
 
+    if let Some(err) = validate_grid_bot_config(request.indicator_config.as_ref()) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": err,
+        })));
+    }
+
     let bot_id = Uuid::new_v4();
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
@@ -1659,8 +1718,8 @@ pub async fn create_bot(
             api_key_encrypted, secret_key_encrypted, passphrase_encrypted, credential_id,
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
-            created_at, updated_at, isVolumeBased, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+            created_at, updated_at, isVolumeBased, is_active, chain
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true, ?)
     "#;
 
     let params = InsertTradingBotParams {
@@ -1676,12 +1735,10 @@ pub async fn create_bot(
         only_best_signal,
         is_minimal: request.is_minimal.unwrap_or(true),
         simulation_mode: request.simulation_mode.unwrap_or(true),
-        sensitivity_buy: to_cassandra_decimal(&request.sensitivity_buy.unwrap_or(Decimal::ONE))
-            .unwrap(),
-        sensitivity_sell: to_cassandra_decimal(&request.sensitivity_sell.unwrap_or(Decimal::ONE))
-            .unwrap(),
-        threshold: to_cassandra_decimal(&request.threshold.unwrap_or(Decimal::new(95, 2))).unwrap(),
-        quantity: to_cassandra_decimal(&request.quantity).unwrap(),
+        sensitivity_buy: to_cass_dec_or_400(&request.sensitivity_buy.unwrap_or(Decimal::ONE))?,
+        sensitivity_sell: to_cass_dec_or_400(&request.sensitivity_sell.unwrap_or(Decimal::ONE))?,
+        threshold: to_cass_dec_or_400(&request.threshold.unwrap_or(Decimal::new(95, 2)))?,
+        quantity: to_cass_dec_or_400(&request.quantity)?,
         position_sizing_mode: match position_sizing_mode {
             PositionSizingMode::FixedQuantity => "fixed_quantity",
             PositionSizingMode::PercentOfEquity => "percent_of_equity",
@@ -1693,55 +1750,47 @@ pub async fn create_bot(
         risk_per_trade_pct: risk_per_trade_pct
             .as_ref()
             .and_then(|v| to_cassandra_decimal(v).ok()),
-        stop_loss_partial: to_cassandra_decimal(
+        stop_loss_partial: to_cass_dec_or_400(
             &request.stop_loss_partial.unwrap_or(Decimal::new(5, 2)),
-        )
-        .unwrap(),
-        stop_loss_lower_half_average: to_cassandra_decimal(
+        )?,
+        stop_loss_lower_half_average: to_cass_dec_or_400(
             &request
                 .stop_loss_lower_half_average
                 .unwrap_or(Decimal::new(5, 2)),
-        )
-        .unwrap(),
-        stop_loss_last: to_cassandra_decimal(&request.stop_loss_last.unwrap_or(Decimal::new(5, 2)))
-            .unwrap(),
-        stop_loss_trailing_start: to_cassandra_decimal(
+        )?,
+        stop_loss_last: to_cass_dec_or_400(
+            &request.stop_loss_last.unwrap_or(Decimal::new(5, 2)),
+        )?,
+        stop_loss_trailing_start: to_cass_dec_or_400(
             &request
                 .stop_loss_trailing_start
                 .unwrap_or(Decimal::new(2, 2)),
-        )
-        .unwrap(),
-        stop_loss_trailing_end: to_cassandra_decimal(
+        )?,
+        stop_loss_trailing_end: to_cass_dec_or_400(
             &request.stop_loss_trailing_end.unwrap_or(Decimal::new(1, 2)),
-        )
-        .unwrap(),
+        )?,
 
-        take_profit_partial: to_cassandra_decimal(
+        take_profit_partial: to_cass_dec_or_400(
             &request.take_profit_partial.unwrap_or(Decimal::new(1, 1)),
-        )
-        .unwrap(),
-        take_profit_lower_half_average: to_cassandra_decimal(
+        )?,
+        take_profit_lower_half_average: to_cass_dec_or_400(
             &request
                 .take_profit_lower_half_average
                 .unwrap_or(Decimal::new(15, 2)),
-        )
-        .unwrap(),
-        take_profit_last: to_cassandra_decimal(
+        )?,
+        take_profit_last: to_cass_dec_or_400(
             &request.take_profit_last.unwrap_or(Decimal::new(2, 1)),
-        )
-        .unwrap(),
-        take_profit_trailing_start: to_cassandra_decimal(
+        )?,
+        take_profit_trailing_start: to_cass_dec_or_400(
             &request
                 .take_profit_trailing_start
                 .unwrap_or(Decimal::new(5, 2)),
-        )
-        .unwrap(),
-        take_profit_trailing_end: to_cassandra_decimal(
+        )?,
+        take_profit_trailing_end: to_cass_dec_or_400(
             &request
                 .take_profit_trailing_end
                 .unwrap_or(Decimal::new(3, 2)),
-        )
-        .unwrap(),
+        )?,
 
         ema_short_period: request.ema_short_period.unwrap_or(200),
         ema_long_period: request.ema_long_period.unwrap_or(1000),
@@ -1752,25 +1801,25 @@ pub async fn create_bot(
         senkou_span_b_period: request.senkou_span_b_period.unwrap_or(52),
         chikou_span_period: request.chikou_span_period.unwrap_or(26),
 
-        ema_exponent: to_cassandra_decimal(&request.ema_exponent.unwrap_or(Decimal::ONE)).unwrap(),
-        bollinger_exponent: to_cassandra_decimal(
+        ema_exponent: to_cass_dec_or_400(&request.ema_exponent.unwrap_or(Decimal::ONE))?,
+        bollinger_exponent: to_cass_dec_or_400(
             &request.bollinger_exponent.unwrap_or(Decimal::new(115, 2)),
-        )
-        .unwrap(),
-        macd_exponent: to_cassandra_decimal(&request.macd_exponent.unwrap_or(Decimal::new(125, 2)))
-            .unwrap(),
-        rsi_exponent: to_cassandra_decimal(&request.rsi_exponent.unwrap_or(Decimal::new(115, 2)))
-            .unwrap(),
-        vwap_exponent: to_cassandra_decimal(&request.vwap_exponent.unwrap_or(Decimal::new(3, 0)))
-            .unwrap(),
-        ichimoku_exponent: to_cassandra_decimal(
+        )?,
+        macd_exponent: to_cass_dec_or_400(
+            &request.macd_exponent.unwrap_or(Decimal::new(125, 2)),
+        )?,
+        rsi_exponent: to_cass_dec_or_400(
+            &request.rsi_exponent.unwrap_or(Decimal::new(115, 2)),
+        )?,
+        vwap_exponent: to_cass_dec_or_400(
+            &request.vwap_exponent.unwrap_or(Decimal::new(3, 0)),
+        )?,
+        ichimoku_exponent: to_cass_dec_or_400(
             &request.ichimoku_exponent.unwrap_or(Decimal::new(15, 1)),
-        )
-        .unwrap(),
-        selling_exponent: to_cassandra_decimal(
+        )?,
+        selling_exponent: to_cass_dec_or_400(
             &request.selling_exponent.unwrap_or(Decimal::new(25, 1)),
-        )
-        .unwrap(),
+        )?,
         api_key_encrypted,
         secret_key_encrypted,
         passphrase_encrypted,
@@ -1781,7 +1830,7 @@ pub async fn create_bot(
         margin_type: request.margin_type.as_deref(),
         position_side: request.position_side.as_deref(),
 
-        profit: to_cassandra_decimal(&Decimal::ZERO).unwrap(),
+        profit: to_cass_dec_or_400(&Decimal::ZERO)?,
         total_trades: 0,
         winning_trades: 0,
 
@@ -1789,6 +1838,11 @@ pub async fn create_bot(
         updated_at: now_ms,
         is_active: true,
         indicator_config: indicator_config_json.as_deref(),
+        chain: request
+            .chain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     };
 
     app_state
@@ -1800,6 +1854,12 @@ pub async fn create_bot(
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
+
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
@@ -2164,6 +2224,12 @@ pub async fn update_bot(
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
+
     Ok(Json(json!({
         "success": true,
         "message": "Trading bot updated successfully"
@@ -2204,19 +2270,12 @@ pub async fn delete_bot(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if let Ok(Some(existing)) = app_state.bot_cache.get_bot(&bot_id).await {
-        if let Some(instance_id) = existing.instance_id.as_deref() {
-            let _ = app_state
-                .bot_cache
-                .release_bot_lock(&bot_id, instance_id)
-                .await;
-            let _ = app_state
-                .bot_cache
-                .remove_instance_bot(instance_id, &bot_id)
-                .await;
-        }
-    }
     let _ = app_state.bot_cache.delete_bot(&bot_id, &owner_id).await;
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
 
     Ok(Json(json!({
         "success": true,
@@ -2295,6 +2354,12 @@ pub async fn start_bot(
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
 
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
+
     Ok(Json(json!({
         "success": true,
         "message": "Trading bot started successfully"
@@ -2336,6 +2401,12 @@ pub async fn stop_bot(
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
     }
+
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
 
     Ok(Json(json!({
         "success": true,
@@ -2506,4 +2577,75 @@ pub async fn get_bot_performance(
         "created_at": bot_info.created_at,
         "updated_at": bot_info.updated_at
     })))
+}
+
+/// Read the live grid state for a grid bot — current levels, open orders, realized PnL.
+/// Returns 404 if no state exists yet (bot hasn't started its first tick).
+pub async fn get_grid_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
+    let state = app_state
+        .bot_cache
+        .get_grid_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let state = match state {
+        Some(s) => s,
+        None => {
+            return Ok(Json(json!({
+                "success": true,
+                "initialized": false,
+                "halted": false,
+                "levels": [],
+                "orders": [],
+                "realized_quote_pnl": "0",
+            })));
+        }
+    };
+
+    Ok(Json(json!({
+        "success": true,
+        "initialized": state.initialized,
+        "halted": state.halted,
+        "levels": state.levels,
+        "orders": state.orders,
+        "realized_quote_pnl": state.realized_quote_pnl.to_string(),
+    })))
+}
+
+/// Reset a grid bot's state — cancels nothing on the broker (operator should stop the bot
+/// first), only clears Valkey state so the next tick will re-bootstrap. Owner-only.
+pub async fn reset_grid_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // Reset is destructive — require ownership, not just read access.
+    let select_q = "SELECT user_id FROM trading_bots WHERE id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != requester_id && !internal_admin.0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    app_state
+        .bot_cache
+        .delete_grid_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({ "success": true })))
 }

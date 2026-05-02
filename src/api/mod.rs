@@ -14,6 +14,7 @@ pub mod monte_carlo;
 pub mod orgs;
 pub mod portfolio;
 pub mod product_api;
+pub mod rebalance;
 pub mod public_trading;
 pub mod reports;
 pub mod risk;
@@ -33,6 +34,7 @@ use axum::{
     http::StatusCode,
     middleware,
     middleware::Next,
+    response::IntoResponse,
     response::Json,
     response::Response,
     routing::{delete, get, post, put},
@@ -40,8 +42,9 @@ use axum::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use std::sync::Arc;
+use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::CorsLayer;
-use tracing::warn;
+use tracing::{error, warn};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -239,6 +242,8 @@ pub fn create_router(
         )
         .route("/api/bots/{id}/start", post(trading_bots::start_bot))
         .route("/api/bots/{id}/stop", post(trading_bots::stop_bot))
+        .route("/api/bots/{id}/grid", get(trading_bots::get_grid_state))
+        .route("/api/bots/{id}/grid/reset", post(trading_bots::reset_grid_state))
         .route(
             "/api/bots/{id}/performance",
             get(trading_bots::get_bot_performance),
@@ -268,6 +273,20 @@ pub fn create_router(
         .route(
             "/api/trading/history/{bot_id}",
             get(trading::get_trading_history),
+        )
+        .route(
+            "/api/trading/gmx/prepare",
+            post(trading::gmx_prepare_order).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
+        .route(
+            "/api/trading/gmx/confirm",
+            post(trading::gmx_confirm_order).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
         )
         // Credential vault endpoints
         .route("/api/credentials", post(credentials::create_credential))
@@ -337,6 +356,10 @@ pub fn create_router(
             get(broker_endpoints::get_broker_symbols),
         )
         .route(
+            "/api/brokers/onchain/symbols",
+            get(broker_endpoints::get_onchain_symbols),
+        )
+        .route(
             "/api/brokers/market-data",
             get(broker_endpoints::get_market_data).route_layer(middleware::from_fn_with_state(
                 auth_service.clone(),
@@ -402,9 +425,25 @@ pub fn create_router(
         .route("/api/portfolio/sync", post(portfolio::sync_portfolio))
         .route(
             "/api/portfolio/sources",
-            post(portfolio::add_portfolio_source),
+            post(portfolio::add_portfolio_source).get(portfolio::list_portfolio_sources),
+        )
+        .route(
+            "/api/portfolio/sources/{source_id}",
+            get(portfolio::get_portfolio_source)
+                .put(portfolio::update_portfolio_source)
+                .delete(portfolio::delete_portfolio_source),
+        )
+        .route(
+            "/api/portfolio/sources/{source_id}/sync",
+            post(portfolio::sync_one_portfolio_source),
         )
         .route("/api/portfolio/holdings", get(portfolio::list_holdings))
+        .route(
+            "/api/portfolio/holdings/{holding_id}",
+            get(portfolio::get_holding)
+                .patch(portfolio::patch_holding_override)
+                .delete(portfolio::delete_holding),
+        )
         .route(
             "/api/portfolio/onchain/investments",
             post(portfolio::add_onchain_investment),
@@ -412,6 +451,32 @@ pub fn create_router(
         .route(
             "/api/portfolio/onchain/investments",
             get(portfolio::list_onchain_investments),
+        )
+        .route(
+            "/api/portfolio/onchain/investments/{investment_id}",
+            get(portfolio::get_onchain_investment)
+                .put(portfolio::update_onchain_investment)
+                .delete(portfolio::delete_onchain_investment),
+        )
+        .route(
+            "/api/portfolio/onchain/investments/{investment_id}/close",
+            post(portfolio::close_onchain_investment),
+        )
+        // Dynamic Portfolio Rebalance endpoints
+        .route(
+            "/api/rebalance",
+            post(rebalance::create_rebalance_plan),
+        )
+        .route("/api/rebalance", get(rebalance::list_rebalance_plans))
+        .route("/api/rebalance/{id}", get(rebalance::get_rebalance_plan))
+        .route("/api/rebalance/{id}", put(rebalance::update_rebalance_plan))
+        .route(
+            "/api/rebalance/{id}",
+            delete(rebalance::delete_rebalance_plan),
+        )
+        .route(
+            "/api/rebalance/{id}/execute",
+            post(rebalance::execute_rebalance_plan),
         )
         // Copy Trading endpoints with tier-based limits
         .route(
@@ -586,6 +651,29 @@ pub fn create_router(
         .layer(Extension(app_state.clone()))
         .with_state(app_state)
         .layer(CorsLayer::permissive())
+        // Turn any handler panic into a logged 500 response instead of killing the task.
+        // This is a last-resort containment layer — real unwrap/expect fixes still belong in
+        // the handlers themselves; this just prevents a single malformed request from taking
+        // down the whole service.
+        .layer(CatchPanicLayer::custom(handle_handler_panic))
+}
+
+fn handle_handler_panic(err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let message = if let Some(s) = err.downcast_ref::<String>() {
+        s.as_str()
+    } else if let Some(s) = err.downcast_ref::<&'static str>() {
+        s
+    } else {
+        "unknown panic payload"
+    };
+    error!("handler panicked: {}", message);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({
+            "error": "internal server error",
+        })),
+    )
+        .into_response()
 }
 
 async fn admin_change_audit_middleware(

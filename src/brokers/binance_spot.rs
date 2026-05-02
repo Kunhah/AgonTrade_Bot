@@ -16,6 +16,16 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
+/// Pull a string-encoded numeric field out of a JSON object and parse it. Returns
+/// `None` if the field is missing or not a string — callers decide whether that
+/// is an error or should fall back to zero.
+fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+}
+
 pub struct BinanceSpotBroker {
     client: Client,
     api_key: String,
@@ -224,12 +234,26 @@ impl Broker for BinanceSpotBroker {
         );
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
+        // bookTicker returns {symbol, bidPrice, bidQty, askPrice, askQty} —
+        // there is no `price` field. Use mid-of-book as a reference price so
+        // callers don't get a panic and don't get a silent zero either.
+        let bid_price: Decimal = response
+            .get("bidPrice")
+            .and_then(Value::as_str)
+            .ok_or("Binance bookTicker: missing bidPrice")?
+            .parse()?;
+        let ask_price: Decimal = response
+            .get("askPrice")
+            .and_then(Value::as_str)
+            .ok_or("Binance bookTicker: missing askPrice")?
+            .parse()?;
+
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: response["price"].as_str().unwrap().parse()?,
-            bid_price: response["bidPrice"].as_str().unwrap().parse()?,
-            ask_price: response["askPrice"].as_str().unwrap().parse()?,
-            volume: Decimal::ZERO, // Would need separate call for volume
+            price: (bid_price + ask_price) / Decimal::from(2),
+            bid_price,
+            ask_price,
+            volume: Decimal::ZERO,
             timestamp: chrono::Utc::now(),
         })
     }
@@ -281,9 +305,9 @@ impl Broker for BinanceSpotBroker {
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: response["executedQty"].as_str().unwrap().parse()?,
-            price: response["price"].as_str().unwrap_or("0").parse()?,
-            status: OrderStatus::New, // Would need to parse actual status
+            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&response, "price").unwrap_or(Decimal::ZERO),
+            status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
     }
@@ -319,18 +343,20 @@ impl Broker for BinanceSpotBroker {
 
         let response = self.signed_request("order", &mut params).await?;
 
+        let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
+            "SELL" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
-            side: if response["side"].as_str().unwrap() == "BUY" {
-                OrderSide::Buy
-            } else {
-                OrderSide::Sell
-            },
-            quantity: response["origQty"].as_str().unwrap().parse()?,
-            filled_quantity: response["executedQty"].as_str().unwrap().parse()?,
-            price: response["price"].as_str().unwrap().parse()?,
-            status: OrderStatus::New, // Would need proper status parsing
+            side,
+            quantity: parse_str_field(&response, "origQty")
+                .ok_or("Binance get_order: missing origQty")?,
+            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&response, "price").unwrap_or(Decimal::ZERO),
+            status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
     }
@@ -339,24 +365,22 @@ impl Broker for BinanceSpotBroker {
         let mut params = HashMap::new();
         let response = self.signed_request("account", &mut params).await?;
 
-        let balances = response["balances"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|balance| AccountBalance {
-                asset: balance["asset"].as_str().unwrap().to_string(),
-                free: balance["free"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO),
-                locked: balance["locked"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO),
+        let balances = response
+            .get("balances")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|balance| {
+                        let asset = balance.get("asset").and_then(Value::as_str)?.to_string();
+                        Some(AccountBalance {
+                            asset,
+                            free: parse_str_field(balance, "free").unwrap_or(Decimal::ZERO),
+                            locked: parse_str_field(balance, "locked").unwrap_or(Decimal::ZERO),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(balances)
     }

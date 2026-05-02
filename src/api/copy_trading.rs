@@ -574,7 +574,9 @@ async fn create_copy_trading_config_for_user(
         failed_copies: 0,
         total_profit_loss: Decimal::ZERO,
         last_copied_at: None,
-        created_at: chrono::DateTime::from_timestamp(now / 1000, 0).unwrap(),
+        // `now` is taken from the current clock; conversion can only fail for
+        // astronomically-out-of-range timestamps. Fall back to `Utc::now()` rather than panic.
+        created_at: chrono::DateTime::from_timestamp(now / 1000, 0).unwrap_or_else(chrono::Utc::now),
     })
 }
 
@@ -605,7 +607,9 @@ fn copy_config_response_from_row(row: CopyTradingConfigRow) -> Result<CopyTradin
         last_copied_at: row
             .last_copied_at
             .and_then(|ts| chrono::DateTime::from_timestamp(ts / 1000, 0)),
-        created_at: chrono::DateTime::from_timestamp(row.created_at / 1000, 0).unwrap(),
+        // A corrupt `row.created_at` would be a DB integrity issue; surface as 500 instead of panic.
+        created_at: chrono::DateTime::from_timestamp(row.created_at / 1000, 0)
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
     })
 }
 

@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
 use scylla::value::CqlDecimal;
@@ -43,6 +43,7 @@ struct BotExecRow {
     pub strategy_id: Option<Uuid>,
     pub credential_id: Option<Uuid>,
     pub org_id: Option<Uuid>,
+    pub chain: Option<String>,
 }
 
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
@@ -54,6 +55,9 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "kraken_futures" => Some(BrokerType::KrakenFutures),
         "kucoin" => Some(BrokerType::KuCoin),
         "coinex" => Some(BrokerType::CoinEx),
+        "coinw" => Some(BrokerType::CoinW),
+        "mexc" => Some(BrokerType::MEXC),
+        "okx" => Some(BrokerType::OKX),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
@@ -127,6 +131,9 @@ fn is_spot_broker(broker_type: BrokerType) -> bool {
             | BrokerType::Kraken
             | BrokerType::KuCoin
             | BrokerType::CoinEx
+            | BrokerType::CoinW
+            | BrokerType::MEXC
+            | BrokerType::OKX
             | BrokerType::PancakeSwap
             | BrokerType::SushiSwap
             | BrokerType::OnChain
@@ -285,8 +292,10 @@ async fn place_market_order(
     side: OrderSide,
     quantity: Decimal,
 ) -> Result<OrderResponse> {
+    let venue_symbol =
+        crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
     let market_data = broker
-        .get_market_data(&bot.symbol)
+        .get_market_data(&venue_symbol)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
 
@@ -346,8 +355,20 @@ async fn place_market_order(
         });
     }
 
+    let contract_type = if bot.leverage.unwrap_or(0) > 1 {
+        crate::brokers::traits::ContractType::LinearPerpetual
+    } else {
+        crate::brokers::traits::ContractType::Spot
+    };
+    let margin_mode = bot.margin_type.as_deref().and_then(|raw| {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cross" | "crossed" => Some(crate::brokers::traits::MarginMode::Cross),
+            "isolated" => Some(crate::brokers::traits::MarginMode::Isolated),
+            _ => None,
+        }
+    });
     let order = OrderRequest {
-        symbol: bot.symbol,
+        symbol: venue_symbol.clone(),
         side,
         order_type: OrderType::Market,
         quantity,
@@ -355,6 +376,9 @@ async fn place_market_order(
         stop_price: None,
         time_in_force: Some(TimeInForce::GTC),
         leverage: bot.leverage.map(|l| l as u32),
+        contract_type,
+        margin_mode,
+        collateral: None,
     };
 
     let response = broker
@@ -392,7 +416,7 @@ async fn load_bot_and_broker(
         SELECT user_id, bot_id, broker, symbol, simulation_mode, is_active, quantity,
                position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
-               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id, chain
         FROM trading_bots WHERE user_id = ? AND bot_id = ?
     "#;
 
@@ -408,6 +432,12 @@ async fn load_bot_and_broker(
 
     let broker_type = broker_type_from_str(&bot.broker)
         .ok_or_else(|| anyhow!("Unsupported broker {}", bot.broker))?;
+
+    if matches!(broker_type, BrokerType::OnChain) {
+        let broker = build_onchain_broker(cassandra, user_id, &bot).await?;
+        return Ok((bot, broker_type, broker));
+    }
+
     let (api_key, secret_key, passphrase) = load_credentials(cassandra, user_id, &bot).await?;
     let broker = BrokerFactory::create_broker(BrokerConfig {
         broker_type: broker_type.clone(),
@@ -416,10 +446,76 @@ async fn load_bot_and_broker(
         passphrase,
         is_testnet: false,
         onchain: None,
+        gmx_chain_id: None,
     })
     .map_err(|e| anyhow!(e.to_string()))?;
 
     Ok((bot, broker_type, broker))
+}
+
+/// Construct an OnChain broker for a bot. Reads chain config from env, looks up the user's
+/// linked wallet from `user_wallets`, and pre-registers the bot's symbol as a trading pair.
+async fn build_onchain_broker(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot: &BotExecRow,
+) -> Result<Arc<dyn Broker>> {
+    use crate::web3::{ChainOnChainConfig, OnChainBroker};
+    use ethers::types::Address;
+    use std::str::FromStr;
+
+    let chain = bot
+        .chain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("On-chain bot has no chain configured"))?;
+
+    let chain_cfg = ChainOnChainConfig::load(chain)
+        .with_context(|| format!("loading on-chain config for {chain}"))?;
+
+    let wallet_str = lookup_user_wallet(cassandra, user_id, chain)
+        .await?
+        .ok_or_else(|| anyhow!(
+            "user {} has not linked a wallet for chain {} - have them approve allowances in the dashboard first",
+            user_id, chain
+        ))?;
+    let user_wallet = Address::from_str(wallet_str.trim())
+        .map_err(|_| anyhow!("invalid wallet address stored for user {}", user_id))?;
+
+    let broker = OnChainBroker::new(
+        chain_cfg.config.clone(),
+        &chain_cfg.owner_private_key,
+        user_wallet,
+    )
+    .await
+    .with_context(|| format!("initializing OnChainBroker for {chain}"))?;
+
+    let pair = chain_cfg.trading_pair(&bot.symbol)?;
+    broker.add_trading_pair(&bot.symbol, pair).await;
+
+    Ok(Arc::new(broker))
+}
+
+async fn lookup_user_wallet(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    chain: &str,
+) -> Result<Option<String>> {
+    #[derive(DeserializeRow)]
+    struct WalletRow {
+        wallet_address: String,
+    }
+    let chain = chain.trim().to_ascii_lowercase();
+    let rows: Vec<WalletRow> = cassandra
+        .execute_typed(
+            "SELECT wallet_address FROM user_wallets WHERE user_id = ? AND chain = ?",
+            (user_id, &chain),
+            Consistency::One,
+        )
+        .await
+        .map_err(|e| anyhow!("Failed to lookup user wallet: {}", e))?;
+    Ok(rows.into_iter().next().map(|r| r.wallet_address))
 }
 
 pub async fn execute_market_order(
@@ -440,10 +536,139 @@ pub async fn execute_market_order_for_bot(
     side: OrderSide,
 ) -> Result<OrderResponse> {
     let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
     let market_data = broker
-        .get_market_data(&bot.symbol)
+        .get_market_data(&venue_symbol)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
     let quantity = compute_bot_order_quantity(&bot, &broker, broker_type, side, market_data.price).await?;
     place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
+}
+
+/// Place a limit order for a bot at a specific price and quantity. Used by the grid runner,
+/// which already knows the exact level price + base quantity it wants to deploy. Goes through
+/// the same risk + simulation + lifecycle path as market orders.
+pub async fn place_limit_order_for_bot(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+    side: OrderSide,
+    price: Decimal,
+    quantity: Decimal,
+) -> Result<OrderResponse> {
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+
+    let notional = quantity * price;
+    let risk_service = RiskService::new(Arc::new(cassandra.clone()));
+    match risk_service
+        .check_pre_trade(
+            bot.org_id,
+            user_id,
+            Some(bot_id),
+            bot.strategy_id,
+            quantity,
+            Some(notional),
+            bot.leverage,
+            bot.margin_type.as_deref(),
+        )
+        .await?
+    {
+        RiskDecision::Allow => {}
+        RiskDecision::Deny { reason } => {
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    user_id,
+                    bot.org_id,
+                    "pre_trade",
+                    "rejected",
+                    Some(&reason),
+                    json!({ "bot_id": bot_id.to_string(), "symbol": bot.symbol }),
+                )
+                .await;
+            return Err(anyhow!("Risk check failed: {}", reason));
+        }
+    }
+
+    if bot.simulation_mode {
+        return Ok(OrderResponse {
+            id: format!("sim-grid-{}", uuid::Uuid::new_v4()),
+            symbol: bot.symbol,
+            side,
+            quantity,
+            filled_quantity: Decimal::ZERO,
+            price,
+            status: crate::brokers::traits::OrderStatus::New,
+            created_at: chrono::Utc::now(),
+        });
+    }
+
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    let order = OrderRequest {
+        symbol: venue_symbol,
+        side,
+        order_type: OrderType::Limit,
+        quantity,
+        price: Some(price),
+        stop_price: None,
+        time_in_force: Some(TimeInForce::GTC),
+        leverage: None,
+        contract_type: crate::brokers::traits::ContractType::Spot,
+        margin_mode: None,
+        collateral: None,
+    };
+
+    let response = broker
+        .place_order(order)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let lifecycle = OrderLifecycleService::new();
+    let _ = lifecycle
+        .record_event(
+            user_id,
+            bot.org_id,
+            &response.id,
+            &format!("{:?}", response.status).to_lowercase(),
+            None,
+            json!({
+                "bot_id": bot_id.to_string(),
+                "symbol": response.symbol,
+                "side": format!("{:?}", response.side).to_lowercase(),
+                "order_type": "limit",
+                "price": price.to_string(),
+                "quantity": response.quantity.to_string(),
+            }),
+        )
+        .await;
+
+    Ok(response)
+}
+
+/// Look up an order's current status — used by the grid runner to detect fills.
+pub async fn get_order_status_for_bot(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+    order_id: &str,
+) -> Result<OrderResponse> {
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    broker
+        .get_order(&bot.symbol, order_id)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))
+}
+
+/// Cancel an order for a bot.
+pub async fn cancel_order_for_bot(
+    cassandra: &CassandraClient,
+    user_id: Uuid,
+    bot_id: Uuid,
+    order_id: &str,
+) -> Result<()> {
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    broker
+        .cancel_order(&bot.symbol, order_id)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))
 }

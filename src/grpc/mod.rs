@@ -509,11 +509,44 @@ impl BotService for BotGrpcService {
     }
 }
 
+/// Tonic interceptor that enforces a valid JWT on **every** RPC before the handler runs.
+///
+/// Per-handler `self.authenticate(&req)` calls still remain as defense-in-depth — they
+/// additionally verify the user still exists in the database (an async lookup this
+/// synchronous interceptor cannot perform). The interceptor's role is to guarantee that
+/// any future RPC handler which forgets to call `self.authenticate` is still gated: a
+/// request with no / invalid JWT never reaches the handler at all.
+///
+/// Note: this also authenticates the `Health` RPC. That is intentional — the HTTP health
+/// endpoint exposed by the axum app (`/health`) is what load balancers / K8s probes
+/// should use. The gRPC `Health` RPC is not considered a public-probe endpoint.
+#[derive(Clone, Default)]
+pub struct JwtAuthInterceptor;
+
+impl tonic::service::Interceptor for JwtAuthInterceptor {
+    fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
+        let token = BotGrpcService::extract_token(req.metadata())?;
+        let claims = validate_access_token(&token)
+            .map_err(|e| Status::unauthenticated(format!("invalid token: {e}")))?;
+        // Stash the validated claims so downstream handlers can skip re-parsing. This does
+        // not remove the per-handler user-existence check (that requires an async DB call
+        // which synchronous interceptors cannot do).
+        req.extensions_mut().insert(claims);
+        Ok(req)
+    }
+}
+
 pub fn grpc_service(
     app_state: AppState,
     broadcast_tx: broadcast::Sender<String>,
-) -> BotServiceServer<BotGrpcService> {
-    BotServiceServer::new(BotGrpcService::new(app_state, broadcast_tx))
+) -> tonic::service::interceptor::InterceptedService<
+    BotServiceServer<BotGrpcService>,
+    JwtAuthInterceptor,
+> {
+    BotServiceServer::with_interceptor(
+        BotGrpcService::new(app_state, broadcast_tx),
+        JwtAuthInterceptor,
+    )
 }
 
 fn build_brokers() -> Vec<BrokerInfo> {
@@ -548,12 +581,35 @@ fn build_brokers() -> Vec<BrokerInfo> {
                 BrokerType::KuCoin => (
                     "KuCoin".to_string(),
                     "kucoin".to_string(),
-                    vec!["api_key".to_string(), "secret_key".to_string()],
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
                 ),
                 BrokerType::CoinEx => (
                     "CoinEx".to_string(),
                     "coinex".to_string(),
                     vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::CoinW => (
+                    "CoinW".to_string(),
+                    "coinw".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::MEXC => (
+                    "MEXC".to_string(),
+                    "mexc".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::OKX => (
+                    "OKX".to_string(),
+                    "okx".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
                 ),
                 BrokerType::PancakeSwap => (
                     "PancakeSwap".to_string(),
@@ -564,6 +620,16 @@ fn build_brokers() -> Vec<BrokerInfo> {
                     "SushiSwap".to_string(),
                     "sushiswap".to_string(),
                     vec![],
+                ),
+                BrokerType::Bybit => (
+                    "Bybit".to_string(),
+                    "bybit".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::GmxV2 => (
+                    "GMX V2 (on-chain perps)".to_string(),
+                    "gmx_v2".to_string(),
+                    vec!["wallet_address".to_string()],
                 ),
                 BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),
             };

@@ -7,7 +7,7 @@ use rust_decimal::Decimal;
 
 use crate::models::TradingBot;
 use crate::brokers::traits::{Broker, Kline, BrokerType};
-use crate::brokers::{BinanceSpot, BinanceFutures, CoinbasePro, Kraken, KuCoin, CoinEx, PancakeSwap, SushiSwap};
+use crate::brokers::{BinanceSpot, BinanceFutures, CoinbasePro, Kraken, KuCoin, CoinEx, CoinW, MEXC, OKX, PancakeSwap, SushiSwap};
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 
 #[derive(Debug, Clone)]
@@ -45,7 +45,7 @@ impl MarketDataManager {
         
         // Load historical data into calculator
         for kline in klines {
-            calculator.add_price_data(kline.close, kline.volume, kline.high, kline.low);
+            calculator.add_price_data(kline.open, kline.close, kline.volume, kline.high, kline.low);
         }
         
         let mut calculators = self.bot_calculators.write().await;
@@ -74,8 +74,11 @@ impl MarketDataManager {
             "binance_futures" => Arc::new(BinanceFutures::new(api_key, secret_key)),
             "coinbase" => Arc::new(CoinbasePro::new(api_key, secret_key, passphrase.unwrap_or_default())),
             "kraken" => Arc::new(Kraken::new(api_key, secret_key)),
-            "kucoin" => Arc::new(KuCoin::new(api_key, secret_key)),
+            "kucoin" => Arc::new(KuCoin::new(api_key, secret_key, passphrase.clone().unwrap_or_default())),
             "coinex" => Arc::new(CoinEx::new(api_key, secret_key)),
+            "coinw" => Arc::new(CoinW::new(api_key, secret_key)),
+            "mexc" => Arc::new(MEXC::new(api_key, secret_key)),
+            "okx" => Arc::new(OKX::new(api_key, secret_key, passphrase.unwrap_or_default())),
             "pancakeswap" => Arc::new(PancakeSwap::new()),
             "sushiswap" => Arc::new(SushiSwap::new()),
             _ => return Err("Unsupported broker".into()),
@@ -90,14 +93,16 @@ impl MarketDataManager {
 
     pub async fn get_current_price(&self, bot: &TradingBot) -> Result<Decimal, Box<dyn std::error::Error + Send + Sync>> {
         let broker = self.get_broker_for_bot(bot).await?;
-        let market_data = broker.get_market_data(&bot.symbol).await?;
+        let symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+        let market_data = broker.get_market_data(&symbol).await?;
         Ok(market_data.price)
     }
 
     pub async fn get_latest_kline(&self, bot: &TradingBot) -> Result<Kline, Box<dyn std::error::Error + Send + Sync>> {
         let broker = self.get_broker_for_bot(bot).await?;
-        let klines = broker.get_klines(&bot.symbol, &bot.timeframe, Some(1)).await?;
-        
+        let symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+        let klines = broker.get_klines(&symbol, &bot.timeframe, Some(1)).await?;
+
         klines.into_iter().next()
             .ok_or_else(|| "No kline data available".into())
     }
@@ -106,7 +111,7 @@ impl MarketDataManager {
         let mut calculators = self.bot_calculators.write().await;
         
         if let Some(calculator) = calculators.get_mut(&bot_id) {
-            calculator.add_price_data(kline.close, kline.volume, kline.high, kline.low);
+            calculator.add_price_data(kline.open, kline.close, kline.volume, kline.high, kline.low);
         }
         
         Ok(())

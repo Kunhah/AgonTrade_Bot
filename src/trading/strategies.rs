@@ -170,15 +170,16 @@ impl EnhancedTradingStrategy {
         self.ml_model = Some(model);
     }
 
-    pub fn analyze(&mut self, 
-                   bot: &TradingBot, 
-                   current_price: Decimal, 
-                   volume: Decimal, 
-                   high: Decimal, 
+    pub fn analyze(&mut self,
+                   bot: &TradingBot,
+                   open: Decimal,
+                   current_price: Decimal,
+                   volume: Decimal,
+                   high: Decimal,
                    low: Decimal) -> TradingSignal {
-        
+
         // Add new price data
-        self.calculator.add_price_data(current_price, volume, high, low);
+        self.calculator.add_price_data(open, current_price, volume, high, low);
         let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
 
         let mut signal = TradingSignal::new();
@@ -567,41 +568,54 @@ impl EnhancedTradingStrategy {
         Some((buy_signal, sell_signal))
     }
 
-    // Enhanced Ichimoku Cloud Strategy (Fixed calculations)
+    // Ichimoku strategy — combines four independent Ichimoku signals:
+    //   1. Price vs displaced cloud (primary trend filter)
+    //   2. TK cross (tenkan vs kijun, momentum)
+    //   3. Chikou confirmation (current close vs price `kijun` periods ago)
+    //   4. Future Kumo color (leading-edge twist)
     fn calculate_ichimoku_strategy(&self, bot: &TradingBot, current_price: Decimal) -> Option<(Decimal, Decimal)> {
         let ichimoku = self.calculator.calculate_ichimoku_cloud(
             bot.tenkan_period as usize,
-            bot.kijun_period as usize, 
-            bot.senkou_span_b_period as usize
+            bot.kijun_period as usize,
+            bot.senkou_span_b_period as usize,
         )?;
 
-        let mut buy_signal = Decimal::ZERO;
-        let mut sell_signal = Decimal::ZERO;
+        let mut buy = Decimal::ZERO;
+        let mut sell = Decimal::ZERO;
 
-        // Get signal strength from the improved calculation
-        let signal_strength = ichimoku.get_signal_strength(current_price);
-
-        if signal_strength > Decimal::ZERO {
-            buy_signal += signal_strength;
-        } else if signal_strength < Decimal::ZERO {
-            sell_signal += signal_strength.abs();
+        // 1. Price vs cloud — primary
+        let cloud_strength = ichimoku.get_signal_strength(current_price);
+        if cloud_strength > Decimal::ZERO {
+            buy += cloud_strength;
+        } else if cloud_strength < Decimal::ZERO {
+            sell += cloud_strength.abs();
         }
 
-        // Additional Ichimoku signals
-        if current_price > ichimoku.tenkan_sen && current_price > ichimoku.kijun_sen {
-            buy_signal += Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO);
-        } else if current_price < ichimoku.tenkan_sen && current_price < ichimoku.kijun_sen {
-            sell_signal += Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO);
+        // 2. TK cross
+        let tk_weight = Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+        if ichimoku.tk_cross_bullish() {
+            buy += tk_weight;
+        } else if ichimoku.tk_cross_bearish() {
+            sell += tk_weight;
         }
 
-        // TK Cross signal
-        if ichimoku.tenkan_sen > ichimoku.kijun_sen {
-            buy_signal += Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
-        } else if ichimoku.kijun_sen > ichimoku.tenkan_sen {
-            sell_signal += Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+        // 3. Chikou confirmation
+        let chikou_weight = Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
+        if ichimoku.chikou_bullish() {
+            buy += chikou_weight;
+        } else if ichimoku.chikou_bearish() {
+            sell += chikou_weight;
         }
 
-        Some((buy_signal, sell_signal))
+        // 4. Future Kumo (leading)
+        let kumo_weight = Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
+        if ichimoku.kumo_twist_bullish() {
+            buy += kumo_weight;
+        } else if ichimoku.kumo_twist_bearish() {
+            sell += kumo_weight;
+        }
+
+        Some((buy, sell))
     }
 
     // Mean Reversion Strategy
@@ -830,33 +844,53 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_candle_pattern_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+    fn calculate_candle_pattern_strategy(&self, _current_price: Decimal) -> Option<(Decimal, Decimal)> {
         let pattern = self.calculator.recognize_candle_pattern()?;
-        let mut buy = Decimal::ZERO;
-        let mut sell = Decimal::ZERO;
-        match pattern {
+        let base = Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO);
+
+        let (raw_buy, raw_sell, neutral) = match pattern {
             "HammerLike" | "MorningStarLike" | "BullishEngulfingLike" | "PiercingLineLike"
-            | "BullishHaramiLike" | "ThreeWhiteSoldiersLike" => {
-                buy += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO)
-            }
+            | "BullishHaramiLike" | "ThreeWhiteSoldiersLike" => (base, Decimal::ZERO, false),
             "ShootingStarLike" | "EveningStarLike" | "BearishEngulfingLike"
             | "DarkCloudCoverLike" | "BearishHaramiLike" | "ThreeBlackCrowsLike"
-            | "HangingManLike" => {
-                sell += Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO)
-            }
-            "Doji" => {
-                buy += Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO);
-                sell += Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO);
-            }
-            _ => {
-                if current_price < *self.calculator.prices.back().unwrap_or(&current_price) {
-                    buy += Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
-                } else {
-                    sell += Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
-                }
-            }
+            | "HangingManLike" => (Decimal::ZERO, base, false),
+            "Doji" => (
+                Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO),
+                Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO),
+                true,
+            ),
+            _ => return None,
+        };
+
+        if neutral {
+            return Some((raw_buy, raw_sell));
         }
-        Some((buy, sell))
+
+        let bullish_pattern = raw_buy > Decimal::ZERO;
+        let context = self.pattern_context_multiplier(bullish_pattern);
+        Some((raw_buy * context, raw_sell * context))
+    }
+
+    // Reversal patterns are most credible when they fire against the prevailing short-term trend
+    // (counter-trend reversal at exhaustion) and on above-average volume. This multiplier scales
+    // the raw pattern weight from ~0.3x (no context support) up to ~1.6x (strong support).
+    fn pattern_context_multiplier(&self, bullish_pattern: bool) -> Decimal {
+        let trend = self.calculator.trend_slope(20).unwrap_or(Decimal::ZERO);
+        let vol = self.calculator.volume_ratio(20).unwrap_or(Decimal::ONE);
+
+        // Trend factor: bullish reversal favored after a downtrend (negative trend), and vice versa.
+        let trend_aligned = if bullish_pattern { -trend } else { trend };
+        let trend_factor = (Decimal::ONE + trend_aligned.max(Decimal::ZERO).min(Decimal::ONE))
+            .min(Decimal::from(2));
+
+        // Volume factor: 0.5x for thin volume, up to 1.5x for elevated volume, clamped.
+        let vol_factor = vol
+            .max(Decimal::from_f64(0.5).unwrap_or(Decimal::ONE))
+            .min(Decimal::from_f64(1.5).unwrap_or(Decimal::ONE));
+
+        (trend_factor * vol_factor)
+            .min(Decimal::from_f64(1.6).unwrap_or(Decimal::ONE))
+            .max(Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO))
     }
     pub fn should_execute_trade(&self, signal: &TradingSignal, bot: &TradingBot) -> bool {
         match signal.recommendation.as_str() {

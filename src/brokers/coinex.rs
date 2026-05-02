@@ -1,7 +1,7 @@
 use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
     AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
-    OrderResponse, Position, QuoteSignal, WebSocketSignal,
+    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
@@ -9,6 +9,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -58,6 +59,97 @@ impl CoinExBroker {
             _ => 60_000,
         }
     }
+
+    /// CoinEx v1 signing: build `key1=val1&key2=val2...&secret_key=SECRET`,
+    /// MD5 / HMAC-SHA256 hex-uppercase. We use HMAC-SHA256 over the canonical
+    /// payload — supported by the v1 endpoints and avoids the legacy MD5 dep.
+    fn sign(&self, params: &BTreeMap<String, String>) -> String {
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        type HmacSha256 = Hmac<Sha256>;
+
+        let mut payload = String::new();
+        for (k, v) in params {
+            if !payload.is_empty() {
+                payload.push('&');
+            }
+            payload.push_str(k);
+            payload.push('=');
+            payload.push_str(v);
+        }
+        if !payload.is_empty() {
+            payload.push('&');
+        }
+        payload.push_str("secret_key=");
+        payload.push_str(&self.secret_key);
+
+        let mut mac = HmacSha256::new_from_slice(self.secret_key.as_bytes())
+            .expect("HMAC accepts any key length");
+        mac.update(payload.as_bytes());
+        hex::encode_upper(mac.finalize().into_bytes())
+    }
+
+    fn check_response(response: &Value) -> Result<(), String> {
+        let code = response.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if code != 0 {
+            let msg = response
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            return Err(format!("CoinEx error {code}: {msg}"));
+        }
+        Ok(())
+    }
+
+    async fn signed_request(
+        &self,
+        method: &str,
+        endpoint: &str,
+        mut params: BTreeMap<String, String>,
+    ) -> BrokerResult<Value> {
+        params.insert("access_id".to_string(), self.api_key.clone());
+        params.insert(
+            "tonce".to_string(),
+            chrono::Utc::now().timestamp_millis().to_string(),
+        );
+        let signature = self.sign(&params);
+
+        let url = format!("{}{}", self.base_url, endpoint);
+        let req = match method {
+            "GET" => {
+                let mut query = String::new();
+                for (k, v) in &params {
+                    if !query.is_empty() {
+                        query.push('&');
+                    }
+                    query.push_str(k);
+                    query.push('=');
+                    query.push_str(v);
+                }
+                self.client.get(format!("{url}?{query}"))
+            }
+            "POST" => self.client.post(&url).form(
+                &params
+                    .iter()
+                    .collect::<Vec<_>>(),
+            ),
+            "DELETE" => self.client.delete(&url).form(
+                &params
+                    .iter()
+                    .collect::<Vec<_>>(),
+            ),
+            _ => return Err(format!("Unsupported method: {method}").into()),
+        };
+
+        let response: Value = req
+            .header("authorization", signature)
+            .send()
+            .await?
+            .json()
+            .await?;
+        Self::check_response(&response).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        Ok(response)
+    }
 }
 
 #[async_trait]
@@ -84,32 +176,163 @@ impl Broker for CoinExBroker {
         let ticker = resp
             .get("data")
             .and_then(|d| d.get("ticker"))
-            .ok_or("Missing ticker")?;
+            .ok_or_else(|| {
+                let msg = resp
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Missing ticker");
+                format!("CoinEx ticker: {msg} (market={symbol})")
+            })?;
+
+        let price = ticker
+            .get("last")
+            .and_then(Value::as_str)
+            .ok_or("CoinEx ticker: missing last")?
+            .parse()?;
+        let bid_price = ticker
+            .get("buy")
+            .and_then(Value::as_str)
+            .ok_or("CoinEx ticker: missing buy")?
+            .parse()?;
+        let ask_price = ticker
+            .get("sell")
+            .and_then(Value::as_str)
+            .ok_or("CoinEx ticker: missing sell")?
+            .parse()?;
 
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: ticker["last"].as_str().unwrap_or("0").parse()?,
-            bid_price: ticker["buy"].as_str().unwrap_or("0").parse()?,
-            ask_price: ticker["sell"].as_str().unwrap_or("0").parse()?,
-            volume: ticker["vol"].as_str().unwrap_or("0").parse()?,
+            price,
+            bid_price,
+            ask_price,
+            volume: ticker
+                .get("vol")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(Decimal::ZERO),
             timestamp: chrono::Utc::now(),
         })
     }
 
-    async fn place_order(&self, _order: OrderRequest) -> BrokerResult<OrderResponse> {
-        Err("CoinEx trading not implemented yet".into())
+    async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        let mut params = BTreeMap::new();
+        params.insert("market".to_string(), order.symbol.clone());
+        params.insert(
+            "type".to_string(),
+            match order.side {
+                OrderSide::Buy => "buy".to_string(),
+                OrderSide::Sell => "sell".to_string(),
+            },
+        );
+        params.insert("amount".to_string(), order.quantity.to_string());
+
+        let endpoint = match order.order_type {
+            OrderType::Market => "/v1/order/market",
+            OrderType::Limit | OrderType::Stop | OrderType::StopLimit => {
+                let price = order.price.ok_or("CoinEx limit orders require a price")?;
+                params.insert("price".to_string(), price.to_string());
+                "/v1/order/limit"
+            }
+        };
+
+        let response = self.signed_request("POST", endpoint, params).await?;
+        let data = response.get("data").ok_or("Missing CoinEx order data")?;
+
+        let id = data
+            .get("id")
+            .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
+            .unwrap_or_default();
+
+        Ok(OrderResponse {
+            id,
+            symbol: order.symbol,
+            side: order.side,
+            quantity: order.quantity,
+            filled_quantity: Decimal::ZERO,
+            price: order.price.unwrap_or(Decimal::ZERO),
+            status: OrderStatus::New,
+            created_at: chrono::Utc::now(),
+        })
     }
 
-    async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<()> {
-        Err("CoinEx cancel order not implemented yet".into())
+    async fn cancel_order(&self, symbol: &str, order_id: &str) -> BrokerResult<()> {
+        let mut params = BTreeMap::new();
+        params.insert("market".to_string(), symbol.to_string());
+        params.insert("id".to_string(), order_id.to_string());
+        self.signed_request("DELETE", "/v1/order/pending", params).await?;
+        Ok(())
     }
 
-    async fn get_order(&self, _symbol: &str, _order_id: &str) -> BrokerResult<OrderResponse> {
-        Err("CoinEx get order not implemented yet".into())
+    async fn get_order(&self, symbol: &str, order_id: &str) -> BrokerResult<OrderResponse> {
+        let mut params = BTreeMap::new();
+        params.insert("market".to_string(), symbol.to_string());
+        params.insert("id".to_string(), order_id.to_string());
+        let response = self.signed_request("GET", "/v1/order/status", params).await?;
+        let data = response.get("data").ok_or("Missing CoinEx order data")?;
+
+        let parse_dec = |key: &str| -> Decimal {
+            data.get(key)
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(Decimal::ZERO)
+        };
+
+        let side = match data.get("type").and_then(|v| v.as_str()).unwrap_or("buy") {
+            "sell" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+
+        // CoinEx reports `status` as one of: not_deal, part_deal, done, cancel, ...
+        let status = match data.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+            "done" => OrderStatus::Filled,
+            "part_deal" => OrderStatus::PartiallyFilled,
+            "cancel" | "canceled" | "cancelled" => OrderStatus::Canceled,
+            _ => OrderStatus::New,
+        };
+
+        let created_at = data
+            .get("create_time")
+            .and_then(|v| v.as_i64())
+            .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            .unwrap_or_else(chrono::Utc::now);
+
+        Ok(OrderResponse {
+            id: order_id.to_string(),
+            symbol: symbol.to_string(),
+            side,
+            quantity: parse_dec("amount"),
+            filled_quantity: parse_dec("deal_amount"),
+            price: parse_dec("price"),
+            status,
+            created_at,
+        })
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {
-        Err("CoinEx balances not implemented yet".into())
+        let response = self
+            .signed_request("GET", "/v1/balance/info", BTreeMap::new())
+            .await?;
+        let map = response
+            .get("data")
+            .and_then(|v| v.as_object())
+            .ok_or("Missing CoinEx balance data")?;
+
+        let mut balances = Vec::new();
+        for (asset, entry) in map {
+            let parse_dec = |key: &str| -> Decimal {
+                entry
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(Decimal::ZERO)
+            };
+            balances.push(AccountBalance {
+                asset: asset.clone(),
+                free: parse_dec("available"),
+                locked: parse_dec("frozen"),
+            });
+        }
+        Ok(balances)
     }
 
     async fn get_positions(&self) -> BrokerResult<Vec<Position>> {

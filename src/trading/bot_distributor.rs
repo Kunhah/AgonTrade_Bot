@@ -1,19 +1,47 @@
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
 use scylla::DeserializeRow;
 use scylla::value::CqlDecimal;
+use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
-use tracing::{debug, error, info};
+use tracing::{debug, info};
 
 use crate::database::cassandra_helpers::from_cassandra_decimal;
-use crate::database::{BotCacheValkey, CassandraClient};
+use crate::database::CassandraClient;
 use crate::models::{PositionSizingMode, TradingBot};
-use crate::utils::InstanceManager;
+use crate::utils::{owns_bot, InstanceMembership};
 
-const DEFAULT_LEASE_SECONDS: u64 = 120;
+const ACTIVE_BOTS_QUERY: &str = "SELECT id FROM trading_bots WHERE is_active = true ALLOW FILTERING";
+
+const BOT_SELECT_COLUMNS: &str = r#"
+    id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
+    sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
+    stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+    stop_loss_trailing_start, stop_loss_trailing_end,
+    take_profit_partial, take_profit_lower_half_average, take_profit_last,
+    take_profit_trailing_start, take_profit_trailing_end,
+    ema_short_period, ema_long_period, bollinger_period, signal_period,
+    tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
+    ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+    vwap_exponent, ichimoku_exponent, selling_exponent,
+    api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
+    timeframe, leverage, margin_type, position_side,
+    profit, total_trades, winning_trades,
+    instance_id,
+    toUnixTimestamp(heartbeat_at) AS heartbeat_at,
+    toUnixTimestamp(lease_expires_at) AS lease_expires_at,
+    toUnixTimestamp(last_signal_at) AS last_signal_at,
+    toUnixTimestamp(created_at) AS created_at,
+    toUnixTimestamp(updated_at) AS updated_at,
+    indicator_config
+"#;
+
+#[derive(Debug, DeserializeRow)]
+struct ActiveBotIdRow {
+    id: Uuid,
+}
 
 #[derive(Debug, DeserializeRow)]
 struct TradingBotRow {
@@ -83,238 +111,190 @@ struct TradingBotRow {
 #[derive(Clone)]
 pub struct BotDistributor {
     cassandra: Arc<CassandraClient>,
-    bot_cache: Arc<BotCacheValkey>,
-    instance_manager: InstanceManager,
-    lease_seconds: u64,
+    membership: InstanceMembership,
 }
 
 impl BotDistributor {
-    pub fn new(
-        cassandra: Arc<CassandraClient>,
-        bot_cache: Arc<BotCacheValkey>,
-        instance_manager: InstanceManager,
-    ) -> Self {
+    pub fn new(cassandra: Arc<CassandraClient>, membership: InstanceMembership) -> Self {
         Self {
             cassandra,
-            bot_cache,
-            instance_manager,
-            lease_seconds: DEFAULT_LEASE_SECONDS,
+            membership,
         }
     }
 
-    fn to_decimal(value: CqlDecimal) -> Result<Decimal> {
-        from_cassandra_decimal(value).context("Failed to parse decimal from Cassandra")
+    pub fn instance_id(&self) -> &str {
+        self.membership.instance_id()
     }
 
-    fn row_to_bot(row: TradingBotRow) -> Result<TradingBot> {
-        let dec = |value: CqlDecimal| -> Result<Decimal> { Self::to_decimal(value) };
-        let indicator_config = row
-            .indicator_config
-            .and_then(|cfg| serde_json::from_str(&cfg).ok());
-
-        Ok(TradingBot {
-            id: row.id,
-            user_id: row.user_id,
-            strategy_id: row.strategy_id,
-            org_id: row.org_id,
-            name: row.name,
-            broker: row.broker,
-            symbol: row.symbol,
-            watchlist: row.watchlist,
-            only_best_signal: row.only_best_signal.unwrap_or(false),
-            is_active: row.is_active,
-            is_minimal: row.is_minimal,
-            simulation_mode: row.simulation_mode,
-            sensitivity_buy: dec(row.sensitivity_buy)?,
-            sensitivity_sell: dec(row.sensitivity_sell)?,
-            threshold: dec(row.threshold)?,
-            quantity: dec(row.quantity)?,
-            position_sizing_mode: match row.position_sizing_mode.as_deref().unwrap_or("fixed_quantity") {
-                "percent_of_equity" => PositionSizingMode::PercentOfEquity,
-                "risk_per_trade" => PositionSizingMode::RiskPerTrade,
-                _ => PositionSizingMode::FixedQuantity,
-            },
-            balance_allocation_pct: row
-                .balance_allocation_pct
-                .map(dec)
-                .transpose()?,
-            risk_per_trade_pct: row.risk_per_trade_pct.map(dec).transpose()?,
-            stop_loss_partial: dec(row.stop_loss_partial)?,
-            stop_loss_lower_half_average: dec(row.stop_loss_lower_half_average)?,
-            stop_loss_last: dec(row.stop_loss_last)?,
-            stop_loss_trailing_start: dec(row.stop_loss_trailing_start)?,
-            stop_loss_trailing_end: dec(row.stop_loss_trailing_end)?,
-            take_profit_partial: dec(row.take_profit_partial)?,
-            take_profit_lower_half_average: dec(row.take_profit_lower_half_average)?,
-            take_profit_last: dec(row.take_profit_last)?,
-            take_profit_trailing_start: dec(row.take_profit_trailing_start)?,
-            take_profit_trailing_end: dec(row.take_profit_trailing_end)?,
-            ema_short_period: row.ema_short_period,
-            ema_long_period: row.ema_long_period,
-            bollinger_period: row.bollinger_period,
-            signal_period: row.signal_period,
-            tenkan_period: row.tenkan_period,
-            kijun_period: row.kijun_period,
-            senkou_span_b_period: row.senkou_span_b_period,
-            chikou_span_period: row.chikou_span_period,
-            ema_exponent: dec(row.ema_exponent)?,
-            bollinger_exponent: dec(row.bollinger_exponent)?,
-            macd_exponent: dec(row.macd_exponent)?,
-            rsi_exponent: dec(row.rsi_exponent)?,
-            vwap_exponent: dec(row.vwap_exponent)?,
-            ichimoku_exponent: dec(row.ichimoku_exponent)?,
-            selling_exponent: dec(row.selling_exponent)?,
-            api_key_encrypted: row.api_key_encrypted,
-            secret_key_encrypted: row.secret_key_encrypted,
-            passphrase_encrypted: row.passphrase_encrypted,
-            timeframe: row.timeframe,
-            leverage: row.leverage,
-            margin_type: row.margin_type,
-            position_side: row.position_side,
-            profit: dec(row.profit)?,
-            total_trades: row.total_trades,
-            winning_trades: row.winning_trades,
-            instance_id: row.instance_id,
-            heartbeat_at: row
-                .heartbeat_at
-                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms)),
-            lease_expires_at: row
-                .lease_expires_at
-                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms)),
-            last_signal_at: row
-                .last_signal_at
-                .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms)),
-            created_at: chrono::DateTime::from_timestamp_millis(row.created_at)
-                .unwrap_or_else(|| chrono::Utc::now()),
-            updated_at: chrono::DateTime::from_timestamp_millis(row.updated_at)
-                .unwrap_or_else(|| chrono::Utc::now()),
-            indicator_config,
-        })
-    }
-
-    pub async fn reclaim_orphaned_bots(&self) -> Result<()> {
-        info!(
-            "🔄 Valkey-first bot distribution enabled for instance {}",
-            self.instance_manager.get_instance_id()
-        );
-        Ok(())
-    }
-
-    pub async fn claim_available_bots(&self) -> Result<Vec<TradingBot>> {
-        info!("🤝 Claiming available bots for instance {}", self.instance_manager.get_instance_id());
-        let query = r#"
-            SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
-                   sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
-                   stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
-                   stop_loss_trailing_start, stop_loss_trailing_end,
-                   take_profit_partial, take_profit_lower_half_average, take_profit_last,
-                   take_profit_trailing_start, take_profit_trailing_end,
-                   ema_short_period, ema_long_period, bollinger_period, signal_period,
-                   tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
-            ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
-            vwap_exponent, ichimoku_exponent, selling_exponent,
-            api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-            timeframe, leverage, margin_type, position_side,
-            profit, total_trades, winning_trades,
-                   instance_id,
-            toUnixTimestamp(heartbeat_at) AS heartbeat_at,
-            toUnixTimestamp(lease_expires_at) AS lease_expires_at,
-            toUnixTimestamp(last_signal_at) AS last_signal_at,
-            toUnixTimestamp(created_at) AS created_at,
-            toUnixTimestamp(updated_at) AS updated_at,
-            indicator_config
-            FROM trading_bots
-            WHERE is_active = true
-            ALLOW FILTERING
-        "#;
-
-        let rows: Vec<TradingBotRow> = self.cassandra
-            .execute_typed(query, (), Consistency::Quorum)
+    /// Compute the set of bot ids this instance should be running, by querying
+    /// active bot ids from Cassandra and filtering through HRW against the
+    /// current live instance set.
+    pub async fn desired_bot_ids(&self) -> Result<HashSet<Uuid>> {
+        let live = self.membership.live_instances().await?;
+        if live.is_empty() {
+            debug!("No live instances visible (membership empty); owning nothing");
+            return Ok(HashSet::new());
+        }
+        let rows: Vec<ActiveBotIdRow> = self
+            .cassandra
+            .execute_typed(ACTIVE_BOTS_QUERY, (), Consistency::One)
             .await
-            .inspect_err(|e| error!("❌ Failed to fetch active bots: {:?}", e))
-            .context("Failed to fetch active bots")?;
+            .context("Failed to fetch active bot ids")?;
 
-        let instance_id = self.instance_manager.get_instance_id().to_string();
-        let mut claimed = Vec::new();
-
+        let me = self.membership.instance_id();
+        let mut owned = HashSet::with_capacity(rows.len() / live.len().max(1) + 1);
         for row in rows {
-            let bot_id = row.id;
-
-            let acquired = self
-                .bot_cache
-                .acquire_bot_lock(&bot_id, &instance_id, self.lease_seconds)
-                .await
-                .context("Failed to acquire bot lock")?;
-
-            if !acquired {
-                debug!("🔒 Skipped bot {} because lock not acquired", bot_id);
-                continue;
+            if owns_bot(&row.id, me, &live) {
+                owned.insert(row.id);
             }
-
-            let now_ms = Utc::now().timestamp_millis();
-            let lease_expires_at = now_ms + (self.lease_seconds as i64 * 1000);
-            let mut bot = Self::row_to_bot(row)?;
-            bot.instance_id = Some(instance_id.clone());
-            bot.heartbeat_at = DateTime::from_timestamp_millis(now_ms);
-            bot.lease_expires_at = DateTime::from_timestamp_millis(lease_expires_at);
-
-            self.bot_cache
-                .set_bot(&crate::database::BotState::from_trading_bot(
-                    &bot,
-                    Some(instance_id.clone()),
-                ))
-                .await
-                .ok();
-
-            self.bot_cache
-                .add_instance_bot(&instance_id, &bot.id)
-                .await
-                .ok();
-
-            claimed.push(bot);
         }
-        info!("✅ Claimed {} bots for instance {}", claimed.len(), instance_id);
-        Ok(claimed)
+        Ok(owned)
     }
 
-    pub async fn heartbeat_assigned_bots(&self) -> Result<()> {
-        let instance_id = self.instance_manager.get_instance_id().to_string();
-        let bot_ids = self
-            .bot_cache
-            .get_instance_bots(&instance_id)
+    /// Decide whether a single bot should be running on this instance right
+    /// now: the bot is active in Cassandra and the HRW winner among live
+    /// instances is us.
+    pub async fn should_own(&self, bot_id: &Uuid) -> Result<bool> {
+        let live = self.membership.live_instances().await?;
+        if !owns_bot(bot_id, self.membership.instance_id(), &live) {
+            return Ok(false);
+        }
+        let rows: Vec<(bool,)> = self
+            .cassandra
+            .execute_typed(
+                "SELECT is_active FROM trading_bots WHERE id = ?",
+                (*bot_id,),
+                Consistency::Quorum,
+            )
             .await
-            .unwrap_or_default();
+            .context("Failed to read bot is_active")?;
+        Ok(rows.into_iter().next().map(|(a,)| a).unwrap_or(false))
+    }
 
-        let now_ms = Utc::now().timestamp_millis();
-        let lease_expires_at = now_ms + (self.lease_seconds as i64 * 1000);
+    /// Load a single bot's full configuration from Cassandra. Returns None if
+    /// the bot has been deleted.
+    pub async fn fetch_bot(&self, bot_id: &Uuid) -> Result<Option<TradingBot>> {
+        let query = format!(
+            "SELECT {BOT_SELECT_COLUMNS} FROM trading_bots WHERE id = ?",
+            BOT_SELECT_COLUMNS = BOT_SELECT_COLUMNS
+        );
+        let rows: Vec<TradingBotRow> = self
+            .cassandra
+            .execute_typed(&query, (*bot_id,), Consistency::Quorum)
+            .await
+            .context("Failed to fetch bot configuration")?;
+        match rows.into_iter().next() {
+            Some(row) => Ok(Some(row_to_bot(row)?)),
+            None => Ok(None),
+        }
+    }
 
-        for bot_id in bot_ids {
-            let extended = self
-                .bot_cache
-                .extend_bot_lock(&bot_id, &instance_id, self.lease_seconds)
-                .await
-                .unwrap_or(false);
-
-            if extended {
-                let _ = self
-                    .bot_cache
-                    .update_bot_lease(
-                        &bot_id,
-                        Some(instance_id.clone()),
-                        now_ms,
-                        Some(lease_expires_at),
-                    )
-                    .await;
-                let _ = self.bot_cache.add_instance_bot(&instance_id, &bot_id).await;
-            } else {
-                let _ = self
-                    .bot_cache
-                    .remove_instance_bot(&instance_id, &bot_id)
-                    .await;
-                let _ = self.bot_cache.clear_bot_lease(&bot_id).await;
+    /// Load all bots whose ids are in `ids`. Useful when reconciling against a
+    /// large desired set.
+    pub async fn fetch_bots(&self, ids: &[Uuid]) -> Result<Vec<TradingBot>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bots = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(bot) = self.fetch_bot(id).await? {
+                bots.push(bot);
             }
         }
-
-        Ok(())
+        info!(
+            "📥 Loaded {} bot configs from Cassandra for instance {}",
+            bots.len(),
+            self.membership.instance_id()
+        );
+        Ok(bots)
     }
+}
+
+fn row_to_bot(row: TradingBotRow) -> Result<TradingBot> {
+    let dec = |value: CqlDecimal| -> Result<Decimal> {
+        from_cassandra_decimal(value).context("Failed to parse decimal from Cassandra")
+    };
+    let indicator_config = row
+        .indicator_config
+        .and_then(|cfg| serde_json::from_str(&cfg).ok());
+
+    Ok(TradingBot {
+        id: row.id,
+        user_id: row.user_id,
+        strategy_id: row.strategy_id,
+        org_id: row.org_id,
+        name: row.name,
+        broker: row.broker,
+        symbol: row.symbol,
+        watchlist: row.watchlist,
+        only_best_signal: row.only_best_signal.unwrap_or(false),
+        is_active: row.is_active,
+        is_minimal: row.is_minimal,
+        simulation_mode: row.simulation_mode,
+        sensitivity_buy: dec(row.sensitivity_buy)?,
+        sensitivity_sell: dec(row.sensitivity_sell)?,
+        threshold: dec(row.threshold)?,
+        quantity: dec(row.quantity)?,
+        position_sizing_mode: match row
+            .position_sizing_mode
+            .as_deref()
+            .unwrap_or("fixed_quantity")
+        {
+            "percent_of_equity" => PositionSizingMode::PercentOfEquity,
+            "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+            _ => PositionSizingMode::FixedQuantity,
+        },
+        balance_allocation_pct: row.balance_allocation_pct.map(dec).transpose()?,
+        risk_per_trade_pct: row.risk_per_trade_pct.map(dec).transpose()?,
+        stop_loss_partial: dec(row.stop_loss_partial)?,
+        stop_loss_lower_half_average: dec(row.stop_loss_lower_half_average)?,
+        stop_loss_last: dec(row.stop_loss_last)?,
+        stop_loss_trailing_start: dec(row.stop_loss_trailing_start)?,
+        stop_loss_trailing_end: dec(row.stop_loss_trailing_end)?,
+        take_profit_partial: dec(row.take_profit_partial)?,
+        take_profit_lower_half_average: dec(row.take_profit_lower_half_average)?,
+        take_profit_last: dec(row.take_profit_last)?,
+        take_profit_trailing_start: dec(row.take_profit_trailing_start)?,
+        take_profit_trailing_end: dec(row.take_profit_trailing_end)?,
+        ema_short_period: row.ema_short_period,
+        ema_long_period: row.ema_long_period,
+        bollinger_period: row.bollinger_period,
+        signal_period: row.signal_period,
+        tenkan_period: row.tenkan_period,
+        kijun_period: row.kijun_period,
+        senkou_span_b_period: row.senkou_span_b_period,
+        chikou_span_period: row.chikou_span_period,
+        ema_exponent: dec(row.ema_exponent)?,
+        bollinger_exponent: dec(row.bollinger_exponent)?,
+        macd_exponent: dec(row.macd_exponent)?,
+        rsi_exponent: dec(row.rsi_exponent)?,
+        vwap_exponent: dec(row.vwap_exponent)?,
+        ichimoku_exponent: dec(row.ichimoku_exponent)?,
+        selling_exponent: dec(row.selling_exponent)?,
+        api_key_encrypted: row.api_key_encrypted,
+        secret_key_encrypted: row.secret_key_encrypted,
+        passphrase_encrypted: row.passphrase_encrypted,
+        timeframe: row.timeframe,
+        leverage: row.leverage,
+        margin_type: row.margin_type,
+        position_side: row.position_side,
+        profit: dec(row.profit)?,
+        total_trades: row.total_trades,
+        winning_trades: row.winning_trades,
+        instance_id: row.instance_id,
+        heartbeat_at: row
+            .heartbeat_at
+            .and_then(chrono::DateTime::from_timestamp_millis),
+        lease_expires_at: row
+            .lease_expires_at
+            .and_then(chrono::DateTime::from_timestamp_millis),
+        last_signal_at: row
+            .last_signal_at
+            .and_then(chrono::DateTime::from_timestamp_millis),
+        created_at: chrono::DateTime::from_timestamp_millis(row.created_at)
+            .unwrap_or_else(chrono::Utc::now),
+        updated_at: chrono::DateTime::from_timestamp_millis(row.updated_at)
+            .unwrap_or_else(chrono::Utc::now),
+        indicator_config,
+    })
 }

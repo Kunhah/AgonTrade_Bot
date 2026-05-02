@@ -11,6 +11,13 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+}
+
 pub struct BinanceFuturesBroker {
     client: Client,
     api_key: String,
@@ -106,11 +113,22 @@ impl Broker for BinanceFuturesBroker {
         );
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
+        let bid_price: Decimal = response
+            .get("bidPrice")
+            .and_then(Value::as_str)
+            .ok_or("Binance Futures bookTicker: missing bidPrice")?
+            .parse()?;
+        let ask_price: Decimal = response
+            .get("askPrice")
+            .and_then(Value::as_str)
+            .ok_or("Binance Futures bookTicker: missing askPrice")?
+            .parse()?;
+
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: response["price"].as_str().unwrap().parse()?,
-            bid_price: response["bidPrice"].as_str().unwrap().parse()?,
-            ask_price: response["askPrice"].as_str().unwrap().parse()?,
+            price: (bid_price + ask_price) / Decimal::from(2),
+            bid_price,
+            ask_price,
             volume: Decimal::ZERO,
             timestamp: chrono::Utc::now(),
         })
@@ -145,15 +163,21 @@ impl Broker for BinanceFuturesBroker {
             params.insert("stopPrice".to_string(), stop_price.to_string());
         }
 
+        // The trading API will already have called set_leverage / set_margin_mode
+        // beforehand for derivatives — but we accept either flow.
+
         let response = self.signed_request("order", &mut params).await?;
 
         Ok(OrderResponse {
-            id: response["orderId"].to_string(),
+            id: response
+                .get("orderId")
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: response["executedQty"].as_str().unwrap_or("0").parse()?,
-            price: response["avgPrice"].as_str().unwrap_or("0").parse()?,
+            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO),
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -175,17 +199,19 @@ impl Broker for BinanceFuturesBroker {
 
         let response = self.signed_request("order", &mut params).await?;
 
+        let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
+            "SELL" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
-            side: if response["side"].as_str().unwrap() == "BUY" {
-                OrderSide::Buy
-            } else {
-                OrderSide::Sell
-            },
-            quantity: response["origQty"].as_str().unwrap().parse()?,
-            filled_quantity: response["executedQty"].as_str().unwrap().parse()?,
-            price: response["avgPrice"].as_str().unwrap_or("0").parse()?,
+            side,
+            quantity: parse_str_field(&response, "origQty")
+                .ok_or("Binance Futures get_order: missing origQty")?,
+            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO),
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -197,27 +223,22 @@ impl Broker for BinanceFuturesBroker {
 
         let balances = response
             .as_array()
-            .unwrap()
-            .iter()
-            .map(|balance| AccountBalance {
-                asset: balance["asset"].as_str().unwrap().to_string(),
-                free: balance["availableBalance"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO),
-                locked: balance["balance"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO)
-                    - balance["availableBalance"]
-                        .as_str()
-                        .unwrap()
-                        .parse()
-                        .unwrap_or(Decimal::ZERO),
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|balance| {
+                        let asset = balance.get("asset").and_then(Value::as_str)?.to_string();
+                        let available =
+                            parse_str_field(balance, "availableBalance").unwrap_or(Decimal::ZERO);
+                        let total = parse_str_field(balance, "balance").unwrap_or(Decimal::ZERO);
+                        Some(AccountBalance {
+                            asset,
+                            free: available,
+                            locked: total - available,
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(balances)
     }
@@ -228,49 +249,37 @@ impl Broker for BinanceFuturesBroker {
 
         let positions = response
             .as_array()
-            .unwrap()
-            .iter()
-            .filter(|pos| {
-                pos["positionAmt"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<f64>()
-                    .unwrap_or(0.0)
-                    != 0.0
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|pos| {
+                        let position_amt = parse_str_field(pos, "positionAmt")?;
+                        if position_amt.is_zero() {
+                            return None;
+                        }
+                        let symbol = pos.get("symbol").and_then(Value::as_str)?.to_string();
+                        let side = if position_amt > Decimal::ZERO {
+                            OrderSide::Buy
+                        } else {
+                            OrderSide::Sell
+                        };
+                        Some(Position {
+                            symbol,
+                            side,
+                            size: position_amt.abs(),
+                            entry_price: parse_str_field(pos, "entryPrice")
+                                .unwrap_or(Decimal::ZERO),
+                            mark_price: parse_str_field(pos, "markPrice").unwrap_or(Decimal::ZERO),
+                            unrealized_pnl: parse_str_field(pos, "unRealizedProfit")
+                                .unwrap_or(Decimal::ZERO),
+                            leverage: pos
+                                .get("leverage")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.parse().ok()),
+                        })
+                    })
+                    .collect()
             })
-            .map(|pos| {
-                let position_amt: Decimal = pos["positionAmt"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO);
-                Position {
-                    symbol: pos["symbol"].as_str().unwrap().to_string(),
-                    side: if position_amt > Decimal::ZERO {
-                        OrderSide::Buy
-                    } else {
-                        OrderSide::Sell
-                    },
-                    size: position_amt.abs(),
-                    entry_price: pos["entryPrice"]
-                        .as_str()
-                        .unwrap()
-                        .parse()
-                        .unwrap_or(Decimal::ZERO),
-                    mark_price: pos["markPrice"]
-                        .as_str()
-                        .unwrap()
-                        .parse()
-                        .unwrap_or(Decimal::ZERO),
-                    unrealized_pnl: pos["unRealizedProfit"]
-                        .as_str()
-                        .unwrap()
-                        .parse()
-                        .unwrap_or(Decimal::ZERO),
-                    leverage: Some(pos["leverage"].as_str().unwrap().parse().unwrap_or(1)),
-                }
-            })
-            .collect();
+            .unwrap_or_default();
 
         Ok(positions)
     }
@@ -281,6 +290,29 @@ impl Broker for BinanceFuturesBroker {
         params.insert("leverage".to_string(), leverage.to_string());
 
         self.signed_request("leverage", &mut params).await?;
+        Ok(())
+    }
+
+    async fn set_margin_mode(&self, symbol: &str, margin_mode: MarginMode) -> BrokerResult<()> {
+        let mut params = HashMap::new();
+        params.insert("symbol".to_string(), symbol.to_string());
+        params.insert(
+            "marginType".to_string(),
+            match margin_mode {
+                MarginMode::Isolated => "ISOLATED".to_string(),
+                MarginMode::Cross => "CROSSED".to_string(),
+            },
+        );
+        let resp = self.signed_request("marginType", &mut params).await?;
+        // Binance returns code -4046 ("No need to change margin type") if already set.
+        if let Some(code) = resp["code"].as_i64() {
+            if code != 200 && code != -4046 {
+                let msg = resp["msg"].as_str().unwrap_or("unknown error").to_string();
+                if !msg.to_lowercase().contains("no need to change") {
+                    return Err(format!("Binance set margin type failed: {} (code {})", msg, code).into());
+                }
+            }
+        }
         Ok(())
     }
 

@@ -606,6 +606,33 @@ impl CassandraClient {
                 PRIMARY KEY (user_id, investment_id)
             ) WITH comment = 'On-chain investments for portfolio tracking'
             "#,
+            // Portfolio Holding Overrides - per-user notes / hidden flag for holdings
+            // (sourced holdings get re-upserted on sync, so user-attached metadata
+            // lives in this side table to survive sync writes).
+            r#"
+            CREATE TABLE IF NOT EXISTS portfolio_holding_overrides (
+                user_id uuid,
+                holding_id uuid,
+                notes text,
+                hidden boolean,
+                created_at timestamp,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, holding_id)
+            ) WITH comment = 'User-attached metadata for portfolio holdings (notes, hidden flag)'
+            "#,
+            // User Wallets - links a user to the EVM wallet they have approved on each chain.
+            // The on-chain bot uses (user_id, chain) -> wallet_address as the `swap.sender`
+            // when calling the per-chain Swap contract.
+            r#"
+            CREATE TABLE IF NOT EXISTS user_wallets (
+                user_id uuid,
+                chain text,
+                wallet_address text,
+                linked_at timestamp,
+                PRIMARY KEY (user_id, chain)
+            ) WITH comment = 'Per-chain EVM wallet linked to a user for on-chain trading'
+            "#,
             // Copy Trading Execution History
             r#"
             CREATE TABLE IF NOT EXISTS copy_trade_executions (
@@ -679,9 +706,48 @@ impl CassandraClient {
                 error_message text,
                 created_at timestamp,
                 updated_at timestamp,
-                
+
                 PRIMARY KEY (task_id)
             ) WITH comment = 'Trade execution tasks'
+            "#,
+            // Rebalance plans - dynamic portfolio reallocation across multiple symbols
+            r#"
+            CREATE TABLE IF NOT EXISTS rebalance_plans (
+                user_id uuid,
+                plan_id uuid,
+                bot_id uuid,
+                name text,
+                quote_asset text,
+                targets text,
+                drift_threshold decimal,
+                min_trade_value decimal,
+                cooldown_seconds int,
+                is_active boolean,
+                last_rebalanced_at timestamp,
+                last_check_at timestamp,
+                last_error text,
+                created_at timestamp,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, plan_id)
+            ) WITH comment = 'Dynamic portfolio rebalance plans (multi-symbol target weights)'
+            "#,
+            // Rebalance event history - one row per check/execute, descending in time
+            r#"
+            CREATE TABLE IF NOT EXISTS rebalance_events (
+                plan_id uuid,
+                created_at timestamp,
+                event_id uuid,
+                user_id uuid,
+                event_type text,
+                total_value decimal,
+                drift text,
+                orders text,
+                error text,
+
+                PRIMARY KEY (plan_id, created_at, event_id)
+            ) WITH CLUSTERING ORDER BY (created_at DESC, event_id DESC)
+              AND comment = 'Rebalance plan execution history (drift snapshot + per-symbol orders)'
             "#,
             // Lead profile for registered users (score snapshot + engagement counters)
             r#"
@@ -950,6 +1016,7 @@ impl CassandraClient {
         self.ensure_portfolio_onchain_columns().await?;
         self.ensure_portfolio_source_columns().await?;
         self.ensure_copy_trading_columns().await?;
+        self.ensure_trading_bots_chain_column().await?;
         self.optimize_table_options().await?;
 
         // Create index on id for single-column lookups.
@@ -1060,6 +1127,24 @@ impl CassandraClient {
                 return Err(err).context("Failed to add chain column to portfolio_sources");
             }
             info!("portfolio_sources.chain column already exists, skipping alter");
+        }
+        Ok(())
+    }
+
+    async fn ensure_trading_bots_chain_column(&self) -> Result<()> {
+        if let Err(err) = self
+            .session
+            .query_unpaged("ALTER TABLE trading_bots ADD chain text", &[])
+            .await
+        {
+            let msg = err.to_string();
+            let already_exists = msg.contains("already exists")
+                || msg.contains("conflicts")
+                || msg.contains("was already defined");
+            if !already_exists {
+                return Err(err).context("Failed to add chain column to trading_bots");
+            }
+            info!("trading_bots.chain column already exists, skipping alter");
         }
         Ok(())
     }

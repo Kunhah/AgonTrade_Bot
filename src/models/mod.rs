@@ -8,6 +8,7 @@ pub mod limit_orders;
 pub mod dca;
 pub mod sniper;
 pub mod portfolio;
+pub mod rebalance;
 
 pub use user::*;
 pub use trading_bot::*;
@@ -19,3 +20,4 @@ pub use limit_orders::*;
 pub use dca::*;
 pub use sniper::*;
 pub use portfolio::*;
+pub use rebalance::*;

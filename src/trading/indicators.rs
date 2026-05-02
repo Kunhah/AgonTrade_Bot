@@ -23,6 +23,7 @@ pub struct PivotPoints {
 #[derive(Debug, Clone)]
 pub struct TechnicalIndicatorCalculator {
     pub prices: VecDeque<Decimal>,
+    pub opens: VecDeque<Decimal>,
     pub volumes: VecDeque<Decimal>,
     pub highs: VecDeque<Decimal>,
     pub lows: VecDeque<Decimal>,
@@ -38,6 +39,7 @@ impl Default for TechnicalIndicatorCalculator {
     fn default() -> Self {
         Self {
             prices: VecDeque::new(),
+            opens: VecDeque::new(),
             volumes: VecDeque::new(),
             highs: VecDeque::new(),
             lows: VecDeque::new(),
@@ -64,8 +66,9 @@ impl TechnicalIndicatorCalculator {
         Some(deque.range(start..).copied())
     }
 
-    pub fn add_price_data(&mut self, price: Decimal, volume: Decimal, high: Decimal, low: Decimal) {
+    pub fn add_price_data(&mut self, open: Decimal, price: Decimal, volume: Decimal, high: Decimal, low: Decimal) {
         self.prices.push_back(price);
+        self.opens.push_back(open);
         self.volumes.push_back(volume);
         self.highs.push_back(high);
         self.lows.push_back(low);
@@ -73,6 +76,7 @@ impl TechnicalIndicatorCalculator {
         // Maintain maximum history
         if self.prices.len() > self.max_history {
             self.prices.pop_front();
+            self.opens.pop_front();
             self.volumes.pop_front();
             self.highs.pop_front();
             self.lows.pop_front();
@@ -230,42 +234,100 @@ impl TechnicalIndicatorCalculator {
         Some(volume_weighted_sum / total_volume)
     }
 
-    // Fixed Ichimoku Cloud calculations
+    // Ichimoku Cloud — properly displaced.
+    // The visible cloud at "now" is computed from data `kijun` periods ago, because Senkou A/B are
+    // plotted `kijun` periods forward. The "future" cloud (computed from today's tenkan/kijun and
+    // today's senkou_b midpoint) is what will appear `kijun` periods ahead — used for Kumo twist.
+    // Chikou is the current close plotted `kijun` periods back; comparing it to price `kijun` ago
+    // is the actionable signal.
     pub fn calculate_ichimoku_cloud(&self, tenkan: usize, kijun: usize, senkou_b: usize) -> Option<IchimokuCloud> {
-        if self.prices.len() < senkou_b.max(kijun).max(tenkan) {
+        let displacement = kijun;
+        let needed = senkou_b.max(kijun).max(tenkan) + displacement;
+        if self.highs.len() < needed || self.lows.len() < needed || self.prices.len() < displacement + 1 {
             return None;
         }
 
-        // Tenkan-sen (Conversion Line) = (Highest High + Lowest Low) / 2 over tenkan periods
-        let tenkan_sen = self.calculate_midpoint(tenkan)?;
+        let tenkan_sen = self.midpoint_ago(tenkan, 0)?;
+        let kijun_sen = self.midpoint_ago(kijun, 0)?;
 
-        // Kijun-sen (Base Line) = (Highest High + Lowest Low) / 2 over kijun periods
-        let kijun_sen = self.calculate_midpoint(kijun)?;
+        let tenkan_displaced = self.midpoint_ago(tenkan, displacement)?;
+        let kijun_displaced = self.midpoint_ago(kijun, displacement)?;
+        let senkou_span_a = (tenkan_displaced + kijun_displaced) / Decimal::from(2);
+        let senkou_span_b = self.midpoint_ago(senkou_b, displacement)?;
 
-        // Senkou Span A (Leading Span A) = (Tenkan-sen + Kijun-sen) / 2, plotted 26 periods ahead
-        let senkou_span_a = (tenkan_sen + kijun_sen) / Decimal::from(2);
+        let senkou_span_a_future = (tenkan_sen + kijun_sen) / Decimal::from(2);
+        let senkou_span_b_future = self.midpoint_ago(senkou_b, 0)?;
 
-        // Senkou Span B (Leading Span B) = (Highest High + Lowest Low) / 2 over senkou_b periods, plotted 26 periods ahead
-        let senkou_span_b = self.calculate_midpoint(senkou_b)?;
-
-        // Chikou Span (Lagging Span) = Current closing price plotted 26 periods behind
         let chikou_span = *self.prices.back()?;
+        let len = self.prices.len();
+        let chikou_reference = self.prices.get(len - 1 - displacement).copied();
 
         Some(IchimokuCloud {
             tenkan_sen,
             kijun_sen,
             senkou_span_a,
             senkou_span_b,
+            senkou_span_a_future,
+            senkou_span_b_future,
             chikou_span,
+            chikou_reference,
             cloud_color: if senkou_span_a > senkou_span_b { "green" } else { "red" }.to_string(),
         })
     }
 
-    fn calculate_midpoint(&self, period: usize) -> Option<Decimal> {
-        let highest_high = Self::latest_window(&self.highs, period)?.max()?;
-        let lowest_low = Self::latest_window(&self.lows, period)?.min()?;
+    fn highest_high_ago(&self, period: usize, offset: usize) -> Option<Decimal> {
+        let len = self.highs.len();
+        if len < period + offset || period == 0 {
+            return None;
+        }
+        let end = len - offset;
+        let start = end - period;
+        self.highs.range(start..end).copied().max()
+    }
 
-        Some((highest_high + lowest_low) / Decimal::from(2))
+    fn lowest_low_ago(&self, period: usize, offset: usize) -> Option<Decimal> {
+        let len = self.lows.len();
+        if len < period + offset || period == 0 {
+            return None;
+        }
+        let end = len - offset;
+        let start = end - period;
+        self.lows.range(start..end).copied().min()
+    }
+
+    fn midpoint_ago(&self, period: usize, offset: usize) -> Option<Decimal> {
+        let h = self.highest_high_ago(period, offset)?;
+        let l = self.lowest_low_ago(period, offset)?;
+        Some((h + l) / Decimal::from(2))
+    }
+
+    pub fn trend_slope(&self, period: usize) -> Option<Decimal> {
+        let len = self.prices.len();
+        if len < period + 1 || period == 0 {
+            return None;
+        }
+        let first = *self.prices.get(len - period - 1)?;
+        let last = *self.prices.back()?;
+        if first == Decimal::ZERO {
+            return None;
+        }
+        Some((last - first) / first)
+    }
+
+    pub fn volume_ratio(&self, period: usize) -> Option<Decimal> {
+        let len = self.volumes.len();
+        if len < period + 1 || period == 0 {
+            return None;
+        }
+        let start = len - period - 1;
+        let end = len - 1;
+        let sum: Decimal = self.volumes.range(start..end).copied().sum();
+        let avg = sum / Decimal::from(period);
+        if avg == Decimal::ZERO {
+            return None;
+        }
+        let current = *self.volumes.back()?;
+        Some(current / avg)
     }
 }
 
@@ -275,46 +337,81 @@ pub struct IchimokuCloud {
     pub kijun_sen: Decimal,
     pub senkou_span_a: Decimal,
     pub senkou_span_b: Decimal,
+    pub senkou_span_a_future: Decimal,
+    pub senkou_span_b_future: Decimal,
     pub chikou_span: Decimal,
+    pub chikou_reference: Option<Decimal>,
     pub cloud_color: String,
 }
 
 impl IchimokuCloud {
+    pub fn cloud_top(&self) -> Decimal {
+        self.senkou_span_a.max(self.senkou_span_b)
+    }
+
+    pub fn cloud_bottom(&self) -> Decimal {
+        self.senkou_span_a.min(self.senkou_span_b)
+    }
+
     pub fn is_bullish_signal(&self, current_price: Decimal) -> bool {
-        // Price above cloud and cloud is green
-        current_price > self.senkou_span_a.max(self.senkou_span_b) && self.cloud_color == "green"
+        current_price > self.cloud_top()
     }
 
     pub fn is_bearish_signal(&self, current_price: Decimal) -> bool {
-        // Price below cloud and cloud is red  
-        current_price < self.senkou_span_a.min(self.senkou_span_b) && self.cloud_color == "red"
+        current_price < self.cloud_bottom()
     }
 
-    pub fn get_signal_strength(&self, current_price: Decimal) -> Decimal {
-        let cloud_top = self.senkou_span_a.max(self.senkou_span_b);
-        let cloud_bottom = self.senkou_span_a.min(self.senkou_span_b);
-        let cloud_thickness = cloud_top - cloud_bottom;
+    pub fn tk_cross_bullish(&self) -> bool {
+        self.tenkan_sen > self.kijun_sen
+    }
 
-        if cloud_thickness == Decimal::ZERO {
+    pub fn tk_cross_bearish(&self) -> bool {
+        self.tenkan_sen < self.kijun_sen
+    }
+
+    pub fn kumo_twist_bullish(&self) -> bool {
+        self.senkou_span_a_future > self.senkou_span_b_future
+    }
+
+    pub fn kumo_twist_bearish(&self) -> bool {
+        self.senkou_span_a_future < self.senkou_span_b_future
+    }
+
+    pub fn chikou_bullish(&self) -> bool {
+        self.chikou_reference.map(|r| self.chikou_span > r).unwrap_or(false)
+    }
+
+    pub fn chikou_bearish(&self) -> bool {
+        self.chikou_reference.map(|r| self.chikou_span < r).unwrap_or(false)
+    }
+
+    // Distance above/below cloud, scaled by the cloud's own price level (so it stays meaningful
+    // across instruments with different absolute prices). Cloud thickness is NOT used as the
+    // denominator — a thin cloud is weak resistance, not a signal amplifier.
+    pub fn get_signal_strength(&self, current_price: Decimal) -> Decimal {
+        let top = self.cloud_top();
+        let bottom = self.cloud_bottom();
+        let mid = (top + bottom) / Decimal::from(2);
+        if mid == Decimal::ZERO {
             return Decimal::ZERO;
         }
-
-        if current_price > cloud_top {
-            // Bullish - strength based on distance above cloud
-            let distance = current_price - cloud_top;
-            (distance / cloud_thickness).min(Decimal::from(2))
-        } else if current_price < cloud_bottom {
-            // Bearish - negative strength based on distance below cloud
-            let distance = cloud_bottom - current_price;
-            -(distance / cloud_thickness).min(Decimal::from(2))
+        // Scale: 1% of cloud midprice = 1.0 strength unit, capped at 2.0
+        let scale = mid * Decimal::from_f64(0.01).unwrap_or(Decimal::ONE);
+        if scale == Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        if current_price > top {
+            ((current_price - top) / scale).min(Decimal::from(2))
+        } else if current_price < bottom {
+            -((bottom - current_price) / scale).min(Decimal::from(2))
         } else {
-            // Inside cloud - neutral with slight bias
-            let position_in_cloud = (current_price - cloud_bottom) / cloud_thickness;
-            if self.cloud_color == "green" {
-                position_in_cloud * Decimal::new(5, 1)
+            // Inside cloud: weak directional bias matching cloud color
+            let bias = if self.cloud_color == "green" {
+                Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO)
             } else {
-                (position_in_cloud - Decimal::ONE) * Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO)
-            }
+                -Decimal::from_f64(0.15).unwrap_or(Decimal::ZERO)
+            };
+            bias
         }
     }
 }
@@ -696,126 +793,139 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn recognize_candle_pattern(&self) -> Option<&'static str> {
-        if self.prices.len() < 2 || self.highs.len() < 2 || self.lows.len() < 2 {
+        let len = self.prices.len();
+        if len < 2 || self.opens.len() < 2 || self.highs.len() < 2 || self.lows.len() < 2 {
             return None;
         }
 
-        let len = self.prices.len();
+        let eps = Decimal::from_f64(0.00000001).unwrap_or(Decimal::ONE);
         let close = *self.prices.get(len - 1)?;
-        let open = *self.prices.get(len - 2)?;
+        let open = *self.opens.get(self.opens.len() - 1)?;
         let high = *self.highs.back()?;
         let low = *self.lows.back()?;
         let body = (close - open).abs();
-        let range = (high - low).max(Decimal::from_f64(0.00000001).unwrap_or(Decimal::ONE));
+        let range = (high - low).max(eps);
         let upper_shadow = high - close.max(open);
         let lower_shadow = close.min(open) - low;
-        let small_body = body <= range * Decimal::from_f64(0.2).unwrap_or(Decimal::ZERO);
-        let long_body = body >= range * Decimal::from_f64(0.55).unwrap_or(Decimal::ZERO);
+        let small_body = body <= range * Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+        let long_body = body >= range * Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO);
+        let bullish = close > open;
+        let bearish = close < open;
 
         let prev_close = *self.prices.get(len - 2)?;
-        let prev_open = if len >= 3 {
-            *self.prices.get(len - 3)?
-        } else {
-            prev_close
-        };
+        let prev_open = *self.opens.get(self.opens.len() - 2)?;
         let prev_high = *self.highs.get(self.highs.len() - 2)?;
         let prev_low = *self.lows.get(self.lows.len() - 2)?;
         let prev_body = (prev_close - prev_open).abs();
-        let prev_range =
-            (prev_high - prev_low).max(Decimal::from_f64(0.00000001).unwrap_or(Decimal::ONE));
-        let prev_small_body = prev_body <= prev_range * Decimal::from_f64(0.25).unwrap_or(Decimal::ZERO);
-        let bullish = close > open;
-        let bearish = close < open;
+        let prev_range = (prev_high - prev_low).max(eps);
         let prev_bullish = prev_close > prev_open;
         let prev_bearish = prev_close < prev_open;
+        let prev_body_top = prev_open.max(prev_close);
+        let prev_body_bottom = prev_open.min(prev_close);
+        let prev_mid = (prev_open + prev_close) / Decimal::from(2);
 
-        if small_body && upper_shadow <= range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)
-            && lower_shadow <= range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)
-        {
+        // Doji: tiny body relative to range
+        if body <= range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO) {
             return Some("Doji");
         }
 
-        if small_body && lower_shadow >= body * Decimal::from(2) && upper_shadow <= body.max(range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)) {
+        // Hammer / Hanging Man: small body, long lower shadow (>= 2x body), tiny upper shadow.
+        // Same shape — context (prior trend) decides which.
+        if small_body
+            && lower_shadow >= body * Decimal::from(2)
+            && upper_shadow <= body
+        {
+            if prev_bullish {
+                return Some("HangingManLike");
+            }
             return Some("HammerLike");
         }
 
-        if small_body && upper_shadow >= body * Decimal::from(2) && lower_shadow <= body.max(range * Decimal::from_f64(0.1).unwrap_or(Decimal::ZERO)) {
+        // Shooting Star: small body, long upper shadow, tiny lower shadow
+        if small_body
+            && upper_shadow >= body * Decimal::from(2)
+            && lower_shadow <= body
+        {
             return Some("ShootingStarLike");
         }
 
-        if bullish && small_body && lower_shadow >= body * Decimal::from(2) && prev_bullish {
-            return Some("HangingManLike");
-        }
-
-        if bullish && long_body && prev_bearish && open <= prev_close && close >= prev_open {
+        // Engulfing — strict body containment, opposite direction, current body must be long
+        if bullish && long_body && prev_bearish
+            && open < prev_close && close > prev_open
+        {
             return Some("BullishEngulfingLike");
         }
-
-        if bearish && long_body && prev_bullish && open >= prev_close && close <= prev_open {
+        if bearish && long_body && prev_bullish
+            && open > prev_close && close < prev_open
+        {
             return Some("BearishEngulfingLike");
         }
 
-        if bullish && prev_bearish && close > (prev_open + prev_close) / Decimal::from(2) && open < prev_close {
+        // Piercing Line: gap-down open below prev low, close back above prev midpoint but below prev open
+        if bullish && prev_bearish
+            && open < prev_low
+            && close > prev_mid
+            && close < prev_open
+        {
             return Some("PiercingLineLike");
         }
-
-        if bearish && prev_bullish && close < (prev_open + prev_close) / Decimal::from(2) && open > prev_close {
+        // Dark Cloud Cover: gap-up open above prev high, close back below prev midpoint but above prev open
+        if bearish && prev_bullish
+            && open > prev_high
+            && close < prev_mid
+            && close > prev_open
+        {
             return Some("DarkCloudCoverLike");
         }
 
-        if prev_small_body && bullish && close > prev_high {
-            return Some("BullishHaramiLike");
+        // Harami: prior candle has a real body, current small body fully inside prev's body
+        let prev_real_body = prev_body >= prev_range * Decimal::from_f64(0.3).unwrap_or(Decimal::ZERO);
+        if prev_real_body && small_body
+            && open < prev_body_top && open > prev_body_bottom
+            && close < prev_body_top && close > prev_body_bottom
+        {
+            if prev_bearish {
+                return Some("BullishHaramiLike");
+            }
+            if prev_bullish {
+                return Some("BearishHaramiLike");
+            }
         }
 
-        if prev_small_body && bearish && close < prev_low {
-            return Some("BearishHaramiLike");
-        }
+        // Three-candle patterns
+        if len >= 3 && self.opens.len() >= 3 {
+            let c1_close = *self.prices.get(len - 3)?;
+            let c1_open = *self.opens.get(self.opens.len() - 3)?;
+            let c1_body = (c1_close - c1_open).abs();
+            let c1_bearish = c1_close < c1_open;
+            let c1_bullish = c1_close > c1_open;
+            let c1_mid = (c1_open + c1_close) / Decimal::from(2);
+            let middle_small = prev_body
+                <= (c1_body.max(body)) * Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO);
 
-        if len >= 4 {
-            let first_close = *self.prices.get(len - 3)?;
-            let first_open = *self.prices.get(len - 4)?;
-            let second_close = prev_close;
-            let second_open = prev_open;
-            let first_body = (first_close - first_open).abs();
-            let second_body = (second_close - second_open).abs();
-            let first_bearish = first_close < first_open;
-            let first_bullish = first_close > first_open;
-            let second_small = second_body
-                <= (first_body.max(body)) * Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO);
-
-            if first_bearish && second_small && bullish && close > (first_open + first_close) / Decimal::from(2) {
+            // Morning Star: strong bearish c1, small c2, bullish c3 closing above c1 midpoint
+            if c1_bearish && middle_small && bullish && close > c1_mid {
                 return Some("MorningStarLike");
             }
-
-            if first_bullish && second_small && bearish && close < (first_open + first_close) / Decimal::from(2) {
+            if c1_bullish && middle_small && bearish && close < c1_mid {
                 return Some("EveningStarLike");
             }
 
-            if len >= 5 {
-                let c1_open = *self.prices.get(len - 5)?;
-                let c1_close = *self.prices.get(len - 4)?;
-                let c2_open = *self.prices.get(len - 4)?;
-                let c2_close = *self.prices.get(len - 3)?;
-                let c3_open = *self.prices.get(len - 3)?;
-                let c3_close = *self.prices.get(len - 2)?;
-                let three_bullish = c1_close > c1_open
-                    && c2_close > c2_open
-                    && c3_close > c3_open
-                    && c2_close > c1_close
-                    && c3_close > c2_close
-                    && close > prev_close;
-                let three_bearish = c1_close < c1_open
-                    && c2_close < c2_open
-                    && c3_close < c3_open
-                    && c2_close < c1_close
-                    && c3_close < c2_close
-                    && close < prev_close;
-                if three_bullish && bullish {
-                    return Some("ThreeWhiteSoldiersLike");
-                }
-                if three_bearish && bearish {
-                    return Some("ThreeBlackCrowsLike");
-                }
+            // Three White Soldiers / Three Black Crows: three same-color candles, each closing
+            // higher/lower, each opening within prior body
+            let three_bullish = c1_bullish && prev_bullish && bullish
+                && prev_close > c1_close && close > prev_close
+                && prev_open > c1_open && prev_open < c1_close
+                && open > prev_open && open < prev_close;
+            let three_bearish = c1_bearish && prev_bearish && bearish
+                && prev_close < c1_close && close < prev_close
+                && prev_open < c1_open && prev_open > c1_close
+                && open < prev_open && open > prev_close;
+            if three_bullish {
+                return Some("ThreeWhiteSoldiersLike");
+            }
+            if three_bearish {
+                return Some("ThreeBlackCrowsLike");
             }
         }
 

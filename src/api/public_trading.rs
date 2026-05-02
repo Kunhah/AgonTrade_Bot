@@ -178,9 +178,10 @@ pub async fn get_gas_prices() -> Json<Value> {
 pub async fn estimate_transaction_cost(
     Json(request): Json<QuickSwapRequest>,
 ) -> Result<Json<Value>, StatusCode> {
+    // Literals parse infallibly; fall back to ZERO on the impossible-path instead of unwrapping.
     let gas_cost_usd = match request.chain_type.as_str() {
-        "evm" => Decimal::from_str("5.00").unwrap(),
-        "solana" => Decimal::from_str("0.01").unwrap(),
+        "evm" => Decimal::from_str("5.00").unwrap_or(Decimal::ZERO),
+        "solana" => Decimal::from_str("0.01").unwrap_or(Decimal::ZERO),
         _ => Decimal::ZERO,
     };
 

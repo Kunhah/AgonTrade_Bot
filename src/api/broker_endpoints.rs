@@ -92,18 +92,63 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                 BrokerType::KuCoin => (
                     "KuCoin".to_string(),
                     "kucoin".to_string(),
-                    vec!["api_key".to_string(), "secret_key".to_string()],
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
                 ),
                 BrokerType::CoinEx => (
                     "CoinEx".to_string(),
                     "coinex".to_string(),
                     vec!["api_key".to_string(), "secret_key".to_string()],
                 ),
+                BrokerType::CoinW => (
+                    "CoinW".to_string(),
+                    "coinw".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::MEXC => (
+                    "MEXC".to_string(),
+                    "mexc".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::OKX => (
+                    "OKX".to_string(),
+                    "okx".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
                 BrokerType::PancakeSwap => {
-                    ("PancakeSwap".to_string(), "pancakeswap".to_string(), vec![])
+                    ("PancakeSwap (legacy)".to_string(), "pancakeswap".to_string(), vec![])
                 }
-                BrokerType::SushiSwap => ("SushiSwap".to_string(), "sushiswap".to_string(), vec![]),
-                BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),
+                BrokerType::SushiSwap => (
+                    "SushiSwap (legacy)".to_string(),
+                    "sushiswap".to_string(),
+                    vec![],
+                ),
+                // The OnChain broker is the canonical user-funded path: users approve their tokens
+                // to the chain's Swap.sol contract and the bot calls BatchSwap on their behalf.
+                // Required field "chain" is enforced at bot creation (see trading_bots.rs / bot_form.rs).
+                BrokerType::OnChain => (
+                    "On-Chain (Polygon)".to_string(),
+                    "onchain".to_string(),
+                    vec!["chain".to_string()],
+                ),
+                BrokerType::Bybit => (
+                    "Bybit".to_string(),
+                    "bybit".to_string(),
+                    vec!["api_key".to_string(), "secret_key".to_string()],
+                ),
+                BrokerType::GmxV2 => (
+                    "GMX V2 (on-chain perps)".to_string(),
+                    "gmx_v2".to_string(),
+                    vec!["wallet_address".to_string()],
+                ),
+                BrokerType::KrakenFutures => unreachable!("unsupported brokers must not be advertised"),
             };
 
             BrokerInfo {
@@ -121,12 +166,23 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
     Ok(Json(SupportedBrokersResponse { brokers }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OnChainSymbolsQuery {
+    pub chain: Option<String>,
+}
+
 /// Get available trading symbols for a broker
 pub async fn get_broker_symbols(
     Query(query): Query<GetSymbolsQuery>,
     Extension(user): Extension<User>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     // Validate authentication
+
+    // OnChain symbols are derived from the configured token registry for the requested chain.
+    if query.broker_type.eq_ignore_ascii_case("onchain") {
+        let chain = std::env::var("ONCHAIN_DEFAULT_CHAIN").unwrap_or_else(|_| "polygon".to_string());
+        return list_onchain_symbols(&chain).map(Json);
+    }
 
     // Parse broker type
     let broker_type: BrokerType = match query.broker_type.as_str() {
@@ -136,8 +192,13 @@ pub async fn get_broker_symbols(
         "kraken" => BrokerType::Kraken,
         "kucoin" => BrokerType::KuCoin,
         "coinex" => BrokerType::CoinEx,
+        "coinw" => BrokerType::CoinW,
+        "mexc" => BrokerType::MEXC,
+        "okx" => BrokerType::OKX,
+        "bybit" => BrokerType::Bybit,
         "pancakeswap" => BrokerType::PancakeSwap,
         "sushiswap" => BrokerType::SushiSwap,
+        "gmx" | "gmx_v2" | "gmxv2" => BrokerType::GmxV2,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
@@ -149,6 +210,7 @@ pub async fn get_broker_symbols(
         passphrase: Some("dummy".to_string()),
         is_testnet: query.is_testnet.unwrap_or(false),
         onchain: None,
+        gmx_chain_id: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -160,6 +222,38 @@ pub async fn get_broker_symbols(
         Ok(symbols) => Ok(Json(symbols)),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
+}
+
+/// Endpoint backing the bot-creation form's symbol picker for on-chain bots.
+/// Returns every "BASE/QUOTE" combination derivable from the chain's configured token registry.
+pub async fn get_onchain_symbols(
+    Query(query): Query<OnChainSymbolsQuery>,
+    Extension(_user): Extension<User>,
+) -> Result<Json<Vec<String>>, StatusCode> {
+    let chain = query
+        .chain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("polygon");
+    list_onchain_symbols(chain).map(Json)
+}
+
+fn list_onchain_symbols(chain: &str) -> Result<Vec<String>, StatusCode> {
+    let cfg = crate::web3::ChainOnChainConfig::load(chain).map_err(|err| {
+        tracing::warn!("on-chain symbols unavailable for {chain}: {err}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+    let mut symbols = Vec::new();
+    for base in &cfg.tokens {
+        for quote in &cfg.tokens {
+            if base.symbol.eq_ignore_ascii_case(&quote.symbol) {
+                continue;
+            }
+            symbols.push(format!("{}/{}", base.symbol.to_uppercase(), quote.symbol.to_uppercase()));
+        }
+    }
+    Ok(symbols)
 }
 
 /// Get current market data for a symbol
@@ -177,8 +271,13 @@ pub async fn get_market_data(
         "kraken" => BrokerType::Kraken,
         "kucoin" => BrokerType::KuCoin,
         "coinex" => BrokerType::CoinEx,
+        "coinw" => BrokerType::CoinW,
+        "mexc" => BrokerType::MEXC,
+        "okx" => BrokerType::OKX,
+        "bybit" => BrokerType::Bybit,
         "pancakeswap" => BrokerType::PancakeSwap,
         "sushiswap" => BrokerType::SushiSwap,
+        "gmx" | "gmx_v2" | "gmxv2" => BrokerType::GmxV2,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
@@ -190,6 +289,7 @@ pub async fn get_market_data(
         passphrase: Some("dummy".to_string()),
         is_testnet: query.is_testnet.unwrap_or(false),
         onchain: None,
+        gmx_chain_id: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -197,7 +297,8 @@ pub async fn get_market_data(
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    match broker.get_market_data(&query.symbol).await {
+    let symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &query.symbol);
+    match broker.get_market_data(&symbol).await {
         Ok(data) => Ok(Json(data)),
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -237,6 +338,7 @@ pub async fn set_leverage(
         passphrase: None,
         is_testnet: request.is_testnet.unwrap_or(false),
         onchain: None,
+        gmx_chain_id: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {
@@ -275,6 +377,7 @@ pub async fn get_positions(
         passphrase: None,
         is_testnet: query.is_testnet.unwrap_or(false),
         onchain: None,
+        gmx_chain_id: None,
     };
 
     let broker = match BrokerFactory::create_broker(config) {

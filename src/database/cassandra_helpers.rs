@@ -281,3 +281,34 @@ pub struct BotRow {
     pub secret_key_encrypted: Option<String>,
     pub passphrase_encrypted: Option<String>,
 }
+
+#[derive(Debug, Clone, DeserializeRow)]
+pub struct PortfolioHoldingOverrideRow {
+    pub user_id: Uuid,
+    pub holding_id: Uuid,
+    pub notes: Option<String>,
+    pub hidden: Option<bool>,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, DeserializeRow)]
+pub struct RebalancePlanRow {
+    pub user_id: Uuid,
+    pub plan_id: Uuid,
+    pub bot_id: Uuid,
+    pub name: String,
+    pub quote_asset: String,
+    /// JSON-encoded `Vec<RebalanceTarget>`. Held as text because Cassandra
+    /// UDTs add migration overhead we don't need for one read site.
+    pub targets: String,
+    pub drift_threshold: CqlDecimal,
+    pub min_trade_value: CqlDecimal,
+    pub cooldown_seconds: i32,
+    pub is_active: bool,
+    pub last_rebalanced_at: Option<i64>,
+    pub last_check_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: Option<i64>,
+}

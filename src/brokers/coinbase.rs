@@ -11,6 +11,13 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse().ok())
+}
+
 pub struct CoinbaseBroker {
     client: Client,
     api_key: String,
@@ -86,12 +93,19 @@ impl Broker for CoinbaseBroker {
         let url = format!("{}/products/{}/ticker", self.base_url, symbol);
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
+        let price = parse_str_field(&response, "price")
+            .ok_or("Coinbase ticker: missing price")?;
+        let bid_price = parse_str_field(&response, "bid")
+            .ok_or("Coinbase ticker: missing bid")?;
+        let ask_price = parse_str_field(&response, "ask")
+            .ok_or("Coinbase ticker: missing ask")?;
+
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: response["price"].as_str().unwrap().parse()?,
-            bid_price: response["bid"].as_str().unwrap().parse()?,
-            ask_price: response["ask"].as_str().unwrap().parse()?,
-            volume: response["volume"].as_str().unwrap().parse()?,
+            price,
+            bid_price,
+            ask_price,
+            volume: parse_str_field(&response, "volume").unwrap_or(Decimal::ZERO),
             timestamp: chrono::Utc::now(),
         })
     }
@@ -137,13 +151,25 @@ impl Broker for CoinbaseBroker {
 
         let json: Value = response.json().await?;
 
+        let id = json
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                let err = json
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing id");
+                format!("Coinbase place_order: {err}")
+            })?
+            .to_string();
+
         Ok(OrderResponse {
-            id: json["id"].as_str().unwrap().to_string(),
+            id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
-            price: json["price"].as_str().unwrap_or("0").parse()?,
+            filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -185,17 +211,23 @@ impl Broker for CoinbaseBroker {
 
         let json: Value = response.json().await?;
 
+        let symbol = json
+            .get("product_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let side = match json.get("side").and_then(Value::as_str).unwrap_or("buy") {
+            "sell" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+
         Ok(OrderResponse {
             id: order_id.to_string(),
-            symbol: json["product_id"].as_str().unwrap().to_string(),
-            side: if json["side"].as_str().unwrap() == "buy" {
-                OrderSide::Buy
-            } else {
-                OrderSide::Sell
-            },
-            quantity: json["size"].as_str().unwrap().parse()?,
-            filled_quantity: json["filled_size"].as_str().unwrap_or("0").parse()?,
-            price: json["price"].as_str().unwrap_or("0").parse()?,
+            symbol,
+            side,
+            quantity: parse_str_field(&json, "size").unwrap_or(Decimal::ZERO),
+            filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
+            price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -221,22 +253,20 @@ impl Broker for CoinbaseBroker {
 
         let balances = json
             .as_array()
-            .unwrap()
-            .iter()
-            .map(|account| AccountBalance {
-                asset: account["currency"].as_str().unwrap().to_string(),
-                free: account["available"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO),
-                locked: account["hold"]
-                    .as_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap_or(Decimal::ZERO),
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|account| {
+                        let asset =
+                            account.get("currency").and_then(Value::as_str)?.to_string();
+                        Some(AccountBalance {
+                            asset,
+                            free: parse_str_field(account, "available").unwrap_or(Decimal::ZERO),
+                            locked: parse_str_field(account, "hold").unwrap_or(Decimal::ZERO),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(balances)
     }
@@ -273,24 +303,38 @@ impl Broker for CoinbaseBroker {
 
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
+        // Coinbase candles are returned as arrays of NUMBERS:
+        // [time, low, high, open, close, volume]. Don't try to coerce to str.
+        let parse_dec = |v: &Value| -> Option<Decimal> {
+            v.as_f64()
+                .and_then(Decimal::from_f64_retain)
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        };
+
         let klines = response
             .as_array()
-            .unwrap()
-            .iter()
-            .take(limit.unwrap_or(500) as usize)
-            .map(|candle| {
-                let c = candle.as_array().unwrap();
-                Kline {
-                    open_time: c[0].as_i64().unwrap() * 1000,
-                    low: c[1].as_str().unwrap().parse().unwrap(),
-                    high: c[2].as_str().unwrap().parse().unwrap(),
-                    open: c[3].as_str().unwrap().parse().unwrap(),
-                    close: c[4].as_str().unwrap().parse().unwrap(),
-                    volume: c[5].as_str().unwrap().parse().unwrap(),
-                    close_time: (c[0].as_i64().unwrap() + granularity) * 1000,
-                }
+            .map(|arr| {
+                arr.iter()
+                    .take(limit.unwrap_or(500) as usize)
+                    .filter_map(|candle| {
+                        let c = candle.as_array()?;
+                        if c.len() < 6 {
+                            return None;
+                        }
+                        let open_time = c[0].as_i64()?;
+                        Some(Kline {
+                            open_time: open_time * 1000,
+                            low: parse_dec(&c[1])?,
+                            high: parse_dec(&c[2])?,
+                            open: parse_dec(&c[3])?,
+                            close: parse_dec(&c[4])?,
+                            volume: parse_dec(&c[5])?,
+                            close_time: (open_time + granularity) * 1000,
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(klines)
     }

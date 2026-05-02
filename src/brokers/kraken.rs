@@ -1,4 +1,5 @@
 use crate::brokers::http_client::build_low_latency_client;
+use crate::brokers::symbols::kraken_rest_symbol;
 use crate::brokers::traits::*;
 use crate::brokers::websocket_manager::*;
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use rust_decimal::prelude::FromPrimitive;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
+use std::str::FromStr;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -18,6 +20,17 @@ pub struct KrakenBroker {
     api_key: String,
     secret_key: String,
     base_url: String,
+}
+
+/// Surface Kraken's `error` array as an Err instead of falling through to a
+/// missing-key panic on the result side.
+fn check_kraken_error(value: &Value) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if let Some(errs) = value.get("error").and_then(Value::as_array) {
+        if !errs.is_empty() {
+            return Err(format!("Kraken error: {errs:?}").into());
+        }
+    }
+    Ok(())
 }
 
 impl KrakenBroker {
@@ -59,28 +72,60 @@ impl Broker for KrakenBroker {
         let url = format!("{}/0/public/AssetPairs", self.base_url);
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        let symbols = response["result"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|s| s.clone())
-            .collect();
+        check_kraken_error(&response)?;
+
+        let symbols = response
+            .get("result")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
 
         Ok(symbols)
     }
 
     async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
-        let url = format!("{}/0/public/Ticker?pair={}", self.base_url, symbol);
+        let rest_symbol = kraken_rest_symbol(symbol);
+        let url = format!("{}/0/public/Ticker?pair={}", self.base_url, rest_symbol);
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        let data = &response["result"][symbol];
+        check_kraken_error(&response)?;
+
+        // Kraken rekeys results by altname (e.g. XBTUSDT -> XXBTZUSDT). Look up
+        // by the requested key first; fall back to the first object value if
+        // missing. Only one pair was queried, so taking the first value is safe.
+        let result = response
+            .get("result")
+            .ok_or("Kraken Ticker: missing `result`")?;
+        let data = result
+            .get(&rest_symbol)
+            .or_else(|| result.get(symbol))
+            .or_else(|| {
+                result
+                    .as_object()
+                    .and_then(|m| m.values().next())
+            })
+            .ok_or_else(|| format!("Kraken Ticker: no data for {symbol}"))?;
+
+        let parse = |path: &[&str]| -> Result<Decimal, Box<dyn std::error::Error + Send + Sync>> {
+            let mut node = data;
+            for segment in path {
+                node = node
+                    .get(*segment)
+                    .or_else(|| segment.parse::<usize>().ok().and_then(|i| node.get(i)))
+                    .ok_or_else(|| format!("Kraken Ticker: missing field {segment}"))?;
+            }
+            let s = node
+                .as_str()
+                .ok_or_else(|| format!("Kraken Ticker: field {path:?} not a string"))?;
+            Ok(Decimal::from_str(s)?)
+        };
 
         Ok(MarketData {
             symbol: symbol.to_string(),
-            price: data["c"][0].as_str().unwrap().parse()?,
-            bid_price: data["b"][0].as_str().unwrap().parse()?,
-            ask_price: data["a"][0].as_str().unwrap().parse()?,
-            volume: data["v"][1].as_str().unwrap().parse()?,
+            price: parse(&["c", "0"])?,
+            bid_price: parse(&["b", "0"])?,
+            ask_price: parse(&["a", "0"])?,
+            volume: parse(&["v", "1"])?,
             timestamp: chrono::Utc::now(),
         })
     }
@@ -96,8 +141,9 @@ impl Broker for KrakenBroker {
             .to_string();
         let urlpath = "/0/private/AddOrder";
 
+        let pair = kraken_rest_symbol(&order.symbol);
         let mut params = HashMap::new();
-        params.insert("pair", order.symbol.as_str());
+        params.insert("pair", pair.as_str());
         params.insert(
             "type",
             match order.side {
@@ -144,7 +190,14 @@ impl Broker for KrakenBroker {
 
         let json: Value = response.json().await?;
 
-        let txid = json["result"]["txid"][0].as_str().unwrap();
+        check_kraken_error(&json)?;
+
+        let txid = json
+            .get("result")
+            .and_then(|v| v.get("txid"))
+            .and_then(|v| v.get(0))
+            .and_then(Value::as_str)
+            .ok_or("Kraken AddOrder: missing result.txid[0]")?;
 
         Ok(OrderResponse {
             id: txid.to_string(),
@@ -207,19 +260,46 @@ impl Broker for KrakenBroker {
             .await?;
 
         let json: Value = response.json().await?;
-        let order_data = &json["result"][order_id];
+        check_kraken_error(&json)?;
+
+        // Kraken QueryOrders returns `result.<txid>` keyed by the txid we
+        // requested. If the order isn't known (expired/cancelled/typo), the
+        // map is empty — fall back to the first entry instead of panicking.
+        let result = json
+            .get("result")
+            .ok_or("Kraken QueryOrders: missing `result`")?;
+        let order_data = result
+            .get(order_id)
+            .or_else(|| result.as_object().and_then(|m| m.values().next()))
+            .ok_or_else(|| format!("Kraken QueryOrders: no entry for {order_id}"))?;
+
+        let descr = order_data
+            .get("descr")
+            .ok_or("Kraken QueryOrders: missing descr")?;
+        let pair = descr
+            .get("pair")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let side = match descr.get("type").and_then(Value::as_str).unwrap_or("buy") {
+            "sell" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+        let parse_dec = |key: &str| -> Decimal {
+            order_data
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|s| Decimal::from_str(s).ok())
+                .unwrap_or(Decimal::ZERO)
+        };
 
         Ok(OrderResponse {
             id: order_id.to_string(),
-            symbol: order_data["descr"]["pair"].as_str().unwrap().to_string(),
-            side: if order_data["descr"]["type"].as_str().unwrap() == "buy" {
-                OrderSide::Buy
-            } else {
-                OrderSide::Sell
-            },
-            quantity: order_data["vol"].as_str().unwrap().parse()?,
-            filled_quantity: order_data["vol_exec"].as_str().unwrap().parse()?,
-            price: order_data["price"].as_str().unwrap_or("0").parse()?,
+            symbol: pair,
+            side,
+            quantity: parse_dec("vol"),
+            filled_quantity: parse_dec("vol_exec"),
+            price: parse_dec("price"),
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -248,17 +328,24 @@ impl Broker for KrakenBroker {
             .await?;
 
         let json: Value = response.json().await?;
+        check_kraken_error(&json)?;
 
-        let balances = json["result"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(asset, balance)| AccountBalance {
-                asset: asset.clone(),
-                free: balance.as_str().unwrap().parse().unwrap_or(Decimal::ZERO),
-                locked: Decimal::ZERO, // Kraken doesn't separate locked funds in balance endpoint
+        let balances = json
+            .get("result")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(asset, balance)| AccountBalance {
+                        asset: asset.clone(),
+                        free: balance
+                            .as_str()
+                            .and_then(|s| Decimal::from_str(s).ok())
+                            .unwrap_or(Decimal::ZERO),
+                        locked: Decimal::ZERO,
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
 
         Ok(balances)
     }
@@ -289,30 +376,74 @@ impl Broker for KrakenBroker {
             _ => "60",
         };
 
+        let rest_symbol = kraken_rest_symbol(symbol);
         let url = format!(
             "{}/0/public/OHLC?pair={}&interval={}",
-            self.base_url, symbol, interval_value
+            self.base_url, rest_symbol, interval_value
         );
 
         let response: Value = self.client.get(&url).send().await?.json().await?;
 
-        let data = response["result"][symbol].as_array().unwrap();
-        let klines = data
-            .iter()
-            .take(limit.unwrap_or(500) as usize)
-            .map(|kline| {
-                let k = kline.as_array().unwrap();
-                Kline {
-                    open_time: k[0].as_i64().unwrap() * 1000,
-                    open: k[1].as_str().unwrap().parse().unwrap(),
-                    high: k[2].as_str().unwrap().parse().unwrap(),
-                    low: k[3].as_str().unwrap().parse().unwrap(),
-                    close: k[4].as_str().unwrap().parse().unwrap(),
-                    volume: k[6].as_str().unwrap().parse().unwrap(),
-                    close_time: (k[0].as_i64().unwrap() + 60) * 1000, // Approximate close time
-                }
+        // Kraken returns OHLC keyed under its canonical symbol, not what you
+        // asked for: e.g. requesting `XBTUSD` returns data under `XXBTZUSD`.
+        // Look up the requested symbol first; if missing, take the first
+        // array-valued key under `result` (skipping `last`, which is a scalar
+        // cursor). If the response carries an `error` array, surface that
+        // instead of panicking.
+        if let Some(errs) = response.get("error").and_then(|v| v.as_array()) {
+            if !errs.is_empty() {
+                return Err(format!("Kraken OHLC error for {symbol}: {errs:?}").into());
+            }
+        }
+        let result = response.get("result").ok_or_else(|| {
+            format!("Kraken OHLC response missing `result` for {symbol}")
+        })?;
+        let data = result
+            .get(&rest_symbol)
+            .and_then(|v| v.as_array())
+            .or_else(|| result.get(symbol).and_then(|v| v.as_array()))
+            .or_else(|| {
+                result
+                    .as_object()
+                    .and_then(|m| {
+                        m.iter()
+                            .find(|(k, v)| k.as_str() != "last" && v.is_array())
+                            .and_then(|(_, v)| v.as_array())
+                    })
             })
-            .collect();
+            .ok_or_else(|| format!("Kraken OHLC: no array data for {symbol}"))?;
+
+        let mut klines = Vec::with_capacity(data.len().min(limit.unwrap_or(500) as usize));
+        for entry in data.iter().take(limit.unwrap_or(500) as usize) {
+            let k = match entry.as_array() {
+                Some(arr) if arr.len() >= 7 => arr,
+                _ => continue,
+            };
+            let open_time = k[0].as_i64().unwrap_or(0);
+            let parse_field = |idx: usize| -> Option<Decimal> {
+                k.get(idx)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Decimal::from_str(s).ok())
+            };
+            let (Some(open), Some(high), Some(low), Some(close), Some(volume)) = (
+                parse_field(1),
+                parse_field(2),
+                parse_field(3),
+                parse_field(4),
+                parse_field(6),
+            ) else {
+                continue;
+            };
+            klines.push(Kline {
+                open_time: open_time * 1000,
+                open,
+                high,
+                low,
+                close,
+                volume,
+                close_time: (open_time + 60) * 1000,
+            });
+        }
 
         Ok(klines)
     }

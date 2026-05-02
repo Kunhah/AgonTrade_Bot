@@ -468,6 +468,9 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "kraken_futures" => Some(BrokerType::KrakenFutures),
         "kucoin" => Some(BrokerType::KuCoin),
         "coinex" => Some(BrokerType::CoinEx),
+        "coinw" => Some(BrokerType::CoinW),
+        "mexc" => Some(BrokerType::MEXC),
+        "okx" => Some(BrokerType::OKX),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         _ => None,
@@ -500,6 +503,7 @@ async fn market_data_ws_connection(mut socket: WebSocket, params: MarketDataWsPa
         passphrase: None,
         is_testnet: false,
         onchain: None,
+        gmx_chain_id: None,
     }) {
         Ok(broker) => broker,
         Err(_) => {

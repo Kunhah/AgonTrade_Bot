@@ -1437,6 +1437,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid 1.22.0",
+ "zeroize",
 ]
 
 [[package]]

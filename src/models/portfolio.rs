@@ -201,3 +201,52 @@ pub struct SyncResponse {
     pub synced_holdings: i32,
     pub errors: Vec<String>,
 }
+
+#[derive(Debug, Deserialize)]
+pub struct UpdatePortfolioSource {
+    pub chain: Option<String>,
+    pub wallet_address: Option<String>,
+    pub exchange_name: Option<String>,
+    pub protocol_name: Option<String>,
+    pub api_key: Option<String>,
+    pub api_secret: Option<String>,
+}
+
+/// Update payload for an on-chain investment.
+///
+/// Identity-ish fields (`chain`, `protocol_name`, `protocol_position_id`,
+/// `asset_symbol`) are intentionally not editable — sync resolves duplicates
+/// by `(chain, protocol, position_id, asset_symbol)` and editing those would
+/// orphan the row on next sync.
+#[derive(Debug, Deserialize)]
+pub struct UpdateOnChainInvestment {
+    pub investment_type: Option<String>,
+    pub token_address: Option<String>,
+    pub amount: Option<Decimal>,
+    pub amount_usd: Option<Decimal>,
+    pub current_value_usd: Option<Decimal>,
+    pub rewards_earned_usd: Option<Decimal>,
+    pub estimated_apy: Option<Decimal>,
+    pub collateral_usd: Option<Decimal>,
+    pub debt_usd: Option<Decimal>,
+    pub liquidation_threshold: Option<Decimal>,
+    pub liquidation_price_usd: Option<Decimal>,
+    pub health_factor: Option<Decimal>,
+    pub status: Option<String>,
+    pub wallet_address: Option<String>,
+    pub tx_hash: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CloseOnChainInvestment {
+    pub final_value_usd: Option<Decimal>,
+    pub realized_pnl_usd: Option<Decimal>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateHoldingOverride {
+    pub notes: Option<String>,
+    pub hidden: Option<bool>,
+}
