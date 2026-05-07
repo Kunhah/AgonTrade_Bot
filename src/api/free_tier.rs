@@ -118,7 +118,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 4,
                 "dca_strategies": 2,
                 "sniper_configs": 1,
-                "performance_fee_bps": 1390,
+                "performance_fee_bps": 1690,
                 "monthly_volume_cap_usd": 5000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -128,7 +128,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     },
                     "performance_tiered": {
                         "label": "Performance Percentage",
-                        "description": "Pay 13.9% of realized profits."
+                        "description": "Pay 16.9% of realized profits."
                     }
                 }
             },
@@ -142,7 +142,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 16,
                 "dca_strategies": 8,
                 "sniper_configs": 2,
-                "performance_fee_bps": 1590,
+                "performance_fee_bps": 1390,
                 "monthly_volume_cap_usd": 8000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -152,7 +152,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     },
                     "performance_tiered": {
                         "label": "Performance Percentage",
-                        "description": "Pay 15.9% of realized profits."
+                        "description": "Pay 13.9% of realized profits."
                     }
                 }
             },
@@ -166,7 +166,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 40,
                 "dca_strategies": 20,
                 "sniper_configs": 4,
-                "performance_fee_bps": 1790,
+                "performance_fee_bps": 990,
                 "monthly_volume_cap_usd": 60000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -176,7 +176,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     },
                     "performance_tiered": {
                         "label": "Performance Percentage",
-                        "description": "Pay 17.9% of realized profits."
+                        "description": "Pay 9.9% of realized profits."
                     }
                 }
             },
@@ -190,7 +190,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 150,
                 "dca_strategies": 80,
                 "sniper_configs": 8,
-                "performance_fee_bps": 1990,
+                "performance_fee_bps": 590,
                 "monthly_volume_cap_usd": 250000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -200,7 +200,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     },
                     "performance_tiered": {
                         "label": "Performance Percentage",
-                        "description": "Pay 19.9% of realized profits."
+                        "description": "Pay 5.9% of realized profits."
                     }
                 }
             },
@@ -214,7 +214,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 500,
                 "dca_strategies": 200,
                 "sniper_configs": 20,
-                "performance_fee_bps": 2190,
+                "performance_fee_bps": 290,
                 "monthly_volume_cap_usd": 1000000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -224,7 +224,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     },
                     "performance_tiered": {
                         "label": "Performance Percentage",
-                        "description": "Pay 21.9% of realized profits."
+                        "description": "Pay 2.9% of realized profits."
                     }
                 }
             },
@@ -313,7 +313,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Basic",
-                "performance_fee_bps": 1390,
+                "performance_fee_bps": 1690,
                 "strategy_access": {
                     "live": ["All core strategies", "Limited strategy stacking"],
                     "roadmap": ["Cross-pair strategies", "Custom strategy uploads"]
@@ -337,7 +337,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Pro",
-                "performance_fee_bps": 1590,
+                "performance_fee_bps": 1390,
                 "strategy_access": {
                     "live": ["Advanced strategy set", "Expanded stacking and tuning"],
                     "roadmap": ["Custom strategy upload pipeline"]
@@ -361,7 +361,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Advanced",
-                "performance_fee_bps": 1790,
+                "performance_fee_bps": 990,
                 "strategy_access": {
                     "live": ["All standard strategies", "Expanded multi-market controls"],
                     "roadmap": ["Arbitrage modules", "Restricted custom uploads"]
@@ -385,7 +385,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "VIP",
-                "performance_fee_bps": 1990,
+                "performance_fee_bps": 590,
                 "strategy_access": {
                     "live": ["Priority access to advanced and experimental strategy set"],
                     "roadmap": ["Marketplace and model fine-tuning workflows"]

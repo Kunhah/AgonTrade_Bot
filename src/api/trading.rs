@@ -18,6 +18,7 @@ use uuid::Uuid;
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 
+use crate::api::billing_tiers::performance_fee_bps_for_tier;
 use crate::api::{AppState, lead_scoring};
 use crate::brokers::{
     factory::{BrokerConfig, BrokerFactory},
@@ -670,18 +671,6 @@ fn is_performance_billing_model(billing_model: &str) -> bool {
             | "performance_user_27_9"
             | "profit_share_user_27_9"
     )
-}
-
-fn default_performance_fee_bps_for_tier(tier: i32) -> i32 {
-    match tier {
-        0 => 0,
-        1 => 1390, // Basic: 13.9%
-        2 => 1590, // Pro: 15.9%
-        3 => 1790, // Advanced: 17.9%
-        4 => 1990, // VIP: 19.9%
-        5 => 2190, // Fund: 21.9%
-        _ => 0,
-    }
 }
 
 fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
@@ -1644,7 +1633,7 @@ pub async fn sell_order(
     let slippage_cost = total_amount * slippage_rate;
     let net_before_performance_fee = gross_profit_loss - fee_cost - slippage_cost;
 
-    let default_bps = default_performance_fee_bps_for_tier(user_billing.tier);
+    let default_bps = performance_fee_bps_for_tier(user_billing.tier);
 
     let effective_bps = if user_billing.performance_fee_bps > 0 {
         user_billing.performance_fee_bps
@@ -2261,16 +2250,6 @@ mod tests {
             usage_today: HashMap::new(),
             last_reset: Utc::now(),
         }
-    }
-
-    #[test]
-    fn tiered_performance_bps_mapping_is_correct() {
-        assert_eq!(default_performance_fee_bps_for_tier(0), 0);
-        assert_eq!(default_performance_fee_bps_for_tier(1), 1390);
-        assert_eq!(default_performance_fee_bps_for_tier(2), 1590);
-        assert_eq!(default_performance_fee_bps_for_tier(3), 1790);
-        assert_eq!(default_performance_fee_bps_for_tier(4), 1990);
-        assert_eq!(default_performance_fee_bps_for_tier(5), 0);
     }
 
     #[test]

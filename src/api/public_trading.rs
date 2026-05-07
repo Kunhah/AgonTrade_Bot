@@ -8,8 +8,13 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 
 use super::AppState;
+use super::billing_tiers::{
+    STARTER_PERFORMANCE_FEE_BPS, performance_fee_percent_for_tier, tiered_performance_summary,
+};
 
-pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee (11.9%)
+/// Default fee surfaced by unauthenticated quote endpoints. Authenticated
+/// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
+pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
 
 #[derive(Debug, Serialize)]
 pub struct FeeInfo {
@@ -88,12 +93,13 @@ static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> =
     Lazy::new(|| serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes"));
 
 pub async fn get_fee_info() -> Json<FeeInfo> {
+    let starter_pct = performance_fee_percent_for_tier(0);
     Json(FeeInfo {
         fee_bps: USER_PERFORMANCE_FEE_BPS,
-        fee_percent: "11.9%".to_string(),
+        fee_percent: starter_pct.to_string(),
         description: "Performance fee collected on realized profits and settled on-chain / platform billing".to_string(),
-        authenticated_users: "Performance billing is tiered: Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%, Fund 21.9%.".to_string(),
-        unauthenticated_users: "Public starter access uses 11.9% performance billing.".to_string(),
+        authenticated_users: tiered_performance_summary().to_string(),
+        unauthenticated_users: format!("Public starter access uses {starter_pct} performance billing."),
     })
 }
 
@@ -188,11 +194,11 @@ pub async fn estimate_transaction_cost(
     Ok(Json(json!({
         "performance_fee": "0",
         "performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "performance_fee_percent": "11.9%",
+        "performance_fee_percent": performance_fee_percent_for_tier(0),
         "estimated_gas_usd": gas_cost_usd.to_string(),
         "total_estimated_cost_usd": gas_cost_usd.to_string(),
         "breakdown": {
-            "performance_fee_description": "Tiered performance fee on realized profits (Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%; enterprise custom).",
+            "performance_fee_description": tiered_performance_summary(),
             "gas_description": "Network gas fees (varies by congestion)"
         }
     })))

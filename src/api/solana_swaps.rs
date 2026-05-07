@@ -8,9 +8,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::AppState;
+use crate::api::billing_tiers::STARTER_PERFORMANCE_FEE_BPS;
 use crate::security::auth::UserInfo;
 
-pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee: 11.9%
+pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
 
 #[derive(Debug, Deserialize)]
 pub struct SwapQuoteRequest {

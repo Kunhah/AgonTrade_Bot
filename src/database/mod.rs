@@ -380,6 +380,46 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    // Migrate users from the old (rising) performance-fee ladder to the new
+    // inverted ladder (higher tier -> lower fee). Only rewrites rows still
+    // pinned to the old per-tier defaults so admin overrides are preserved.
+    // Old -> new:
+    //   tier 0: 1190 -> 1990   (Starter)
+    //   tier 1: 1390 -> 1690   (Basic)
+    //   tier 2: 1590 -> 1390   (Pro)
+    //   tier 3: 1790 ->  990   (Advanced)
+    //   tier 4: 1990 ->  590   (VIP)
+    //   tier 5: 2190 ->  290   (Fund)
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1990 WHERE billing_model = 'performance_tiered' AND tier = 0 AND performance_fee_bps = 1190",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1690 WHERE billing_model = 'performance_tiered' AND tier = 1 AND performance_fee_bps = 1390",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 1390 WHERE billing_model = 'performance_tiered' AND tier = 2 AND performance_fee_bps = 1590",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 990 WHERE billing_model = 'performance_tiered' AND tier = 3 AND performance_fee_bps = 1790",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 590 WHERE billing_model = 'performance_tiered' AND tier = 4 AND performance_fee_bps = 1990",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE users SET performance_fee_bps = 290 WHERE billing_model = 'performance_tiered' AND tier = 5 AND performance_fee_bps = 2190",
+    )
+    .execute(pool)
+    .await?;
     sqlx::query(
         "UPDATE users SET payment_mode = 'autopay', default_payment_method = 'card', allowed_payment_methods = '[\"card\"]'::jsonb WHERE billing_model IN ('performance_tiered', 'performance_custom')",
     )

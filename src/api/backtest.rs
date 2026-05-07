@@ -922,12 +922,14 @@ mod tests {
         );
         println!("==========================================");
 
+        // One case per tier on the inverted ladder (Starter -> Fund).
         let cases = [
-            (1190, 0.119),
-            (1390, 0.139),
-            (1590, 0.159),
-            (1790, 0.179),
-            (1990, 0.199),
+            (1990, 0.199), // Starter
+            (1690, 0.169), // Basic
+            (1390, 0.139), // Pro
+            (990, 0.099),  // Advanced
+            (590, 0.059),  // VIP
+            (290, 0.029),  // Fund
         ];
 
         for (bps, rate) in cases {

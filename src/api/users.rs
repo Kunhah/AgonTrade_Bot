@@ -14,6 +14,7 @@ use sqlx::FromRow;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::api::billing_tiers::performance_fee_bps_for_tier;
 use crate::api::{AppState, lead_scoring};
 use crate::models::CreateUser;
 use crate::security::auth::{Claims, InternalAdminAccess, require_internal_admin};
@@ -322,18 +323,6 @@ fn validate_enterprise_config(config: &Value) -> bool {
     true
 }
 
-fn default_performance_fee_bps_for_tier(tier: i32) -> i32 {
-    match tier {
-        0 => 0,
-        1 => 1390, // Basic: 13.9%
-        2 => 1590, // Pro: 15.9%
-        3 => 1790, // Advanced: 17.9%
-        4 => 1990, // VIP: 19.9%
-        5 => 2190, // Fund: 21.9%
-        _ => 0,
-    }
-}
-
 fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
     match tier {
         0 => Some(Decimal::from(1000)),
@@ -367,7 +356,7 @@ fn billing_profile_for_tier(tier: i32) -> (&'static str, &'static str, &'static 
     let payment_mode = default_payment_mode_for_billing_model(billing_model);
     let default_payment_method = default_payment_method_for_billing_model(billing_model);
     let allowed_payment_methods = default_allowed_payment_methods_for_billing_model(billing_model);
-    let performance_fee_bps = default_performance_fee_bps_for_tier(tier);
+    let performance_fee_bps = performance_fee_bps_for_tier(tier);
     let enterprise_config = default_enterprise_config_for_tier(tier);
     (
         billing_model,
@@ -1188,7 +1177,7 @@ pub async fn admin_update_user(
     };
     let performance_fee_bps_update =
         if performance_fee_bps_update.is_none() && tier_update.is_some() {
-            Some(default_performance_fee_bps_for_tier(target_tier))
+            Some(performance_fee_bps_for_tier(target_tier))
         } else {
             performance_fee_bps_update
         };

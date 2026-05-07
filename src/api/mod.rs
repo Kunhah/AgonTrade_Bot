@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod backtest;
+pub mod billing_tiers;
 pub mod broker_endpoints;
 pub mod business;
 pub mod copy_trading;
@@ -81,7 +82,7 @@ pub fn create_router(
         bot_cache,
     };
     // Create public routes (no authentication required)
-    // Fees can use a tiered performance-fee model (Starter 11.9% -> VIP 19.9%; enterprise custom)
+    // Fees use an inverted tiered performance-fee model (Starter 19.9% -> Fund 2.9%; enterprise custom)
     let public_routes = Router::new()
         .route("/health", get(health_check))
         .route("/api/auth/register", post(free_tier::register_free_tier))

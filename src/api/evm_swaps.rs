@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::AppState;
+use crate::api::billing_tiers::{
+    STARTER_PERFORMANCE_FEE_BPS, performance_fee_percent_for_tier, tiered_performance_summary,
+};
 use crate::security::auth::UserInfo;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -112,7 +115,9 @@ pub struct BuildTxResponse {
     pub fee_amount: String,
 }
 
-pub const USER_PERFORMANCE_FEE_BPS: u16 = 1190; // Starter-tier base performance fee: 11.9%
+/// Default fee surfaced by unauthenticated quote endpoints. Authenticated
+/// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
+pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
 
 pub async fn get_swap_quote(
     Json(request): Json<EvmSwapQuoteRequest>,
@@ -211,8 +216,8 @@ pub async fn get_supported_chains() -> Json<Value> {
             { "name": "Avalanche", "chain_id": 43114, "symbol": "AVAX" }
         ],
         "user_performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "user_performance_fee_percent": "11.9%",
-        "fee_description": "Tiered performance billing on realized profits: Starter 11.9%, Basic 13.9%, Pro 15.9%, Advanced 17.9%, VIP 19.9%; enterprise custom."
+        "user_performance_fee_percent": performance_fee_percent_for_tier(0),
+        "fee_description": tiered_performance_summary(),
     }))
 }
 
