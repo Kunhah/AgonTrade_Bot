@@ -16,7 +16,7 @@ pub mod signer;
 pub mod solana;
 
 pub use evm::EvmChain;
-pub use signer::{EvmSigner, Signer};
+pub use signer::{EvmSigner, Signer, SolanaSigner};
 pub use solana::SolanaChain;
 
 use anyhow::{Context, Result, anyhow};

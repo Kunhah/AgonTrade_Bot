@@ -109,6 +109,17 @@ ethers-contract = "2.0"
 ethers-providers = "2.0"
 ethers-signers = "2.0"
 
+# Solana integration. Used by web3::chains::solana to construct and sign the
+# `swap_via_jupiter` instruction defined in
+# EpochalQuant_Frontend/solana_program/. Pinned to 2.1.x because that's the
+# line that builds clean against modern ethers; 2.0.x has historically
+# clashed with curve25519-dalek versions used by ed25519-dalek 2.x.
+solana-sdk = "2.2"
+solana-client = "2.2"
+spl-token = "7.0"
+spl-associated-token-account = "6.0"
+bs58 = "0.5"
+
 # Hex encoding/decoding for addresses and transaction data (already included above)
 # hex = "0.4"
 
@@ -142,11 +153,3 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
-
-# Solana blockchain integration (TODO: Add for production on-chain swaps)
-# solana-sdk = "2.1"
-# solana-client = "2.1"
-# spl-token = "6.0"
-# anchor-lang = "0.30"
-# anchor-spl = "0.30"
-# pyth-sdk-solana = "0.10" # For price oracles
