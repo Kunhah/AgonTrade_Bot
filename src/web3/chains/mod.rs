@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 /// Chain identifier. EVM chains carry their numeric chain id; Solana is a
 /// single-variant tag because we only target mainnet-beta in this repo.
@@ -206,5 +207,20 @@ impl ChainRegistry {
         let mut v: Vec<String> = self.chains.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// Process-wide singleton, lazily built on first access. Safe to call
+    /// from async contexts; subsequent calls return the same `Arc`. The
+    /// async-init pattern (rather than `once_cell`) is required because
+    /// `ChainRegistry::from_env` does network IO during EVM RPC discovery.
+    pub async fn global() -> Result<Arc<ChainRegistry>> {
+        static REGISTRY: OnceCell<Arc<ChainRegistry>> = OnceCell::const_new();
+        REGISTRY
+            .get_or_try_init(|| async {
+                let r = ChainRegistry::from_env().await?;
+                Ok::<_, anyhow::Error>(Arc::new(r))
+            })
+            .await
+            .cloned()
     }
 }

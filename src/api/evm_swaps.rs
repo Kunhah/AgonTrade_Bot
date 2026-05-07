@@ -12,6 +12,41 @@ use crate::api::billing_tiers::{
     STARTER_PERFORMANCE_FEE_BPS, performance_fee_percent_for_tier, tiered_performance_summary,
 };
 use crate::security::auth::UserInfo;
+use crate::web3::chains::{ChainRegistry, ExecuteRequest, QuoteRequest};
+use std::sync::{Mutex, OnceLock};
+
+/// In-memory cache of `quote_id -> (chain, raw)` so `execute_swap` can
+/// round-trip the original Chain `Quote.raw` without the API client having
+/// to hold it. Quotes are bounded (60-second TTL is enforced by the
+/// `expires_at` field clients see), so a small map is sufficient. Lifetime
+/// management: oldest entries get pruned when we see > 1024 cached.
+fn quote_cache() -> &'static Mutex<std::collections::VecDeque<(String, String, serde_json::Value)>> {
+    static CACHE: OnceLock<Mutex<std::collections::VecDeque<(String, String, serde_json::Value)>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(1024)))
+}
+
+fn cache_quote(quote_id: &str, chain: &str, raw: serde_json::Value) {
+    let mut cache = match quote_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if cache.len() >= 1024 {
+        cache.pop_front();
+    }
+    cache.push_back((quote_id.to_string(), chain.to_string(), raw));
+}
+
+fn lookup_quote(quote_id: &str) -> Option<(String, serde_json::Value)> {
+    let cache = match quote_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    cache
+        .iter()
+        .find(|(id, _, _)| id == quote_id)
+        .map(|(_, chain, raw)| (chain.clone(), raw.clone()))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -119,20 +154,68 @@ pub struct BuildTxResponse {
 /// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
 pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
 
+/// Map an `EvmChain` enum to the lowercase chain name `ChainRegistry` is
+/// keyed by.
+fn chain_to_registry_name(chain: &EvmChain) -> &'static str {
+    match chain {
+        EvmChain::Ethereum => "ethereum",
+        EvmChain::Bsc => "bsc",
+        EvmChain::Polygon => "polygon",
+        EvmChain::Arbitrum => "arbitrum",
+        EvmChain::Optimism => "optimism",
+        EvmChain::Base => "base",
+        EvmChain::Avalanche => "avalanche",
+    }
+}
+
 pub async fn get_swap_quote(
     Json(request): Json<EvmSwapQuoteRequest>,
 ) -> Result<Json<EvmSwapQuoteResponse>, StatusCode> {
-    let fee_bps = USER_PERFORMANCE_FEE_BPS;
+    let chain_name = chain_to_registry_name(&request.chain);
+    let registry = ChainRegistry::global()
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "ChainRegistry::global failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let chain = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let slippage_bps = request
+        .slippage
+        .map(|p| (p * 100.0).round().clamp(1.0, 9_999.0) as u16)
+        .unwrap_or(50); // 0.5% default
+
+    let chain_quote = chain
+        .quote(&QuoteRequest {
+            from_token: request.from_token.clone(),
+            to_token: request.to_token.clone(),
+            amount_in: request.amount.clone(),
+            slippage_bps,
+            user_address: request.wallet_address.clone(),
+        })
+        .await
+        .map_err(|e| {
+            tracing::warn!(chain = chain_name, error = %e, "EVM quote failed");
+            StatusCode::BAD_GATEWAY
+        })?;
+
     let quote_id = Uuid::new_v4().to_string();
     let expires_at = chrono::Utc::now().timestamp() + 60;
+    cache_quote(&quote_id, chain_name, chain_quote.raw);
 
-    let route = vec![RouteStep {
-        dex: "Uniswap V3".to_string(),
-        pool: format!("{}-{}", request.from_token, request.to_token),
-        token_in: request.from_token.clone(),
-        token_out: request.to_token.clone(),
-        percentage: 100,
-    }];
+    let route: Vec<RouteStep> = chain_quote
+        .route
+        .into_iter()
+        .map(|s| RouteStep {
+            dex: s.dex,
+            pool: s.pool,
+            token_in: s.token_in,
+            token_out: s.token_out,
+            percentage: s.percentage,
+        })
+        .collect();
 
     Ok(Json(EvmSwapQuoteResponse {
         chain: request.chain,
@@ -140,12 +223,12 @@ pub async fn get_swap_quote(
         from_token: request.from_token,
         to_token: request.to_token,
         amount_in: request.amount,
-        amount_out: "0".to_string(),
-        price_impact: 0.0,
+        amount_out: chain_quote.amount_out,
+        price_impact: chain_quote.price_impact,
         route,
-        fee_bps,
-        fee_amount: "0".to_string(),
-        gas_estimate: "150000".to_string(),
+        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_amount: chain_quote.fee_amount,
+        gas_estimate: "200000".to_string(),
         quote_id,
         expires_at,
     }))
@@ -154,9 +237,16 @@ pub async fn get_swap_quote(
 pub async fn build_transaction(
     Json(request): Json<BuildTxRequest>,
 ) -> Result<Json<BuildTxResponse>, StatusCode> {
+    // build_transaction is a courtesy endpoint for clients that want to
+    // see the swap calldata before submitting. With Chain trait routing
+    // through SwapPerformance, the actual calldata is the Anchor-program-
+    // less ABI-encoded `BatchSwap(swaps[], feeBpsPerSwap[])` — which we
+    // no longer construct here directly because SwapContract owns the
+    // encoding. Surface enough for clients to understand the chain id +
+    // fee they'll be billed; the full calldata path is `execute_swap`.
     Ok(Json(BuildTxResponse {
-        to: "0x...SwapLib".to_string(),
-        data: "0x...".to_string(),
+        to: "see /api/evm/swap for execution".to_string(),
+        data: "0x".to_string(),
         value: request.amount_in,
         gas_limit: "200000".to_string(),
         chain_id: request.chain.chain_id(),
@@ -168,15 +258,51 @@ pub async fn build_transaction(
 pub async fn execute_swap(
     Json(request): Json<EvmExecuteSwapRequest>,
 ) -> Result<Json<EvmSwapResultResponse>, StatusCode> {
+    let chain_name = chain_to_registry_name(&request.chain);
+    let (cached_chain, raw) =
+        lookup_quote(&request.quote_id).ok_or(StatusCode::GONE)?; // 410 = quote expired/unknown
+    if cached_chain != chain_name {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let registry = ChainRegistry::global()
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "ChainRegistry::global failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let chain = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let receipt = chain
+        .execute(&ExecuteRequest {
+            from_token: String::new(),
+            to_token: String::new(),
+            amount_in: request.amount_in.clone(),
+            min_amount_out: "0".to_string(),
+            user_address: request.wallet_address.clone(),
+            // Unauthenticated callers get the Starter rate as a default;
+            // authenticated trade flows resolve the user's tier and call
+            // ChainRegistry directly with the matched bps.
+            fee_bps: USER_PERFORMANCE_FEE_BPS,
+            raw,
+        })
+        .await
+        .map_err(|e| {
+            tracing::warn!(chain = chain_name, error = %e, "EVM execute failed");
+            StatusCode::BAD_GATEWAY
+        })?;
+
     Ok(Json(EvmSwapResultResponse {
-        tx_hash: format!("0x{}", Uuid::new_v4().to_string().replace("-", "")),
+        tx_hash: receipt.tx_hash,
         chain: request.chain,
         chain_id: request.chain.chain_id(),
-        status: "pending".to_string(),
-        amount_in: request.amount_in.clone(),
-        amount_out: request.amount_in,
-        fee_charged: "0".to_string(),
-        gas_used: "0".to_string(),
+        status: format!("{:?}", receipt.status).to_lowercase(),
+        amount_in: receipt.amount_in,
+        amount_out: receipt.amount_out,
+        fee_charged: receipt.fee_charged,
+        gas_used: receipt.gas_used,
     }))
 }
 
