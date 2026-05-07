@@ -54,7 +54,20 @@ impl SwapContract {
     }
     
     /// Execute a batch swap on-chain
-    pub async fn batch_swap(&self, swaps: Vec<Swap>) -> Result<SwapResult> {
+    ///
+    /// `fee_bps_per_swap` must have the same length as `swaps`. Each entry is
+    /// the per-user performance-fee in basis points resolved off-chain via
+    /// `api::billing_tiers::performance_fee_bps_for_tier`. Values above the
+    /// contract's `MAX_FEE_BPS` (2000 = 20%) will revert on-chain.
+    pub async fn batch_swap(&self, swaps: Vec<Swap>, fee_bps_per_swap: Vec<u16>) -> Result<SwapResult> {
+        if swaps.len() != fee_bps_per_swap.len() {
+            return Err(anyhow::anyhow!(
+                "fee_bps_per_swap length {} does not match swaps length {}",
+                fee_bps_per_swap.len(),
+                swaps.len(),
+            ));
+        }
+
         let total_amount_in = swaps
             .iter()
             .fold(U256::zero(), |acc, swap| acc.saturating_add(swap.amount));
@@ -92,21 +105,23 @@ impl SwapContract {
                 (steps, swap.sender, swap.amount)
             })
             .collect();
-        
+
+        let fee_bps_args: Vec<u16> = fee_bps_per_swap.clone();
+
         // Estimate gas
         let gas_estimate = self.contract
-            .method::<_, ()>("BatchSwap", (swap_structs.clone(),))?
+            .method::<_, ()>("BatchSwap", (swap_structs.clone(), fee_bps_args.clone()))?
             .estimate_gas()
             .await?;
-        
+
         // Execute the transaction
         let pending_tx = self.contract
-            .method::<_, ()>("BatchSwap", (swap_structs,))?
+            .method::<_, ()>("BatchSwap", (swap_structs, fee_bps_args))?
             .gas(gas_estimate + 50_000) // Add buffer
             .gas_price(self.config.max_gas_price);
-        
+
         let tx = pending_tx.send().await?;
-        
+
         // Wait for confirmation
         let receipt = tx.await?.ok_or_else(|| {
             anyhow::anyhow!("Transaction failed - no receipt")
@@ -145,9 +160,9 @@ impl SwapContract {
         })
     }
     
-    /// Execute a single swap on-chain
-    pub async fn single_swap(&self, swap: Swap) -> Result<SwapResult> {
-        self.batch_swap(vec![swap]).await
+    /// Execute a single swap on-chain at the specified fee bps.
+    pub async fn single_swap(&self, swap: Swap, fee_bps: u16) -> Result<SwapResult> {
+        self.batch_swap(vec![swap], vec![fee_bps]).await
     }
     
     /// Get the current gas price
@@ -182,6 +197,11 @@ impl SwapContract {
     }
     
     /// Simplified ABI for the Swap contract (matching key functions from Swap.sol)
+    ///
+    /// PR2-A added a second `feeBpsPerSwap` array argument to `BatchSwap`; the
+    /// caller resolves the fee for each user from the inverted tier ladder
+    /// and passes one entry per swap. The contract enforces `len(swaps) ==
+    /// len(feeBpsPerSwap)` and a 2000-bps cap.
     fn get_swap_contract_abi() -> Abi {
         serde_json::from_str(r#"
         [
@@ -206,6 +226,10 @@ impl SwapContract {
                             {"name": "sender", "type": "address"},
                             {"name": "amount", "type": "uint256"}
                         ]
+                    },
+                    {
+                        "name": "feeBpsPerSwap",
+                        "type": "uint16[]"
                     }
                 ],
                 "outputs": [],
@@ -261,7 +285,7 @@ mod tests {
     fn batch_swap_abi_matches_paytypes_swap_layout() {
         let abi = SwapContract::get_swap_contract_abi();
         let batch_swap = abi.function("BatchSwap").expect("BatchSwap function should exist");
-        assert_eq!(batch_swap.inputs.len(), 1, "BatchSwap should have one input");
+        assert_eq!(batch_swap.inputs.len(), 2, "BatchSwap should have swaps + feeBpsPerSwap");
 
         let swaps_type = &batch_swap.inputs[0].kind;
         let ParamType::Array(swap_item_type) = swaps_type else {
@@ -288,6 +312,12 @@ mod tests {
 
         assert!(matches!(swap_components[1], ParamType::Address), "Swap.sender must be address");
         assert!(matches!(swap_components[2], ParamType::Uint(256)), "Swap.amount must be uint256");
+
+        // Second arg: per-swap fee bps array.
+        let ParamType::Array(fee_bps_item) = &batch_swap.inputs[1].kind else {
+            panic!("BatchSwap input #2 must be uint16[]");
+        };
+        assert!(matches!(**fee_bps_item, ParamType::Uint(16)), "feeBpsPerSwap entries must be uint16");
     }
 
     #[test]

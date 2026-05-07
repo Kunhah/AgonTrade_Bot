@@ -260,16 +260,31 @@ impl SwapAggregator {
     }
 
     fn router_for_v2_like_dex(&self, dex: &DEX) -> Option<Address> {
+        // V2-like routers per chain. Uniswap V3 doesn't show up here because
+        // its quoting goes through QuoterV2 (handled separately by the
+        // direct-route path). 1inch / 0x integration arrives in PR2-C and
+        // bypasses these tables entirely.
         let addr = match (self.chain_id, dex) {
-            // Ethereum
+            // Ethereum mainnet
             (1, DEX::UniswapV2) => Some("0x7a250d5630B4cF539739dF2C5dAcb4c659F2488D"),
             (1, DEX::SushiSwap) => Some("0xd9e1CE17f2641f24aE83637ab66a2cca9C378B9F"),
+            // BSC
+            (56, DEX::PancakeSwap) => Some("0x10ED43C718714eb63d5aA57B78B54704E256024E"),
+            (56, DEX::SushiSwap) => Some("0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506"),
             // Polygon
             (137, DEX::UniswapV2) => Some("0xedf6066a2b290C185783862C7F4776A2C8077AD1"),
             (137, DEX::SushiSwap) => Some("0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506"),
             (137, DEX::QuickSwap) => Some("0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff"),
-            // BSC
-            (56, DEX::PancakeSwap) => Some("0x10ED43C718714eb63d5aA57B78B54704E256024E"),
+            // Optimism
+            (10, DEX::SushiSwap) => Some("0x2ABf469074dc0b54d793850807E6eb5Faf2625b1"),
+            // Arbitrum
+            (42161, DEX::SushiSwap) => Some("0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506"),
+            (42161, DEX::UniswapV2) => Some("0x4752ba5DBc23f44D87826276BF6Fd6b1C372ad24"),
+            // Base — Aerodrome is V2-fork; encoded as UniswapV2 dispatch.
+            (8453, DEX::UniswapV2) => Some("0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43"),
+            // Avalanche — Trader Joe v1 reuses the V2 router shape.
+            (43114, DEX::UniswapV2) => Some("0x60aE616a2155Ee3d9A68541Ba4544862310933d4"),
+            (43114, DEX::SushiSwap) => Some("0x1b02dA8Cb0d097eB8D57A175b88c7D8b47997506"),
             _ => None,
         }?;
         Address::from_str(addr).ok()
@@ -319,23 +334,33 @@ impl SwapAggregator {
 }
 
 fn supported_dexes_for_chain(chain_id: u64) -> Vec<DEX> {
-    // Chain-aware candidates currently executable by Swap.sol.
+    // Chain-aware candidates currently executable by Swap.sol. Uniswap V3
+    // is the cross-chain default; V2-likes are added per chain where they
+    // exist as a meaningful liquidity source.
     match chain_id {
-        137 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap, DEX::QuickSwap],
-        56 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap, DEX::PancakeSwap],
+        1 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap],            // Ethereum
+        56 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap, DEX::PancakeSwap], // BSC
+        137 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap, DEX::QuickSwap],  // Polygon
+        10 => vec![DEX::UniswapV3, DEX::SushiSwap],                            // Optimism
+        42161 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap],         // Arbitrum
+        8453 => vec![DEX::UniswapV3, DEX::UniswapV2],                          // Base (incl. Aerodrome)
+        43114 => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap],         // Avalanche (incl. Trader Joe)
         _ => vec![DEX::UniswapV3, DEX::UniswapV2, DEX::SushiSwap],
     }
 }
 
 fn bridge_tokens_for_chain(chain_id: u64) -> Vec<Address> {
+    // Common bridge tokens used to construct one-hop routes when no direct
+    // pool exists between (token_in, token_out). Order doesn't matter; we
+    // try every combination in parallel.
     let raw: &[&str] = match chain_id {
-        // Polygon: WETH, USDC, USDT, DAI, WMATIC
-        137 => &[
-            "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
-            "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
-            "0xc2132D05D31c914a87C6611C10748AaCBdE6Ff31",
-            "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
-            "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
+        // Ethereum: WETH, USDC, USDT, DAI, WBTC
+        1 => &[
+            "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+            "0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+            "0x6B175474E89094C44Da98b954EedeAC495271d0F",
+            "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599",
         ],
         // BSC: WBNB, USDT, USDC, DAI, BUSD
         56 => &[
@@ -345,12 +370,42 @@ fn bridge_tokens_for_chain(chain_id: u64) -> Vec<Address> {
             "0x1AF3F329e8BE154074D8769D1FFa4eE058B1DBc3",
             "0xe9e7cea3dedca5984780bafc599bd69add087d56",
         ],
-        // Ethereum: WETH, USDC, USDT, DAI
-        1 => &[
-            "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
-            "0xA0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
-            "0xdAC17F958D2ee523a2206206994597C13D831ec7",
-            "0x6B175474E89094C44Da98b954EedeAC495271d0F",
+        // Polygon: WETH, USDC, USDT, DAI, WMATIC
+        137 => &[
+            "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619",
+            "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+            "0xc2132D05D31c914a87C6611C10748AaCBdE6Ff31",
+            "0x8f3Cf7ad23Cd3CaDbD9735AFf958023239c6A063",
+            "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270",
+        ],
+        // Optimism: WETH, native USDC, USDT, DAI
+        10 => &[
+            "0x4200000000000000000000000000000000000006",
+            "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85",
+            "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58",
+            "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+        ],
+        // Arbitrum: WETH, native USDC, USDT, DAI, WBTC
+        42161 => &[
+            "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1",
+            "0xaf88d065e77c8cC2239327C5EDb3A432268e5831",
+            "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9",
+            "0xDA10009cBd5D07dd0CeCc66161FC93D7c9000da1",
+            "0x2f2a2543B76A4166549F7aaB2e75Bef0aefC5B0f",
+        ],
+        // Base: WETH, USDC. No USDT yet on canonical Base.
+        8453 => &[
+            "0x4200000000000000000000000000000000000006",
+            "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        ],
+        // Avalanche: WAVAX, native USDC, USDT, DAI.e, WBTC.e, WETH.e
+        43114 => &[
+            "0xB31f66AA3C1e785363F0875A1B74E27b85FD66c7",
+            "0xB97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E",
+            "0x9702230A8Ea53601f5cD2dc00fDBc13d4dF4A8c7",
+            "0xd586E7F844cEa2F87f50152665BCbc2C279D8d70",
+            "0x50b7545627a5162F82A992c33b87aDc75187B218",
+            "0x49D5c2BdFfac6CE2BFdB6640F4F80f226bc10bAB",
         ],
         _ => &[],
     };
