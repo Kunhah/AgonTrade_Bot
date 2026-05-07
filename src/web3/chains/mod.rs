@@ -13,9 +13,11 @@
 
 pub mod evm;
 pub mod signer;
+pub mod solana;
 
 pub use evm::EvmChain;
 pub use signer::{EvmSigner, Signer};
+pub use solana::SolanaChain;
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -176,13 +178,14 @@ impl ChainRegistry {
         Ok(Self { chains })
     }
 
-    /// Construct a single chain by name. Solana is intentionally
-    /// not yet implemented; callers either get an EvmChain or an error.
+    /// Construct a single chain by name.
     async fn build_chain(name: &str) -> Result<Arc<dyn Chain>> {
         match name {
-            "solana" => Err(anyhow!(
-                "solana Chain impl not available yet (PR3); add 'solana' back to REFERRAL_ALLOWED_CHAINS once landed"
-            )),
+            "solana" => {
+                let chain = SolanaChain::from_env()
+                    .context("failed to build SolanaChain")?;
+                Ok(Arc::new(chain))
+            }
             // Anything else is treated as an EVM chain name; EvmChain reads
             // its config from the same `REFERRAL_*__<NAME>` env vars the
             // legacy `chain_config` module already documents.
