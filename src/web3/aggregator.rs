@@ -10,14 +10,20 @@ use rust_decimal::prelude::ToPrimitive;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::web3::external_aggregators::{
+    ExternalAggregator, ExternalQuote, ExternalQuoteRequest, OneInchClient, ZeroXClient,
+};
 use crate::web3::types::{DEX, SwapRoute, SwapStep};
 
-/// Aggregator interface for finding optimal swap routes
-/// This is prepared for future integration with aggregation services
+/// Route picker that ranks candidates from our own direct-DEX + bridge-token
+/// quoting against any configured external aggregators (1inch, 0x).
+///
+/// "External" candidates ride on the smart contract's `DEX::Aggregator` step
+/// and arrive as fully-formed (router, calldata, minOut) bundles from the
+/// aggregator API. Internal candidates stay on the existing per-DEX
+/// dispatch. The same scoring function in `select_best_route` ranks both.
 pub struct SwapAggregator {
-    /// Whether to use external aggregator services (future implementation)
-    use_external_aggregator: bool,
-    /// Chain id used to decide chain-specific DEX candidates
+    /// Chain id used to decide chain-specific DEX candidates.
     chain_id: u64,
     /// RPC URL for optional on-chain quote reads.
     rpc_url: String,
@@ -25,23 +31,58 @@ pub struct SwapAggregator {
     supported_dexes: Vec<DEX>,
     /// Bridge tokens valid for `chain_id`, parsed once at construction.
     bridge_tokens: Vec<Address>,
+    /// External aggregator clients consulted in parallel with our own
+    /// direct/bridge route options. Empty when no API keys are configured.
+    external_clients: Vec<Arc<dyn ExternalAggregator>>,
+    /// Address used as `from` / `taker` when querying aggregator APIs.
+    /// Some vendors require it to compute slippage/gas accurately.
+    /// Defaults to the zero address; use `with_taker_address` to override.
+    taker_address: Address,
 }
 
 impl SwapAggregator {
-    /// Create a new SwapAggregator
-    pub fn new(use_external_aggregator: bool, chain_id: u64, rpc_url: String) -> Self {
+    /// Create a new SwapAggregator with default external clients sourced
+    /// from env (`ONEINCH_API_KEY`, `ZEROX_API_KEY`). When neither key is
+    /// set the aggregator falls back to internal-only routing.
+    ///
+    /// `_use_external_aggregator` is retained for source-compatibility with
+    /// existing callers but no longer gates anything: the external clients
+    /// are queried whenever they're configured.
+    pub fn new(_use_external_aggregator: bool, chain_id: u64, rpc_url: String) -> Self {
+        let one_inch: Arc<dyn ExternalAggregator> = Arc::new(OneInchClient::from_env());
+        let zero_x: Arc<dyn ExternalAggregator> = Arc::new(ZeroXClient::from_env());
+        let external_clients = vec![one_inch, zero_x];
+        Self::with_external_clients(chain_id, rpc_url, external_clients)
+    }
+
+    /// Build with an explicit list of external clients. Useful for tests
+    /// that want to inject mocks.
+    pub fn with_external_clients(
+        chain_id: u64,
+        rpc_url: String,
+        external_clients: Vec<Arc<dyn ExternalAggregator>>,
+    ) -> Self {
         let supported_dexes = supported_dexes_for_chain(chain_id);
         let bridge_tokens = bridge_tokens_for_chain(chain_id);
         Self {
-            use_external_aggregator,
             chain_id,
             rpc_url,
             supported_dexes,
             bridge_tokens,
+            external_clients,
+            taker_address: Address::zero(),
         }
     }
 
-    /// Find the optimal swap route between two tokens
+    /// Set the address used as `from`/`taker` when querying aggregator APIs.
+    /// Should be the bot owner / Swap-contract-caller so vendor quotes
+    /// reflect the real signer's balance state.
+    pub fn with_taker_address(mut self, taker: Address) -> Self {
+        self.taker_address = taker;
+        self
+    }
+
+    /// Find the optimal swap route between two tokens.
     pub async fn find_optimal_route(
         &self,
         token_in: Address,
@@ -49,24 +90,19 @@ impl SwapAggregator {
         amount_in: U256,
         max_slippage: Decimal,
     ) -> Result<SwapRoute> {
-        if self.use_external_aggregator {
-            // Future: Integrate with 1inch, 0x, ParaSwap, etc.
-            self.get_aggregator_route(token_in, token_out, amount_in, max_slippage)
-                .await
-        } else {
-            let routes = self
-                .get_route_options(token_in, token_out, amount_in, max_slippage)
-                .await?;
-            self.select_best_route(routes, RoutePreferences::default())
-                .ok_or_else(|| anyhow::anyhow!("No valid route found"))
-        }
+        let routes = self
+            .get_route_options(token_in, token_out, amount_in, max_slippage)
+            .await?;
+        self.select_best_route(routes, RoutePreferences::default())
+            .ok_or_else(|| anyhow::anyhow!("No valid route found"))
     }
 
     /// Get multiple route options for comparison.
     ///
-    /// Each candidate (direct DEX + one-hop via bridge token) is queried in
-    /// parallel via `join_all` so total latency is bounded by the slowest RPC
-    /// quote rather than the sum of all of them.
+    /// Direct-DEX candidates, one-hop bridge-token routes, and external
+    /// aggregator quotes (1inch / 0x) are all queried in parallel via
+    /// `join_all` so total latency is bounded by the slowest individual
+    /// vendor / RPC.
     pub async fn get_route_options(
         &self,
         token_in: Address,
@@ -102,14 +138,48 @@ impl SwapAggregator {
             }
         }
 
-        let (direct_results, hop_results) =
-            futures_util::join!(join_all(direct_futs), join_all(hop_futs));
+        // External aggregator quotes — same input shape per vendor.
+        let slippage_bps = decimal_slippage_to_bps(max_slippage);
+        let external_req = ExternalQuoteRequest {
+            chain_id: self.chain_id,
+            token_in,
+            token_out,
+            amount_in,
+            slippage_bps,
+            from_address: self.taker_address,
+        };
+        let mut external_futs = Vec::with_capacity(self.external_clients.len());
+        for client in &self.external_clients {
+            let client = client.clone();
+            let req = external_req.clone();
+            external_futs.push(async move {
+                let vendor = client.vendor();
+                match client.quote(&req).await {
+                    Ok(opt) => opt,
+                    Err(e) => {
+                        tracing::warn!(vendor, error = %e, "external aggregator failed; ignoring");
+                        None
+                    }
+                }
+            });
+        }
 
-        let mut routes = Vec::with_capacity(direct_results.len() + hop_results.len());
+        let (direct_results, hop_results, external_results) = futures_util::join!(
+            join_all(direct_futs),
+            join_all(hop_futs),
+            join_all(external_futs)
+        );
+
+        let mut routes = Vec::with_capacity(
+            direct_results.len() + hop_results.len() + external_results.len(),
+        );
         for r in direct_results.into_iter().chain(hop_results.into_iter()) {
             if let Ok(route) = r {
                 routes.push(route);
             }
+        }
+        for q in external_results.into_iter().flatten() {
+            routes.push(external_quote_to_route(q));
         }
 
         Ok(routes)
@@ -216,23 +286,6 @@ impl SwapAggregator {
         })
     }
 
-    /// Future implementation for external aggregator integration
-    async fn get_aggregator_route(
-        &self,
-        _token_in: Address,
-        _token_out: Address,
-        _amount_in: U256,
-        _max_slippage: Decimal,
-    ) -> Result<SwapRoute> {
-        // TODO: Integrate with external aggregator APIs
-        // - 1inch API
-        // - 0x API
-        // - ParaSwap API
-        // - etc.
-
-        Err(anyhow::anyhow!("External aggregator not yet implemented"))
-    }
-
     /// Estimate output amount for a swap (simplified)
     async fn estimate_output(
         &self,
@@ -254,6 +307,10 @@ impl SwapAggregator {
             } // 0.30%
             DEX::Curve => 4,    // 0.04%
             DEX::Balancer => 20, // ~0.20% placeholder
+            // External aggregator routes never reach this internal estimator;
+            // their expected output comes from the vendor's quote response.
+            // The arm is here only to satisfy exhaustiveness.
+            DEX::Aggregator => 30,
         };
         let fee = (amount_in * U256::from(fee_bps)) / U256::from(10_000u64);
         Ok(amount_in.saturating_sub(fee))
@@ -418,6 +475,10 @@ fn gas_estimate_single_hop(dex: DEX) -> U256 {
         DEX::UniswapV2 | DEX::SushiSwap | DEX::QuickSwap | DEX::PancakeSwap => U256::from(120_000),
         DEX::Curve => U256::from(200_000),
         DEX::Balancer => U256::from(220_000),
+        // External aggregator: route can fan out across multiple pools, so
+        // budget for the worst-case path. Real cost is reported by the
+        // aggregator API and overrides this in the SwapRoute.gas_estimate.
+        DEX::Aggregator => U256::from(350_000),
     }
 }
 
@@ -427,7 +488,34 @@ fn gas_estimate_two_hop(dex: DEX) -> U256 {
         DEX::UniswapV2 | DEX::SushiSwap | DEX::QuickSwap | DEX::PancakeSwap => U256::from(210_000),
         DEX::Curve => U256::from(300_000),
         DEX::Balancer => U256::from(280_000),
+        // Aggregator paths are single dispatch from our contract's view
+        // even when they internally fan out, so two-hop framing doesn't
+        // really apply. Surface the same number as single-hop.
+        DEX::Aggregator => U256::from(350_000),
     }
+}
+
+/// Wrap a single-step external aggregator quote into our `SwapRoute`
+/// shape so the route picker can score it next to native candidates. The
+/// price-impact is left at a conservative 0.3%, which the picker uses as a
+/// soft penalty; aggregators don't surface a directly comparable number.
+fn external_quote_to_route(quote: ExternalQuote) -> SwapRoute {
+    SwapRoute {
+        steps: vec![quote.swap_step],
+        expected_output: quote.expected_output,
+        gas_estimate: quote.gas_estimate,
+        price_impact: Decimal::new(3, 3), // 0.3% placeholder
+    }
+}
+
+/// Convert a `Decimal` slippage in `[0, 1)` (e.g. `0.005` for 0.5%) into a
+/// bps `u16` (`50`). Saturates at 9999 bps because ≥10_000 bps means
+/// "everything can be lost" and aggregators reject that anyway.
+fn decimal_slippage_to_bps(slippage: Decimal) -> u16 {
+    let bps_dec = (slippage * Decimal::from(10_000u64))
+        .round_dp_with_strategy(0, rust_decimal::RoundingStrategy::ToZero);
+    let bps = bps_dec.to_u64().unwrap_or(0).min(9_999);
+    bps as u16
 }
 
 /// Compute `expected_output * (1 - max_slippage)` directly on U256 so values

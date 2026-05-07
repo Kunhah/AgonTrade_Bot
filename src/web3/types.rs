@@ -2,7 +2,12 @@ use ethers::types::{Address, U256};
 use serde::{Deserialize, Serialize};
 use rust_decimal::Decimal;
 
-/// Represents the different DEXs supported by the smart contract
+/// Represents the different DEXs supported by the smart contract.
+///
+/// The discriminants must stay in lock-step with `PayTypes.DEX` in the
+/// Solidity contract — they're used as the on-chain `uint8` dex tag inside
+/// each SwapStep. `Aggregator` corresponds to the generic external-router
+/// dispatch added in PR2-A and is what 1inch / 0x / Paraswap routes ride on.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum DEX {
     UniswapV2 = 0,
@@ -12,6 +17,10 @@ pub enum DEX {
     PancakeSwap = 4,
     Curve = 5,
     Balancer = 6,
+    // Variants 7..=14 are reserved (dYdX, ONEinch, Compound, Aave, mStable,
+    // GMX, BinanceDex, HuobiDex on the Solidity side); we don't dispatch on
+    // them today.
+    Aggregator = 15,
 }
 
 impl From<DEX> for u8 {

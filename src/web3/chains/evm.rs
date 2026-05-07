@@ -268,6 +268,7 @@ fn parse_dex(raw: &str) -> Result<crate::web3::types::DEX> {
         "PancakeSwap" => DEX::PancakeSwap,
         "Curve" => DEX::Curve,
         "Balancer" => DEX::Balancer,
+        "Aggregator" => DEX::Aggregator,
         other => return Err(anyhow!("unknown DEX variant {other}")),
     })
 }

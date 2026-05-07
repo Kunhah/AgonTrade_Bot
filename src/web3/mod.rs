@@ -1,6 +1,7 @@
 pub mod aggregator;
 pub mod chain_config;
 pub mod chains;
+pub mod external_aggregators;
 pub mod onchain_broker;
 pub mod swap_contract;
 pub mod types;
