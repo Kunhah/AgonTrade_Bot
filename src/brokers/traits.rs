@@ -110,6 +110,12 @@ pub struct OrderResponse {
     pub quantity: Decimal,
     pub filled_quantity: Decimal,
     pub price: Decimal,
+    /// Best-effort pre-trade reference price in quote terms.
+    pub quoted_price: Option<Decimal>,
+    /// Best-effort execution fee in quote terms.
+    pub execution_fee_cost: Option<Decimal>,
+    /// Best-effort network / gas fee in quote terms.
+    pub network_cost: Option<Decimal>,
     pub status: OrderStatus,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -224,7 +230,7 @@ pub struct Position {
     pub leverage: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Hash, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Hash, Eq, PartialEq)]
 pub enum BrokerType {
     BinanceSpot,
     BinanceFutures,

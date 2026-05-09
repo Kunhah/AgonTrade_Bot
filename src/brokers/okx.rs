@@ -18,6 +18,9 @@ pub struct OkxBroker {
     secret_key: String,
     passphrase: String,
     base_url: String,
+    /// OKX demo trading: REST stays on www.okx.com but every signed request
+    /// must carry `x-simulated-trading: 1`, and WebSockets use wspap.okx.com.
+    simulated: bool,
 }
 
 impl OkxBroker {
@@ -28,6 +31,26 @@ impl OkxBroker {
             secret_key,
             passphrase,
             base_url: "https://www.okx.com".to_string(),
+            simulated: false,
+        }
+    }
+
+    pub fn new_demo(api_key: String, secret_key: String, passphrase: String) -> Self {
+        Self {
+            client: build_low_latency_client(),
+            api_key,
+            secret_key,
+            passphrase,
+            base_url: "https://www.okx.com".to_string(),
+            simulated: true,
+        }
+    }
+
+    fn ws_host(&self) -> &'static str {
+        if self.simulated {
+            "wss://wspap.okx.com:8443"
+        } else {
+            "wss://ws.okx.com:8443"
         }
     }
 
@@ -84,17 +107,17 @@ impl OkxBroker {
     async fn signed_get(&self, request_path: &str) -> BrokerResult<Value> {
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let signature = self.sign(&timestamp, "GET", request_path, "");
-        let response: Value = self
+        let mut request = self
             .client
             .get(format!("{}{}", self.base_url, request_path))
             .header("OK-ACCESS-KEY", &self.api_key)
             .header("OK-ACCESS-SIGN", signature)
             .header("OK-ACCESS-TIMESTAMP", timestamp)
-            .header("OK-ACCESS-PASSPHRASE", &self.passphrase)
-            .send()
-            .await?
-            .json()
-            .await?;
+            .header("OK-ACCESS-PASSPHRASE", &self.passphrase);
+        if self.simulated {
+            request = request.header("x-simulated-trading", "1");
+        }
+        let response: Value = request.send().await?.json().await?;
         okx_check_code(&response)?;
         Ok(response)
     }
@@ -103,7 +126,7 @@ impl OkxBroker {
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let body_str = body.to_string();
         let signature = self.sign(&timestamp, "POST", request_path, &body_str);
-        let response: Value = self
+        let mut request = self
             .client
             .post(format!("{}{}", self.base_url, request_path))
             .header("OK-ACCESS-KEY", &self.api_key)
@@ -111,13 +134,50 @@ impl OkxBroker {
             .header("OK-ACCESS-TIMESTAMP", timestamp)
             .header("OK-ACCESS-PASSPHRASE", &self.passphrase)
             .header("Content-Type", "application/json")
-            .body(body_str)
-            .send()
-            .await?
-            .json()
-            .await?;
+            .body(body_str);
+        if self.simulated {
+            request = request.header("x-simulated-trading", "1");
+        }
+        let response: Value = request.send().await?.json().await?;
         okx_check_code(&response)?;
         Ok(response)
+    }
+
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        let fee_amount = fee_amount.abs();
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+
+        let (base_asset, quote_asset) = split_delimited_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+
+        let Some(quote_asset) = quote_asset else {
+            return Ok(fee_amount);
+        };
+        let direct_symbol = format!("{fee_asset}-{quote_asset}");
+        if let Ok(market) = self.get_market_data(&direct_symbol).await {
+            return Ok(fee_amount * market.price.max(Decimal::ZERO));
+        }
+        let inverse_symbol = format!("{quote_asset}-{fee_asset}");
+        if let Ok(market) = self.get_market_data(&inverse_symbol).await {
+            if market.price > Decimal::ZERO {
+                return Ok(fee_amount / market.price);
+            }
+        }
+        Ok(fee_amount)
     }
 }
 
@@ -140,6 +200,16 @@ fn okx_decimal(value: &Value, key: &str) -> Decimal {
         .and_then(Value::as_str)
         .and_then(|raw| Decimal::from_str(raw).ok())
         .unwrap_or(Decimal::ZERO)
+}
+
+fn split_delimited_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+    let upper = symbol.trim().to_uppercase();
+    for delimiter in ['-', '_', '/'] {
+        if let Some((base, quote)) = upper.split_once(delimiter) {
+            return (Some(base.to_string()), Some(quote.to_string()));
+        }
+    }
+    (None, None)
 }
 
 fn okx_order_status(text: &str) -> OrderStatus {
@@ -226,7 +296,7 @@ impl Broker for OkxBroker {
         .to_string();
         let signature = self.sign(&timestamp, "POST", request_path, &body);
         let url = format!("{}{}", self.base_url, request_path);
-        let response: Value = self
+        let mut request = self
             .client
             .post(url)
             .header("OK-ACCESS-KEY", &self.api_key)
@@ -234,11 +304,11 @@ impl Broker for OkxBroker {
             .header("OK-ACCESS-TIMESTAMP", timestamp)
             .header("OK-ACCESS-PASSPHRASE", &self.passphrase)
             .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .await?
-            .json()
-            .await?;
+            .body(body);
+        if self.simulated {
+            request = request.header("x-simulated-trading", "1");
+        }
+        let response: Value = request.send().await?.json().await?;
         Ok(OrderResponse {
             id: response["data"][0]["ordId"]
                 .as_str()
@@ -249,6 +319,9 @@ impl Broker for OkxBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -269,6 +342,12 @@ impl Broker for OkxBroker {
             .as_array()
             .and_then(|list| list.first())
             .ok_or("OKX get_order: order not found")?;
+        let price = okx_decimal(item, "avgPx").max(okx_decimal(item, "px"));
+        let fee = okx_decimal(item, "fee");
+        let fee_currency = item["feeCcy"].as_str().unwrap_or("");
+        let execution_fee_cost = self
+            .convert_fee_asset_to_quote(fee, fee_currency, symbol, price)
+            .await?;
         Ok(OrderResponse {
             id: item["ordId"].as_str().unwrap_or(order_id).to_string(),
             symbol: symbol.to_string(),
@@ -278,7 +357,10 @@ impl Broker for OkxBroker {
             },
             quantity: okx_decimal(item, "sz"),
             filled_quantity: okx_decimal(item, "accFillSz"),
-            price: okx_decimal(item, "avgPx").max(okx_decimal(item, "px")),
+            price,
+            quoted_price: None,
+            execution_fee_cost: Some(execution_fee_cost),
+            network_cost: None,
             status: okx_order_status(item["state"].as_str().unwrap_or("")),
             created_at: chrono::Utc::now(),
         })
@@ -365,7 +447,7 @@ impl Broker for OkxBroker {
         bot_id: Uuid,
         signal_sender: broadcast::Sender<WebSocketSignal>,
     ) -> BrokerResult<()> {
-        let ws_url = "wss://ws.okx.com:8443/ws/v5/business";
+        let ws_url = format!("{}/ws/v5/business", self.ws_host());
         let bar = Self::map_interval(timeframe);
         let channel = format!("candle{bar}");
         let symbol = symbol.to_string();
@@ -374,7 +456,7 @@ impl Broker for OkxBroker {
 
         tokio::spawn(async move {
             loop {
-                match connect_with_retry(ws_url).await {
+                match connect_with_retry(&ws_url).await {
                     Ok((stream, _)) => {
                         println!("✅ Connected to OKX kline WebSocket: {}", channel);
                         let (mut write, mut read) = stream.split();
@@ -467,11 +549,11 @@ impl Broker for OkxBroker {
         symbol: &str,
         signal_sender: broadcast::Sender<QuoteSignal>,
     ) -> BrokerResult<()> {
-        let ws_url = "wss://ws.okx.com:8443/ws/v5/public";
+        let ws_url = format!("{}/ws/v5/public", self.ws_host());
         let symbol = symbol.to_string();
         tokio::spawn(async move {
             loop {
-                match tokio_tungstenite::connect_async(ws_url).await {
+                match tokio_tungstenite::connect_async(&ws_url).await {
                     Ok((stream, _)) => {
                         let (mut write, mut read) = stream.split();
                         let payload = json!({"op":"subscribe","args":[{"channel":"tickers","instId":symbol}]});

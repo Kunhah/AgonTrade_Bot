@@ -28,6 +28,9 @@ struct HistoryRow {
     price: String,
     total_amount: String,
     profit_loss: String,
+    quoted_price: Option<String>,
+    execution_fee_cost: Option<String>,
+    network_cost: Option<String>,
 }
 
 pub async fn export_trades_json(
@@ -39,7 +42,7 @@ pub async fn export_trades_json(
 
     let limit = params.limit.unwrap_or(1000).min(5000);
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
         FROM trading_history WHERE bot_id = ? LIMIT ?
     "#;
 
@@ -60,6 +63,9 @@ pub async fn export_trades_json(
                 "price": row.price,
                 "total_amount": row.total_amount,
                 "profit_loss": row.profit_loss,
+                "quoted_price": row.quoted_price,
+                "execution_fee_cost": row.execution_fee_cost,
+                "network_cost": row.network_cost,
                 "timestamp": row.timestamp
             })
         })
@@ -77,7 +83,7 @@ pub async fn export_trades_csv(
 
     let limit = params.limit.unwrap_or(1000).min(5000);
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
         FROM trading_history WHERE bot_id = ? LIMIT ?
     "#;
 
@@ -88,11 +94,11 @@ pub async fn export_trades_csv(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut csv = String::from(
-        "bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,timestamp\n",
+        "bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,quoted_price,execution_fee_cost,network_cost,timestamp\n",
     );
     for row in rows {
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
             row.bot_id,
             row.trade_id,
             row.order_type,
@@ -100,6 +106,9 @@ pub async fn export_trades_csv(
             row.price,
             row.total_amount,
             row.profit_loss,
+            row.quoted_price.unwrap_or_default(),
+            row.execution_fee_cost.unwrap_or_default(),
+            row.network_cost.unwrap_or_default(),
             row.timestamp
         ));
     }

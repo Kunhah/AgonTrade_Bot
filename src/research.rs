@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::brokers::Kline;
+use crate::brokers::fee_schedules::{ExecutionCosts, FeeSchedule, baseline_schedule};
+use crate::brokers::traits::{BrokerType, ContractType};
 use crate::models::{IndicatorConfig, MlConfig, PositionSizingMode, TradingBot};
 use crate::trading::strategies::{EnhancedTradingStrategy, IndicatorParams};
 
@@ -32,6 +34,10 @@ pub struct BacktestConfig {
     pub long_window: usize,
     pub broker_fee_bps: f64,
     pub slippage_bps: f64,
+    /// Flat per-trade gas cost in quote asset. 0 for CEX brokers.
+    pub gas_cost_quote: f64,
+    /// Funding rate bps applied per day a perp position is open. 0 for spot.
+    pub funding_bps_per_day: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +68,13 @@ pub struct MonteCarloConfig {
     pub trades_per_step: f64,
     pub mu: Option<f64>,
     pub sigma: Option<f64>,
+    /// Flat per-trade gas cost in quote asset. 0 for CEX brokers.
+    pub gas_cost_quote: f64,
+    /// Funding bps applied to balance per day held in a perp. 0 for spot.
+    pub funding_bps_per_day: f64,
+    /// How many days each step represents (used to convert funding bps/day
+    /// into a per-step decay). e.g. 1h candles → ~0.0417, 1d candles → 1.0.
+    pub days_per_step: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -286,8 +299,16 @@ pub struct HistoricalMlConfig {
 #[serde(default)]
 pub struct BacktestRunSettings {
     pub initial_balance: f64,
-    pub broker_fee_bps: f64,
-    pub slippage_bps: f64,
+    /// Override the broker schedule taker fee. None → use the bot's broker.
+    pub broker_fee_bps: Option<f64>,
+    /// Override the broker schedule slippage. None → use the bot's broker.
+    pub slippage_bps: Option<f64>,
+    /// Override the per-trade on-chain gas cost in quote asset. Ignored on
+    /// CEX. None → use the bot's broker schedule (0 for CEX).
+    pub gas_cost_quote: Option<f64>,
+    /// Override the perp funding rate (bps/day) applied while in position.
+    /// None → use the bot's broker schedule (0 for spot venues).
+    pub funding_bps_per_day: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,11 +317,16 @@ pub struct MonteCarloRunSettings {
     pub initial_balance: f64,
     pub iterations: usize,
     pub horizon_steps: usize,
-    pub broker_fee_bps: f64,
-    pub slippage_bps: f64,
+    pub broker_fee_bps: Option<f64>,
+    pub slippage_bps: Option<f64>,
     pub trades_per_step: f64,
     pub mu: Option<f64>,
     pub sigma: Option<f64>,
+    pub gas_cost_quote: Option<f64>,
+    pub funding_bps_per_day: Option<f64>,
+    /// Trading days each step represents. Used to scale daily funding into a
+    /// per-step decay. Defaults assume daily candles.
+    pub days_per_step: Option<f64>,
 }
 
 impl Default for HistoricalRunnerConfig {
@@ -487,8 +513,10 @@ impl Default for BacktestRunSettings {
     fn default() -> Self {
         Self {
             initial_balance: 10_000.0,
-            broker_fee_bps: 6.0,
-            slippage_bps: 10.0,
+            broker_fee_bps: None,
+            slippage_bps: None,
+            gas_cost_quote: None,
+            funding_bps_per_day: None,
         }
     }
 }
@@ -499,11 +527,14 @@ impl Default for MonteCarloRunSettings {
             initial_balance: 10_000.0,
             iterations: 100,
             horizon_steps: 288,
-            broker_fee_bps: 6.0,
-            slippage_bps: 10.0,
+            broker_fee_bps: None,
+            slippage_bps: None,
             trades_per_step: 0.15,
             mu: None,
             sigma: None,
+            gas_cost_quote: None,
+            funding_bps_per_day: None,
+            days_per_step: None,
         }
     }
 }
@@ -905,14 +936,18 @@ pub fn run_backtest_on_klines(
     klines: &[Kline],
     config: BacktestConfig,
 ) -> Result<BacktestReport> {
+    let costs = ExecutionCosts {
+        rate: per_trade_execution_cost_rate(config.broker_fee_bps, config.slippage_bps),
+        gas_cost_quote: config.gas_cost_quote.max(0.0),
+        funding_bps_per_day: config.funding_bps_per_day.max(0.0),
+    };
     let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
         run_ma_crossover_backtest(
             klines,
             config.initial_balance,
             config.short_window,
             config.long_window,
-            config.broker_fee_bps,
-            config.slippage_bps,
+            costs,
         )
         .ok_or_else(|| anyhow!("Backtest failed due to invalid inputs or insufficient data"))?;
 
@@ -952,14 +987,14 @@ pub fn run_backtest_from_csv(
 pub fn run_strategy_backtest_from_config(config: &HistoricalRunnerConfig) -> Result<BacktestReport> {
     let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
     let bot = build_trading_bot(config)?;
+    let costs = resolve_costs_from_config(config);
     run_strategy_backtest_on_klines(
         &config.symbol,
         &config.timeframe,
         &klines,
         &bot,
         config.backtest.initial_balance,
-        config.backtest.broker_fee_bps,
-        config.backtest.slippage_bps,
+        costs,
     )
 }
 
@@ -983,6 +1018,12 @@ pub fn run_monte_carlo_on_klines(
     let mu = config.mu.unwrap_or(hist_mu);
     let sigma = config.sigma.unwrap_or(hist_sigma.abs());
 
+    let costs = ExecutionCosts {
+        rate: per_trade_execution_cost_rate(config.broker_fee_bps, config.slippage_bps),
+        gas_cost_quote: config.gas_cost_quote.max(0.0),
+        funding_bps_per_day: config.funding_bps_per_day.max(0.0),
+    };
+
     let (final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, finals) =
         run_monte_carlo(
             config.initial_balance,
@@ -990,9 +1031,9 @@ pub fn run_monte_carlo_on_klines(
             config.horizon_steps,
             mu,
             sigma,
-            config.broker_fee_bps,
-            config.slippage_bps,
+            costs,
             config.trades_per_step,
+            config.days_per_step.max(0.0),
         )
         .ok_or_else(|| anyhow!("Monte Carlo simulation failed due to invalid inputs"))?;
     let sorted_finals = sorted_values(&finals);
@@ -1036,6 +1077,11 @@ pub fn run_monte_carlo_from_runner_config(
     config: &HistoricalRunnerConfig,
 ) -> Result<MonteCarloReport> {
     let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
+    let costs = resolve_mc_costs_from_config(config);
+    let days_per_step = config
+        .monte_carlo
+        .days_per_step
+        .unwrap_or_else(|| infer_days_per_step(&config.timeframe));
     run_monte_carlo_on_klines(
         &config.symbol,
         &config.timeframe,
@@ -1044,13 +1090,43 @@ pub fn run_monte_carlo_from_runner_config(
             initial_balance: config.monte_carlo.initial_balance,
             iterations: config.monte_carlo.iterations,
             horizon_steps: config.monte_carlo.horizon_steps,
-            broker_fee_bps: config.monte_carlo.broker_fee_bps,
-            slippage_bps: config.monte_carlo.slippage_bps,
+            broker_fee_bps: bps_from_rate(costs.rate, 0.0),
+            slippage_bps: 0.0,
             trades_per_step: config.monte_carlo.trades_per_step,
             mu: config.monte_carlo.mu,
             sigma: config.monte_carlo.sigma,
+            gas_cost_quote: costs.gas_cost_quote,
+            funding_bps_per_day: costs.funding_bps_per_day,
+            days_per_step,
         },
     )
+}
+
+/// Convert a combined execution rate back to a single bps figure for the
+/// downstream MC config (which still keeps fee + slippage as separate fields
+/// for serialised output).
+fn bps_from_rate(rate: f64, slippage_bps: f64) -> f64 {
+    (rate.max(0.0) * 10_000.0 - slippage_bps.max(0.0)).max(0.0)
+}
+
+/// Infer trading days per candle from a timeframe string. Returns 1 day for
+/// unrecognised timeframes — the conservative default that overestimates
+/// funding cost rather than under.
+pub fn infer_days_per_step(timeframe: &str) -> f64 {
+    let t = timeframe.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return 1.0;
+    }
+    let (num_part, suffix) = t.split_at(t.len() - 1);
+    let n = num_part.parse::<f64>().unwrap_or(1.0);
+    let minutes_per_day = 1440.0;
+    match suffix {
+        "m" => n / minutes_per_day,
+        "h" => n * 60.0 / minutes_per_day,
+        "d" => n,
+        "w" => n * 7.0,
+        _ => 1.0,
+    }
 }
 
 pub fn format_backtest_report(report: &BacktestReport) -> String {
@@ -1182,6 +1258,7 @@ pub fn run_profiled_historical_suite(
 
     let bot = build_trading_bot(config)?;
 
+    let bt_costs = resolve_costs_from_config(config);
     let backtest_started = std::time::Instant::now();
     let backtest = run_strategy_backtest_on_klines(
         &config.symbol,
@@ -1189,11 +1266,15 @@ pub fn run_profiled_historical_suite(
         &klines,
         &bot,
         config.backtest.initial_balance,
-        config.backtest.broker_fee_bps,
-        config.backtest.slippage_bps,
+        bt_costs,
     )?;
     let backtest_ms = backtest_started.elapsed().as_millis();
 
+    let mc_costs = resolve_mc_costs_from_config(config);
+    let days_per_step = config
+        .monte_carlo
+        .days_per_step
+        .unwrap_or_else(|| infer_days_per_step(&config.timeframe));
     let monte_started = std::time::Instant::now();
     let monte_carlo = run_monte_carlo_on_klines(
         &config.symbol,
@@ -1203,11 +1284,14 @@ pub fn run_profiled_historical_suite(
             initial_balance: config.monte_carlo.initial_balance,
             iterations: config.monte_carlo.iterations,
             horizon_steps: config.monte_carlo.horizon_steps,
-            broker_fee_bps: config.monte_carlo.broker_fee_bps,
-            slippage_bps: config.monte_carlo.slippage_bps,
+            broker_fee_bps: mc_costs.rate * 10_000.0,
+            slippage_bps: 0.0,
             trades_per_step: config.monte_carlo.trades_per_step,
             mu: config.monte_carlo.mu,
             sigma: config.monte_carlo.sigma,
+            gas_cost_quote: mc_costs.gas_cost_quote,
+            funding_bps_per_day: mc_costs.funding_bps_per_day,
+            days_per_step,
         },
     )?;
     let monte_carlo_ms = monte_started.elapsed().as_millis();
@@ -1383,32 +1467,97 @@ pub fn build_trading_bot(config: &HistoricalRunnerConfig) -> Result<TradingBot> 
     })
 }
 
+/// Equity of a leveraged isolated-margin position. Clamped at 0 (a position
+/// that would go negative is liquidated, equity floored to 0).
+fn leveraged_position_equity(
+    entry_collateral: f64,
+    leverage: f64,
+    entry_price: f64,
+    current_price: f64,
+) -> f64 {
+    if entry_price <= 0.0 || leverage <= 0.0 || entry_collateral <= 0.0 {
+        return 0.0;
+    }
+    let pct = (current_price - entry_price) / entry_price;
+    (entry_collateral * (1.0 + leverage * pct)).max(0.0)
+}
+
+/// True iff a leveraged position has been wiped out (1 + L × pct ≤ 0).
+fn is_liquidated(leverage: f64, entry_price: f64, current_price: f64) -> bool {
+    if leverage <= 1.0 || entry_price <= 0.0 {
+        return false;
+    }
+    let pct = (current_price - entry_price) / entry_price;
+    1.0 + leverage * pct <= 0.0
+}
+
+/// Optional backtest guardrails layered on top of the indicator-driven engine.
+/// Defaults to no-op so existing callers behave exactly as before.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BacktestRules {
+    /// Override `bot.leverage`. None → use bot.leverage (which itself defaults
+    /// to 1×, i.e. spot/no-leverage).
+    pub leverage_override: Option<i32>,
+    /// Halt trading and liquidate any open position once equity has drawn
+    /// down by this fraction from peak (e.g. 0.10 = 10%). None disables.
+    pub circuit_breaker_drawdown_pct: Option<f64>,
+}
+
 pub fn run_strategy_backtest_on_klines(
     symbol: &str,
     timeframe: &str,
     klines: &[Kline],
     bot: &TradingBot,
     initial_balance: f64,
-    broker_fee_bps: f64,
-    slippage_bps: f64,
+    costs: ExecutionCosts,
+) -> Result<BacktestReport> {
+    run_strategy_backtest_on_klines_with_rules(
+        symbol,
+        timeframe,
+        klines,
+        bot,
+        initial_balance,
+        costs,
+        BacktestRules::default(),
+    )
+}
+
+pub fn run_strategy_backtest_on_klines_with_rules(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    bot: &TradingBot,
+    initial_balance: f64,
+    costs: ExecutionCosts,
+    rules: BacktestRules,
 ) -> Result<BacktestReport> {
     if klines.len() < 3 {
         return Err(anyhow!("Not enough candles for strategy backtest"));
     }
 
     let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
-    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+
+    let funding_per_step = funding_decay_per_step(costs.funding_bps_per_day, 1.0);
+    let leverage = rules
+        .leverage_override
+        .or(bot.leverage)
+        .map(|l| l.max(1))
+        .unwrap_or(1) as f64;
+    let breaker_pct = rules.circuit_breaker_drawdown_pct;
 
     let mut cash = initial_balance;
     let mut units = 0.0_f64;
     let mut in_position = false;
+    let mut entry_price = 0.0_f64;
+    let mut entry_collateral = 0.0_f64; // collateral committed (post-cost), used for equity calc
+    let mut entry_value = 0.0_f64; // pre-cost cash at entry, used for win/loss tagging
     let mut total_trades = 0_u32;
     let mut winning_trades = 0_u32;
     let mut losing_trades = 0_u32;
-    let mut entry_value = 0.0_f64;
     let mut peak = initial_balance;
     let mut max_drawdown = 0.0_f64;
     let mut portfolio_values = Vec::with_capacity(klines.len());
+    let mut halted = false;
 
     for candle in klines {
         let price = candle.close.to_f64().unwrap_or(0.0);
@@ -1421,33 +1570,94 @@ pub fn run_strategy_backtest_on_klines(
             continue;
         }
 
-        let signal = strategy.analyze(bot, candle.open, current_price, volume, high, low);
-
-        if matches!(signal.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
-            units = (cash * (1.0 - execution_cost_rate)) / price;
-            entry_value = cash;
+        // Check liquidation BEFORE acting on a signal so a blow-up bar can't
+        // also fire an exit signal and pretend it closed at market.
+        if in_position && is_liquidated(leverage, entry_price, price) {
             cash = 0.0;
-            in_position = true;
-            total_trades = total_trades.saturating_add(1);
-        } else if matches!(signal.recommendation.as_str(), "STRONG_SELL" | "SELL") && in_position {
-            cash = units * price * (1.0 - execution_cost_rate);
             units = 0.0;
             in_position = false;
             total_trades = total_trades.saturating_add(1);
+            losing_trades = losing_trades.saturating_add(1);
+        }
 
-            if cash >= entry_value {
-                winning_trades = winning_trades.saturating_add(1);
-            } else {
-                losing_trades = losing_trades.saturating_add(1);
+        let signal = if halted {
+            None
+        } else {
+            Some(strategy.analyze(bot, candle.open, current_price, volume, high, low))
+        };
+
+        if let Some(sig) = signal.as_ref() {
+            if matches!(sig.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
+                let net_cash = costs.apply_to_notional(cash);
+                units = if price > 0.0 { net_cash * leverage / price } else { 0.0 };
+                entry_value = cash;
+                entry_collateral = net_cash;
+                entry_price = price;
+                cash = 0.0;
+                in_position = true;
+                total_trades = total_trades.saturating_add(1);
+            } else if matches!(sig.recommendation.as_str(), "STRONG_SELL" | "SELL") && in_position {
+                let exit_equity = if leverage > 1.0 {
+                    let pct = (price - entry_price) / entry_price;
+                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
+                } else {
+                    units * price
+                };
+                cash = costs.apply_to_notional(exit_equity);
+                units = 0.0;
+                in_position = false;
+                total_trades = total_trades.saturating_add(1);
+
+                if cash >= entry_value {
+                    winning_trades = winning_trades.saturating_add(1);
+                } else {
+                    losing_trades = losing_trades.saturating_add(1);
+                }
             }
         }
 
-        let value = if in_position { units * price } else { cash };
+        if in_position && funding_per_step < 1.0 {
+            units *= funding_per_step;
+            entry_collateral *= funding_per_step;
+        }
+
+        let value = if in_position {
+            if leverage > 1.0 {
+                let pct = (price - entry_price) / entry_price;
+                leveraged_position_equity(entry_collateral, leverage, entry_price, price)
+            } else {
+                units * price
+            }
+        } else {
+            cash
+        };
         peak = peak.max(value);
         if peak > 0.0 {
             max_drawdown = max_drawdown.max((peak - value) / peak);
         }
         portfolio_values.push(value);
+
+        // Circuit breaker: trip after mark-to-market so the offending bar is
+        // already reflected in peak/drawdown. Once tripped, liquidate now and
+        // refuse all further entries this run.
+        if !halted {
+            if let Some(threshold) = breaker_pct {
+                if peak > 0.0 && (peak - value) / peak >= threshold {
+                    if in_position {
+                        cash = costs.apply_to_notional(value);
+                        units = 0.0;
+                        in_position = false;
+                        total_trades = total_trades.saturating_add(1);
+                        if cash >= entry_value {
+                            winning_trades = winning_trades.saturating_add(1);
+                        } else {
+                            losing_trades = losing_trades.saturating_add(1);
+                        }
+                    }
+                    halted = true;
+                }
+            }
+        }
     }
 
     let final_balance = if in_position {
@@ -1455,7 +1665,17 @@ pub fn run_strategy_backtest_on_klines(
             .last()
             .and_then(|k| k.close.to_f64())
             .ok_or_else(|| anyhow!("Missing last price"))?;
-        units * last_price * (1.0 - execution_cost_rate)
+        if leverage > 1.0 {
+            let pct = (last_price - entry_price) / entry_price;
+            costs.apply_to_notional(leveraged_position_equity(
+                entry_collateral,
+                leverage,
+                entry_price,
+                last_price,
+            ))
+        } else {
+            costs.apply_to_notional(units * last_price)
+        }
     } else {
         cash
     };
@@ -1727,16 +1947,16 @@ fn run_monte_carlo(
     steps: usize,
     mu: f64,
     sigma: f64,
-    broker_fee_bps: f64,
-    slippage_bps: f64,
+    costs: ExecutionCosts,
     trades_per_step: f64,
+    days_per_step: f64,
 ) -> Option<(f64, f64, f64, f64, Option<f64>, Vec<f64>)> {
     if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
         return None;
     }
 
-    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
     let trades_per_step = trades_per_step.max(0.0);
+    let funding_per_step = funding_decay_per_step(costs.funding_bps_per_day, days_per_step);
 
     let mut rng = rand::rng();
     let mut finals = Vec::with_capacity(iterations);
@@ -1751,7 +1971,15 @@ fn run_monte_carlo(
             let z = standard_normal(&mut rng);
             let r = mu + sigma * z;
             balance *= (1.0 + r).max(0.000001);
-            balance = apply_trade_cost(balance, execution_cost_rate, trades_per_step);
+            balance = apply_trade_cost(
+                balance,
+                costs.rate,
+                costs.gas_cost_quote,
+                trades_per_step,
+            );
+            if funding_per_step < 1.0 {
+                balance *= funding_per_step;
+            }
 
             peak = peak.max(balance);
             if peak > 0.0 {
@@ -1846,8 +2074,7 @@ fn run_ma_crossover_backtest(
     initial_balance: f64,
     short_window: usize,
     long_window: usize,
-    broker_fee_bps: f64,
-    slippage_bps: f64,
+    costs: ExecutionCosts,
 ) -> Option<(f64, u32, u32, u32, f64, Option<f64>)> {
     if klines.len() < long_window + 2 || initial_balance <= 0.0 || short_window >= long_window {
         return None;
@@ -1861,7 +2088,10 @@ fn run_ma_crossover_backtest(
         return None;
     }
 
-    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+    // Funding decay applied per candle while in position. Daily candles =>
+    // assume one trading day per step; otherwise funding accrues per step
+    // proportional to time, and a finer days_per_step would belong on MC.
+    let funding_per_step = funding_decay_per_step(costs.funding_bps_per_day, 1.0);
 
     let mut cash = initial_balance;
     let mut units = 0.0_f64;
@@ -1880,13 +2110,15 @@ fn run_ma_crossover_backtest(
         let long_avg = closes[i - long_window..i].iter().sum::<f64>() / long_window as f64;
 
         if short_avg > long_avg && !in_position {
-            units = (cash * (1.0 - execution_cost_rate)) / price;
+            let net_cash = costs.apply_to_notional(cash);
+            units = if price > 0.0 { net_cash / price } else { 0.0 };
             entry_value = cash;
             cash = 0.0;
             in_position = true;
             total_trades = total_trades.saturating_add(1);
         } else if short_avg < long_avg && in_position {
-            cash = units * price * (1.0 - execution_cost_rate);
+            let gross = units * price;
+            cash = costs.apply_to_notional(gross);
             units = 0.0;
             in_position = false;
             total_trades = total_trades.saturating_add(1);
@@ -1896,6 +2128,11 @@ fn run_ma_crossover_backtest(
             } else {
                 losing_trades = losing_trades.saturating_add(1);
             }
+        }
+
+        // Funding while perp position is open.
+        if in_position && funding_per_step < 1.0 {
+            units *= funding_per_step;
         }
 
         let value = if in_position { units * price } else { cash };
@@ -1911,7 +2148,7 @@ fn run_ma_crossover_backtest(
 
     let final_balance = if in_position {
         let last_price = *closes.last()?;
-        units * last_price * (1.0 - execution_cost_rate)
+        costs.apply_to_notional(units * last_price)
     } else {
         cash
     };
@@ -1959,14 +2196,117 @@ fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 
     ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
 }
 
-fn apply_trade_cost(balance: f64, execution_cost_rate: f64, trades_per_step: f64) -> f64 {
-    if trades_per_step <= 0.0 || execution_cost_rate <= 0.0 {
+fn apply_trade_cost(
+    balance: f64,
+    execution_cost_rate: f64,
+    gas_cost_quote: f64,
+    trades_per_step: f64,
+) -> f64 {
+    if trades_per_step <= 0.0 {
         return balance;
     }
 
-    let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
-    let retained_after_costs = retained_per_trade.powf(trades_per_step);
-    balance * retained_after_costs
+    let mut out = balance;
+    if execution_cost_rate > 0.0 {
+        let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
+        out *= retained_per_trade.powf(trades_per_step);
+    }
+    if gas_cost_quote > 0.0 {
+        out -= gas_cost_quote * trades_per_step;
+    }
+    out.max(0.0)
+}
+
+/// Per-step decay multiplier for funding fees on perp positions. A position
+/// that is open all step pays `funding_bps_per_day * days_per_step` bps. We
+/// apply it as a continuous geometric decay so it composes cleanly across
+/// horizons.
+fn funding_decay_per_step(funding_bps_per_day: f64, days_per_step: f64) -> f64 {
+    if funding_bps_per_day <= 0.0 || days_per_step <= 0.0 {
+        return 1.0;
+    }
+    let daily = (funding_bps_per_day / 10_000.0).clamp(0.0, 0.99);
+    (1.0 - daily).powf(days_per_step)
+}
+
+/// Resolve broker + contract from a `HistoricalRunnerConfig` to an
+/// `ExecutionCosts` ready for the backtest engines.
+pub fn resolve_costs_from_config(config: &HistoricalRunnerConfig) -> ExecutionCosts {
+    let broker = crate::brokers::fee_schedules::parse_broker_type(&config.bot.broker)
+        .unwrap_or(BrokerType::BinanceSpot);
+    let contract = match config.bot.position_side.as_deref() {
+        Some(side) if !side.is_empty() => {
+            crate::brokers::fee_schedules::parse_contract_type(Some(side))
+        }
+        _ => {
+            if matches!(broker, BrokerType::BinanceFutures | BrokerType::KrakenFutures | BrokerType::GmxV2) {
+                ContractType::LinearPerpetual
+            } else {
+                ContractType::Spot
+            }
+        }
+    };
+    let schedule = baseline_schedule(broker, contract);
+    let gas_default = if matches!(
+        broker,
+        BrokerType::PancakeSwap
+            | BrokerType::SushiSwap
+            | BrokerType::OnChain
+            | BrokerType::GmxV2
+    ) {
+        crate::brokers::fee_schedules::resolve_gas_cost_quote(broker, None)
+    } else {
+        0.0
+    };
+    ExecutionCosts::resolve(
+        FeeSchedule {
+            gas_cost_quote: gas_default,
+            ..schedule
+        },
+        config.backtest.broker_fee_bps,
+        config.backtest.slippage_bps,
+        config.backtest.gas_cost_quote,
+        config.backtest.funding_bps_per_day,
+    )
+}
+
+pub fn resolve_mc_costs_from_config(config: &HistoricalRunnerConfig) -> ExecutionCosts {
+    let broker = crate::brokers::fee_schedules::parse_broker_type(&config.bot.broker)
+        .unwrap_or(BrokerType::BinanceSpot);
+    let contract = match config.bot.position_side.as_deref() {
+        Some(side) if !side.is_empty() => {
+            crate::brokers::fee_schedules::parse_contract_type(Some(side))
+        }
+        _ => {
+            if matches!(broker, BrokerType::BinanceFutures | BrokerType::KrakenFutures | BrokerType::GmxV2) {
+                ContractType::LinearPerpetual
+            } else {
+                ContractType::Spot
+            }
+        }
+    };
+    let schedule = baseline_schedule(broker, contract);
+    let gas_default = if matches!(
+        broker,
+        BrokerType::PancakeSwap
+            | BrokerType::SushiSwap
+            | BrokerType::OnChain
+            | BrokerType::GmxV2
+    ) {
+        crate::brokers::fee_schedules::resolve_gas_cost_quote(broker, None)
+    } else {
+        0.0
+    };
+    ExecutionCosts::resolve(
+        FeeSchedule {
+            gas_cost_quote: gas_default,
+            ..schedule
+        },
+        config.monte_carlo.broker_fee_bps,
+        config.monte_carlo.slippage_bps,
+        config.monte_carlo.gas_cost_quote,
+        config.monte_carlo.funding_bps_per_day,
+    )
 }
 
 #[cfg(test)]
@@ -1974,6 +2314,56 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn unleveraged_position_equity_matches_units_times_price() {
+        // L=1 case must reduce to current_collateral × (price/entry_price),
+        // i.e. exactly what the legacy units × price branch produces.
+        let collateral = 1000.0;
+        let entry = 100.0;
+        let current = 120.0;
+        let eq = leveraged_position_equity(collateral, 1.0, entry, current);
+        assert!((eq - 1200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn three_x_leverage_amplifies_pct_change() {
+        // 10% asset move on 3x = 30% equity move.
+        let eq = leveraged_position_equity(1000.0, 3.0, 100.0, 110.0);
+        assert!((eq - 1300.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn leveraged_equity_clamps_at_zero_on_blowup() {
+        // 3x with -50% asset move would give 1 + 3 × -0.5 = -0.5 → clamped 0.
+        let eq = leveraged_position_equity(1000.0, 3.0, 100.0, 50.0);
+        assert_eq!(eq, 0.0);
+    }
+
+    #[test]
+    fn invalid_inputs_return_zero_equity() {
+        assert_eq!(leveraged_position_equity(1000.0, 3.0, 0.0, 100.0), 0.0);
+        assert_eq!(leveraged_position_equity(1000.0, 0.0, 100.0, 100.0), 0.0);
+        assert_eq!(leveraged_position_equity(0.0, 3.0, 100.0, 100.0), 0.0);
+    }
+
+    #[test]
+    fn liquidation_threshold_is_one_minus_one_over_leverage() {
+        // 3x liquidates at -33.3% — boundary is a tie, treated as liquidated.
+        assert!(is_liquidated(3.0, 100.0, 66.6666666));
+        // 3x at -30% is fine (1 + 3 × -0.30 = 0.10).
+        assert!(!is_liquidated(3.0, 100.0, 70.0));
+        // 5x liquidates at -20%.
+        assert!(is_liquidated(5.0, 100.0, 80.0));
+        assert!(!is_liquidated(5.0, 100.0, 81.0));
+    }
+
+    #[test]
+    fn leverage_one_or_below_never_liquidates() {
+        // Spot positions can never blow up regardless of price action.
+        assert!(!is_liquidated(1.0, 100.0, 0.01));
+        assert!(!is_liquidated(0.5, 100.0, 0.01));
+    }
 
     fn data_dir() -> String {
         format!("{}/past_data", env!("CARGO_MANIFEST_DIR"))
@@ -2003,6 +2393,8 @@ mod tests {
                 long_window: 48,
                 broker_fee_bps: 6.0,
                 slippage_bps: 10.0,
+                gas_cost_quote: 0.0,
+                funding_bps_per_day: 0.0,
             },
         )
         .expect("historical backtest should run");
@@ -2034,6 +2426,9 @@ mod tests {
                 trades_per_step: 0.15,
                 mu: None,
                 sigma: None,
+                gas_cost_quote: 0.0,
+                funding_bps_per_day: 0.0,
+                days_per_step: 1.0 / 288.0,
             },
         )
         .expect("monte carlo should run");

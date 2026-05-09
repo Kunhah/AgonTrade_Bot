@@ -28,6 +28,22 @@ fn mexc_decimal(value: &Value, key: &str) -> Decimal {
         .unwrap_or(Decimal::ZERO)
 }
 
+fn split_compact_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+    const QUOTES: [&str; 11] = [
+        "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
+    ];
+    let upper = symbol.trim().to_uppercase();
+    for quote in QUOTES {
+        if upper.len() > quote.len() && upper.ends_with(quote) {
+            return (
+                Some(upper[..upper.len() - quote.len()].to_string()),
+                Some(quote.to_string()),
+            );
+        }
+    }
+    (None, None)
+}
+
 fn mexc_order_status(text: &str) -> OrderStatus {
     match text {
         "NEW" => OrderStatus::New,
@@ -123,6 +139,66 @@ impl MexcBroker {
             .await?;
         Ok(response.json().await?)
     }
+
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let (base_asset, quote_asset) = split_compact_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+
+        let Some(quote_asset) = quote_asset else {
+            return Ok(Decimal::ZERO);
+        };
+        let direct_symbol = format!("{fee_asset}{quote_asset}");
+        if let Ok(market) = self.get_market_data(&direct_symbol).await {
+            return Ok(fee_amount * market.price.max(Decimal::ZERO));
+        }
+        let inverse_symbol = format!("{quote_asset}{fee_asset}");
+        if let Ok(market) = self.get_market_data(&inverse_symbol).await {
+            if market.price > Decimal::ZERO {
+                return Ok(fee_amount / market.price);
+            }
+        }
+        Ok(Decimal::ZERO)
+    }
+
+    async fn fetch_order_fee_cost(&self, symbol: &str, order_id: &str, executed_price: Decimal) -> BrokerResult<Decimal> {
+        let mut params = HashMap::new();
+        params.insert("symbol".to_string(), symbol.to_string());
+        params.insert("orderId".to_string(), order_id.to_string());
+        let response = self
+            .signed_request(reqwest::Method::GET, "api/v3/myTrades", params)
+            .await?;
+        mexc_check_error(&response)?;
+        let Some(trades) = response.as_array() else {
+            return Ok(Decimal::ZERO);
+        };
+        let mut total = Decimal::ZERO;
+        for trade in trades {
+            let commission = mexc_decimal(trade, "commission");
+            let commission_asset = trade
+                .get("commissionAsset")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            total += self
+                .convert_fee_asset_to_quote(commission, commission_asset, symbol, executed_price)
+                .await?;
+        }
+        Ok(total)
+    }
 }
 
 #[async_trait]
@@ -209,13 +285,21 @@ impl Broker for MexcBroker {
         // MEXC's POST /api/v3/order returns the filled state synchronously
         // for IOC; using `executedQty` here is what gives the adapter an
         // accurate fill amount instead of a silent zero.
+        let executed_price = mexc_decimal(&response, "price").max(order.price.unwrap_or(Decimal::ZERO));
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(&order.symbol, &response["orderId"].to_string(), executed_price)
+            .await
+            .ok();
         Ok(OrderResponse {
             id: response["orderId"].to_string(),
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
             filled_quantity: mexc_decimal(&response, "executedQty"),
-            price: mexc_decimal(&response, "price").max(order.price.unwrap_or(Decimal::ZERO)),
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
             status: mexc_order_status(response["status"].as_str().unwrap_or("NEW")),
             created_at: chrono::Utc::now(),
         })
@@ -239,6 +323,11 @@ impl Broker for MexcBroker {
             .signed_request(reqwest::Method::GET, "api/v3/order", params)
             .await?;
         mexc_check_error(&response)?;
+        let executed_price = mexc_decimal(&response, "price");
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(symbol, order_id, executed_price)
+            .await
+            .ok();
         Ok(OrderResponse {
             id: response["orderId"].to_string(),
             symbol: symbol.to_string(),
@@ -248,7 +337,10 @@ impl Broker for MexcBroker {
             },
             quantity: mexc_decimal(&response, "origQty"),
             filled_quantity: mexc_decimal(&response, "executedQty"),
-            price: mexc_decimal(&response, "price"),
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
             status: mexc_order_status(response["status"].as_str().unwrap_or("")),
             created_at: chrono::Utc::now(),
         })

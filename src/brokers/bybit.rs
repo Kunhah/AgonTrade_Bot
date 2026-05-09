@@ -221,6 +221,9 @@ impl Broker for BybitBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -241,18 +244,25 @@ impl Broker for BybitBroker {
         // V5 history covers both fully-filled and cancelled orders, while /v5/order/realtime
         // only returns active orders. Try realtime first, then fall back to history so the
         // caller can poll both states without juggling URLs.
-        let query = format!("category=linear&symbol={symbol}&orderId={order_id}");
-        let mut response = self.signed_get("/v5/order/realtime", &query).await?;
-        let mut list = response["result"]["list"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if list.is_empty() {
-            response = self.signed_get("/v5/order/history", &query).await?;
+        let mut response = Value::Null;
+        let mut list = Vec::new();
+        for category in ["linear", "spot"] {
+            let query = format!("category={category}&symbol={symbol}&orderId={order_id}");
+            response = self.signed_get("/v5/order/realtime", &query).await?;
             list = response["result"]["list"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
+            if list.is_empty() {
+                response = self.signed_get("/v5/order/history", &query).await?;
+                list = response["result"]["list"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+            }
+            if !list.is_empty() {
+                break;
+            }
         }
         Self::check_ret_code(&response).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         let order = list.first().ok_or("Bybit order not found")?;
@@ -285,6 +295,9 @@ impl Broker for BybitBroker {
             quantity: parse_dec(&order["qty"]),
             filled_quantity: parse_dec(&order["cumExecQty"]),
             price: parse_dec(&order["price"]),
+            quoted_price: None,
+            execution_fee_cost: Some(parse_dec(&order["cumExecFee"])),
+            network_cost: None,
             status,
             created_at,
         })

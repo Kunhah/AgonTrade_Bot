@@ -14,11 +14,15 @@ use uuid::Uuid;
 use crate::{
     api::AppState,
     api::lead_scoring,
-    brokers::{BrokerFactory, BrokerType, Kline, factory::BrokerConfig},
+    brokers::{
+        BrokerFactory, BrokerType, ExecutionCosts, Kline, baseline_schedule, factory::BrokerConfig,
+        fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
+    },
+    brokers::traits::ContractType,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     research::{
         HistoricalRunnerConfig, build_trading_bot, load_klines_from_runner_config,
-        run_strategy_backtest_on_klines,
+        resolve_costs_from_config, run_strategy_backtest_on_klines,
     },
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
@@ -322,14 +326,14 @@ pub async fn create_backtest(
     let (effective_initial_balance, final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
         if let Some(config) = full_runner_config {
             let bot = build_trading_bot(&config).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let costs = resolve_costs_from_config(&config);
             let report = run_strategy_backtest_on_klines(
                 &config.symbol,
                 &config.timeframe,
                 &filtered,
                 &bot,
                 config.backtest.initial_balance,
-                config.backtest.broker_fee_bps,
-                config.backtest.slippage_bps,
+                costs,
             )
             .map_err(|_| StatusCode::BAD_REQUEST)?;
             (
@@ -358,19 +362,68 @@ pub async fn create_backtest(
                 return Err(StatusCode::BAD_REQUEST);
             }
 
-            let broker_fee_bps = request
+            // Resolve fees from the broker schedule; explicit overrides win.
+            let broker_str = request
+                .parameters
+                .get("broker_type")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    request
+                        .parameters
+                        .get("bot")
+                        .and_then(|bot| bot.get("broker"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("binance_spot");
+            let broker_type_resolved =
+                parse_broker_type(broker_str).unwrap_or(BrokerType::BinanceSpot);
+            let contract_type = parse_contract_type(
+                request
+                    .parameters
+                    .get("contract_type")
+                    .and_then(Value::as_str),
+            );
+            let chain_hint = request
+                .parameters
+                .get("chain")
+                .and_then(Value::as_str);
+            let mut schedule = baseline_schedule(broker_type_resolved, contract_type);
+            // Apply per-chain gas override for on-chain brokers.
+            if matches!(
+                broker_type_resolved,
+                BrokerType::PancakeSwap
+                    | BrokerType::SushiSwap
+                    | BrokerType::OnChain
+                    | BrokerType::GmxV2
+            ) {
+                schedule.gas_cost_quote = resolve_gas_cost_quote(broker_type_resolved, chain_hint);
+            }
+
+            let fee_override = request
                 .parameters
                 .get("broker_fee_bps")
                 .and_then(Value::as_f64)
-                .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
-                .unwrap_or(0.0)
-                .max(0.0);
-            let slippage_bps = request
+                .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64));
+            let slippage_override = request
                 .parameters
                 .get("slippage_bps")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-                .max(0.0);
+                .and_then(Value::as_f64);
+            let gas_override = request
+                .parameters
+                .get("gas_cost_quote")
+                .and_then(Value::as_f64);
+            let funding_override = request
+                .parameters
+                .get("funding_bps_per_day")
+                .and_then(Value::as_f64);
+
+            let costs = ExecutionCosts::resolve(
+                schedule,
+                fee_override,
+                slippage_override,
+                gas_override,
+                funding_override,
+            );
 
             let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
                 run_ma_crossover_backtest(
@@ -378,8 +431,7 @@ pub async fn create_backtest(
                     request.initial_balance,
                     short_window,
                     long_window,
-                    broker_fee_bps,
-                    slippage_bps,
+                    costs,
                 )
                 .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
             (
@@ -535,20 +587,7 @@ pub async fn list_bot_backtests(
 }
 
 fn parse_broker_type(value: &str) -> Option<BrokerType> {
-    match value.trim().to_lowercase().as_str() {
-        "binance_spot" => Some(BrokerType::BinanceSpot),
-        "binance_futures" => Some(BrokerType::BinanceFutures),
-        "coinbase" => Some(BrokerType::Coinbase),
-        "kraken" => Some(BrokerType::Kraken),
-        "kucoin" => Some(BrokerType::KuCoin),
-        "coinex" => Some(BrokerType::CoinEx),
-        "coinw" => Some(BrokerType::CoinW),
-        "mexc" => Some(BrokerType::MEXC),
-        "okx" => Some(BrokerType::OKX),
-        "pancakeswap" => Some(BrokerType::PancakeSwap),
-        "sushiswap" => Some(BrokerType::SushiSwap),
-        _ => None,
-    }
+    crate::brokers::parse_broker_type(value)
 }
 
 fn parse_iso_date_to_ms(value: &str) -> Option<i64> {
@@ -674,8 +713,7 @@ fn run_ma_crossover_backtest(
     initial_balance: f64,
     short_window: usize,
     long_window: usize,
-    broker_fee_bps: f64,
-    slippage_bps: f64,
+    costs: ExecutionCosts,
 ) -> Option<(f64, u32, u32, u32, f64, Option<f64>)> {
     if klines.len() < long_window + 2 || initial_balance <= 0.0 {
         return None;
@@ -689,7 +727,12 @@ fn run_ma_crossover_backtest(
         return None;
     }
 
-    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
+    let funding_per_step = if costs.funding_bps_per_day > 0.0 {
+        let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0, 0.99);
+        1.0 - daily
+    } else {
+        1.0
+    };
 
     let mut cash = initial_balance;
     let mut units = 0.0_f64;
@@ -711,32 +754,27 @@ fn run_ma_crossover_backtest(
         let long_avg = closes[i - long_window..i].iter().sum::<f64>() / long_window as f64;
 
         if short_avg > long_avg && !in_position {
-            units = (cash * (1.0 - execution_cost_rate)) / price;
+            let net_cash = costs.apply_to_notional(cash);
+            units = if price > 0.0 { net_cash / price } else { 0.0 };
             entry_value = cash;
             cash = 0.0;
             in_position = true;
             total_trades = total_trades.saturating_add(1);
-            #[cfg(test)]
-            println!(
-                "SIGNAL BUY  idx={} price={:.6} short_avg={:.6} long_avg={:.6} units={:.6}",
-                i, price, short_avg, long_avg, units
-            );
         } else if short_avg < long_avg && in_position {
-            cash = units * price * (1.0 - execution_cost_rate);
+            cash = costs.apply_to_notional(units * price);
             units = 0.0;
             in_position = false;
             total_trades = total_trades.saturating_add(1);
-            #[cfg(test)]
-            println!(
-                "SIGNAL SELL idx={} price={:.6} short_avg={:.6} long_avg={:.6} cash={:.6}",
-                i, price, short_avg, long_avg, cash
-            );
 
             if cash >= entry_value {
                 winning_trades = winning_trades.saturating_add(1);
             } else {
                 losing_trades = losing_trades.saturating_add(1);
             }
+        }
+
+        if in_position && funding_per_step < 1.0 {
+            units *= funding_per_step;
         }
 
         let value = if in_position { units * price } else { cash };
@@ -752,7 +790,7 @@ fn run_ma_crossover_backtest(
 
     let final_balance = if in_position {
         let last_price = *closes.last()?;
-        units * last_price * (1.0 - execution_cost_rate)
+        costs.apply_to_notional(units * last_price)
     } else {
         cash
     };
@@ -794,10 +832,6 @@ fn run_ma_crossover_backtest(
         max_drawdown,
         sharpe_ratio,
     ))
-}
-
-fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {
-    ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
 }
 
 #[cfg(test)]
@@ -891,8 +925,7 @@ mod tests {
             initial_balance,
             12,
             36,
-            broker_fee_bps,
-            slippage_bps,
+            ExecutionCosts::from_bps(broker_fee_bps, slippage_bps),
         )
         .expect("backtest should produce a result");
         let profit_loss = final_balance - initial_balance;

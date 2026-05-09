@@ -170,6 +170,9 @@ impl Broker for CoinbaseBroker {
             quantity: order.quantity,
             filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
             price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -228,6 +231,9 @@ impl Broker for CoinbaseBroker {
             quantity: parse_str_field(&json, "size").unwrap_or(Decimal::ZERO),
             filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
             price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: Some(parse_str_field(&json, "fill_fees").unwrap_or(Decimal::ZERO)),
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })

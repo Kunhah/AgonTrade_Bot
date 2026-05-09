@@ -13,6 +13,11 @@ use uuid::Uuid;
 use std::collections::HashMap;
 
 use crate::api::AppState;
+use crate::brokers::{
+    factory::{BrokerConfig, BrokerFactory},
+    fee_schedules::parse_broker_type,
+    traits::BrokerType,
+};
 use crate::database::cassandra_helpers::{
     PortfolioHoldingOverrideRow, PortfolioHoldingRow, PortfolioOnChainInvestmentRow,
     PortfolioSourceRow, from_cassandra_decimal, to_cassandra_decimal,
@@ -53,6 +58,68 @@ struct InsertOnChainInvestmentParams<'a> {
     notes: Option<&'a str>,
     created_at: i64,
     updated_at: Option<i64>,
+}
+
+#[derive(scylla::SerializeRow)]
+struct InsertHoldingParams<'a> {
+    user_id: Uuid,
+    holding_id: Uuid,
+    source_type: &'a str,
+    source_id: &'a str,
+    chain: &'a str,
+    symbol: &'a str,
+    token_address: Option<&'a str>,
+    quantity: scylla::value::CqlDecimal,
+    average_buy_price: scylla::value::CqlDecimal,
+    current_price: scylla::value::CqlDecimal,
+    total_value_usd: scylla::value::CqlDecimal,
+    unrealized_pnl: scylla::value::CqlDecimal,
+    unrealized_pnl_percentage: scylla::value::CqlDecimal,
+    realized_pnl: scylla::value::CqlDecimal,
+    wallet_address: Option<&'a str>,
+    exchange_name: Option<&'a str>,
+    protocol_name: Option<&'a str>,
+    last_synced_at: i64,
+    created_at: i64,
+    updated_at: Option<i64>,
+}
+
+fn holding_key(source_type: &str, source_id: &str, symbol: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        source_type.to_lowercase(),
+        source_id.to_lowercase(),
+        symbol.to_uppercase()
+    )
+}
+
+fn is_cex_broker_type(bt: &BrokerType) -> bool {
+    matches!(
+        bt,
+        BrokerType::BinanceSpot
+            | BrokerType::BinanceFutures
+            | BrokerType::Coinbase
+            | BrokerType::Kraken
+            | BrokerType::KuCoin
+            | BrokerType::CoinEx
+            | BrokerType::CoinW
+            | BrokerType::MEXC
+            | BrokerType::OKX
+            | BrokerType::Bybit
+    )
+}
+
+fn requires_passphrase(bt: &BrokerType) -> bool {
+    matches!(
+        bt,
+        BrokerType::Coinbase | BrokerType::KuCoin | BrokerType::OKX
+    )
+}
+
+fn stablecoin_price_usd(symbol: &str) -> Option<Decimal> {
+    let s = symbol.to_uppercase();
+    matches!(s.as_str(), "USDT" | "USDC" | "BUSD" | "DAI" | "TUSD" | "USD" | "USDP" | "FDUSD")
+        .then_some(Decimal::ONE)
 }
 
 fn ratio_percentage(numerator: Decimal, denominator: Decimal) -> Option<Decimal> {
@@ -552,7 +619,22 @@ pub async fn sync_portfolio(
         }
     }
 
+    let holdings_pre_query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
+    let existing_holding_rows: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
+        .execute_typed(holdings_pre_query, (user_id,), Consistency::One)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut existing_holding_ids: HashMap<String, Uuid> = HashMap::new();
+    for row in &existing_holding_rows {
+        existing_holding_ids.insert(
+            holding_key(&row.source_type, &row.source_id, &row.symbol),
+            row.holding_id,
+        );
+    }
+
     let mut synced_onchain_positions = 0;
+    let mut synced_cex_holdings = 0;
     for source in &sources {
         synced_onchain_positions += process_source_for_sync(
             &app_state,
@@ -560,6 +642,15 @@ pub async fn sync_portfolio(
             source,
             now,
             &mut existing_onchain_ids,
+            &mut errors,
+        )
+        .await;
+        synced_cex_holdings += process_cex_source_for_sync(
+            &app_state,
+            user_id,
+            source,
+            now,
+            &mut existing_holding_ids,
             &mut errors,
         )
         .await;
@@ -575,8 +666,8 @@ pub async fn sync_portfolio(
     Ok(Json(SyncResponse {
         success: true,
         message: format!(
-            "Portfolio sync complete for user {} ({} on-chain positions refreshed)",
-            user_id, synced_onchain_positions
+            "Portfolio sync complete for user {} ({} on-chain positions, {} CEX holdings refreshed)",
+            user_id, synced_onchain_positions, synced_cex_holdings
         ),
         synced_sources: sources.len() as i32,
         synced_holdings: holdings.len() as i32,
@@ -1187,18 +1278,51 @@ pub async fn sync_one_portfolio_source(
         }
     }
 
+    let mut existing_holding_ids: HashMap<String, Uuid> = HashMap::new();
+    let existing_holdings: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT * FROM portfolio_holdings WHERE user_id = ?",
+            (user_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for row in &existing_holdings {
+        existing_holding_ids.insert(
+            holding_key(&row.source_type, &row.source_id, &row.symbol),
+            row.holding_id,
+        );
+    }
+
     let mut errors = Vec::new();
-    let synced =
-        process_source_for_sync(&app_state, user_id, &source, now, &mut existing_onchain_ids, &mut errors).await;
+    let synced_onchain = process_source_for_sync(
+        &app_state,
+        user_id,
+        &source,
+        now,
+        &mut existing_onchain_ids,
+        &mut errors,
+    )
+    .await;
+    let synced_cex = process_cex_source_for_sync(
+        &app_state,
+        user_id,
+        &source,
+        now,
+        &mut existing_holding_ids,
+        &mut errors,
+    )
+    .await;
 
     Ok(Json(SyncResponse {
         success: errors.is_empty(),
         message: format!(
-            "Source '{}' sync complete ({} on-chain positions refreshed)",
-            source.source_id, synced
+            "Source '{}' sync complete ({} on-chain positions, {} CEX holdings refreshed)",
+            source.source_id, synced_onchain, synced_cex
         ),
         synced_sources: 1,
-        synced_holdings: 0,
+        synced_holdings: synced_cex,
         errors,
     }))
 }
@@ -1383,6 +1507,203 @@ async fn process_source_for_sync(
             errors.push(format!(
                 "onchain upsert failed for {}: {}",
                 position.protocol_position_id, err
+            ));
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Sync logic for one CEX source — fetches account balances via the broker
+/// API and upserts each non-zero balance into `portfolio_holdings`.
+/// Sources that aren't recognised CEX brokers, or that lack credentials,
+/// are a no-op (returns 0 without pushing an error). Brokers that need a
+/// passphrase (Coinbase / KuCoin / OKX) currently can't sync via this path
+/// because `portfolio_sources` has no passphrase column — they are skipped
+/// with an informative error.
+async fn process_cex_source_for_sync(
+    app_state: &AppState,
+    user_id: Uuid,
+    source: &PortfolioSourceRow,
+    now: i64,
+    existing_holding_ids: &mut HashMap<String, Uuid>,
+    errors: &mut Vec<String>,
+) -> i32 {
+    let api_key = match source.api_key.as_deref() {
+        Some(k) if !k.is_empty() => k,
+        _ => return 0,
+    };
+    let api_secret = match source.api_secret.as_deref() {
+        Some(k) if !k.is_empty() => k,
+        _ => return 0,
+    };
+
+    let broker_hint = source
+        .source_type
+        .as_str()
+        .trim()
+        .to_ascii_lowercase();
+    let broker_type = parse_broker_type(&broker_hint).or_else(|| {
+        source
+            .exchange_name
+            .as_deref()
+            .and_then(|en| parse_broker_type(en.trim()))
+    });
+    let broker_type = match broker_type.filter(is_cex_broker_type) {
+        Some(bt) => bt,
+        None => return 0,
+    };
+
+    if requires_passphrase(&broker_type) {
+        errors.push(format!(
+            "source '{}' ({:?}) skipped: passphrase auth not supported in portfolio_sources schema yet",
+            source.source_id, broker_type
+        ));
+        return 0;
+    }
+
+    let broker = match BrokerFactory::create_broker(BrokerConfig {
+        broker_type,
+        api_key: api_key.to_string(),
+        secret_key: api_secret.to_string(),
+        passphrase: None,
+        is_testnet: false,
+        onchain: None,
+        gmx_chain_id: None,
+    }) {
+        Ok(b) => b,
+        Err(err) => {
+            errors.push(format!(
+                "source '{}' broker init failed: {}",
+                source.source_id, err
+            ));
+            return 0;
+        }
+    };
+
+    let balances = match broker.get_balances().await {
+        Ok(b) => b,
+        Err(err) => {
+            errors.push(format!(
+                "source '{}' get_balances failed: {}",
+                source.source_id, err
+            ));
+            return 0;
+        }
+    };
+
+    let upsert_q = r#"
+        INSERT INTO portfolio_holdings (
+            user_id, holding_id, source_type, source_id, chain, symbol, token_address,
+            quantity, average_buy_price, current_price, total_value_usd,
+            unrealized_pnl, unrealized_pnl_percentage, realized_pnl,
+            wallet_address, exchange_name, protocol_name,
+            last_synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "#;
+
+    let chain_label = source.chain.as_deref().unwrap_or("cex");
+    let exchange_name = source
+        .exchange_name
+        .as_deref()
+        .unwrap_or(source.source_type.as_str());
+
+    let mut count = 0;
+    for balance in balances {
+        let qty = balance.free + balance.locked;
+        if qty <= Decimal::ZERO {
+            continue;
+        }
+
+        let symbol = balance.asset.to_uppercase();
+        let price = if let Some(stable) = stablecoin_price_usd(&symbol) {
+            stable
+        } else {
+            let pair = format!("{}USDT", symbol);
+            match broker.get_market_data(&pair).await {
+                Ok(md) => {
+                    let mid = (md.bid_price + md.ask_price) / Decimal::new(2, 0);
+                    if mid > Decimal::ZERO {
+                        mid
+                    } else {
+                        md.price
+                    }
+                }
+                Err(_) => Decimal::ZERO,
+            }
+        };
+        let value_usd = qty * price;
+
+        let key = holding_key(&source.source_type, &source.source_id, &symbol);
+        let holding_id = existing_holding_ids
+            .get(&key)
+            .copied()
+            .unwrap_or_else(Uuid::new_v4);
+        existing_holding_ids.insert(key, holding_id);
+
+        let qty_dec = match to_cassandra_decimal(&qty) {
+            Ok(v) => v,
+            Err(err) => {
+                errors.push(format!(
+                    "holding {}/{}: quantity conversion failed: {}",
+                    source.source_id, symbol, err
+                ));
+                continue;
+            }
+        };
+        let price_dec = match to_cassandra_decimal(&price) {
+            Ok(v) => v,
+            Err(_) => match to_cassandra_decimal(&Decimal::ZERO) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+        };
+        let value_dec = match to_cassandra_decimal(&value_usd) {
+            Ok(v) => v,
+            Err(_) => match to_cassandra_decimal(&Decimal::ZERO) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+        };
+        let zero_dec = match to_cassandra_decimal(&Decimal::ZERO) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        if let Err(err) = app_state
+            .cassandra
+            .execute_void(
+                upsert_q,
+                InsertHoldingParams {
+                    user_id,
+                    holding_id,
+                    source_type: source.source_type.as_str(),
+                    source_id: source.source_id.as_str(),
+                    chain: chain_label,
+                    symbol: symbol.as_str(),
+                    token_address: None,
+                    quantity: qty_dec,
+                    average_buy_price: price_dec.clone(),
+                    current_price: price_dec,
+                    total_value_usd: value_dec,
+                    unrealized_pnl: zero_dec.clone(),
+                    unrealized_pnl_percentage: zero_dec.clone(),
+                    realized_pnl: zero_dec,
+                    wallet_address: None,
+                    exchange_name: Some(exchange_name),
+                    protocol_name: None,
+                    last_synced_at: now,
+                    created_at: now,
+                    updated_at: Some(now),
+                },
+                Consistency::One,
+            )
+            .await
+        {
+            errors.push(format!(
+                "holding upsert failed for {}/{}: {}",
+                source.source_id, symbol, err
             ));
             continue;
         }

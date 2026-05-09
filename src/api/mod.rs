@@ -1,3 +1,4 @@
+pub mod solana_treasury;
 pub mod audit;
 pub mod auth;
 pub mod backtest;
@@ -121,6 +122,7 @@ pub fn create_router(
         // Public Solana swap endpoints (on-chain performance fee via Swap.rs program)
         .route("/api/solana/quote", post(solana_swaps::get_swap_quote))
         .route("/api/solana/swap", post(solana_swaps::execute_swap))
+        .route("/api/v1/solana/treasury", get(solana_treasury::get_solana_treasury))
         .route(
             "/api/solana/status/{signature}",
             get(solana_swaps::get_transaction_status),
@@ -295,6 +297,14 @@ pub fn create_router(
         .route(
             "/api/credentials/{id}/rotate",
             post(credentials::rotate_credential),
+        )
+        // Reveal exposes the decrypted credential to the credential's owner so
+        // the dashboard can pre-populate the edit form. Vault.load_credentials
+        // logs the access, and the auth middleware ensures the caller owns the
+        // record.
+        .route(
+            "/api/credentials/{id}/reveal",
+            get(credentials::reveal_credential),
         )
         .route(
             "/api/credentials/{id}",

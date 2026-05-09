@@ -350,6 +350,9 @@ async fn place_market_order(
             quantity,
             filled_quantity: quantity,
             price: market_data.price,
+            quoted_price: Some(market_data.price),
+            execution_fee_cost: None,
+            network_cost: None,
             status: crate::brokers::traits::OrderStatus::Filled,
             created_at: chrono::Utc::now(),
         });
@@ -598,6 +601,9 @@ pub async fn place_limit_order_for_bot(
             quantity,
             filled_quantity: Decimal::ZERO,
             price,
+            quoted_price: Some(price),
+            execution_fee_cost: None,
+            network_cost: None,
             status: crate::brokers::traits::OrderStatus::New,
             created_at: chrono::Utc::now(),
         });
@@ -653,8 +659,9 @@ pub async fn get_order_status_for_bot(
     order_id: &str,
 ) -> Result<OrderResponse> {
     let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
     broker
-        .get_order(&bot.symbol, order_id)
+        .get_order(&venue_symbol, order_id)
         .await
         .map_err(|e| anyhow!(e.to_string()))
 }
@@ -667,8 +674,9 @@ pub async fn cancel_order_for_bot(
     order_id: &str,
 ) -> Result<()> {
     let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
     broker
-        .cancel_order(&bot.symbol, order_id)
+        .cancel_order(&venue_symbol, order_id)
         .await
         .map_err(|e| anyhow!(e.to_string()))
 }

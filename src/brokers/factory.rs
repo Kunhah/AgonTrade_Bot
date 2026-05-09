@@ -83,7 +83,11 @@ impl BrokerFactory {
             BrokerType::OKX => {
                 let passphrase = config.passphrase
                     .ok_or("Passphrase required for OKX")?;
-                Arc::new(OkxBroker::new(config.api_key, config.secret_key, passphrase))
+                if config.is_testnet {
+                    Arc::new(OkxBroker::new_demo(config.api_key, config.secret_key, passphrase))
+                } else {
+                    Arc::new(OkxBroker::new(config.api_key, config.secret_key, passphrase))
+                }
             },
             BrokerType::Bybit => {
                 if config.is_testnet {

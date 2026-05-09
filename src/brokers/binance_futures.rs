@@ -18,6 +18,22 @@ fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
         .and_then(|s| s.parse().ok())
 }
 
+fn split_compact_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+    const QUOTES: [&str; 11] = [
+        "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
+    ];
+    let upper = symbol.trim().to_uppercase();
+    for quote in QUOTES {
+        if upper.len() > quote.len() && upper.ends_with(quote) {
+            return (
+                Some(upper[..upper.len() - quote.len()].to_string()),
+                Some(quote.to_string()),
+            );
+        }
+    }
+    (None, None)
+}
+
 pub struct BinanceFuturesBroker {
     client: Client,
     api_key: String,
@@ -82,6 +98,96 @@ impl BinanceFuturesBroker {
 
         let json: Value = response.json().await?;
         Ok(json)
+    }
+
+    async fn signed_get(
+        &self,
+        endpoint: &str,
+        params: &mut HashMap<String, String>,
+    ) -> BrokerResult<Value> {
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        params.insert("timestamp".to_string(), timestamp.to_string());
+
+        let query_string = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let signature = self.generate_signature(&query_string);
+        let url = format!(
+            "{}/fapi/v1/{}?{}&signature={}",
+            self.base_url, endpoint, query_string, signature
+        );
+        let response = self
+            .client
+            .get(&url)
+            .header("X-MBX-APIKEY", &self.api_key)
+            .send()
+            .await?;
+
+        let json: Value = response.json().await?;
+        Ok(json)
+    }
+
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let (base_asset, quote_asset) = split_compact_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+
+        let Some(quote_asset) = quote_asset else {
+            return Ok(Decimal::ZERO);
+        };
+        let direct_symbol = format!("{fee_asset}{quote_asset}");
+        if let Ok(market) = self.get_market_data(&direct_symbol).await {
+            return Ok(fee_amount * market.price.max(Decimal::ZERO));
+        }
+
+        let inverse_symbol = format!("{quote_asset}{fee_asset}");
+        if let Ok(market) = self.get_market_data(&inverse_symbol).await {
+            if market.price > Decimal::ZERO {
+                return Ok(fee_amount / market.price);
+            }
+        }
+
+        Ok(Decimal::ZERO)
+    }
+
+    async fn fetch_order_fee_cost(&self, symbol: &str, order_id: &str, executed_price: Decimal) -> BrokerResult<Decimal> {
+        let mut params = HashMap::new();
+        params.insert("symbol".to_string(), symbol.to_string());
+        params.insert("orderId".to_string(), order_id.to_string());
+        let response = self.signed_get("userTrades", &mut params).await?;
+        let Some(trades) = response.as_array() else {
+            return Ok(Decimal::ZERO);
+        };
+
+        let mut total = Decimal::ZERO;
+        for trade in trades {
+            let commission = parse_str_field(trade, "commission").unwrap_or(Decimal::ZERO);
+            let commission_asset = trade
+                .get("commissionAsset")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            total += self
+                .convert_fee_asset_to_quote(commission, commission_asset, symbol, executed_price)
+                .await?;
+        }
+        Ok(total)
     }
 }
 
@@ -168,6 +274,12 @@ impl Broker for BinanceFuturesBroker {
 
         let response = self.signed_request("order", &mut params).await?;
 
+        let executed_price = parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO);
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(&order.symbol, &response.get("orderId").map(|v| v.to_string()).unwrap_or_default(), executed_price)
+            .await
+            .ok();
+
         Ok(OrderResponse {
             id: response
                 .get("orderId")
@@ -177,7 +289,10 @@ impl Broker for BinanceFuturesBroker {
             side: order.side,
             quantity: order.quantity,
             filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
-            price: parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO),
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -204,6 +319,12 @@ impl Broker for BinanceFuturesBroker {
             _ => OrderSide::Buy,
         };
 
+        let executed_price = parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO);
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(symbol, order_id, executed_price)
+            .await
+            .ok();
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
@@ -211,7 +332,10 @@ impl Broker for BinanceFuturesBroker {
             quantity: parse_str_field(&response, "origQty")
                 .ok_or("Binance Futures get_order: missing origQty")?,
             filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
-            price: parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO),
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })

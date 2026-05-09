@@ -13,6 +13,9 @@ pub struct TradingHistory {
     pub price: Decimal,
     pub total_amount: Decimal,
     pub profit_loss: Option<Decimal>,
+    pub quoted_price: Option<Decimal>,
+    pub execution_fee_cost: Option<Decimal>,
+    pub network_cost: Option<Decimal>,
     pub timestamp: DateTime<Utc>,
 }
 

@@ -220,6 +220,9 @@ impl CassandraClient {
                 price decimal,
                 total_amount decimal,
                 profit_loss decimal,
+                quoted_price decimal,
+                execution_fee_cost decimal,
+                network_cost decimal,
                 
                 PRIMARY KEY (bot_id, timestamp, trade_id)
             ) WITH CLUSTERING ORDER BY (timestamp DESC, trade_id ASC)
@@ -914,6 +917,29 @@ impl CassandraClient {
                     });
                 }
                 info!("trading_bots.{} column already exists, skipping alter", column_name);
+            }
+        }
+
+        for (column_name, cql_type) in [
+            ("quoted_price", "decimal"),
+            ("execution_fee_cost", "decimal"),
+            ("network_cost", "decimal"),
+        ] {
+            let alter = format!("ALTER TABLE trading_history ADD {} {}", column_name, cql_type);
+            if let Err(err) = self.session.query_unpaged(alter, &[]).await {
+                let msg = err.to_string();
+                let already_exists = msg.contains("already exists")
+                    || msg.contains(&format!(
+                        "Invalid column name {} because it conflicts",
+                        column_name
+                    ))
+                    || msg.contains(&format!("Column {} was already defined", column_name));
+                if !already_exists {
+                    return Err(err).with_context(|| {
+                        format!("Failed to add {} column to trading_history", column_name)
+                    });
+                }
+                info!("trading_history.{} column already exists, skipping alter", column_name);
             }
         }
 

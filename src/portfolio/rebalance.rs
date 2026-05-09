@@ -404,8 +404,9 @@ pub async fn execute_rebalance(
                 plan.quote_asset
             )
         })?;
+        let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &t.symbol);
         let market = broker
-            .get_market_data(&t.symbol)
+            .get_market_data(&venue_symbol)
             .await
             .map_err(|e| anyhow!("failed to load price for {}: {}", t.symbol, e))?;
         legs.push(LegSnapshot {
@@ -562,13 +563,16 @@ async fn place_order_with_guards(
             quantity: order.quantity,
             filled_quantity: order.quantity,
             price: order.price,
+            quoted_price: Some(order.price),
+            execution_fee_cost: None,
+            network_cost: None,
             status: crate::brokers::traits::OrderStatus::Filled,
             created_at: chrono::Utc::now(),
         });
     }
 
     let request = OrderRequest {
-        symbol: order.symbol.clone(),
+        symbol: crate::brokers::canonical_broker_symbol(broker.get_type(), &order.symbol),
         side: order.side,
         order_type: OrderType::Market,
         quantity: order.quantity,

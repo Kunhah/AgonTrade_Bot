@@ -12,10 +12,12 @@
 //! impl plus a registry branch.
 
 pub mod evm;
+pub mod jito;
 pub mod signer;
 pub mod solana;
 
 pub use evm::EvmChain;
+pub use jito::JitoSubmitter;
 pub use signer::{EvmSigner, Signer, SolanaSigner};
 pub use solana::SolanaChain;
 

@@ -272,6 +272,56 @@ impl OnChainDexBroker {
         Ok((base_token, quote_token))
     }
 
+    fn wrapped_native_symbol(&self) -> Option<&'static str> {
+        match self.config.chain_id {
+            1 | 10 | 8453 | 42161 => Some("WETH"),
+            56 => Some("WBNB"),
+            137 => Some("WMATIC"),
+            43114 => Some("WAVAX"),
+            _ => None,
+        }
+    }
+
+    async fn estimate_native_token_price_in_quote(
+        &self,
+        quote_token: &OnChainToken,
+    ) -> BrokerResult<Decimal> {
+        let native_symbol = self
+            .wrapped_native_symbol()
+            .ok_or("unsupported chain for wrapped native token pricing")?;
+        if normalize_token_symbol(&quote_token.symbol) == normalize_token_symbol(native_symbol) {
+            return Ok(Decimal::ONE);
+        }
+
+        let native_token = self
+            .token_map
+            .get(&normalize_token_symbol(native_symbol))
+            .ok_or_else(|| format!("missing wrapped native token {native_symbol} in token map"))?;
+        let one_native = decimal_to_units(Decimal::ONE, native_token.decimals)?;
+        let quote_out = self
+            .router_get_amounts_out(
+                one_native,
+                &[
+                    hex_address(&native_token.address)?,
+                    hex_address(&quote_token.address)?,
+                ],
+            )
+            .await?;
+        units_to_decimal(quote_out, quote_token.decimals)
+    }
+
+    async fn estimate_network_cost_in_quote(
+        &self,
+        quote_token: &OnChainToken,
+        gas_price: u128,
+        gas_limit_total: u128,
+    ) -> BrokerResult<Decimal> {
+        let gas_cost_native_wei = gas_price.saturating_mul(gas_limit_total);
+        let gas_cost_native = units_to_decimal(gas_cost_native_wei, 18)?;
+        let native_price_in_quote = self.estimate_native_token_price_in_quote(quote_token).await?;
+        Ok(gas_cost_native * native_price_in_quote)
+    }
+
     async fn submit_swap(
         &self,
         symbol: &str,
@@ -335,6 +385,7 @@ impl OnChainDexBroker {
         let allowance = self.erc20_allowance(&input_token, router_address).await?;
         let mut raw_txs = Vec::new();
         let mut swap_nonce = nonce;
+        let mut gas_limit_total = self.config.gas_limit as u128;
 
         if allowance < allowance_needed {
             let approval_tx = sign_legacy_transaction(
@@ -351,6 +402,7 @@ impl OnChainDexBroker {
             )?;
             raw_txs.push(approval_tx);
             swap_nonce += 1;
+            gas_limit_total = gas_limit_total.saturating_add(self.config.gas_limit as u128 / 2);
         }
 
         let raw_tx = sign_legacy_transaction(
@@ -370,6 +422,11 @@ impl OnChainDexBroker {
         raw_txs.push(raw_tx);
         self.submit_protected_transactions(raw_txs).await?;
 
+        let network_cost = self
+            .estimate_network_cost_in_quote(&quote_token, gas_price, gas_limit_total)
+            .await
+            .ok();
+
         Ok(OrderResponse {
             id: tx_hash,
             symbol: symbol.to_string(),
@@ -377,6 +434,9 @@ impl OnChainDexBroker {
             quantity,
             filled_quantity: quantity,
             price: limit_price,
+            quoted_price: Some(limit_price),
+            execution_fee_cost: None,
+            network_cost,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })

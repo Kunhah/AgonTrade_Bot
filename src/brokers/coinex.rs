@@ -10,6 +10,7 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
@@ -150,6 +151,76 @@ impl CoinExBroker {
         Self::check_response(&response).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         Ok(response)
     }
+
+    fn split_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+        const QUOTES: [&str; 11] = [
+            "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
+        ];
+        let upper = symbol.trim().to_uppercase();
+        for delimiter in ['/', '-', '_'] {
+            if let Some((base, quote)) = upper.split_once(delimiter) {
+                return (Some(base.to_string()), Some(quote.to_string()));
+            }
+        }
+        for quote in QUOTES {
+            if upper.len() > quote.len() && upper.ends_with(quote) {
+                return (
+                    Some(upper[..upper.len() - quote.len()].to_string()),
+                    Some(quote.to_string()),
+                );
+            }
+        }
+        (None, None)
+    }
+
+    fn parse_dec_field(data: &Value, key: &str) -> Decimal {
+        data.get(key)
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .or_else(|| v.as_f64().map(|n| n.to_string()))
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .and_then(|raw| Decimal::from_str(&raw).ok())
+            .unwrap_or(Decimal::ZERO)
+    }
+
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        let fee_amount = fee_amount.abs();
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+
+        let (base_asset, quote_asset) = Self::split_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+
+        let Some(quote_asset) = quote_asset else {
+            return Ok(fee_amount);
+        };
+        let direct_symbol = format!("{fee_asset}{quote_asset}");
+        if let Ok(market) = self.get_market_data(&direct_symbol).await {
+            return Ok(fee_amount * market.price.max(Decimal::ZERO));
+        }
+        let inverse_symbol = format!("{quote_asset}{fee_asset}");
+        if let Ok(market) = self.get_market_data(&inverse_symbol).await {
+            if market.price > Decimal::ZERO {
+                return Ok(fee_amount / market.price);
+            }
+        }
+        Ok(fee_amount)
+    }
 }
 
 #[async_trait]
@@ -250,6 +321,9 @@ impl Broker for CoinExBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -270,13 +344,6 @@ impl Broker for CoinExBroker {
         let response = self.signed_request("GET", "/v1/order/status", params).await?;
         let data = response.get("data").ok_or("Missing CoinEx order data")?;
 
-        let parse_dec = |key: &str| -> Decimal {
-            data.get(key)
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(Decimal::ZERO)
-        };
-
         let side = match data.get("type").and_then(|v| v.as_str()).unwrap_or("buy") {
             "sell" => OrderSide::Sell,
             _ => OrderSide::Buy,
@@ -295,14 +362,36 @@ impl Broker for CoinExBroker {
             .and_then(|v| v.as_i64())
             .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
             .unwrap_or_else(chrono::Utc::now);
+        let price = Self::parse_dec_field(data, "avg_price").max(Self::parse_dec_field(data, "price"));
+        let fee_asset = data
+            .get("fee_asset")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let direct_fee_cost = Self::parse_dec_field(data, "deal_fee")
+            + Self::parse_dec_field(data, "asset_fee") * price.max(Decimal::ZERO)
+            + Self::parse_dec_field(data, "money_fee");
+        let execution_fee_cost = if direct_fee_cost > Decimal::ZERO && fee_asset.is_empty() {
+            direct_fee_cost
+        } else {
+            let raw_fee = if direct_fee_cost > Decimal::ZERO {
+                direct_fee_cost
+            } else {
+                Self::parse_dec_field(data, "deal_fee")
+            };
+            self.convert_fee_asset_to_quote(raw_fee, fee_asset, symbol, price)
+                .await?
+        };
 
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
             side,
-            quantity: parse_dec("amount"),
-            filled_quantity: parse_dec("deal_amount"),
-            price: parse_dec("price"),
+            quantity: Self::parse_dec_field(data, "amount"),
+            filled_quantity: Self::parse_dec_field(data, "deal_amount"),
+            price,
+            quoted_price: None,
+            execution_fee_cost: Some(execution_fee_cost),
+            network_cost: None,
             status,
             created_at,
         })

@@ -1,13 +1,22 @@
 //! Solana `Chain` implementation.
 //!
-//! `quote()` hits Jupiter v6 `/quote`. `execute()` builds and submits a
-//! transaction whose central instruction is the `epochal_swap` program's
-//! `swap_via_jupiter` (defined in `EpochalQuant_Frontend/solana_program/`):
-//! Jupiter's swap calldata is forwarded as `jupiter_swap_data`, the route's
-//! account list rides as `remaining_accounts`, and the `fee_bps` argument
-//! is the resolved per-user tier rate. The Anchor program CPIs Jupiter,
-//! verifies the realized output, and skims the protocol fee in the same
-//! transaction.
+//! Asset-agnostic dispatch. `quote()` hits Jupiter v6 `/quote`.
+//! `execute()` branches on the output mint:
+//!
+//! * If the output mint matches the configured *settlement mint*,
+//!   execute routes through the Anchor program's `settle` instruction.
+//!   That handler optionally verifies a fresh Pyth settlement/USD update,
+//!   computes profit-above-HWM in settlement-asset units, and skims
+//!   `fee_bps * profit / 10_000` to the fee receiver's settlement ATA.
+//! * Otherwise execute routes through `swap_via_jupiter`, which only
+//!   enforces `min_amount_out` — no fee is taken on intermediate hops.
+//!
+//! Settlement asset (mint, decimals, optional Pyth feed account) is
+//! configured via env. AUDD has well-known constants in the
+//! `presets::audd` module that operators can use directly.
+//!
+//! In both cases Jupiter's structured swap calldata rides as
+//! `jupiter_swap_data` and Jupiter's account list as `remaining_accounts`.
 //!
 //! `balance()` reads SPL token balances via Solana JSON-RPC.
 
@@ -29,6 +38,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::web3::chains::jito::JitoSubmitter;
 use crate::web3::chains::signer::SolanaSigner;
 use crate::web3::chains::{
     Chain, ChainKind, ExecuteRequest, Quote, QuoteRequest, QuoteStep, Receipt, ReceiptStatus,
@@ -40,12 +50,35 @@ const JUPITER_SWAP_INSTRUCTIONS_URL: &str = "https://quote-api.jup.ag/v6/swap-in
 /// Solana SPL Token program id (`TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA`).
 const SPL_TOKEN_PROGRAM_ID: Pubkey = solana_sdk::pubkey!("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 
+/// Known stablecoin presets. The Solana program is asset-agnostic — it
+/// settles into whatever mint the deployer configured. Operators can
+/// either point `SOLANA_SETTLEMENT_MINT` at a preset's mainnet mint
+/// (e.g. `presets::audd::MAINNET_MINT`) or use any other SPL mint.
+pub mod presets {
+    use solana_sdk::pubkey::Pubkey;
+
+    /// AUDD on Solana mainnet — issued by AUDC Pty Ltd (AFSL 700123),
+    /// 1:1 AUD-backed stablecoin.
+    pub mod audd {
+        use solana_sdk::pubkey::Pubkey;
+
+        pub const MAINNET_MINT: Pubkey =
+            solana_sdk::pubkey!("AUDDttiEpCydTm7joUMbYddm72jAWXZnCpPZtDoxqBSw");
+        pub const DECIMALS: u8 = 6;
+    }
+}
+
+/// Backwards-compatible re-export. New code should prefer
+/// `presets::audd::MAINNET_MINT`.
+pub use presets::audd::MAINNET_MINT as AUDD_MAINNET_MINT;
+
 /// PDA seeds — must stay byte-identical to the Anchor program's
 /// `state::seeds`. Re-declared here rather than imported because pulling
 /// in the program crate adds a circular build dep through `anchor-lang`.
 const SEED_PROTOCOL_CONFIG: &[u8] = b"protocol-config";
 const SEED_USER_VAULT: &[u8] = b"user-vault";
 const SEED_VAULT_AUTHORITY: &[u8] = b"vault-authority";
+const SEED_RISK_CONFIG: &[u8] = b"risk-config";
 
 pub struct SolanaChain {
     name: String,
@@ -54,12 +87,32 @@ pub struct SolanaChain {
     rpc: Arc<RpcClient>,
     program_id: Pubkey,
     signer: Option<SolanaSigner>,
-    /// Cached protocol fee receiver token account for the trade output mint.
-    /// In production this is loaded once from on-chain `ProtocolConfig`; for
-    /// now we read it from env so we don't need a live config account during
-    /// integration testing.
+    /// Cached protocol fee receiver wallet. The on-chain `settle`
+    /// instruction takes the *settlement ATA* of this wallet (`ATA(
+    /// receiver, settlement_mint)`). In production this is read once
+    /// from the on-chain `ProtocolConfig`; for now we read the wallet
+    /// from env.
     fee_receiver: Option<Pubkey>,
     jupiter_program: Pubkey,
+    /// The settlement asset mint for this deployment. Defaults to the
+    /// AUDD mainnet mint; override via `SOLANA_SETTLEMENT_MINT` for any
+    /// other stablecoin or for devnet faucet tokens.
+    settlement_mint: Pubkey,
+    /// Pyth `PriceUpdateV2` account for the settlement/USD price. Only
+    /// required when the on-chain `ProtocolConfig.settlement_pyth_feed_id`
+    /// is non-zero (i.e. when the deployment opted into oracle-backed
+    /// settlement). USD-pegged stablecoin deployments can leave this
+    /// unset — the bot will pass a placeholder account and the on-chain
+    /// handler skips the read. An off-process worker keeps the account
+    /// fresh; the on-chain staleness guard is configurable per-deployment.
+    settlement_price_update: Option<Pubkey>,
+    /// MEV-protected execution path. When `JITO_ENABLED=1`, `execute()`
+    /// appends a tip instruction to the trading transaction and submits
+    /// it as a single-tx bundle to the Jito block engine instead of
+    /// going through the public mempool. This is the production path
+    /// the grant proposal pitches; fallback to plain RPC `send_and_confirm`
+    /// is preserved for devnet and unit tests.
+    jito: JitoSubmitter,
 }
 
 impl SolanaChain {
@@ -81,6 +134,20 @@ impl SolanaChain {
             .unwrap_or_else(|_| "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4".to_string());
         let jupiter_program = Pubkey::from_str(&jupiter_program)
             .with_context(|| format!("invalid JUPITER_PROGRAM_ID {jupiter_program}"))?;
+        // SOLANA_SETTLEMENT_MINT is the canonical name; SOLANA_AUDD_MINT
+        // is honoured as a deprecated alias so existing operator configs
+        // don't break. New deployments should use SOLANA_SETTLEMENT_MINT.
+        let settlement_mint = match env::var("SOLANA_SETTLEMENT_MINT")
+            .or_else(|_| env::var("SOLANA_AUDD_MINT"))
+        {
+            Ok(s) => Pubkey::from_str(s.trim())
+                .with_context(|| format!("invalid SOLANA_SETTLEMENT_MINT {s}"))?,
+            Err(_) => presets::audd::MAINNET_MINT,
+        };
+        let settlement_price_update = env::var("SOLANA_SETTLEMENT_PRICE_UPDATE_ACCOUNT")
+            .or_else(|_| env::var("SOLANA_AUD_USD_PRICE_UPDATE_ACCOUNT"))
+            .ok()
+            .and_then(|s| Pubkey::from_str(s.trim()).ok());
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
@@ -91,6 +158,9 @@ impl SolanaChain {
             CommitmentConfig::confirmed(),
         ));
 
+        let jito = JitoSubmitter::from_env()
+            .context("building JitoSubmitter for SolanaChain")?;
+
         Ok(Self {
             name: "solana".to_string(),
             rpc_url,
@@ -100,7 +170,21 @@ impl SolanaChain {
             signer,
             fee_receiver,
             jupiter_program,
+            settlement_mint,
+            settlement_price_update,
+            jito,
         })
+    }
+
+    /// Whether `mint` matches the configured settlement mint. Used to
+    /// decide between `swap_via_jupiter` (no fee) and `settle` (fee on
+    /// settlement-asset profit) at execute time.
+    pub fn is_settlement_mint(&self, mint: &Pubkey) -> bool {
+        *mint == self.settlement_mint
+    }
+
+    pub fn settlement_mint(&self) -> Pubkey {
+        self.settlement_mint
     }
 
     /// Compute Anchor's 8-byte instruction discriminator: the first 8 bytes
@@ -117,19 +201,37 @@ impl SolanaChain {
     }
 
     /// Encode `swap_via_jupiter(amount_in: u64, min_amount_out: u64,
-    /// fee_bps: u16, jupiter_swap_data: Vec<u8>)` per Anchor's Borsh
-    /// convention: discriminator || u64 LE || u64 LE || u16 LE ||
-    /// (u32 LE length || bytes).
+    /// jupiter_swap_data: Vec<u8>)` per Anchor's Borsh convention:
+    /// discriminator || u64 LE || u64 LE || (u32 LE length || bytes).
+    /// No fee on this path — fees realise only at `settle_to_audd`.
     fn encode_swap_via_jupiter_data(
         amount_in: u64,
         min_amount_out: u64,
+        jupiter_swap_data: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(8 + 8 + 8 + 4 + jupiter_swap_data.len());
+        buf.extend_from_slice(&Self::anchor_discriminator("swap_via_jupiter"));
+        buf.extend_from_slice(&amount_in.to_le_bytes());
+        buf.extend_from_slice(&min_amount_out.to_le_bytes());
+        buf.extend_from_slice(&(jupiter_swap_data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(jupiter_swap_data);
+        buf
+    }
+
+    /// Encode `settle(amount_in: u64, min_amount_out_settlement: u64,
+    /// fee_bps: u16, jupiter_swap_data: Vec<u8>)` per Anchor's Borsh
+    /// convention: discriminator || u64 LE || u64 LE || u16 LE ||
+    /// (u32 LE length || bytes).
+    fn encode_settle_data(
+        amount_in: u64,
+        min_amount_out_settlement: u64,
         fee_bps: u16,
         jupiter_swap_data: &[u8],
     ) -> Vec<u8> {
         let mut buf = Vec::with_capacity(8 + 8 + 8 + 2 + 4 + jupiter_swap_data.len());
-        buf.extend_from_slice(&Self::anchor_discriminator("swap_via_jupiter"));
+        buf.extend_from_slice(&Self::anchor_discriminator("settle"));
         buf.extend_from_slice(&amount_in.to_le_bytes());
-        buf.extend_from_slice(&min_amount_out.to_le_bytes());
+        buf.extend_from_slice(&min_amount_out_settlement.to_le_bytes());
         buf.extend_from_slice(&fee_bps.to_le_bytes());
         buf.extend_from_slice(&(jupiter_swap_data.len() as u32).to_le_bytes());
         buf.extend_from_slice(jupiter_swap_data);
@@ -146,6 +248,10 @@ impl SolanaChain {
 
     fn vault_authority_pda(&self, vault: &Pubkey) -> Pubkey {
         Pubkey::find_program_address(&[SEED_VAULT_AUTHORITY, vault.as_ref()], &self.program_id).0
+    }
+
+    fn risk_config_pda(&self, vault: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[SEED_RISK_CONFIG, vault.as_ref()], &self.program_id).0
     }
 
     /// Solana JSON-RPC `getTokenAccountBalance` against an arbitrary token
@@ -294,9 +400,6 @@ impl Chain for SolanaChain {
             .signer
             .as_ref()
             .ok_or_else(|| anyhow!("SOLANA_OWNER_SECRET_KEY not configured; cannot sign"))?;
-        let fee_receiver_owner = self
-            .fee_receiver
-            .ok_or_else(|| anyhow!("SOLANA_FEE_RECEIVER not configured"))?;
 
         let raw = &req.raw;
         if raw.get("kind").and_then(|v| v.as_str()) != Some("solana") {
@@ -330,6 +433,7 @@ impl Chain for SolanaChain {
         let config = self.protocol_config_pda();
         let vault = self.user_vault_pda(&user_pubkey);
         let vault_authority = self.vault_authority_pda(&vault);
+        let risk_config = self.risk_config_pda(&vault);
 
         // Vault token accounts use the standard ATA derivation against the
         // vault-authority PDA. This matches what the Anchor program's
@@ -337,8 +441,6 @@ impl Chain for SolanaChain {
         // a separate instruction; we just derive the addresses here.
         let vault_token_in = get_associated_token_address(&vault_authority, &mint_in);
         let vault_token_out = get_associated_token_address(&vault_authority, &mint_out);
-        let fee_receiver_token_account =
-            get_associated_token_address(&fee_receiver_owner, &mint_out);
 
         // Fetch Jupiter's structured swap instructions for this quote.
         let ji = self
@@ -373,53 +475,147 @@ impl Chain for SolanaChain {
             });
         }
 
-        // Static accounts on `swap_via_jupiter`. Order MUST match the
-        // declaration in `instructions.rs::SwapViaJupiter`.
-        let mut accounts: Vec<AccountMeta> = vec![
-            AccountMeta::new_readonly(config, false),
-            AccountMeta::new_readonly(signer.pubkey(), true), // authority is signer
-            AccountMeta::new(vault, false),
-            AccountMeta::new_readonly(user_pubkey, false), // user_owner UncheckedAccount
-            AccountMeta::new_readonly(mint_in, false),
-            AccountMeta::new_readonly(mint_out, false),
-            AccountMeta::new(vault_token_in, false),
-            AccountMeta::new(vault_token_out, false),
-            AccountMeta::new(fee_receiver_token_account, false),
-            AccountMeta::new_readonly(vault_authority, false),
-            AccountMeta::new_readonly(jupiter_program, false),
-            AccountMeta::new_readonly(SPL_TOKEN_PROGRAM_ID, false),
-        ];
-        accounts.extend(remaining_accounts);
+        // Settlement-asset dispatch:
+        //   * mint_out == settlement_mint → settle (HWM fee + optional Pyth)
+        //   * otherwise                   → swap_via_jupiter (no fee, just min-out)
+        // The two instructions take different account orderings — see
+        // `instructions.rs::{Settle,SwapViaJupiter}` — so we build the
+        // static-account vector here and pick the right encoder below.
+        let our_ix = if self.is_settlement_mint(&mint_out) {
+            let fee_receiver_owner = self
+                .fee_receiver
+                .ok_or_else(|| anyhow!("SOLANA_FEE_RECEIVER not configured; required for settle"))?;
+            let settlement_price_update = self
+                .settlement_price_update
+                .ok_or_else(|| anyhow!(
+                    "SOLANA_SETTLEMENT_PRICE_UPDATE_ACCOUNT not set; required for settle. \
+                     For oracle-backed deployments (e.g. AUDD with Pyth FX.AUD/USD) the operator \
+                     must run a Pyth receiver worker that keeps the PriceUpdateV2 fresh within \
+                     the configured staleness window. For USD-pegged stablecoin deployments where \
+                     the on-chain feed id is zero, you may pass any account here — it isn't read."
+                ))?;
 
-        let data =
-            Self::encode_swap_via_jupiter_data(amount_in, min_amount_out, req.fee_bps, &jupiter_swap_data);
-        let our_ix = Instruction {
-            program_id: self.program_id,
-            accounts,
-            data,
+            let fee_receiver_settlement_account =
+                get_associated_token_address(&fee_receiver_owner, &self.settlement_mint);
+
+            let mut accounts: Vec<AccountMeta> = vec![
+                AccountMeta::new_readonly(config, false),
+                AccountMeta::new_readonly(signer.pubkey(), true),
+                AccountMeta::new(vault, false),
+                AccountMeta::new(risk_config, false), // mut: daily-loss accounting writes here
+                AccountMeta::new_readonly(user_pubkey, false),
+                AccountMeta::new_readonly(mint_in, false),
+                AccountMeta::new_readonly(self.settlement_mint, false),
+                AccountMeta::new(vault_token_in, false),
+                AccountMeta::new(vault_token_out, false), // == vault settlement ATA when mint_out == settlement_mint
+                AccountMeta::new(fee_receiver_settlement_account, false),
+                AccountMeta::new_readonly(vault_authority, false),
+                AccountMeta::new_readonly(settlement_price_update, false),
+                AccountMeta::new_readonly(jupiter_program, false),
+                AccountMeta::new_readonly(SPL_TOKEN_PROGRAM_ID, false),
+            ];
+            accounts.extend(remaining_accounts);
+
+            let data = Self::encode_settle_data(
+                amount_in,
+                min_amount_out,
+                req.fee_bps,
+                &jupiter_swap_data,
+            );
+            Instruction {
+                program_id: self.program_id,
+                accounts,
+                data,
+            }
+        } else {
+            let mut accounts: Vec<AccountMeta> = vec![
+                AccountMeta::new_readonly(config, false),
+                AccountMeta::new_readonly(signer.pubkey(), true),
+                AccountMeta::new(vault, false),
+                AccountMeta::new_readonly(risk_config, false), // read-only on swap_via_jupiter (allowlist only)
+                AccountMeta::new_readonly(user_pubkey, false),
+                AccountMeta::new_readonly(mint_in, false),
+                AccountMeta::new_readonly(mint_out, false),
+                AccountMeta::new(vault_token_in, false),
+                AccountMeta::new(vault_token_out, false),
+                AccountMeta::new_readonly(vault_authority, false),
+                AccountMeta::new_readonly(jupiter_program, false),
+                AccountMeta::new_readonly(SPL_TOKEN_PROGRAM_ID, false),
+            ];
+            accounts.extend(remaining_accounts);
+
+            let data = Self::encode_swap_via_jupiter_data(
+                amount_in,
+                min_amount_out,
+                &jupiter_swap_data,
+            );
+            Instruction {
+                program_id: self.program_id,
+                accounts,
+                data,
+            }
         };
 
         // Build the transaction. Setup / cleanup instructions from Jupiter
         // (e.g. ATA creation) are intentionally skipped here — production
         // deployments should pre-create the vault ATAs via a one-shot
         // setup instruction so trading-time txs stay tight.
+        //
+        // When Jito is enabled, we append a tip transfer (paid by the
+        // signer) to the same transaction. Tip + trade are atomic: a
+        // failed swap also fails the tip, so we never bleed lamports on
+        // bad routes.
+        let mut instructions: Vec<Instruction> = vec![our_ix];
+        let used_jito = self.jito.is_enabled();
+        if used_jito {
+            let tip_ix = self
+                .jito
+                .tip_instruction(&signer.pubkey())
+                .context("building Jito tip instruction")?;
+            instructions.push(tip_ix);
+        }
+
         let recent_blockhash = self
             .rpc
             .get_latest_blockhash()
             .await
             .context("fetching recent blockhash for Solana tx")?;
-        let mut tx = Transaction::new_with_payer(&[our_ix], Some(&signer.pubkey()));
+        let mut tx = Transaction::new_with_payer(&instructions, Some(&signer.pubkey()));
         tx.try_sign(&[signer.keypair()], recent_blockhash)
             .context("signing Solana transaction")?;
 
-        let signature = self
-            .rpc
-            .send_and_confirm_transaction(&tx)
-            .await
-            .context("sending Solana swap transaction")?;
+        let tx_hash = if used_jito {
+            // Jito returns a bundle id, not a tx signature. We surface
+            // the signature too (callers usually want to look up the
+            // landed tx in an explorer), so we capture it from the
+            // signed transaction's first signature slot.
+            let bundle_id = self
+                .jito
+                .submit_bundle(&tx)
+                .await
+                .context("submitting Solana tx as Jito bundle")?;
+            let sig = tx
+                .signatures
+                .first()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            tracing::info!(
+                bundle_id = %bundle_id,
+                signature = %sig,
+                tip_lamports = self.jito.tip_lamports(),
+                "submitted Solana tx via Jito bundle"
+            );
+            sig
+        } else {
+            self.rpc
+                .send_and_confirm_transaction(&tx)
+                .await
+                .context("sending Solana swap transaction")?
+                .to_string()
+        };
 
         Ok(Receipt {
-            tx_hash: signature.to_string(),
+            tx_hash,
             amount_in: req.amount_in.clone(),
             amount_out: "0".to_string(),
             // Solana doesn't expose gas-used directly; clients can fetch
@@ -604,20 +800,42 @@ mod tests {
 
     #[test]
     fn encode_swap_via_jupiter_packs_args_in_order() {
-        // amount_in=1, min_out=2, fee_bps=3, jupiter_data=[0xaa,0xbb]
-        let buf = SolanaChain::encode_swap_via_jupiter_data(1, 2, 3, &[0xaa, 0xbb]);
-        assert_eq!(buf.len(), 8 + 8 + 8 + 2 + 4 + 2);
-        // Discriminator first.
+        // amount_in=1, min_out=2, jupiter_data=[0xaa,0xbb]
+        // No fee on this path — fee realises only at settle_to_audd.
+        let buf = SolanaChain::encode_swap_via_jupiter_data(1, 2, &[0xaa, 0xbb]);
+        assert_eq!(buf.len(), 8 + 8 + 8 + 4 + 2);
         assert_eq!(&buf[..8], &SolanaChain::anchor_discriminator("swap_via_jupiter"));
-        // u64 LE 1.
         assert_eq!(&buf[8..16], &1u64.to_le_bytes());
-        // u64 LE 2.
         assert_eq!(&buf[16..24], &2u64.to_le_bytes());
-        // u16 LE 3.
-        assert_eq!(&buf[24..26], &3u16.to_le_bytes());
         // u32 LE 2 (Vec<u8> length prefix), then 0xaa 0xbb.
-        assert_eq!(&buf[26..30], &2u32.to_le_bytes());
-        assert_eq!(&buf[30..32], &[0xaa, 0xbb]);
+        assert_eq!(&buf[24..28], &2u32.to_le_bytes());
+        assert_eq!(&buf[28..30], &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn encode_settle_packs_args_in_order() {
+        // amount_in=10, min_settlement_out=20, fee_bps=290 (Fund tier),
+        // jupiter_data=[0xde,0xad,0xbe,0xef]
+        let buf = SolanaChain::encode_settle_data(10, 20, 290, &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(buf.len(), 8 + 8 + 8 + 2 + 4 + 4);
+        assert_eq!(&buf[..8], &SolanaChain::anchor_discriminator("settle"));
+        assert_eq!(&buf[8..16], &10u64.to_le_bytes());
+        assert_eq!(&buf[16..24], &20u64.to_le_bytes());
+        assert_eq!(&buf[24..26], &290u16.to_le_bytes());
+        assert_eq!(&buf[26..30], &4u32.to_le_bytes());
+        assert_eq!(&buf[30..34], &[0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn audd_preset_mint_is_canonical() {
+        // Sanity: the AUDD preset matches the official Solana SPL mint
+        // listed by AUDC. Verified via getTokenSupply RPC at integration:
+        // 6 decimals, supply low-thousands at the time of writing.
+        assert_eq!(
+            presets::audd::MAINNET_MINT.to_string(),
+            "AUDDttiEpCydTm7joUMbYddm72jAWXZnCpPZtDoxqBSw"
+        );
+        assert_eq!(presets::audd::DECIMALS, 6);
     }
 
     #[test]

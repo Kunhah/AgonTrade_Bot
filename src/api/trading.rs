@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
+use tokio::time::{Duration, sleep};
 use uuid::Uuid;
 
 use scylla::DeserializeRow;
@@ -72,13 +73,15 @@ struct CassandraTradingHistoryRow {
     price: String,
     total_amount: String,
     profit_loss: Option<String>,
+    quoted_price: Option<String>,
+    execution_fee_cost: Option<String>,
+    network_cost: Option<String>,
 }
 
-// Default fee/slippage assumptions (BPS = basis points)
-// On-chain paths use performance fees settled separately, so no per-trade volume tax here.
-const DEFAULT_VOLUME_TAX_BPS: i64 = 0;
-const DEFAULT_CEX_SWAP_TAX_BPS: i64 = 10; // 0.10% CEX swap tax
-const DEFAULT_SLIPPAGE_BPS: i64 = 50; // 0.50% slippage buffer
+// Per-broker baseline fee + slippage now lives in `crate::brokers::fee_schedules`.
+// Legacy env vars (VOLUME_TAX_BPS, CEX_SWAP_TAX_BPS, ONCHAIN_SLIPPAGE_BPS,
+// CEX_SLIPPAGE_BPS) are still honoured inside `fee_profile_for_broker` for
+// operators who pinned a custom rate before the registry existed.
 const HIGHER_TIER_ADVANCED_EXEC_MIN_SLIPPAGE_BPS: u16 = 10; // 0.10%
 const HIGHER_TIER_ADVANCED_EXEC_MAX_SLIPPAGE_BPS: u16 = 150; // 1.50%
 const DEFAULT_ADVANCED_EXEC_MAX_SLIPPAGE_BPS: u16 = 35; // 0.35%
@@ -124,6 +127,24 @@ struct AdvancedExecutionConfig {
 struct ExecutionSummary {
     executed_price: Decimal,
     executed_quantity: Decimal,
+    quoted_price: Option<Decimal>,
+    execution_fee_cost: Decimal,
+    network_cost: Decimal,
+}
+
+#[derive(Debug, DeserializeRow)]
+struct HistoricalTradeCostRow {
+    order_type: String,
+    quantity: String,
+    total_amount: String,
+    execution_fee_cost: Option<String>,
+    network_cost: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CostBasisLot {
+    remaining_quantity: Decimal,
+    remaining_cost: Decimal,
 }
 
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
@@ -281,6 +302,212 @@ fn is_onchain_like_broker(broker_type: &BrokerType) -> bool {
 
 fn decimal_abs(value: Decimal) -> Decimal {
     if value < Decimal::ZERO { -value } else { value }
+}
+
+fn decimal_from_optional_string(value: Option<&str>) -> Decimal {
+    value
+        .and_then(|raw| Decimal::from_str(raw).ok())
+        .unwrap_or(Decimal::ZERO)
+}
+
+fn execution_reference_price(side: OrderSide, market: &crate::brokers::traits::MarketData) -> Decimal {
+    match side {
+        OrderSide::Buy => market.ask_price.max(market.price),
+        OrderSide::Sell => {
+            if market.bid_price > Decimal::ZERO {
+                market.bid_price
+            } else {
+                market.price
+            }
+        }
+    }
+}
+
+fn fill_looks_resolved(price: Decimal, filled_quantity: Decimal) -> bool {
+    price > Decimal::ZERO && filled_quantity > Decimal::ZERO
+}
+
+fn merge_order_response(
+    submitted: crate::brokers::traits::OrderResponse,
+    refreshed: crate::brokers::traits::OrderResponse,
+) -> crate::brokers::traits::OrderResponse {
+    crate::brokers::traits::OrderResponse {
+        id: submitted.id,
+        symbol: submitted.symbol,
+        side: submitted.side,
+        quantity: if refreshed.quantity > Decimal::ZERO {
+            refreshed.quantity
+        } else {
+            submitted.quantity
+        },
+        filled_quantity: if refreshed.filled_quantity > Decimal::ZERO {
+            refreshed.filled_quantity
+        } else {
+            submitted.filled_quantity
+        },
+        price: if refreshed.price > Decimal::ZERO {
+            refreshed.price
+        } else {
+            submitted.price
+        },
+        quoted_price: refreshed.quoted_price.or(submitted.quoted_price),
+        execution_fee_cost: refreshed.execution_fee_cost.or(submitted.execution_fee_cost),
+        network_cost: refreshed.network_cost.or(submitted.network_cost),
+        status: refreshed.status,
+        created_at: refreshed.created_at,
+    }
+}
+
+async fn settle_order_response(
+    broker: &Arc<dyn Broker>,
+    symbol: &str,
+    submitted: crate::brokers::traits::OrderResponse,
+) -> crate::brokers::traits::OrderResponse {
+    if fill_looks_resolved(submitted.price, submitted.filled_quantity) {
+        return submitted;
+    }
+
+    let mut latest = submitted.clone();
+    for _ in 0..3 {
+        sleep(Duration::from_millis(250)).await;
+        let Ok(refreshed) = broker.get_order(symbol, &submitted.id).await else {
+            continue;
+        };
+        latest = merge_order_response(submitted.clone(), refreshed);
+        if fill_looks_resolved(latest.price, latest.filled_quantity) {
+            break;
+        }
+    }
+    latest
+}
+
+fn fee_cost_for_trade(
+    broker_type: &BrokerType,
+    total_amount: Decimal,
+    explicit_fee_cost: Decimal,
+) -> Decimal {
+    if explicit_fee_cost > Decimal::ZERO {
+        explicit_fee_cost
+    } else {
+        let (fee_rate, _) = fee_profile_for_broker(broker_type);
+        total_amount * fee_rate
+    }
+}
+
+/// Estimate per-trade network (gas) cost in quote when the broker fill did
+/// not report one. Pulls from the centralised on-chain registry so the
+/// estimate matches what the backtest/MC would project for the same chain.
+fn network_cost_for_trade(
+    broker_type: &BrokerType,
+    explicit_network_cost: Decimal,
+    chain_hint: Option<&str>,
+) -> Decimal {
+    if explicit_network_cost > Decimal::ZERO {
+        return explicit_network_cost;
+    }
+    if !matches!(
+        broker_type,
+        BrokerType::PancakeSwap
+            | BrokerType::SushiSwap
+            | BrokerType::OnChain
+            | BrokerType::GmxV2
+    ) {
+        return Decimal::ZERO;
+    }
+    let estimate = crate::brokers::resolve_gas_cost_quote(broker_type.clone(), chain_hint);
+    Decimal::from_f64(estimate).unwrap_or(Decimal::ZERO)
+}
+
+fn trade_total_cost(total_amount: Decimal, fee_cost: Decimal, network_cost: Decimal) -> Decimal {
+    total_amount + fee_cost.max(Decimal::ZERO) + network_cost.max(Decimal::ZERO)
+}
+
+fn trade_net_proceeds(total_amount: Decimal, fee_cost: Decimal, network_cost: Decimal) -> Decimal {
+    total_amount - fee_cost.max(Decimal::ZERO) - network_cost.max(Decimal::ZERO)
+}
+
+fn consume_cost_basis_lots(
+    lots: &mut Vec<CostBasisLot>,
+    quantity_to_close: Decimal,
+) -> Result<Decimal, String> {
+    if quantity_to_close <= Decimal::ZERO {
+        return Ok(Decimal::ZERO);
+    }
+
+    let mut remaining = quantity_to_close;
+    let mut consumed_cost = Decimal::ZERO;
+
+    for lot in lots.iter_mut() {
+        if remaining <= Decimal::ZERO {
+            break;
+        }
+        if lot.remaining_quantity <= Decimal::ZERO {
+            continue;
+        }
+
+        let matched_quantity = lot.remaining_quantity.min(remaining);
+        let unit_cost = if lot.remaining_quantity > Decimal::ZERO {
+            lot.remaining_cost / lot.remaining_quantity
+        } else {
+            Decimal::ZERO
+        };
+        let matched_cost = unit_cost * matched_quantity;
+        consumed_cost += matched_cost;
+        lot.remaining_quantity -= matched_quantity;
+        lot.remaining_cost -= matched_cost;
+        remaining -= matched_quantity;
+    }
+
+    if remaining > Decimal::ZERO {
+        Err("Insufficient open quantity in trade history to compute sell cost basis".to_string())
+    } else {
+        Ok(consumed_cost)
+    }
+}
+
+fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRow>) -> Result<Vec<CostBasisLot>, String> {
+    let mut ordered_rows = history_rows;
+    ordered_rows.reverse();
+
+    let mut lots = Vec::new();
+    for row in ordered_rows {
+        let quantity = Decimal::from_str(&row.quantity)
+            .map_err(|_| "Invalid historical trade quantity while computing cost basis".to_string())?;
+        let total_amount = Decimal::from_str(&row.total_amount)
+            .map_err(|_| "Invalid historical trade total_amount while computing cost basis".to_string())?;
+        let execution_fee_cost = decimal_from_optional_string(row.execution_fee_cost.as_deref());
+        let network_cost = decimal_from_optional_string(row.network_cost.as_deref());
+
+        if row.order_type.eq_ignore_ascii_case("BUY") {
+            lots.push(CostBasisLot {
+                remaining_quantity: quantity,
+                remaining_cost: trade_total_cost(total_amount, execution_fee_cost, network_cost),
+            });
+        } else if row.order_type.eq_ignore_ascii_case("SELL") {
+            consume_cost_basis_lots(&mut lots, quantity)?;
+        }
+    }
+
+    lots.retain(|lot| lot.remaining_quantity > Decimal::ZERO && lot.remaining_cost > Decimal::ZERO);
+    Ok(lots)
+}
+
+async fn load_open_cost_basis_lots(
+    app_state: &AppState,
+    bot_id: Uuid,
+) -> Result<Vec<CostBasisLot>, AxumStatusCode> {
+    let query = r#"
+        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost
+        FROM trading_history
+        WHERE bot_id = ? LIMIT ?
+    "#;
+    let rows: Vec<HistoricalTradeCostRow> = app_state
+        .cassandra
+        .execute_typed(query, (bot_id, 5000_i64), Consistency::Quorum)
+        .await
+        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+
+    build_open_cost_basis_lots(rows).map_err(|_| AxumStatusCode::BAD_REQUEST)
 }
 
 fn normalize_exit_reason(raw: Option<&str>) -> Result<Option<&'static str>, String> {
@@ -534,13 +761,22 @@ async fn execute_order_with_advanced_controls(
     let side = order_request.side;
     let quantity = order_request.quantity;
     let Some(config) = config else {
+        let market = broker
+            .get_market_data(&symbol)
+            .await
+            .map_err(|e| format!("Failed to fetch market data for execution: {}", e))?;
+        let quoted_price = execution_reference_price(side, &market);
         let order_response = broker
             .place_order(order_request)
             .await
             .map_err(|e| e.to_string())?;
+        let order_response = settle_order_response(broker, &symbol, order_response).await;
         return Ok(ExecutionSummary {
             executed_price: order_response.price,
             executed_quantity: order_response.filled_quantity,
+            quoted_price: Some(order_response.quoted_price.unwrap_or(quoted_price)),
+            execution_fee_cost: order_response.execution_fee_cost.unwrap_or(Decimal::ZERO),
+            network_cost: order_response.network_cost.unwrap_or(Decimal::ZERO),
         });
     };
 
@@ -552,6 +788,9 @@ async fn execute_order_with_advanced_controls(
     let mut reference_price: Option<Decimal> = None;
     let mut filled_quantity = Decimal::ZERO;
     let mut filled_notional = Decimal::ZERO;
+    let mut quoted_notional = Decimal::ZERO;
+    let mut execution_fee_cost = Decimal::ZERO;
+    let mut network_cost = Decimal::ZERO;
 
     for chunk in split_quantity(quantity, slices) {
         if chunk <= Decimal::ZERO {
@@ -562,16 +801,7 @@ async fn execute_order_with_advanced_controls(
             .get_market_data(&symbol)
             .await
             .map_err(|e| format!("Failed to fetch market data for advanced execution: {}", e))?;
-        let quote_price = match side {
-            OrderSide::Buy => market.ask_price.max(market.price),
-            OrderSide::Sell => {
-                if market.bid_price > Decimal::ZERO {
-                    market.bid_price
-                } else {
-                    market.price
-                }
-            }
-        };
+        let quote_price = execution_reference_price(side, &market);
         let baseline = *reference_price.get_or_insert(quote_price);
 
         if config.mev_aware_execution
@@ -610,8 +840,14 @@ async fn execute_order_with_advanced_controls(
             .place_order(chunked_request)
             .await
             .map_err(|e| e.to_string())?;
+        let order_response = settle_order_response(broker, &symbol, order_response).await;
         filled_quantity += order_response.filled_quantity;
         filled_notional += order_response.filled_quantity * order_response.price;
+        quoted_notional += order_response
+            .filled_quantity
+            * order_response.quoted_price.unwrap_or(quote_price);
+        execution_fee_cost += order_response.execution_fee_cost.unwrap_or(Decimal::ZERO);
+        network_cost += order_response.network_cost.unwrap_or(Decimal::ZERO);
     }
 
     if filled_quantity <= Decimal::ZERO {
@@ -621,27 +857,47 @@ async fn execute_order_with_advanced_controls(
     Ok(ExecutionSummary {
         executed_price: filled_notional / filled_quantity,
         executed_quantity: filled_quantity,
+        quoted_price: Some(quoted_notional / filled_quantity),
+        execution_fee_cost,
+        network_cost,
     })
 }
 
-fn rate_from_env(key: &str, default_bps: i64) -> Decimal {
-    env::var(key)
-        .ok()
-        .and_then(|raw| raw.parse::<i64>().ok())
-        .map(decimal_from_bps)
-        .unwrap_or_else(|| decimal_from_bps(default_bps))
-}
-
 fn fee_profile_for_broker(broker_type: &BrokerType) -> (Decimal, Decimal) {
+    // Anchor on the per-broker schedule so backtest, MC, and live cost basis
+    // share the same numbers. Legacy env vars still win when set, so an
+    // operator can dial fees up/down without a redeploy.
+    let schedule =
+        crate::brokers::baseline_schedule(broker_type.clone(), ContractType::Spot);
+    let (mut fee, mut slip) = crate::brokers::schedule_as_decimals(schedule);
+
     match broker_type {
-        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain => (
-            rate_from_env("VOLUME_TAX_BPS", DEFAULT_VOLUME_TAX_BPS),
-            rate_from_env("ONCHAIN_SLIPPAGE_BPS", DEFAULT_SLIPPAGE_BPS),
-        ),
-        _ => (
-            rate_from_env("CEX_SWAP_TAX_BPS", DEFAULT_CEX_SWAP_TAX_BPS),
-            rate_from_env("CEX_SLIPPAGE_BPS", DEFAULT_SLIPPAGE_BPS),
-        ),
+        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain => {
+            if let Ok(raw) = env::var("VOLUME_TAX_BPS") {
+                if let Ok(parsed) = raw.parse::<i64>() {
+                    fee = decimal_from_bps(parsed);
+                }
+            }
+            if let Ok(raw) = env::var("ONCHAIN_SLIPPAGE_BPS") {
+                if let Ok(parsed) = raw.parse::<i64>() {
+                    slip = decimal_from_bps(parsed);
+                }
+            }
+            (fee, slip)
+        }
+        _ => {
+            if let Ok(raw) = env::var("CEX_SWAP_TAX_BPS") {
+                if let Ok(parsed) = raw.parse::<i64>() {
+                    fee = decimal_from_bps(parsed);
+                }
+            }
+            if let Ok(raw) = env::var("CEX_SLIPPAGE_BPS") {
+                if let Ok(parsed) = raw.parse::<i64>() {
+                    slip = decimal_from_bps(parsed);
+                }
+            }
+            (fee, slip)
+        }
     }
 }
 
@@ -948,6 +1204,9 @@ pub async fn buy_order(
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
+    let mut quoted_price: Option<Decimal> = None;
+    let mut execution_fee_cost = Decimal::ZERO;
+    let mut network_cost = Decimal::ZERO;
     let mut user_billing = load_user_billing_snapshot(&app_state.pg_pool, bot_row.user_id).await?;
     if should_enforce_monthly_trade_volume_cap(&user_billing) {
         maybe_reset_monthly_volume_window(&app_state.pg_pool, bot_row.user_id, &mut user_billing)
@@ -1097,6 +1356,13 @@ pub async fn buy_order(
                     Ok(summary) => {
                         executed_price = summary.executed_price;
                         executed_quantity = summary.executed_quantity;
+                        quoted_price = summary.quoted_price;
+                        execution_fee_cost = fee_cost_for_trade(
+                            &broker_type,
+                            summary.executed_price * summary.executed_quantity,
+                            summary.execution_fee_cost,
+                        );
+                        network_cost = summary.network_cost;
                     }
                     Err(e) => {
                         let lifecycle = OrderLifecycleService::new();
@@ -1135,6 +1401,11 @@ pub async fn buy_order(
             .await
             .unwrap_or(Decimal::new(50000, 0));
         executed_quantity = request.quantity;
+        execution_fee_cost = fee_cost_for_trade(
+            &broker_type,
+            executed_quantity * executed_price,
+            Decimal::ZERO,
+        );
         if should_enforce_monthly_trade_volume_cap(&user_billing) {
             let simulated_notional = executed_quantity * executed_price;
             if let Some((cap, projected)) =
@@ -1157,8 +1428,8 @@ pub async fn buy_order(
     let total_amount = executed_quantity * executed_price;
 
     let insert_trade_q = r#"
-        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
     app_state
         .cassandra
@@ -1176,6 +1447,12 @@ pub async fn buy_order(
                 to_cassandra_decimal(&total_amount)
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
                 to_cassandra_decimal(&Decimal::ZERO)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&quoted_price.unwrap_or(executed_price))
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&execution_fee_cost)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&network_cost)
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
@@ -1249,7 +1526,10 @@ pub async fn buy_order(
         "simulation_mode": simulation_mode,
         "quantity": executed_quantity.to_string(),
         "executed_price": executed_price.to_string(),
+        "quoted_price": quoted_price.map(|value| value.to_string()),
         "total_amount": total_amount.to_string(),
+        "execution_fee_cost": execution_fee_cost.to_string(),
+        "network_cost": network_cost.to_string(),
     });
     let _ = audit
         .record_event(
@@ -1397,6 +1677,9 @@ pub async fn sell_order(
     let trade_id = Uuid::new_v4();
     let mut executed_price = Decimal::ZERO;
     let mut executed_quantity = Decimal::ZERO;
+    let mut quoted_price: Option<Decimal> = None;
+    let mut execution_fee_cost = Decimal::ZERO;
+    let mut network_cost = Decimal::ZERO;
     let mut user_billing = load_user_billing_snapshot(&app_state.pg_pool, bot_row.user_id).await?;
     if should_enforce_monthly_trade_volume_cap(&user_billing) {
         maybe_reset_monthly_volume_window(&app_state.pg_pool, bot_row.user_id, &mut user_billing)
@@ -1541,6 +1824,13 @@ pub async fn sell_order(
                     Ok(summary) => {
                         executed_price = summary.executed_price;
                         executed_quantity = summary.executed_quantity;
+                        quoted_price = summary.quoted_price;
+                        execution_fee_cost = fee_cost_for_trade(
+                            &broker_type,
+                            summary.executed_price * summary.executed_quantity,
+                            summary.execution_fee_cost,
+                        );
+                        network_cost = summary.network_cost;
                     }
                     Err(e) => {
                         let lifecycle = OrderLifecycleService::new();
@@ -1584,6 +1874,11 @@ pub async fn sell_order(
             .await
             .unwrap_or(Decimal::new(50000, 0));
         executed_quantity = request.quantity;
+        execution_fee_cost = fee_cost_for_trade(
+            &broker_type,
+            executed_quantity * executed_price,
+            Decimal::ZERO,
+        );
         if should_enforce_monthly_trade_volume_cap(&user_billing) {
             let simulated_notional = executed_quantity * executed_price;
             if let Some((cap, projected)) =
@@ -1604,34 +1899,11 @@ pub async fn sell_order(
     }
 
     let total_amount = executed_price * executed_quantity;
-
-    // Compute P&L using metrics table
-    let select_avg_q = r#"SELECT max_profit, max_loss, total_profit_loss FROM bot_performance_metrics WHERE bot_id = ?"#;
-    let avg_rows: Vec<MetricsRow> = app_state
-        .cassandra
-        .execute_typed(select_avg_q, (request.bot_id,), Consistency::Quorum)
-        .await
-        .unwrap_or_default();
-
-    let avg_buy_price = if let Some(mrow) = avg_rows.into_iter().next() {
-        let total_profit_loss = mrow.total_profit_loss.unwrap_or_else(|| "0".to_string());
-        let total_trades = 1_i64; // fallback
-
-        let total_profit = Decimal::from_str(&total_profit_loss).unwrap_or(Decimal::ZERO);
-        if total_trades == 0 {
-            executed_price
-        } else {
-            total_profit / Decimal::from_i64(total_trades).unwrap_or(Decimal::ONE)
-        }
-    } else {
-        executed_price
-    };
-
-    let gross_profit_loss = (executed_price - avg_buy_price) * executed_quantity;
-    let (fee_rate, slippage_rate) = fee_profile_for_broker(&broker_type);
-    let fee_cost = total_amount * fee_rate;
-    let slippage_cost = total_amount * slippage_rate;
-    let net_before_performance_fee = gross_profit_loss - fee_cost - slippage_cost;
+    let mut open_lots = load_open_cost_basis_lots(&app_state, request.bot_id).await?;
+    let entry_cost_basis = consume_cost_basis_lots(&mut open_lots, executed_quantity)
+        .map_err(|_| AxumStatusCode::BAD_REQUEST)?;
+    let net_sell_proceeds = trade_net_proceeds(total_amount, execution_fee_cost, network_cost);
+    let net_before_performance_fee = net_sell_proceeds - entry_cost_basis;
 
     let default_bps = performance_fee_bps_for_tier(user_billing.tier);
 
@@ -1675,8 +1947,8 @@ pub async fn sell_order(
     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 
     let insert_trade_q = r#"
-        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
     app_state
         .cassandra
@@ -1694,6 +1966,12 @@ pub async fn sell_order(
                 to_cassandra_decimal(&total_amount)
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
                 to_cassandra_decimal(&profit_loss)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&quoted_price.unwrap_or(executed_price))
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&execution_fee_cost)
+                    .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                to_cassandra_decimal(&network_cost)
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
             ),
             Consistency::Quorum,
@@ -1811,7 +2089,11 @@ pub async fn sell_order(
         "simulation_mode": simulation_mode,
         "quantity": executed_quantity.to_string(),
         "executed_price": executed_price.to_string(),
+        "quoted_price": quoted_price.map(|value| value.to_string()),
         "total_amount": total_amount.to_string(),
+        "entry_cost_basis": entry_cost_basis.to_string(),
+        "execution_fee_cost": execution_fee_cost.to_string(),
+        "network_cost": network_cost.to_string(),
         "net_profit_loss": profit_loss.to_string(),
         "performance_fee_cost": performance_fee_cost.to_string(),
         "exit_reason": exit_reason,
@@ -1846,12 +2128,12 @@ pub async fn sell_order(
         success: true,
         message: if simulation_mode {
             format!(
-                "Simulated sell order executed. Net P&L after fees/slippage/performance-fee: {:.4} (performance fee: {:.4})",
+                "Simulated sell order executed. Net P&L after execution costs/performance-fee: {:.4} (performance fee: {:.4})",
                 profit_loss, performance_fee_cost
             )
         } else {
             format!(
-                "Sell order executed successfully. Net P&L after fees/slippage/performance-fee: {:.4} (performance fee: {:.4})",
+                "Sell order executed successfully. Net P&L after execution costs/performance-fee: {:.4} (performance fee: {:.4})",
                 profit_loss, performance_fee_cost
             )
         },
@@ -1879,7 +2161,7 @@ pub async fn get_trading_history(
     let limit = params.limit.unwrap_or(100).min(1000);
 
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
         FROM trading_history
         WHERE bot_id = ? LIMIT ?
     "#;
@@ -1900,6 +2182,18 @@ pub async fn get_trading_history(
             total_amount: Decimal::from_str(&row.total_amount).unwrap_or(Decimal::ZERO),
             profit_loss: row
                 .profit_loss
+                .as_deref()
+                .and_then(|v| Decimal::from_str(v).ok()),
+            quoted_price: row
+                .quoted_price
+                .as_deref()
+                .and_then(|v| Decimal::from_str(v).ok()),
+            execution_fee_cost: row
+                .execution_fee_cost
+                .as_deref()
+                .and_then(|v| Decimal::from_str(v).ok()),
+            network_cost: row
+                .network_cost
                 .as_deref()
                 .and_then(|v| Decimal::from_str(v).ok()),
             timestamp: DateTime::from_timestamp_millis(row.timestamp).unwrap_or_else(Utc::now),

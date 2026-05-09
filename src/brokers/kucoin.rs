@@ -24,6 +24,17 @@ pub struct KuCoinBroker {
     base_url: String,
 }
 
+fn split_delimited_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+    let normalized = symbol.replace('_', "-").replace('/', "-");
+    if let Some((base, quote)) = normalized.split_once('-') {
+        return (
+            Some(base.trim().to_uppercase()),
+            Some(quote.trim().to_uppercase()),
+        );
+    }
+    (None, None)
+}
+
 impl KuCoinBroker {
     pub fn new(api_key: String, secret_key: String, passphrase: String) -> Self {
         Self {
@@ -176,6 +187,27 @@ impl KuCoinBroker {
         Ok(resp)
     }
 
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+        let (base_asset, quote_asset) = split_delimited_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+        Ok(Decimal::ZERO)
+    }
+
 }
 
 #[async_trait]
@@ -303,6 +335,9 @@ impl Broker for KuCoinBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -351,6 +386,13 @@ impl Broker for KuCoinBroker {
             .and_then(|ms| chrono::DateTime::from_timestamp_millis(ms))
             .unwrap_or_else(chrono::Utc::now);
 
+        let fee = data["fee"].as_str().unwrap_or("0").parse().unwrap_or(Decimal::ZERO);
+        let fee_currency = data["feeCurrency"].as_str().unwrap_or("");
+        let execution_fee_cost = self
+            .convert_fee_asset_to_quote(fee, fee_currency, &symbol, price)
+            .await
+            .ok();
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol,
@@ -358,6 +400,9 @@ impl Broker for KuCoinBroker {
             quantity,
             filled_quantity,
             price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
             status,
             created_at,
         })

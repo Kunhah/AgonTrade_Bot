@@ -2104,6 +2104,7 @@ dependencies = [
  "base64 0.22.1",
  "bb8",
  "bb8-redis",
+ "bincode",
  "bs58",
  "chrono",
  "clearscreen",

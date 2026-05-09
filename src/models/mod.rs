@@ -9,6 +9,7 @@ pub mod dca;
 pub mod sniper;
 pub mod portfolio;
 pub mod rebalance;
+pub mod featured_leaders;
 
 pub use user::*;
 pub use trading_bot::*;
@@ -21,3 +22,4 @@ pub use dca::*;
 pub use sniper::*;
 pub use portfolio::*;
 pub use rebalance::*;
+pub use featured_leaders::*;

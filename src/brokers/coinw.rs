@@ -41,6 +41,14 @@ impl CoinWBroker {
         symbol.replace('/', "_").replace('-', "_").to_uppercase()
     }
 
+    fn split_symbol(symbol: &str) -> (Option<String>, Option<String>) {
+        let upper = Self::normalize_symbol(symbol);
+        if let Some((base, quote)) = upper.split_once('_') {
+            return (Some(base.to_string()), Some(quote.to_string()));
+        }
+        (None, None)
+    }
+
     fn map_interval(timeframe: &str) -> &'static str {
         match timeframe {
             "1m" => "1m",
@@ -174,6 +182,43 @@ impl CoinWBroker {
         Self::check_response(&response).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         Ok(response)
     }
+
+    async fn convert_fee_asset_to_quote(
+        &self,
+        fee_amount: Decimal,
+        fee_asset: &str,
+        symbol: &str,
+        executed_price: Decimal,
+    ) -> BrokerResult<Decimal> {
+        let fee_amount = fee_amount.abs();
+        if fee_amount <= Decimal::ZERO {
+            return Ok(Decimal::ZERO);
+        }
+
+        let (base_asset, quote_asset) = Self::split_symbol(symbol);
+        let fee_asset = fee_asset.to_uppercase();
+        if Some(fee_asset.clone()) == quote_asset {
+            return Ok(fee_amount);
+        }
+        if Some(fee_asset.clone()) == base_asset {
+            return Ok(fee_amount * executed_price.max(Decimal::ZERO));
+        }
+
+        let Some(quote_asset) = quote_asset else {
+            return Ok(fee_amount);
+        };
+        let direct_symbol = format!("{fee_asset}_{quote_asset}");
+        if let Ok(market) = self.get_market_data(&direct_symbol).await {
+            return Ok(fee_amount * market.price.max(Decimal::ZERO));
+        }
+        let inverse_symbol = format!("{quote_asset}_{fee_asset}");
+        if let Ok(market) = self.get_market_data(&inverse_symbol).await {
+            if market.price > Decimal::ZERO {
+                return Ok(fee_amount / market.price);
+            }
+        }
+        Ok(fee_amount)
+    }
 }
 
 #[async_trait]
@@ -295,6 +340,9 @@ impl Broker for CoinWBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -359,14 +407,35 @@ impl Broker for CoinWBroker {
             .and_then(|v| v.as_i64())
             .and_then(chrono::DateTime::from_timestamp_millis)
             .unwrap_or_else(chrono::Utc::now);
+        let normalized_symbol = Self::normalize_symbol(symbol);
+        let price = parse_dec("avgPrice")
+            .max(parse_dec("price"))
+            .max(parse_dec("avgFillPrice"));
+        let raw_fee = parse_dec("fee")
+            .max(parse_dec("dealFee"))
+            .max(parse_dec("tradeFee"))
+            .max(parse_dec("executedFee"));
+        let fee_currency = data
+            .get("feeCurrency")
+            .or_else(|| data.get("feeCcy"))
+            .or_else(|| data.get("feeAsset"))
+            .or_else(|| data.get("commissionAsset"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let execution_fee_cost = self
+            .convert_fee_asset_to_quote(raw_fee, fee_currency, &normalized_symbol, price)
+            .await?;
 
         Ok(OrderResponse {
             id: order_id.to_string(),
-            symbol: Self::normalize_symbol(symbol),
+            symbol: normalized_symbol,
             side,
             quantity: parse_dec("quantity"),
             filled_quantity: parse_dec("executedQty").max(parse_dec("filledQty")),
-            price: parse_dec("price"),
+            price,
+            quoted_price: None,
+            execution_fee_cost: Some(execution_fee_cost),
+            network_cost: None,
             status,
             created_at,
         })

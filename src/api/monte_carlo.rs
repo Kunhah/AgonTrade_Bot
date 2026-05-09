@@ -15,9 +15,12 @@ use uuid::Uuid;
 use crate::{
     api::AppState,
     api::lead_scoring,
-    brokers::{BrokerFactory, BrokerType, factory::BrokerConfig},
+    brokers::{
+        BrokerFactory, BrokerType, ExecutionCosts, baseline_schedule, factory::BrokerConfig,
+        fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
+    },
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    research::{HistoricalRunnerConfig, load_klines_from_runner_config},
+    research::{HistoricalRunnerConfig, infer_days_per_step, load_klines_from_runner_config},
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
@@ -360,30 +363,115 @@ pub async fn create_simulation(
         .as_ref()
         .map(|config| config.monte_carlo.iterations as u32)
         .unwrap_or(request.iterations);
-    let broker_fee_bps = full_runner_config
+    let broker_str = full_runner_config
         .as_ref()
-        .map(|config| config.monte_carlo.broker_fee_bps)
+        .map(|config| config.bot.broker.as_str())
+        .or_else(|| {
+            request
+                .parameters
+                .get("broker_type")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            request
+                .parameters
+                .get("bot")
+                .and_then(|bot| bot.get("broker"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("binance_spot");
+    let broker_type_resolved =
+        parse_broker_type(broker_str).unwrap_or(BrokerType::BinanceSpot);
+    let contract_type = parse_contract_type(
+        request
+            .parameters
+            .get("contract_type")
+            .and_then(Value::as_str),
+    );
+    let chain_hint = request
+        .parameters
+        .get("chain")
+        .and_then(Value::as_str);
+    let mut schedule = baseline_schedule(broker_type_resolved, contract_type);
+    if matches!(
+        broker_type_resolved,
+        BrokerType::PancakeSwap
+            | BrokerType::SushiSwap
+            | BrokerType::OnChain
+            | BrokerType::GmxV2
+    ) {
+        schedule.gas_cost_quote = resolve_gas_cost_quote(broker_type_resolved, chain_hint);
+    }
+
+    let fee_override = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.broker_fee_bps)
         .or_else(|| {
             request
                 .parameters
                 .get("broker_fee_bps")
                 .and_then(Value::as_f64)
                 .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64))
-        })
-        .unwrap_or(0.0)
-        .max(0.0);
-    let slippage_bps = full_runner_config
+        });
+    let slippage_override = full_runner_config
         .as_ref()
-        .map(|config| config.monte_carlo.slippage_bps)
-        .or_else(|| request.parameters.get("slippage_bps").and_then(Value::as_f64))
-        .unwrap_or(0.0)
-        .max(0.0);
+        .and_then(|config| config.monte_carlo.slippage_bps)
+        .or_else(|| request.parameters.get("slippage_bps").and_then(Value::as_f64));
+    let gas_override = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.gas_cost_quote)
+        .or_else(|| {
+            request
+                .parameters
+                .get("gas_cost_quote")
+                .and_then(Value::as_f64)
+        });
+    let funding_override = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.funding_bps_per_day)
+        .or_else(|| {
+            request
+                .parameters
+                .get("funding_bps_per_day")
+                .and_then(Value::as_f64)
+        });
+
+    let costs = ExecutionCosts::resolve(
+        schedule,
+        fee_override,
+        slippage_override,
+        gas_override,
+        funding_override,
+    );
+
     let trades_per_step = full_runner_config
         .as_ref()
         .map(|config| config.monte_carlo.trades_per_step)
         .or_else(|| request.parameters.get("trades_per_step").and_then(Value::as_f64))
         .unwrap_or(1.0)
         .clamp(0.0, 100.0);
+
+    let timeframe_for_days = full_runner_config
+        .as_ref()
+        .map(|config| config.timeframe.as_str())
+        .or_else(|| {
+            request
+                .parameters
+                .get("interval")
+                .and_then(Value::as_str)
+                .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
+        })
+        .unwrap_or("1d");
+    let days_per_step = full_runner_config
+        .as_ref()
+        .and_then(|config| config.monte_carlo.days_per_step)
+        .or_else(|| {
+            request
+                .parameters
+                .get("days_per_step")
+                .and_then(Value::as_f64)
+        })
+        .unwrap_or_else(|| infer_days_per_step(timeframe_for_days));
 
     let (
         final_balance_avg,
@@ -399,9 +487,9 @@ pub async fn create_simulation(
             steps,
             mu,
             sigma,
-            broker_fee_bps,
-            slippage_bps,
+            costs,
             trades_per_step,
+            days_per_step,
         )
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let analysis = monte_carlo_analysis_from_finals(
@@ -529,20 +617,7 @@ pub async fn list_bot_simulations(
 }
 
 fn parse_broker_type(value: &str) -> Option<BrokerType> {
-    match value.trim().to_lowercase().as_str() {
-        "binance_spot" => Some(BrokerType::BinanceSpot),
-        "binance_futures" => Some(BrokerType::BinanceFutures),
-        "coinbase" => Some(BrokerType::Coinbase),
-        "kraken" => Some(BrokerType::Kraken),
-        "kucoin" => Some(BrokerType::KuCoin),
-        "coinex" => Some(BrokerType::CoinEx),
-        "coinw" => Some(BrokerType::CoinW),
-        "mexc" => Some(BrokerType::MEXC),
-        "okx" => Some(BrokerType::OKX),
-        "pancakeswap" => Some(BrokerType::PancakeSwap),
-        "sushiswap" => Some(BrokerType::SushiSwap),
-        _ => None,
-    }
+    crate::brokers::parse_broker_type(value)
 }
 
 fn datetime_from_ms(ms: i64) -> DateTime<Utc> {
@@ -633,16 +708,21 @@ fn run_monte_carlo(
     steps: usize,
     mu: f64,
     sigma: f64,
-    broker_fee_bps: f64,
-    slippage_bps: f64,
+    costs: ExecutionCosts,
     trades_per_step: f64,
+    days_per_step: f64,
 ) -> Option<(f64, f64, f64, f64, Option<f64>, Vec<f64>)> {
     if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
         return None;
     }
 
-    let execution_cost_rate = per_trade_execution_cost_rate(broker_fee_bps, slippage_bps);
     let trades_per_step = trades_per_step.max(0.0);
+    let funding_per_step = if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
+        let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0, 0.99);
+        (1.0 - daily).powf(days_per_step)
+    } else {
+        1.0
+    };
 
     let mut rng = rand::rng();
     let mut finals = Vec::with_capacity(iterations);
@@ -657,7 +737,10 @@ fn run_monte_carlo(
             let z = standard_normal(&mut rng);
             let r = mu + sigma * z;
             balance *= (1.0 + r).max(0.000001);
-            balance = apply_trade_cost(balance, execution_cost_rate, trades_per_step);
+            balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, trades_per_step);
+            if funding_per_step < 1.0 {
+                balance *= funding_per_step;
+            }
 
             peak = peak.max(balance);
             if peak > 0.0 {
@@ -892,17 +975,28 @@ fn histogram(sorted: &[f64], bucket_count: usize) -> Vec<HistogramBucket> {
 }
 
 fn per_trade_execution_cost_rate(broker_fee_bps: f64, slippage_bps: f64) -> f64 {
-    ((broker_fee_bps.max(0.0) + slippage_bps.max(0.0)) / 10_000.0).min(0.99)
+    crate::brokers::combined_rate(broker_fee_bps, slippage_bps)
 }
 
-fn apply_trade_cost(balance: f64, execution_cost_rate: f64, trades_per_step: f64) -> f64 {
-    if trades_per_step <= 0.0 || execution_cost_rate <= 0.0 {
+fn apply_trade_cost(
+    balance: f64,
+    execution_cost_rate: f64,
+    gas_cost_quote: f64,
+    trades_per_step: f64,
+) -> f64 {
+    if trades_per_step <= 0.0 {
         return balance;
     }
 
-    let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
-    let retained_after_costs = retained_per_trade.powf(trades_per_step);
-    balance * retained_after_costs
+    let mut out = balance;
+    if execution_cost_rate > 0.0 {
+        let retained_per_trade = (1.0 - execution_cost_rate).clamp(0.0, 1.0);
+        out *= retained_per_trade.powf(trades_per_step);
+    }
+    if gas_cost_quote > 0.0 {
+        out -= gas_cost_quote * trades_per_step;
+    }
+    out.max(0.0)
 }
 
 #[cfg(test)]
@@ -916,8 +1010,15 @@ mod tests {
     }
 
     #[test]
-    fn apply_trade_cost_reduces_balance() {
-        let out = apply_trade_cost(10_000.0, 0.0025, 1.0);
+    fn apply_trade_cost_reduces_balance_with_rate() {
+        let out = apply_trade_cost(10_000.0, 0.0025, 0.0, 1.0);
         assert!((out - 9975.0).abs() < 1e-8, "expected one-trade cost");
+    }
+
+    #[test]
+    fn apply_trade_cost_subtracts_gas() {
+        // Rate 25bps + $1 gas on 10k notional, single trade.
+        let out = apply_trade_cost(10_000.0, 0.0025, 1.0, 1.0);
+        assert!((out - 9974.0).abs() < 1e-8, "expected gas-deducted balance");
     }
 }

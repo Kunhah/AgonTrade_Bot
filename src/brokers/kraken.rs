@@ -206,6 +206,9 @@ impl Broker for KrakenBroker {
             quantity: order.quantity,
             filled_quantity: Decimal::ZERO,
             price: order.price.unwrap_or(Decimal::ZERO),
+            quoted_price: None,
+            execution_fee_cost: None,
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })
@@ -300,6 +303,9 @@ impl Broker for KrakenBroker {
             quantity: parse_dec("vol"),
             filled_quantity: parse_dec("vol_exec"),
             price: parse_dec("price"),
+            quoted_price: None,
+            execution_fee_cost: Some(parse_dec("fee")),
+            network_cost: None,
             status: OrderStatus::New,
             created_at: chrono::Utc::now(),
         })

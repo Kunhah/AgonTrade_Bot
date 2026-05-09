@@ -15,4 +15,5 @@ pub mod risk;
 pub mod observability;
 pub mod portfolio;
 pub mod research;
+pub mod research_portfolio;
 pub mod event_bus;

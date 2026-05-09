@@ -189,6 +189,82 @@ pub async fn rotate_credential(
     Ok(Json(serde_json::json!({"success": true})))
 }
 
+#[derive(Debug, Serialize)]
+pub struct CredentialRevealResponse {
+    pub credential_id: Uuid,
+    pub broker: String,
+    pub label: String,
+    pub api_key: String,
+    pub secret_key: String,
+    pub passphrase: Option<String>,
+    pub is_active: bool,
+}
+
+/// Returns the decrypted credential to its owner so the dashboard can
+/// pre-populate the edit form. The vault layer records the access in the
+/// audit trail; auth middleware ensures the caller owns the record.
+pub async fn reveal_credential(
+    State(_app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(credential_id): Path<Uuid>,
+    Query(query): Query<CredentialQuery>,
+) -> Result<Json<CredentialRevealResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let org_id = query.org_id;
+
+    let vault = VaultService::new();
+
+    // Pull metadata so we can return broker + label alongside the secrets,
+    // letting the form populate everything at once.
+    let rows = vault
+        .list_credentials(user_id, org_id)
+        .await
+        .map_err(|err| {
+            warn!(
+                user = %user_id,
+                error = ?err,
+                "reveal_credential: list_credentials failed"
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let (broker, label, is_active) = rows
+        .into_iter()
+        .find(|(id, _, _, _)| *id == credential_id)
+        .map(|(_, broker, label, is_active)| (broker, label, is_active))
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let secrets = vault
+        .load_credentials(user_id, org_id, credential_id, Some(user_id))
+        .await
+        .map_err(|err| {
+            warn!(
+                user = %user_id,
+                credential_id = %credential_id,
+                error = ?err,
+                "reveal_credential: load_credentials failed"
+            );
+            // Inactive credentials surface as 403 here so the UI can show a
+            // useful "rotate or recreate" hint instead of a generic 500.
+            StatusCode::FORBIDDEN
+        })?;
+
+    info!(
+        user = %user_id,
+        credential_id = %credential_id,
+        "reveal_credential: returned decrypted credential to owner"
+    );
+
+    Ok(Json(CredentialRevealResponse {
+        credential_id,
+        broker,
+        label,
+        api_key: secrets.api_key,
+        secret_key: secrets.secret_key,
+        passphrase: secrets.passphrase,
+        is_active,
+    }))
+}
+
 pub async fn revoke_credential(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
