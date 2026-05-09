@@ -5,6 +5,7 @@ use axum::{
     response::Json,
 };
 use serde::{Deserialize, Serialize};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -52,14 +53,41 @@ pub async fn create_credential(
     Extension(user): Extension<UserInfo>,
     JsonBody(request): JsonBody<CreateCredentialRequest>,
 ) -> Result<Json<CredentialResponse>, StatusCode> {
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    // Sanitised entry log so we can see what reached the handler without
+    // leaking the secret material itself.
+    info!(
+        user = %user.id,
+        broker = %request.broker,
+        label = %request.label,
+        org_id = ?request.org_id,
+        api_key_len = request.api_key.len(),
+        secret_key_len = request.secret_key.len(),
+        has_passphrase = request.passphrase.is_some(),
+        "create_credential: request received"
+    );
+
+    let user_id = match Uuid::parse_str(&user.id) {
+        Ok(id) => id,
+        Err(err) => {
+            warn!(user = %user.id, error = %err, "create_credential: invalid user UUID -> 400");
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    };
+
     if let Some(org_id) = request.org_id {
-        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Trader)
-            .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+        if let Err(err) = require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Trader).await {
+            warn!(
+                user = %user_id,
+                org = %org_id,
+                error = %err,
+                "create_credential: org role check failed -> 403"
+            );
+            return Err(StatusCode::FORBIDDEN);
+        }
     }
+
     let vault = VaultService::new();
-    let credential_id = vault
+    let credential_id = match vault
         .store_credentials(
             user_id,
             request.org_id,
@@ -73,8 +101,27 @@ pub async fn create_credential(
             Some(user_id),
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    {
+        Ok(id) => id,
+        Err(err) => {
+            // Full chain — anyhow's Debug walks the cause stack so
+            // "Missing MASTER_ENCRYPTION_KEY" / DB / audit failures all surface.
+            error!(
+                user = %user_id,
+                broker = %request.broker,
+                error = ?err,
+                "create_credential: vault.store_credentials failed -> 500"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
 
+    info!(
+        user = %user_id,
+        credential_id = %credential_id,
+        broker = %request.broker,
+        "create_credential: stored"
+    );
     Ok(Json(CredentialResponse { credential_id }))
 }
 

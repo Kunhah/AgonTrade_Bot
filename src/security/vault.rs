@@ -1,9 +1,36 @@
 use anyhow::{anyhow, Result};
 use sqlx::{FromRow, PgPool};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::observability::AuditService;
 use crate::security::crypto::{decrypt_api_key, encrypt_api_key};
+
+/// Strip credentials from a postgres URL so it's safe to log.
+/// `postgres://user:pass@host:5432/db` → `postgres://***:***@host:5432/db`
+fn sanitize_db_url(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if let Some((_, host_part)) = rest.split_once('@') {
+            return format!("{}://***:***@{}", scheme, host_part);
+        }
+        return format!("{}://{}", scheme, rest);
+    }
+    url.to_string()
+}
+
+/// Try to extract sqlx database error details for richer logs.
+/// Returns (code, constraint, table, message) tuple. Empty strings if not a db error.
+fn db_err_detail(err: &sqlx::Error) -> (String, String, String, String) {
+    if let Some(db) = err.as_database_error() {
+        return (
+            db.code().map(|c| c.to_string()).unwrap_or_default(),
+            db.constraint().unwrap_or("").to_string(),
+            db.table().unwrap_or("").to_string(),
+            db.message().to_string(),
+        );
+    }
+    (String::new(), String::new(), String::new(), err.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct VaultCredentials {
@@ -29,9 +56,27 @@ pub struct VaultService {
 
 impl VaultService {
     pub fn new() -> Self {
-        let database_url = std::env::var("POSTGRES_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        let (database_url, source) = match std::env::var("POSTGRES_DATABASE_URL") {
+            Ok(v) => (v, "POSTGRES_DATABASE_URL"),
+            Err(_) => match std::env::var("DATABASE_URL") {
+                Ok(v) => (v, "DATABASE_URL"),
+                Err(_) => {
+                    warn!(
+                        "vault.new: neither POSTGRES_DATABASE_URL nor DATABASE_URL set — \
+                         falling back to localhost:5432/epochalquant (this WILL fail in prod)"
+                    );
+                    (
+                        "postgres://postgres:postgres@localhost:5432/epochalquant".to_string(),
+                        "fallback-localhost",
+                    )
+                }
+            },
+        };
+        info!(
+            db_url = %sanitize_db_url(&database_url),
+            db_url_source = %source,
+            "vault.new: initializing pool"
+        );
         let pg_pool = crate::database::create_pool_disabled(&database_url)
             .expect("Failed to initialize Postgres pool for VaultService");
         let audit = AuditService::new();
@@ -82,20 +127,73 @@ impl VaultService {
         credentials: VaultCredentials,
         actor_id: Option<Uuid>,
     ) -> Result<Uuid> {
-        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-            .map_err(|_| anyhow!("Missing MASTER_ENCRYPTION_KEY"))?;
+        info!(
+            user = %user_id,
+            org = ?org_id,
+            broker = %broker,
+            label = %label,
+            api_key_len = credentials.api_key.len(),
+            secret_key_len = credentials.secret_key.len(),
+            has_passphrase = credentials.passphrase.is_some(),
+            "vault.store_credentials: begin"
+        );
+
+        // Pre-flight: confirm we can actually talk to Postgres before doing
+        // expensive Argon2 key derivation. If the pool can't acquire a
+        // connection, this surfaces the real error (DNS, auth, network, pool
+        // exhaustion) instead of a generic 500 later.
+        if let Err(err) = sqlx::query("SELECT 1").execute(&self.pg_pool).await {
+            let (code, _, _, msg) = db_err_detail(&err);
+            error!(
+                error = ?err,
+                sqlstate = %code,
+                msg = %msg,
+                "vault.store_credentials: DB connectivity preflight (SELECT 1) failed"
+            );
+            return Err(err.into());
+        }
+
+        let master_key = match std::env::var("MASTER_ENCRYPTION_KEY") {
+            Ok(key) if !key.trim().is_empty() => {
+                info!(
+                    master_key_len = key.len(),
+                    "vault.store_credentials: MASTER_ENCRYPTION_KEY present"
+                );
+                key
+            }
+            Ok(_) => {
+                error!("vault.store_credentials: MASTER_ENCRYPTION_KEY is set but empty");
+                return Err(anyhow!("Missing MASTER_ENCRYPTION_KEY"));
+            }
+            Err(_) => {
+                error!("vault.store_credentials: MASTER_ENCRYPTION_KEY env var not set on this server");
+                return Err(anyhow!("Missing MASTER_ENCRYPTION_KEY"));
+            }
+        };
 
         let credential_id = Uuid::new_v4();
-        let api_key_encrypted = encrypt_api_key(&credentials.api_key, &master_key)?;
-        let secret_key_encrypted = encrypt_api_key(&credentials.secret_key, &master_key)?;
+        let api_key_encrypted = encrypt_api_key(&credentials.api_key, &master_key)
+            .map_err(|err| {
+                error!(error = ?err, "vault.store_credentials: encrypt(api_key) failed");
+                err
+            })?;
+        let secret_key_encrypted = encrypt_api_key(&credentials.secret_key, &master_key)
+            .map_err(|err| {
+                error!(error = ?err, "vault.store_credentials: encrypt(secret_key) failed");
+                err
+            })?;
         let passphrase_encrypted = credentials
             .passphrase
             .as_ref()
             .map(|p| encrypt_api_key(p, &master_key))
-            .transpose()?;
+            .transpose()
+            .map_err(|err| {
+                error!(error = ?err, "vault.store_credentials: encrypt(passphrase) failed");
+                err
+            })?;
 
         if let Some(org_id) = org_id {
-            sqlx::query(
+            if let Err(err) = sqlx::query(
                 r#"
                 INSERT INTO org_credential_vault (
                     org_id, credential_id, broker, label,
@@ -112,9 +210,25 @@ impl VaultService {
             .bind(secret_key_encrypted)
             .bind(passphrase_encrypted)
             .execute(&self.pg_pool)
-            .await?;
+            .await
+            {
+                let (code, constraint, table, msg) = db_err_detail(&err);
+                error!(
+                    user = %user_id,
+                    org = %org_id,
+                    broker = %broker,
+                    error = ?err,
+                    sqlstate = %code,
+                    constraint = %constraint,
+                    table = %table,
+                    msg = %msg,
+                    "vault.store_credentials: INSERT into org_credential_vault failed"
+                );
+                return Err(err.into());
+            }
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     Some(org_id),
@@ -127,9 +241,16 @@ impl VaultService {
                         "label": label,
                     }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.store_credentials: audit record_event failed after org credential insert"
+                );
+            }
         } else {
-            sqlx::query(
+            if let Err(err) = sqlx::query(
                 r#"
                 INSERT INTO credential_vault (
                     user_id, credential_id, broker, label,
@@ -146,9 +267,24 @@ impl VaultService {
             .bind(secret_key_encrypted)
             .bind(passphrase_encrypted)
             .execute(&self.pg_pool)
-            .await?;
+            .await
+            {
+                let (code, constraint, table, msg) = db_err_detail(&err);
+                error!(
+                    user = %user_id,
+                    broker = %broker,
+                    error = ?err,
+                    sqlstate = %code,
+                    constraint = %constraint,
+                    table = %table,
+                    msg = %msg,
+                    "vault.store_credentials: INSERT into credential_vault failed"
+                );
+                return Err(err.into());
+            }
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     None,
@@ -161,9 +297,22 @@ impl VaultService {
                         "label": label,
                     }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.store_credentials: audit record_event failed after user credential insert"
+                );
+            }
         }
 
+        info!(
+            credential_id = %credential_id,
+            user = %user_id,
+            broker = %broker,
+            "vault.store_credentials: stored OK"
+        );
         Ok(credential_id)
     }
 
@@ -264,7 +413,8 @@ impl VaultService {
             .execute(&self.pg_pool)
             .await?;
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     Some(org_id),
@@ -273,7 +423,14 @@ impl VaultService {
                     "credential_vault",
                     serde_json::json!({ "credential_id": credential_id.to_string() }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.rotate_credentials: audit record_event failed after org credential update"
+                );
+            }
         } else {
             sqlx::query(
                 r#"
@@ -291,7 +448,8 @@ impl VaultService {
             .execute(&self.pg_pool)
             .await?;
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     None,
@@ -300,7 +458,14 @@ impl VaultService {
                     "credential_vault",
                     serde_json::json!({ "credential_id": credential_id.to_string() }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.rotate_credentials: audit record_event failed after user credential update"
+                );
+            }
         }
 
         Ok(())
@@ -322,7 +487,8 @@ impl VaultService {
             .execute(&self.pg_pool)
             .await?;
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     Some(org_id),
@@ -331,7 +497,14 @@ impl VaultService {
                     "credential_vault",
                     serde_json::json!({ "credential_id": credential_id.to_string() }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.revoke_credentials: audit record_event failed after org credential revoke"
+                );
+            }
         } else {
             sqlx::query(
                 "UPDATE credential_vault SET is_active = false, updated_at = NOW() WHERE user_id = $1 AND credential_id = $2",
@@ -341,7 +514,8 @@ impl VaultService {
             .execute(&self.pg_pool)
             .await?;
 
-            self.audit
+            if let Err(err) = self
+                .audit
                 .record_event(
                     user_id,
                     None,
@@ -350,7 +524,14 @@ impl VaultService {
                     "credential_vault",
                     serde_json::json!({ "credential_id": credential_id.to_string() }),
                 )
-                .await?;
+                .await
+            {
+                warn!(
+                    credential_id = %credential_id,
+                    error = ?err,
+                    "vault.revoke_credentials: audit record_event failed after user credential revoke"
+                );
+            }
         }
 
         Ok(())
