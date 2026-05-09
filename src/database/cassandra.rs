@@ -856,6 +856,32 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (event_id DESC)
               AND comment = 'Lead events for email-only prospects'
             "#,
+            // Featured leader metrics - global showcase backtested by the
+            // featured_leaders_recompute worker. Single-partition design
+            // (snapshot = "v1") so the Frontend backend reads all 12 rows
+            // with a single CQL request.
+            r#"
+            CREATE TABLE IF NOT EXISTS featured_leader_metrics (
+                snapshot text,
+                leader_id text,
+                name text,
+                symbol_label text,
+                style text,
+                risk_tier text,
+                monthly_return_pct double,
+                max_drawdown_pct double,
+                win_rate_pct double,
+                sharpe_ratio double,
+                total_trades int,
+                backtest_window_start timestamp,
+                backtest_window_end timestamp,
+                status text,
+                error_message text,
+                computed_at timestamp,
+                PRIMARY KEY (snapshot, leader_id)
+            ) WITH CLUSTERING ORDER BY (leader_id ASC)
+              AND comment = 'Featured leader strategy backtest metrics, recomputed periodically'
+            "#,
         ];
 
         for query in schema_queries {

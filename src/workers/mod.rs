@@ -4,6 +4,7 @@ pub mod limit_order_evaluator;
 pub mod dca_scheduler;
 pub mod trade_executor;
 pub mod rebalance_scheduler;
+pub mod featured_leaders_recompute;
 
 use std::sync::Arc;
 
@@ -67,6 +68,12 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let rebalance_context = context.clone();
     tokio::spawn(async move {
         rebalance_scheduler::run_rebalance_scheduler(rebalance_context).await;
+    });
+
+    // Spawn featured leaders recompute worker
+    let featured_leaders_context = context.clone();
+    tokio::spawn(async move {
+        featured_leaders_recompute::run_featured_leaders_recompute(featured_leaders_context).await;
     });
 
     tracing::info!("All background workers started");
