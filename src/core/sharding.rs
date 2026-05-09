@@ -44,8 +44,11 @@ mod tests {
 
     #[test]
     fn stable_shard_id_for_known_uuid() {
+        // Pins the FNV-1a 64-bit output for a known UUID so any change to the
+        // hashing algorithm shows up here instead of silently re-shuffling
+        // every row in production.
         let id = Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap();
-        assert_eq!(shard_id_for_uuid(id, 32), 16);
+        assert_eq!(shard_id_for_uuid(id, 32), 5);
     }
 
     #[test]

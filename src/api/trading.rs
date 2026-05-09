@@ -942,8 +942,10 @@ fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
 }
 
 fn monthly_volume_cap_for_snapshot(snapshot: &UserBillingSnapshot) -> Option<Decimal> {
-    // Tier 6+ is treated as enterprise/no cap.
-    if snapshot.tier >= 6 {
+    // Tier 6+ OR enterprise billing model: no cap. Some accounts run on
+    // enterprise contracts at lower tier numbers (custom deals), so honoring
+    // the billing model here matters as much as the tier.
+    if snapshot.tier >= 6 || snapshot.billing_model == ENTERPRISE_BILLING_MODEL_CUSTOM {
         return None;
     }
     let base = if snapshot.amount_tradeable > Decimal::ZERO {
