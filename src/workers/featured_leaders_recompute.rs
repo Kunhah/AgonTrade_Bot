@@ -26,11 +26,12 @@ use tokio::time::sleep;
 
 use crate::brokers::fee_schedules::ExecutionCosts;
 use crate::brokers::Kline;
+use crate::data_sources::defillama;
 use crate::models::featured_leaders::{
     featured_leaders, AllocationMode, BreakoutScalperParams, DcaParams, FeaturedLeader,
     GridStrategyParams, LeveragedTrendParams, MeanReversionRsiParams,
-    MomentumRotationParams, MultiAssetSwingParams, RiskTier, StrategyKind,
-    TrendFollowerParams,
+    MomentumRotationParams, MultiAssetSwingParams, RiskTier, StablecoinYieldParams,
+    StrategyKind, TrendFollowerParams,
 };
 use crate::research::{
     load_klines_from_runner_config, run_backtest_on_klines, BacktestConfig,
@@ -80,7 +81,7 @@ async fn recompute_all(context: &WorkerContext) -> Result<usize> {
     let mut written = 0usize;
 
     for leader in &leaders {
-        let row = compute_metrics(leader);
+        let row = compute_metrics_with_ingestion(leader).await;
         if let Err(e) = write_row(context, &row, computed_at).await {
             tracing::warn!(
                 "Failed to write featured leader metrics for {}: {e:?}",
@@ -91,6 +92,39 @@ async fn recompute_all(context: &WorkerContext) -> Result<usize> {
         written += 1;
     }
     Ok(written)
+}
+
+/// Async wrapper around `compute_metrics` for strategies that need to fetch
+/// external data. Sync strategies (the 8 wired in Phase 1) bypass the
+/// async layer entirely. Phase 2 strategies (currently just Stablecoin
+/// Yield) live here and do their own HTTP fetches.
+pub(crate) async fn compute_metrics_with_ingestion(leader: &FeaturedLeader) -> LeaderMetricsRow {
+    if let StrategyKind::StablecoinYield(p) = &leader.params {
+        let base = base_row(leader);
+        return apply_result(base, run_stablecoin_yield(p).await);
+    }
+    compute_metrics(leader)
+}
+
+/// Construct the always-present skeleton fields of a leader row from the
+/// registry entry. Used by both sync and async dispatch paths.
+fn base_row(leader: &FeaturedLeader) -> LeaderMetricsRow {
+    LeaderMetricsRow {
+        leader_id: leader.id.clone(),
+        name: leader.name.clone(),
+        symbol_label: leader.symbol_label.clone(),
+        style: leader.style.clone(),
+        risk_tier: risk_tier_label(leader.risk_tier).to_string(),
+        monthly_return_pct: None,
+        max_drawdown_pct: None,
+        win_rate_pct: None,
+        sharpe_ratio: None,
+        total_trades: None,
+        backtest_window_start: None,
+        backtest_window_end: None,
+        status: LeaderStatus::NotYetImplemented,
+        error_message: None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1084,6 +1118,60 @@ fn run_breakout_scalper(p: &BreakoutScalperParams) -> Result<ComputedMetrics> {
     })
 }
 
+// ----- Strategy 2.4: Stablecoin Yield (Phase 2, async) ---------------------
+// Fetches the current APY of a Curve stablecoin LP from DefiLlama and
+// projects it forward across the BTC-CSV time window so metrics line up
+// with the other featured leaders. v1 limitations:
+//   - Uses *current* APY only (no APY history). DefiLlama also exposes
+//     `chart/<pool_id>` for the time-series; bigger Phase 2.4.x can swap
+//     it in without changing the strategy contract.
+//   - Stablecoin LP IL/drawdown is treated as ~0 (true for normal
+//     conditions; would need depeg modeling for stress windows).
+//   - funding_capture_enabled is ignored; that's a separate Phase 2 work
+//     item that needs perp funding history.
+
+async fn run_stablecoin_yield(p: &StablecoinYieldParams) -> Result<ComputedMetrics> {
+    let pools = defillama::fetch_pools().await?;
+    let pool = defillama::pick_stable_lp_pool(&pools, &p.pool)
+        .ok_or_else(|| anyhow!("no curve stable pool match for hint '{}'", p.pool))?;
+    let apy_pct = pool
+        .apy
+        .ok_or_else(|| anyhow!("pool has no apy: {}", pool.symbol))?;
+
+    // Anchor the window to BTC daily klines so this leader's metrics
+    // describe the same period as the other featured leaders.
+    let btc_klines = load_symbol_klines("BTCUSDT", "1d")?;
+    let window_start = btc_klines.first().map(|k| k.open_time).unwrap_or(0);
+    let window_end = btc_klines
+        .last()
+        .map(|k| k.close_time)
+        .unwrap_or(window_start);
+
+    let n_days = ((window_end - window_start) as f64 / 86_400_000.0).max(1.0);
+    let daily_rate = apy_pct / 100.0 / 365.0;
+    let final_balance = INITIAL_BALANCE * (1.0 + daily_rate).powf(n_days);
+
+    Ok(ComputedMetrics {
+        monthly_return_pct: annualize_to_monthly_pct(
+            INITIAL_BALANCE,
+            final_balance,
+            window_start,
+            window_end,
+        ),
+        // Stable-stable LPs run with ~0 drawdown unless one leg depegs.
+        // v1 doesn't model depeg events, so report 0 honestly.
+        max_drawdown_pct: 0.0,
+        // LP yield always accrues positive in the projection model.
+        win_rate_pct: 100.0,
+        // No volatility modeled → Sharpe is mathematically undefined; the
+        // dashboard renders "—" for None.
+        sharpe_ratio: None,
+        total_trades: 0,
+        backtest_window_start: window_start,
+        backtest_window_end: window_end,
+    })
+}
+
 /// Simple Wilder ATR over the last `n` bars ending at index `i` (exclusive).
 fn average_true_range(highs: &[f64], lows: &[f64], closes: &[f64], i: usize, n: usize) -> f64 {
     if i < n + 1 || n == 0 {
@@ -1210,28 +1298,66 @@ mod tests {
     }
 
     #[test]
-    fn phase2_strategies_remain_not_yet_implemented() {
-        // These four require data ingestion that hasn't been built yet —
-        // they MUST stay on stubs until Phase 2 lands. If this test starts
-        // failing it means someone wired up a strategy without the ingestion
-        // pipeline behind it.
-        let phase2_pending = [
+    fn phase2_strategies_in_sync_path_remain_not_yet_implemented() {
+        // The sync `compute_metrics` dispatch only handles strategies that
+        // can be backtested from local CSVs alone. Phase 2 strategies live
+        // in the async `compute_metrics_with_ingestion` wrapper because
+        // they need external HTTP fetches.
+        //
+        // Stablecoin Yield is wired in the async path (Phase 2.4); the
+        // other three still need their data sources built. This test only
+        // pins the sync layer — promotion to "Ok" happens via the async
+        // layer, exercised by `stablecoin_yield_via_defillama_succeeds`
+        // (gated on LIVE_HTTP_TESTS=1).
+        let sync_should_stub = [
             "btc_funding_arb",
             "perp_funding_hunter",
             "news_driven_swing",
             "stablecoin_yield",
         ];
         for leader in featured_leaders() {
-            if phase2_pending.contains(&leader.id.as_str()) {
+            if sync_should_stub.contains(&leader.id.as_str()) {
                 let row = compute_metrics(&leader);
                 assert_eq!(
                     row.status,
                     LeaderStatus::NotYetImplemented,
-                    "{} promoted prematurely; check Phase 2 ingestion",
+                    "{} should stay NotYetImplemented in the sync dispatch",
                     leader.id,
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stablecoin_yield_via_defillama_succeeds() {
+        // Hits live DefiLlama. Skipped by default so CI / offline runs
+        // don't depend on network. Set LIVE_HTTP_TESTS=1 locally to
+        // exercise the full Phase 2.4 path (HTTP fetch → pool selection
+        // → APY projection → ComputedMetrics).
+        if std::env::var("LIVE_HTTP_TESTS").is_err() {
+            eprintln!("skipping stablecoin_yield live test (set LIVE_HTTP_TESTS=1 to enable)");
+            return;
+        }
+        let leader = featured_leaders()
+            .into_iter()
+            .find(|l| l.id == "stablecoin_yield")
+            .expect("stablecoin_yield in registry");
+        let row = compute_metrics_with_ingestion(&leader).await;
+        assert_eq!(
+            row.status,
+            LeaderStatus::Ok,
+            "stablecoin yield failed: {:?}",
+            row.error_message,
+        );
+        let monthly = row.monthly_return_pct.expect("monthly return");
+        // Stable LP APY is generally 1-15% annualized, i.e. ~0.1-1.2%
+        // monthly. Guard against runaway numbers from a parsing bug.
+        assert!(
+            (0.01..=2.0).contains(&monthly),
+            "monthly return out of expected stable-LP range: {monthly}",
+        );
+        assert_eq!(row.max_drawdown_pct, Some(0.0));
+        assert_eq!(row.win_rate_pct, Some(100.0));
     }
 
     #[test]

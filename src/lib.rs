@@ -16,4 +16,5 @@ pub mod observability;
 pub mod portfolio;
 pub mod research;
 pub mod research_portfolio;
+pub mod data_sources;
 pub mod event_bus;
