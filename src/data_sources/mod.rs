@@ -3,3 +3,5 @@
 //! exchange funding history, sentiment providers, etc.
 
 pub mod defillama;
+pub mod binance_funding;
+pub mod bybit_funding;

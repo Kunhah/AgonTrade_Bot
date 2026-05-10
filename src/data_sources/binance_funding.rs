@@ -1,0 +1,133 @@
+//! Binance USDT-margined Futures funding rate history.
+//!
+//! Public REST endpoint, no auth, free, documented at
+//! <https://binance-docs.github.io/apidocs/futures/en/#get-funding-rate-history>.
+//! Returns up to 1000 funding events at a time; bigger windows would need
+//! pagination via `startTime`/`endTime`. v1 fetches one page (most recent
+//! ~1000 events ≈ 333 days of 8h funding) which is enough for a year-ish
+//! backtest window.
+
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use serde::Deserialize;
+
+const FUNDING_URL: &str = "https://fapi.binance.com/fapi/v1/fundingRate";
+const REQUEST_TIMEOUT_SECS: u64 = 15;
+const MAX_LIMIT: u32 = 1000;
+
+/// One settled funding event.
+#[derive(Debug, Clone, Copy)]
+pub struct FundingPoint {
+    pub time_ms: i64,
+    /// Per-period funding rate (NOT annualized). e.g. 0.0001 = 1 bp.
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawBinanceFunding {
+    #[serde(rename = "fundingTime")]
+    funding_time: i64,
+    #[serde(rename = "fundingRate")]
+    funding_rate: String,
+}
+
+fn build_client() -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .user_agent("epochalquant-bot/featured-leaders")
+        .build()
+        .context("failed to build reqwest client")
+}
+
+/// Fetch the most recent `limit` funding events for `symbol` (e.g. "BTCUSDT").
+/// Capped at 1000 per Binance's spec.
+pub async fn fetch_funding_history(symbol: &str, limit: u32) -> Result<Vec<FundingPoint>> {
+    let limit = limit.min(MAX_LIMIT).max(1);
+    let client = build_client()?;
+    let resp = client
+        .get(FUNDING_URL)
+        .query(&[("symbol", symbol), ("limit", &limit.to_string())])
+        .send()
+        .await
+        .context("binance funding request failed")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "binance funding returned non-2xx: {}",
+            resp.status()
+        ));
+    }
+    let raw: Vec<RawBinanceFunding> = resp
+        .json()
+        .await
+        .context("binance funding response parse failed")?;
+    let mut points: Vec<FundingPoint> = raw
+        .into_iter()
+        .filter_map(|row| {
+            row.funding_rate.parse::<f64>().ok().map(|rate| FundingPoint {
+                time_ms: row.funding_time,
+                rate,
+            })
+        })
+        .collect();
+    points.sort_by_key(|p| p.time_ms);
+    Ok(points)
+}
+
+/// Total funding earned by being short the perp over `points` settlements,
+/// expressed as a fraction of notional. Positive means shorts profited
+/// (longs paid them). Each event contributes `rate * hedge_ratio`.
+pub fn total_short_side_yield(points: &[FundingPoint], hedge_ratio: f64) -> f64 {
+    points.iter().map(|p| p.rate * hedge_ratio).sum()
+}
+
+/// Win rate over the funding events: % where the short side earned (rate > 0).
+pub fn short_side_win_rate(points: &[FundingPoint]) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    let wins = points.iter().filter(|p| p.rate > 0.0).count();
+    wins as f64 / points.len() as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_short_side_yield_sums_rates_at_full_hedge() {
+        let pts = vec![
+            FundingPoint { time_ms: 1, rate: 0.0001 },
+            FundingPoint { time_ms: 2, rate: -0.0002 },
+            FundingPoint { time_ms: 3, rate: 0.0003 },
+        ];
+        let total = total_short_side_yield(&pts, 1.0);
+        assert!((total - 0.0002).abs() < 1e-9);
+    }
+
+    #[test]
+    fn total_short_side_yield_scales_with_hedge_ratio() {
+        let pts = vec![FundingPoint { time_ms: 1, rate: 0.001 }];
+        assert!((total_short_side_yield(&pts, 0.5) - 0.0005).abs() < 1e-9);
+        assert!((total_short_side_yield(&pts, 2.0) - 0.002).abs() < 1e-9);
+    }
+
+    #[test]
+    fn short_side_win_rate_counts_positive_funding_only() {
+        let pts = vec![
+            FundingPoint { time_ms: 1, rate: 0.0001 },
+            FundingPoint { time_ms: 2, rate: -0.0001 },
+            FundingPoint { time_ms: 3, rate: 0.0001 },
+            FundingPoint { time_ms: 4, rate: 0.0 },
+        ];
+        let wr = short_side_win_rate(&pts);
+        // 2 strict-positive out of 4 → 0.5
+        assert!((wr - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn short_side_win_rate_handles_empty() {
+        assert_eq!(short_side_win_rate(&[]), 0.0);
+    }
+}

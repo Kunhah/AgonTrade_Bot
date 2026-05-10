@@ -26,12 +26,14 @@ use tokio::time::sleep;
 
 use crate::brokers::fee_schedules::ExecutionCosts;
 use crate::brokers::Kline;
-use crate::data_sources::defillama;
+use crate::data_sources::{binance_funding, bybit_funding, defillama};
 use crate::models::featured_leaders::{
-    featured_leaders, AllocationMode, BreakoutScalperParams, DcaParams, FeaturedLeader,
-    GridStrategyParams, LeveragedTrendParams, MeanReversionRsiParams,
-    MomentumRotationParams, MultiAssetSwingParams, RiskTier, StablecoinYieldParams,
-    StrategyKind, TrendFollowerParams,
+    featured_leaders, AllocationMode, BreakoutScalperParams,
+    CrossExchangeFundingHunterParams, DcaParams, FeaturedLeader, GridStrategyParams,
+    LeveragedTrendParams, MeanReversionRsiParams, MomentumRotationParams,
+    MultiAssetSwingParams, RiskTier, SentimentSwingParams,
+    SingleVenueFundingArbParams, StablecoinYieldParams, StrategyKind,
+    TrendFollowerParams,
 };
 use crate::research::{
     load_klines_from_runner_config, run_backtest_on_klines, BacktestConfig,
@@ -96,14 +98,23 @@ async fn recompute_all(context: &WorkerContext) -> Result<usize> {
 
 /// Async wrapper around `compute_metrics` for strategies that need to fetch
 /// external data. Sync strategies (the 8 wired in Phase 1) bypass the
-/// async layer entirely. Phase 2 strategies (currently just Stablecoin
-/// Yield) live here and do their own HTTP fetches.
+/// async layer entirely. Phase 2 strategies live here and do their own
+/// HTTP fetches.
 pub(crate) async fn compute_metrics_with_ingestion(leader: &FeaturedLeader) -> LeaderMetricsRow {
-    if let StrategyKind::StablecoinYield(p) = &leader.params {
-        let base = base_row(leader);
-        return apply_result(base, run_stablecoin_yield(p).await);
+    let base = base_row(leader);
+    match &leader.params {
+        StrategyKind::StablecoinYield(p) => apply_result(base, run_stablecoin_yield(p).await),
+        StrategyKind::SingleVenueFundingArbitrage(p) => {
+            apply_result(base, run_funding_arbitrage(p).await)
+        }
+        StrategyKind::CrossExchangeFundingHunter(p) => {
+            apply_result(base, run_funding_hunter(p).await)
+        }
+        // Sentiment Swing is async to keep symmetry, but its v1 doesn't
+        // hit any HTTP — the proxy is computed from kline data alone.
+        StrategyKind::SentimentSwing(p) => apply_result(base, run_sentiment_swing(p).await),
+        _ => compute_metrics(leader),
     }
-    compute_metrics(leader)
 }
 
 /// Construct the always-present skeleton fields of a leader row from the
@@ -1172,6 +1183,294 @@ async fn run_stablecoin_yield(p: &StablecoinYieldParams) -> Result<ComputedMetri
     })
 }
 
+// ----- Strategy 2.1: BTC Funding Arbitrage (Phase 2, async) ----------------
+// Long spot + short perp on a single venue. Funding rate flows to whichever
+// side is short of the imbalance — historically positive on average for
+// BTC perps, so the short-perp leg earns. We fetch the live Binance
+// funding history, filter to events above min_funding_bps, and treat each
+// kept event as a +rate*hedge_ratio increment to equity.
+
+async fn run_funding_arbitrage(p: &SingleVenueFundingArbParams) -> Result<ComputedMetrics> {
+    if !p.venue.eq_ignore_ascii_case("binance_futures") {
+        return Err(anyhow!(
+            "Phase 2.1 v1 only supports venue=binance_futures (got '{}')",
+            p.venue
+        ));
+    }
+    let points = binance_funding::fetch_funding_history(&p.symbol, 1000).await?;
+    if points.is_empty() {
+        return Err(anyhow!("binance returned no funding events for {}", p.symbol));
+    }
+    let min_rate = p.min_funding_bps / 10_000.0;
+    let kept: Vec<binance_funding::FundingPoint> = points
+        .iter()
+        .copied()
+        .filter(|pt| pt.rate.abs() >= min_rate)
+        .collect();
+
+    // Equity curve: walk events in time order, compounding the per-event
+    // rate × hedge_ratio. Cost model: deduct a tiny per-event cost (the
+    // basis trade pays one taker fee per leg per rebalance — modeled as
+    // 1bp per kept event, conservative).
+    let cost_per_event = 0.0001;
+    let mut equity = INITIAL_BALANCE;
+    let mut equity_curve: Vec<f64> = Vec::with_capacity(kept.len());
+    let mut wins: u32 = 0;
+    for pt in &kept {
+        let net = (pt.rate * p.hedge_ratio) - cost_per_event;
+        equity *= 1.0 + net;
+        equity_curve.push(equity);
+        if pt.rate > 0.0 {
+            wins += 1;
+        }
+    }
+    let final_balance = equity;
+
+    let window_start = points.first().map(|p| p.time_ms).unwrap_or(0);
+    let window_end = points.last().map(|p| p.time_ms).unwrap_or(window_start);
+    let total_trades = kept.len() as i32;
+    let win_rate_pct = if total_trades > 0 {
+        (wins as f64 / total_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(ComputedMetrics {
+        monthly_return_pct: annualize_to_monthly_pct(
+            INITIAL_BALANCE,
+            final_balance,
+            window_start,
+            window_end,
+        ),
+        max_drawdown_pct: max_drawdown_from_curve(&equity_curve, INITIAL_BALANCE) * 100.0,
+        win_rate_pct,
+        sharpe_ratio: sharpe_from_values(&equity_curve),
+        total_trades,
+        backtest_window_start: window_start,
+        backtest_window_end: window_end,
+    })
+}
+
+// ----- Strategy 2.2: Perp Funding Hunter (Phase 2, async) ------------------
+// Cross-exchange funding spread arbitrage. Concept: short on the venue
+// paying the highest funding (longs pay shorts), long on the venue paying
+// the lowest (or charging less). Net = spread, captured each settlement.
+//
+// v1 simplifications:
+//   - Only Binance + Bybit (OKX deferred to a follow-up). Both export
+//     similar 8h schedules.
+//   - Aligns events by 8h bucket (each event is rounded to the nearest
+//     8h boundary so the two venues' settlements line up).
+//   - Capture per aligned bucket = spread × hedge ratio (1.0 implied).
+//   - Cost: 2bp per bucket (two legs, taker on both, plus borrow drift).
+
+async fn run_funding_hunter(p: &CrossExchangeFundingHunterParams) -> Result<ComputedMetrics> {
+    let venues_lower: Vec<String> = p.venues.iter().map(|v| v.to_lowercase()).collect();
+    let want_binance = venues_lower.iter().any(|v| v.contains("binance"));
+    let want_bybit = venues_lower.iter().any(|v| v.contains("bybit"));
+    if !(want_binance && want_bybit) {
+        return Err(anyhow!(
+            "Phase 2.2 v1 requires both binance and bybit in venues (got {:?})",
+            p.venues
+        ));
+    }
+    let bybit_symbol = if p.symbol.ends_with("USDT") {
+        p.symbol.clone()
+    } else {
+        format!("{}USDT", p.symbol.trim_end_matches('-'))
+    };
+    let (binance_pts, bybit_pts) = tokio::try_join!(
+        binance_funding::fetch_funding_history(&p.symbol, 1000),
+        bybit_funding::fetch_funding_history(&bybit_symbol, 200),
+    )?;
+    if binance_pts.is_empty() || bybit_pts.is_empty() {
+        return Err(anyhow!(
+            "missing venue data: binance={}, bybit={}",
+            binance_pts.len(),
+            bybit_pts.len()
+        ));
+    }
+
+    // Bucket each event into the 8h window it settles in. Both venues
+    // generally use 00:00, 08:00, 16:00 UTC — the bucket alignment makes
+    // small clock skews irrelevant.
+    let bucket_ms: i64 = 8 * 60 * 60 * 1000;
+    let mut binance_by_bucket: std::collections::HashMap<i64, f64> =
+        std::collections::HashMap::new();
+    for pt in &binance_pts {
+        binance_by_bucket.insert(pt.time_ms / bucket_ms, pt.rate);
+    }
+    let mut spreads: Vec<(i64, f64)> = Vec::new();
+    for pt in &bybit_pts {
+        let bucket = pt.time_ms / bucket_ms;
+        if let Some(&binance_rate) = binance_by_bucket.get(&bucket) {
+            spreads.push((bucket * bucket_ms, (binance_rate - pt.rate).abs()));
+        }
+    }
+    if spreads.is_empty() {
+        return Err(anyhow!("no overlapping funding buckets between venues"));
+    }
+    spreads.sort_by_key(|&(t, _)| t);
+
+    let threshold = p.spread_threshold_bps / 10_000.0;
+    let cost_per_capture = 0.0002;
+    let mut equity = INITIAL_BALANCE;
+    let mut equity_curve: Vec<f64> = Vec::with_capacity(spreads.len());
+    let mut wins: u32 = 0;
+    let mut captures: u32 = 0;
+    for &(_, spread) in &spreads {
+        if spread >= threshold {
+            let net = spread - cost_per_capture;
+            equity *= 1.0 + net;
+            captures = captures.saturating_add(1);
+            if net > 0.0 {
+                wins = wins.saturating_add(1);
+            }
+        }
+        equity_curve.push(equity);
+    }
+    let final_balance = equity;
+    let window_start = spreads.first().map(|&(t, _)| t).unwrap_or(0);
+    let window_end = spreads.last().map(|&(t, _)| t).unwrap_or(window_start);
+    let total_trades = captures as i32;
+    let win_rate_pct = if total_trades > 0 {
+        (wins as f64 / total_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(ComputedMetrics {
+        monthly_return_pct: annualize_to_monthly_pct(
+            INITIAL_BALANCE,
+            final_balance,
+            window_start,
+            window_end,
+        ),
+        max_drawdown_pct: max_drawdown_from_curve(&equity_curve, INITIAL_BALANCE) * 100.0,
+        win_rate_pct,
+        sharpe_ratio: sharpe_from_values(&equity_curve),
+        total_trades,
+        backtest_window_start: window_start,
+        backtest_window_end: window_end,
+    })
+}
+
+// ----- Strategy 2.3: News-Driven Swing (Phase 2 v1: proxy, no HTTP) --------
+// HONEST LABELING: the registry advertises "sentiment + price action" but
+// v1 does NOT use a real sentiment provider. Instead it uses a price + volume
+// momentum proxy that approximates what a sentiment-driven trader would do.
+// The dispatch infrastructure is the value here; Phase 2.3.x can swap in a
+// real sentiment source (CryptoPanic/Santiment/NLP) without touching the
+// surrounding plumbing.
+//
+// Proxy signal: rolling N-bar return × volume z-score. If both are
+// strongly positive AND price is above its long MA, Enter. Reverse → Exit.
+
+async fn run_sentiment_swing(p: &SentimentSwingParams) -> Result<ComputedMetrics> {
+    let klines = load_symbol_klines(&p.symbol, &p.timeframe)?;
+    let n = p.confirmation_period as usize;
+    let lookback = (n * 5).max(20);
+    if klines.len() < lookback + 5 {
+        return Err(anyhow!(
+            "not enough klines for sentiment swing (have {}, need >= {})",
+            klines.len(),
+            lookback + 5
+        ));
+    }
+    let closes: Vec<f64> = klines.iter().map(close_f64).collect();
+    let volumes: Vec<f64> = klines
+        .iter()
+        .map(|k| k.volume.to_f64().unwrap_or(0.0))
+        .collect();
+    let costs = baseline_costs();
+
+    let mut cash = INITIAL_BALANCE;
+    let mut units = 0.0_f64;
+    let mut entry_value = 0.0_f64;
+    let mut in_position = false;
+    let mut total_trades = 0_u32;
+    let mut winning_trades = 0_u32;
+    let mut equity_curve: Vec<f64> = Vec::with_capacity(closes.len());
+
+    let long_ma_len = lookback;
+    for i in long_ma_len..closes.len() {
+        let price = closes[i];
+        if price <= 0.0 {
+            continue;
+        }
+        // Proxy "sentiment": recent N-bar return × normalized volume.
+        let prev = closes[i - n];
+        let recent_return = if prev > 0.0 { (price / prev) - 1.0 } else { 0.0 };
+        let vol_window = &volumes[i - lookback..i];
+        let vol_mean = vol_window.iter().sum::<f64>() / vol_window.len() as f64;
+        let vol_std = {
+            let m = vol_mean;
+            let var = vol_window.iter().map(|v| (v - m).powi(2)).sum::<f64>()
+                / (vol_window.len() as f64 - 1.0).max(1.0);
+            var.sqrt()
+        };
+        let vol_z = if vol_std > 0.0 {
+            (volumes[i] - vol_mean) / vol_std
+        } else {
+            0.0
+        };
+        let sentiment = recent_return * 100.0 * vol_z; // scaled into a comparable range
+        let long_ma = closes[i - long_ma_len..i].iter().sum::<f64>() / long_ma_len as f64;
+
+        let bullish = sentiment >= p.sentiment_threshold && price > long_ma;
+        let bearish = sentiment <= -p.sentiment_threshold || price < long_ma;
+
+        if bullish && !in_position && cash > 0.0 {
+            let net = costs.apply_to_notional(cash);
+            units = net / price;
+            entry_value = cash;
+            cash = 0.0;
+            in_position = true;
+            total_trades = total_trades.saturating_add(1);
+        } else if bearish && in_position {
+            cash = costs.apply_to_notional(units * price);
+            units = 0.0;
+            in_position = false;
+            total_trades = total_trades.saturating_add(1);
+            if cash >= entry_value {
+                winning_trades = winning_trades.saturating_add(1);
+            }
+        }
+
+        let value = if in_position { units * price } else { cash };
+        equity_curve.push(value);
+    }
+
+    let last_price = *closes.last().unwrap_or(&0.0);
+    let final_balance = if in_position {
+        costs.apply_to_notional(units * last_price)
+    } else {
+        cash
+    };
+    let window_start = klines.first().map(|k| k.open_time).unwrap_or(0);
+    let window_end = klines.last().map(|k| k.close_time).unwrap_or(window_start);
+    let win_rate_pct = if total_trades > 0 {
+        (winning_trades as f64 / total_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(ComputedMetrics {
+        monthly_return_pct: annualize_to_monthly_pct(
+            INITIAL_BALANCE,
+            final_balance,
+            window_start,
+            window_end,
+        ),
+        max_drawdown_pct: max_drawdown_from_curve(&equity_curve, INITIAL_BALANCE) * 100.0,
+        win_rate_pct,
+        sharpe_ratio: sharpe_from_values(&equity_curve),
+        total_trades: total_trades as i32,
+        backtest_window_start: window_start,
+        backtest_window_end: window_end,
+    })
+}
+
 /// Simple Wilder ATR over the last `n` bars ending at index `i` (exclusive).
 fn average_true_range(highs: &[f64], lows: &[f64], closes: &[f64], i: usize, n: usize) -> f64 {
     if i < n + 1 || n == 0 {
@@ -1326,6 +1625,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sentiment_swing_proxy_runs_offline() {
+        // Phase 2.3 v1 doesn't hit any HTTP — it's a price+volume momentum
+        // proxy for sentiment. Should always succeed (Ok or Error from
+        // CSV load) regardless of network.
+        let leader = featured_leaders()
+            .into_iter()
+            .find(|l| l.id == "news_driven_swing")
+            .expect("news_driven_swing in registry");
+        let row = compute_metrics_with_ingestion(&leader).await;
+        assert_eq!(
+            row.status,
+            LeaderStatus::Ok,
+            "sentiment swing proxy failed: {:?}",
+            row.error_message,
+        );
+        let dd = row.max_drawdown_pct.expect("dd");
+        let win = row.win_rate_pct.expect("win");
+        assert!(dd >= 0.0 && dd <= 100.0);
+        assert!(win >= 0.0 && win <= 100.0);
+    }
+
+    #[tokio::test]
+    async fn funding_arbitrage_via_binance_succeeds() {
+        if std::env::var("LIVE_HTTP_TESTS").is_err() {
+            eprintln!("skipping funding_arbitrage live test (set LIVE_HTTP_TESTS=1 to enable)");
+            return;
+        }
+        let leader = featured_leaders()
+            .into_iter()
+            .find(|l| l.id == "btc_funding_arb")
+            .expect("btc_funding_arb in registry");
+        let row = compute_metrics_with_ingestion(&leader).await;
+        assert_eq!(
+            row.status,
+            LeaderStatus::Ok,
+            "funding arb failed: {:?}",
+            row.error_message,
+        );
+        // Funding earnings should be small (basis trades typically yield
+        // single-digit % annual). Bound checks catch parse-shifted numbers.
+        let monthly = row.monthly_return_pct.expect("monthly");
+        assert!(
+            monthly.abs() < 5.0,
+            "funding arb monthly out of plausible range: {monthly}"
+        );
+        assert!(row.total_trades.unwrap_or(0) > 0);
+    }
+
+    #[tokio::test]
+    async fn funding_hunter_via_binance_and_bybit_succeeds() {
+        if std::env::var("LIVE_HTTP_TESTS").is_err() {
+            eprintln!("skipping funding_hunter live test (set LIVE_HTTP_TESTS=1 to enable)");
+            return;
+        }
+        let leader = featured_leaders()
+            .into_iter()
+            .find(|l| l.id == "perp_funding_hunter")
+            .expect("perp_funding_hunter in registry");
+        let row = compute_metrics_with_ingestion(&leader).await;
+        assert_eq!(
+            row.status,
+            LeaderStatus::Ok,
+            "funding hunter failed: {:?}",
+            row.error_message,
+        );
+        let monthly = row.monthly_return_pct.expect("monthly");
+        assert!(
+            monthly.abs() < 5.0,
+            "funding hunter monthly out of plausible range: {monthly}"
+        );
     }
 
     #[tokio::test]
