@@ -100,7 +100,7 @@ async fn recompute_all(context: &WorkerContext) -> Result<usize> {
 /// external data. Sync strategies (the 8 wired in Phase 1) bypass the
 /// async layer entirely. Phase 2 strategies live here and do their own
 /// HTTP fetches.
-pub(crate) async fn compute_metrics_with_ingestion(leader: &FeaturedLeader) -> LeaderMetricsRow {
+pub async fn compute_metrics_with_ingestion(leader: &FeaturedLeader) -> LeaderMetricsRow {
     let base = base_row(leader);
     match &leader.params {
         StrategyKind::StablecoinYield(p) => apply_result(base, run_stablecoin_yield(p).await),
@@ -139,7 +139,7 @@ fn base_row(leader: &FeaturedLeader) -> LeaderMetricsRow {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct LeaderMetricsRow {
+pub struct LeaderMetricsRow {
     pub leader_id: String,
     pub name: String,
     pub symbol_label: String,
@@ -255,6 +255,19 @@ fn baseline_costs() -> ExecutionCosts {
     ExecutionCosts::from_bps(BASELINE_FEE_BPS, BASELINE_SLIPPAGE_BPS)
 }
 
+/// Resolve where the worker should look for past_data CSVs. In dev,
+/// `CARGO_MANIFEST_DIR/past_data` works; in deployed environments
+/// (Docker, k8s, bare binary on a server) that path doesn't exist, so
+/// the operator must point at the runtime location via env var.
+fn past_data_dir() -> String {
+    if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
+        return p;
+    }
+    // HistoricalRunnerConfig::default() uses this same compile-time path.
+    // Kept as the dev fallback so `cargo test` from the repo Just Works.
+    format!("{}/past_data", env!("CARGO_MANIFEST_DIR"))
+}
+
 /// Load past_data CSVs for `symbol` and resample from 5m to `timeframe`.
 fn load_symbol_klines(symbol: &str, timeframe: &str) -> Result<Vec<Kline>> {
     let config = HistoricalRunnerConfig {
@@ -262,6 +275,7 @@ fn load_symbol_klines(symbol: &str, timeframe: &str) -> Result<Vec<Kline>> {
         timeframe: timeframe.to_string(),
         data_timeframe: Some(RECOMPUTE_DATA_TIMEFRAME.to_string()),
         max_candles: Some(50_000),
+        data_dir: past_data_dir(),
         ..Default::default()
     };
     let klines = load_klines_from_runner_config(&config)?;
@@ -1488,6 +1502,16 @@ fn average_true_range(highs: &[f64], lows: &[f64], closes: &[f64], i: usize, n: 
 }
 
 // ----- Cassandra write -----------------------------------------------------
+
+/// Public entry point so the `recompute_featured_leaders` CLI binary can
+/// persist a row without going through the worker loop. Stamps
+/// computed_at with the current time.
+pub async fn write_row_for_cli(
+    context: &WorkerContext,
+    row: &LeaderMetricsRow,
+) -> Result<()> {
+    write_row(context, row, Utc::now().timestamp_millis()).await
+}
 
 async fn write_row(
     context: &WorkerContext,
