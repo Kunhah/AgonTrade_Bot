@@ -105,6 +105,13 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/epochalquant /app/epo
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations
 
+# Copy past_data CSVs needed by the featured-leaders recompute worker.
+# Without these, every kline-loading strategy errors out with
+# "no klines for SYMBOL TIMEFRAME" and the dashboard shows 12 error
+# cards. ~742MB; set EPOCHALQUANT_PAST_DATA_DIR if you'd rather mount
+# them as a volume.
+COPY --chown=epochalquant:epochalquant past_data /app/past_data
+
 # Switch to app user
 USER epochalquant
 
@@ -119,6 +126,9 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=180s --retries=20 \
 ENV RUST_LOG=info
 ENV PORT=5000
 ENV GRPC_PORT=5001
+# Tell the featured-leaders recompute worker where past_data CSVs live
+# inside the container. Override at deploy time if mounted elsewhere.
+ENV EPOCHALQUANT_PAST_DATA_DIR=/app/past_data
 
 # Start the application
 CMD ["./epochalquant"]

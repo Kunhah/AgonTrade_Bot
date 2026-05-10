@@ -34,7 +34,11 @@ pids/
 *.pid
 *.seed
 *.pid.lock
-past_data/
+# past_data/ is intentionally NOT ignored — the featured-leaders
+# recompute worker reads these CSVs at runtime. Bundling them into the
+# image (~742MB) is the tradeoff vs. requiring a separate volume mount
+# in every deployment. Set EPOCHALQUANT_PAST_DATA_DIR if you mount
+# them elsewhere.
 sdk-mocks/
 docs/
 nohup.out
