@@ -81,18 +81,58 @@ async fn recompute_all(context: &WorkerContext) -> Result<usize> {
     let leaders = featured_leaders();
     let computed_at = Utc::now().timestamp_millis();
     let mut written = 0usize;
+    let mut ok_count = 0usize;
+    let mut error_count = 0usize;
+    let mut not_yet_count = 0usize;
 
     for leader in &leaders {
         let row = compute_metrics_with_ingestion(leader).await;
+        // Log every per-leader outcome so an operator can grep bot logs
+        // for "featured_leaders:" and immediately see whether the worker
+        // is producing real metrics, hitting NotYetImplemented stubs, or
+        // erroring on every load (typically: past_data not reachable).
+        match row.status {
+            LeaderStatus::Ok => {
+                ok_count += 1;
+                tracing::info!(
+                    "featured_leaders: ok {} (monthly={:?}%, dd={:?}%, win={:?}%, sharpe={:?}, trades={:?})",
+                    row.leader_id,
+                    row.monthly_return_pct,
+                    row.max_drawdown_pct,
+                    row.win_rate_pct,
+                    row.sharpe_ratio,
+                    row.total_trades,
+                );
+            }
+            LeaderStatus::NotYetImplemented => {
+                not_yet_count += 1;
+                tracing::info!(
+                    "featured_leaders: not_yet_implemented {}",
+                    row.leader_id
+                );
+            }
+            LeaderStatus::Error => {
+                error_count += 1;
+                tracing::warn!(
+                    "featured_leaders: error {} — {}",
+                    row.leader_id,
+                    row.error_message.as_deref().unwrap_or("(no message)"),
+                );
+            }
+        }
         if let Err(e) = write_row(context, &row, computed_at).await {
             tracing::warn!(
-                "Failed to write featured leader metrics for {}: {e:?}",
+                "featured_leaders: cassandra write failed for {}: {e:?}",
                 row.leader_id
             );
             continue;
         }
         written += 1;
     }
+    tracing::info!(
+        "featured_leaders: wrote {written}/{} rows (ok={ok_count}, not_yet={not_yet_count}, errored={error_count})",
+        leaders.len()
+    );
     Ok(written)
 }
 
