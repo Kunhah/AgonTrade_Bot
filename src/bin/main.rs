@@ -195,6 +195,18 @@ async fn main() -> Result<()> {
     trading_engine.start().await?;
     info!("✅ Trading engine started");
 
+    // Spawn background workers: wallet monitor, DCA scheduler, trade
+    // executor, rebalance scheduler, featured leaders recompute, etc.
+    // Each one runs in its own tokio task. Without this call all the
+    // periodic jobs are dormant — including the featured-leaders
+    // recompute that populates the dashboard showcase.
+    let worker_context = Arc::new(workers::WorkerContext::new(
+        cassandra.clone(),
+        valkey.clone(),
+        bot_cache.clone(),
+    ));
+    workers::start_all_workers(worker_context).await;
+
     // Create API router with authentication
     info!("🛣️ Building REST API router (Axum v0.8 path syntax)...");
     let api_router = create_router(
