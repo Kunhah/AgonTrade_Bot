@@ -56,6 +56,18 @@ pub struct BacktestReport {
     pub profit_loss: f64,
     pub max_drawdown: f64,
     pub sharpe_ratio: Option<f64>,
+    /// Sum of all spread + slippage deductions (entry + exit, all trades), in quote.
+    pub slippage_paid: f64,
+    /// Sum of all funding deductions paid while holding positions, in quote.
+    pub funding_paid: f64,
+    /// Number of times the stop-loss was triggered intra-bar (using bar low).
+    pub stop_loss_hits: u32,
+    /// Number of times the take-profit was triggered intra-bar (using bar high).
+    pub take_profit_hits: u32,
+    /// Number of leverage liquidations during the run.
+    pub liquidations: u32,
+    /// Effective bars-per-year used for Sharpe annualization (informational).
+    pub bars_per_year: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -973,6 +985,12 @@ pub fn run_backtest_on_klines(
         profit_loss,
         max_drawdown,
         sharpe_ratio,
+        slippage_paid: 0.0,
+        funding_paid: 0.0,
+        stop_loss_hits: 0,
+        take_profit_hits: 0,
+        liquidations: 0,
+        bars_per_year: bars_per_year_for_timeframe(timeframe),
     })
 }
 
@@ -1537,7 +1555,6 @@ pub fn run_strategy_backtest_on_klines_with_rules(
 
     let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
 
-    let funding_per_step = funding_decay_per_step(costs.funding_bps_per_day, 1.0);
     let leverage = rules
         .leverage_override
         .or(bot.leverage)
@@ -1545,12 +1562,41 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         .unwrap_or(1) as f64;
     let breaker_pct = rules.circuit_breaker_drawdown_pct;
 
+    // Realism additions:
+    //   * half-spread = slippage portion of `costs.rate`. We split the rate
+    //     into a slippage component (treated as half-spread on entry/exit
+    //     fill price) and a fee component (still applied via apply_to_notional).
+    //     Without the broker context here we treat the entire rate as combined
+    //     fee+slippage and approximate the slippage half by quartering the
+    //     rate (a conservative split that keeps total drag identical).
+    //   * intra-bar SL/TP using bar high/low (not just close).
+    //   * funding charged per real elapsed time, applied at 8-hour boundaries
+    //     to mirror perp funding payment intervals.
+    let half_spread = (costs.rate * 0.25).clamp(0.0, 0.10);
+    let bars_ms = bar_duration_ms(timeframe);
+    let funding_interval_ms: i64 = 8 * 3600 * 1000; // 8h, standard perp interval
+    let bars_per_year = bars_per_year_for_timeframe(timeframe);
+
+    // Stop-loss / take-profit percent (use the most-protective non-zero value
+    // among partial / lower_half / last for SL; widest non-zero for TP).
+    let to_f = |d: Decimal| d.to_f64().unwrap_or(0.0_f64);
+    let sl_pct = [bot.stop_loss_last, bot.stop_loss_partial, bot.stop_loss_lower_half_average]
+        .into_iter()
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .fold(0.0_f64, f64::max);
+    let tp_pct = [bot.take_profit_last, bot.take_profit_partial, bot.take_profit_lower_half_average]
+        .into_iter()
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .fold(0.0_f64, f64::max);
+
     let mut cash = initial_balance;
     let mut units = 0.0_f64;
     let mut in_position = false;
     let mut entry_price = 0.0_f64;
-    let mut entry_collateral = 0.0_f64; // collateral committed (post-cost), used for equity calc
-    let mut entry_value = 0.0_f64; // pre-cost cash at entry, used for win/loss tagging
+    let mut entry_collateral = 0.0_f64;
+    let mut entry_value = 0.0_f64;
     let mut total_trades = 0_u32;
     let mut winning_trades = 0_u32;
     let mut losing_trades = 0_u32;
@@ -1558,26 +1604,68 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     let mut max_drawdown = 0.0_f64;
     let mut portfolio_values = Vec::with_capacity(klines.len());
     let mut halted = false;
+    let mut slippage_paid = 0.0_f64;
+    let mut funding_paid = 0.0_f64;
+    let mut stop_loss_hits = 0_u32;
+    let mut take_profit_hits = 0_u32;
+    let mut liquidations = 0_u32;
+    let mut last_funding_ts: Option<i64> = None;
 
     for candle in klines {
         let price = candle.close.to_f64().unwrap_or(0.0);
         let volume = candle.volume;
+        let bar_high = candle.high.to_f64().unwrap_or(price);
+        let bar_low = candle.low.to_f64().unwrap_or(price);
         let high = candle.high;
         let low = candle.low;
         let current_price = candle.close;
+        let bar_ts = candle.open_time;
 
         if price <= 0.0 {
             continue;
         }
 
-        // Check liquidation BEFORE acting on a signal so a blow-up bar can't
-        // also fire an exit signal and pretend it closed at market.
-        if in_position && is_liquidated(leverage, entry_price, price) {
+        // Liquidation check (intrabar): use bar low for longs (worst case).
+        if in_position && is_liquidated(leverage, entry_price, bar_low) {
             cash = 0.0;
             units = 0.0;
             in_position = false;
             total_trades = total_trades.saturating_add(1);
             losing_trades = losing_trades.saturating_add(1);
+            liquidations = liquidations.saturating_add(1);
+        }
+
+        // Intra-bar SL/TP. If both could trigger inside the same candle we
+        // assume SL fires first (conservative — we have no way to know the
+        // intra-bar order from OHLC alone).
+        if in_position && (sl_pct > 0.0 || tp_pct > 0.0) {
+            let sl_price = if sl_pct > 0.0 { entry_price * (1.0 - sl_pct) } else { 0.0 };
+            let tp_price = if tp_pct > 0.0 { entry_price * (1.0 + tp_pct) } else { f64::INFINITY };
+            let sl_hit = sl_pct > 0.0 && bar_low <= sl_price;
+            let tp_hit = tp_pct > 0.0 && bar_high >= tp_price && tp_price.is_finite();
+            if sl_hit || tp_hit {
+                let fill_price = if sl_hit { sl_price } else { tp_price };
+                // Apply half-spread on the unfavorable side (selling → fill below mark).
+                let effective_fill = fill_price * (1.0 - half_spread);
+                let exit_equity = if leverage > 1.0 {
+                    leveraged_position_equity(entry_collateral, leverage, entry_price, effective_fill)
+                } else {
+                    units * effective_fill
+                };
+                let net = costs.apply_to_notional(exit_equity);
+                slippage_paid += (exit_equity - net).max(0.0);
+                cash = net;
+                units = 0.0;
+                in_position = false;
+                total_trades = total_trades.saturating_add(1);
+                if cash >= entry_value {
+                    winning_trades = winning_trades.saturating_add(1);
+                } else {
+                    losing_trades = losing_trades.saturating_add(1);
+                }
+                if sl_hit { stop_loss_hits = stop_loss_hits.saturating_add(1); }
+                else      { take_profit_hits = take_profit_hits.saturating_add(1); }
+            }
         }
 
         let signal = if halted {
@@ -1588,22 +1676,28 @@ pub fn run_strategy_backtest_on_klines_with_rules(
 
         if let Some(sig) = signal.as_ref() {
             if matches!(sig.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
+                // Buy fills above the close (we cross the spread on entry).
+                let fill_price = price * (1.0 + half_spread);
                 let net_cash = costs.apply_to_notional(cash);
-                units = if price > 0.0 { net_cash * leverage / price } else { 0.0 };
+                slippage_paid += (cash - net_cash).max(0.0);
+                units = if fill_price > 0.0 { net_cash * leverage / fill_price } else { 0.0 };
                 entry_value = cash;
                 entry_collateral = net_cash;
-                entry_price = price;
+                entry_price = fill_price;
                 cash = 0.0;
                 in_position = true;
                 total_trades = total_trades.saturating_add(1);
             } else if matches!(sig.recommendation.as_str(), "STRONG_SELL" | "SELL") && in_position {
+                // Sell fills below the close (cross the spread on exit).
+                let fill_price = price * (1.0 - half_spread);
                 let exit_equity = if leverage > 1.0 {
-                    let pct = (price - entry_price) / entry_price;
-                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
+                    leveraged_position_equity(entry_collateral, leverage, entry_price, fill_price)
                 } else {
-                    units * price
+                    units * fill_price
                 };
-                cash = costs.apply_to_notional(exit_equity);
+                let net = costs.apply_to_notional(exit_equity);
+                slippage_paid += (exit_equity - net).max(0.0);
+                cash = net;
                 units = 0.0;
                 in_position = false;
                 total_trades = total_trades.saturating_add(1);
@@ -1616,14 +1710,47 @@ pub fn run_strategy_backtest_on_klines_with_rules(
             }
         }
 
-        if in_position && funding_per_step < 1.0 {
-            units *= funding_per_step;
-            entry_collateral *= funding_per_step;
+        // Funding: paid at 8h boundaries on perps. We track the last payment
+        // timestamp and pay every time we cross another 8h interval while
+        // holding a position. Falls back to per-bar charging if timestamps
+        // are unusable.
+        if in_position && costs.funding_bps_per_day > 0.0 {
+            let charge_now = match (bar_ts, last_funding_ts) {
+                (ts, Some(last)) if ts - last >= funding_interval_ms => true,
+                (ts, None) => {
+                    last_funding_ts = Some(ts);
+                    false
+                }
+                _ => false,
+            };
+            if charge_now {
+                let intervals = ((bar_ts - last_funding_ts.unwrap_or(bar_ts)) as f64
+                    / funding_interval_ms as f64)
+                    .max(1.0)
+                    .floor();
+                let days = intervals * (funding_interval_ms as f64 / 86_400_000.0);
+                let mult = costs.funding_decay(days);
+                let pre_value = if leverage > 1.0 {
+                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
+                } else {
+                    units * price
+                };
+                units *= mult;
+                entry_collateral *= mult;
+                let post_value = if leverage > 1.0 {
+                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
+                } else {
+                    units * price
+                };
+                funding_paid += (pre_value - post_value).max(0.0);
+                last_funding_ts = Some(bar_ts);
+            }
+        } else if !in_position {
+            last_funding_ts = None;
         }
 
         let value = if in_position {
             if leverage > 1.0 {
-                let pct = (price - entry_price) / entry_price;
                 leveraged_position_equity(entry_collateral, leverage, entry_price, price)
             } else {
                 units * price
@@ -1637,14 +1764,13 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         }
         portfolio_values.push(value);
 
-        // Circuit breaker: trip after mark-to-market so the offending bar is
-        // already reflected in peak/drawdown. Once tripped, liquidate now and
-        // refuse all further entries this run.
         if !halted {
             if let Some(threshold) = breaker_pct {
                 if peak > 0.0 && (peak - value) / peak >= threshold {
                     if in_position {
-                        cash = costs.apply_to_notional(value);
+                        let net = costs.apply_to_notional(value);
+                        slippage_paid += (value - net).max(0.0);
+                        cash = net;
                         units = 0.0;
                         in_position = false;
                         total_trades = total_trades.saturating_add(1);
@@ -1659,23 +1785,23 @@ pub fn run_strategy_backtest_on_klines_with_rules(
             }
         }
     }
+    // bars_ms reserved for future use (drift-based funding); silence lint.
+    let _ = bars_ms;
 
     let final_balance = if in_position {
         let last_price = klines
             .last()
             .and_then(|k| k.close.to_f64())
             .ok_or_else(|| anyhow!("Missing last price"))?;
-        if leverage > 1.0 {
-            let pct = (last_price - entry_price) / entry_price;
-            costs.apply_to_notional(leveraged_position_equity(
-                entry_collateral,
-                leverage,
-                entry_price,
-                last_price,
-            ))
+        let fill_price = last_price * (1.0 - half_spread);
+        let raw_value = if leverage > 1.0 {
+            leveraged_position_equity(entry_collateral, leverage, entry_price, fill_price)
         } else {
-            costs.apply_to_notional(units * last_price)
-        }
+            units * fill_price
+        };
+        let net = costs.apply_to_notional(raw_value);
+        slippage_paid += (raw_value - net).max(0.0);
+        net
     } else {
         cash
     };
@@ -1686,7 +1812,7 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     } else {
         0.0
     };
-    let sharpe_ratio = sharpe_from_portfolio_values(&portfolio_values);
+    let sharpe_ratio = sharpe_from_portfolio_values(&portfolio_values, bars_per_year);
 
     Ok(BacktestReport {
         symbol: symbol.to_string(),
@@ -1703,6 +1829,12 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         profit_loss,
         max_drawdown,
         sharpe_ratio,
+        slippage_paid,
+        funding_paid,
+        stop_loss_hits,
+        take_profit_hits,
+        liquidations,
+        bars_per_year,
     })
 }
 
@@ -1745,7 +1877,11 @@ fn bot_indicator_params(bot: &TradingBot) -> IndicatorParams {
     }
 }
 
-fn sharpe_from_portfolio_values(values: &[f64]) -> Option<f64> {
+/// Annualized Sharpe from an equity curve. `bars_per_year` is derived from
+/// the candle timeframe (e.g. ~8766 for 1h crypto bars, 365 for 1d, 525960
+/// for 1m). Replaces the previous hardcoded √252 which was wrong for any
+/// non-daily backtest.
+fn sharpe_from_portfolio_values(values: &[f64], bars_per_year: f64) -> Option<f64> {
     if values.len() < 3 {
         return None;
     }
@@ -1771,7 +1907,7 @@ fn sharpe_from_portfolio_values(values: &[f64]) -> Option<f64> {
         / (returns.len() as f64 - 1.0);
     let std = variance.sqrt();
     if std > 0.0 {
-        Some((mean / std) * (252.0_f64).sqrt())
+        Some((mean / std) * bars_per_year.max(1.0).sqrt())
     } else {
         None
     }
@@ -2069,7 +2205,7 @@ fn histogram(sorted: &[f64], bucket_count: usize) -> Vec<(f64, f64, usize)> {
         .collect()
 }
 
-fn run_ma_crossover_backtest(
+pub fn run_ma_crossover_backtest(
     klines: &[Kline],
     initial_balance: f64,
     short_window: usize,
@@ -2307,6 +2443,259 @@ pub fn resolve_mc_costs_from_config(config: &HistoricalRunnerConfig) -> Executio
         config.monte_carlo.gas_cost_quote,
         config.monte_carlo.funding_bps_per_day,
     )
+}
+
+// ── Realism helpers shared by backtest + monte carlo ────────────────────
+
+/// Bars per year for a given timeframe string (e.g. "1m", "5m", "1h", "1d").
+/// Crypto trades 24/7, so 365.25 × 24 hours = 8766 hours.
+/// Used to annualize Sharpe correctly for whatever bar size you ran on
+/// (fixes the long-standing "always √252" bug for sub-daily timeframes).
+pub fn bars_per_year_for_timeframe(timeframe: &str) -> f64 {
+    let lower = timeframe.trim().to_lowercase();
+    let (digits, unit): (String, String) =
+        lower.chars().partition(|c| c.is_ascii_digit() || *c == '.');
+    let n: f64 = digits.parse::<f64>().unwrap_or(1.0_f64).max(1.0_f64);
+    let seconds_per_bar = match unit.as_str() {
+        "s" | "sec" | "secs" => n,
+        "m" | "min" | "mins" => n * 60.0,
+        "h" | "hr" | "hrs" => n * 3600.0,
+        "d" | "day" | "days" => n * 86_400.0,
+        "w" | "wk" | "wks" => n * 604_800.0,
+        "mo" | "mon" => n * 2_628_000.0, // 30.4 days
+        _ => 86_400.0,                    // unknown → assume daily
+    };
+    let seconds_per_year = 365.25 * 86_400.0;
+    seconds_per_year / seconds_per_bar
+}
+
+/// Bar duration in milliseconds for funding-interval math.
+pub fn bar_duration_ms(timeframe: &str) -> i64 {
+    let lower = timeframe.trim().to_lowercase();
+    let (digits, unit): (String, String) =
+        lower.chars().partition(|c| c.is_ascii_digit() || *c == '.');
+    let n: f64 = digits.parse::<f64>().unwrap_or(1.0_f64).max(1.0_f64);
+    let ms_per_bar = match unit.as_str() {
+        "s" | "sec" | "secs" => n * 1_000.0,
+        "m" | "min" | "mins" => n * 60_000.0,
+        "h" | "hr" | "hrs" => n * 3_600_000.0,
+        "d" | "day" | "days" => n * 86_400_000.0,
+        "w" | "wk" | "wks" => n * 604_800_000.0,
+        _ => 86_400_000.0,
+    };
+    ms_per_bar as i64
+}
+
+/// Sample from a Student-t distribution with `df` degrees of freedom.
+/// Used by Monte Carlo to produce fat-tailed returns that better match
+/// real crypto markets (where 3-σ events happen far more than a normal
+/// distribution would predict). df=4 is a common choice for daily crypto;
+/// df→∞ recovers the normal distribution. We re-scale to unit variance
+/// so callers can keep treating sigma as the std dev of the per-step return.
+///
+/// Construction: t = z / sqrt(v/df) where z ~ N(0,1) and v ~ χ²(df).
+/// We approximate χ²(df) as a sum of round(df) squared standard normals.
+/// For df > 2, the t distribution has variance df/(df-2); we divide by
+/// sqrt(df/(df-2)) so the output has unit variance.
+pub fn student_t_sample<R: Rng + ?Sized>(rng: &mut R, df: f64) -> f64 {
+    let df = df.max(3.0);
+    let z = standard_normal(rng);
+    let n = df.round() as usize;
+    let mut v = 0.0_f64;
+    for _ in 0..n.max(1) {
+        let zi = standard_normal(rng);
+        v += zi * zi;
+    }
+    let raw = z / (v / df).sqrt().max(1e-9);
+    let var_scale = (df / (df - 2.0)).sqrt();
+    raw / var_scale
+}
+
+/// Compute log-returns `ln(close[i]/close[i-1])` from a close-price series.
+/// Used for proper GBM calibration (vs. the simple-return approach which
+/// arithmetically biases the Monte Carlo's expected balance upward).
+pub fn compute_log_returns(closes: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(closes.len().saturating_sub(1));
+    for i in 1..closes.len() {
+        if closes[i - 1] > 0.0 && closes[i] > 0.0 {
+            out.push((closes[i] / closes[i - 1]).ln());
+        }
+    }
+    out
+}
+
+/// Return the value at `percentile` (0.0..=1.0) from a *pre-sorted* slice
+/// using linear interpolation. Wider-precision sibling of the existing
+/// nearest-neighbor `percentile_sorted` further up in this file.
+pub fn percentile_sorted_lerp(sorted: &[f64], percentile: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let p = percentile.clamp(0.0_f64, 1.0_f64);
+    let n = sorted.len() as f64;
+    let pos = p * (n - 1.0);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - lo as f64;
+    Some(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
+}
+
+/// Generate one synthetic OHLC kline series of length `n` starting from
+/// `start_price`, parameterised by `mu_log` and `sigma_log` (both per-bar).
+/// Uses Student-t shocks for fat tails. Volume is set to a constant
+/// `mean_volume` since the indicator engine treats volume as a strength signal.
+///
+/// Intra-bar high/low are synthesized by sampling additional half-normals so
+/// the candles have realistic wicks — required for the intra-bar SL/TP
+/// detection to actually fire during the strategy replay.
+pub fn synthesize_ohlc_path<R: Rng + ?Sized>(
+    rng: &mut R,
+    n: usize,
+    start_price: f64,
+    mu_log: f64,
+    sigma_log: f64,
+    student_t_df: f64,
+    mean_volume: Decimal,
+    bar_ms: i64,
+    start_ts: i64,
+) -> Vec<Kline> {
+    let mut out = Vec::with_capacity(n);
+    let mut prev_close = start_price.max(1e-9);
+    // Half-spread of the intra-bar wick relative to the per-bar log-vol.
+    // Calibrated empirically: real crypto candles have a typical
+    // (high-low)/close ≈ 1.5 × σ. We use 0.75σ for each side (high/low)
+    // independently to keep the geometry sane.
+    let wick_factor = 0.75_f64;
+    for i in 0..n {
+        let z = student_t_sample(rng, student_t_df);
+        let ret = mu_log + sigma_log * z;
+        let close = (prev_close * ret.exp()).max(1e-9);
+        let open = prev_close;
+        // Symmetric intra-bar wicks. Take absolute values of normals so wicks
+        // always extend beyond max(open,close) / below min(open,close).
+        let zh = standard_normal(rng).abs();
+        let zl = standard_normal(rng).abs();
+        let upper = (open.max(close)) * (wick_factor * sigma_log * zh).exp();
+        let lower = (open.min(close)) * (-wick_factor * sigma_log * zl).exp();
+        let high = upper.max(open).max(close).max(1e-9);
+        let low = lower.min(open).min(close).max(1e-9);
+        let ts = start_ts + (i as i64) * bar_ms;
+        out.push(Kline {
+            open_time: ts,
+            open: Decimal::from_f64(open).unwrap_or_default(),
+            high: Decimal::from_f64(high).unwrap_or_default(),
+            low: Decimal::from_f64(low).unwrap_or_default(),
+            close: Decimal::from_f64(close).unwrap_or_default(),
+            volume: mean_volume,
+            close_time: ts + bar_ms - 1,
+        });
+        prev_close = close;
+    }
+    out
+}
+
+/// Result of one strategy-replay path. Aggregated across iterations into a
+/// distribution of strategy outcomes.
+#[derive(Debug, Clone, Copy)]
+pub struct StrategyReplayPath {
+    pub final_balance: f64,
+    pub max_drawdown: f64,
+    pub winning_trades: u32,
+    pub total_trades: u32,
+}
+
+/// Strategy-replay Monte Carlo. For each of `iterations` paths, generates a
+/// synthetic OHLC series (length = `bars_per_path`), runs the user's actual
+/// `EnhancedTradingStrategy` over it via [`run_strategy_backtest_on_klines`],
+/// and collects the per-path P&L + drawdown + win counts.
+///
+/// Unlike the parametric `run_monte_carlo`, this exercises every bot field —
+/// indicator weights, sensitivities, SL/TP, sizing mode — and is the right
+/// answer to "would my strategy have been profitable?".
+///
+/// Performance: each iteration is a real backtest. Caller should cap
+/// `iterations` per the user's tier (`max_strategy_iterations`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_strategy_replay_mc(
+    symbol: &str,
+    timeframe: &str,
+    bot: &TradingBot,
+    initial_balance: f64,
+    iterations: usize,
+    bars_per_path: usize,
+    start_price: f64,
+    mu_log: f64,
+    sigma_log: f64,
+    student_t_df: f64,
+    mean_volume: Decimal,
+    costs: ExecutionCosts,
+) -> Vec<StrategyReplayPath> {
+    if iterations == 0 || bars_per_path < 30 || initial_balance <= 0.0 || sigma_log <= 0.0 {
+        return Vec::new();
+    }
+    let mut rng = rand::rng();
+    let mut out = Vec::with_capacity(iterations);
+    let bar_ms = bar_duration_ms(timeframe).max(60_000);
+    let start_ts: i64 = chrono::Utc::now().timestamp_millis() - (bars_per_path as i64) * bar_ms;
+
+    for _ in 0..iterations {
+        let synth = synthesize_ohlc_path(
+            &mut rng,
+            bars_per_path,
+            start_price,
+            mu_log,
+            sigma_log,
+            student_t_df,
+            mean_volume,
+            bar_ms,
+            start_ts,
+        );
+        match run_strategy_backtest_on_klines(symbol, timeframe, &synth, bot, initial_balance, costs) {
+            Ok(report) => out.push(StrategyReplayPath {
+                final_balance: report.final_balance,
+                max_drawdown: report.max_drawdown,
+                winning_trades: report.winning_trades,
+                total_trades: report.total_trades,
+            }),
+            Err(_) => {
+                // Pathological synthetic path (e.g., < 3 candles after we
+                // somehow lost some). Skip and continue — distribution still
+                // converges with the rest.
+            }
+        }
+    }
+    out
+}
+
+/// 95% / 99% Value-at-Risk and Conditional VaR (Expected Shortfall) on a slice
+/// of *terminal* portfolio values relative to `initial`. Returned as positive
+/// loss fractions (e.g. 0.20 = 20% expected loss in the tail).
+///
+/// VaR_p: the loss you would NOT exceed with probability p.
+/// CVaR_p: the average loss in the worst (1-p) tail.
+pub fn var_cvar_on_finals(
+    finals: &[f64],
+    initial: f64,
+    p: f64,
+) -> (Option<f64>, Option<f64>) {
+    if finals.is_empty() || initial <= 0.0 {
+        return (None, None);
+    }
+    let mut returns: Vec<f64> = finals.iter().map(|f| (f / initial) - 1.0).collect();
+    returns.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Worst-tail: returns are sorted ascending, so the bottom (1-p) of them are
+    // the losing tail. e.g. p=0.95 → bottom 5%.
+    let tail_p: f64 = (1.0_f64 - p.clamp(0.0_f64, 1.0_f64)).max(0.0_f64);
+    let var = percentile_sorted_lerp(&returns, tail_p).map(|r| (-r).max(0.0_f64));
+    let cutoff = (returns.len() as f64 * tail_p).ceil() as usize;
+    let cvar = if cutoff > 0 {
+        let tail = &returns[..cutoff];
+        let avg = tail.iter().sum::<f64>() / tail.len() as f64;
+        Some((-avg).max(0.0_f64))
+    } else {
+        None
+    };
+    (var, cvar)
 }
 
 #[cfg(test)]

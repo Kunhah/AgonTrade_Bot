@@ -1565,6 +1565,16 @@ async fn write_row(
         status, error_message, computed_at\
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
+    // Cassandra `timestamp` columns can't be filled from raw i64 in
+    // scylla 1.x — the SerializeValue impl wants either CqlTimestamp
+    // (a newtype around i64 of milliseconds) or chrono::DateTime<Utc>
+    // (which needs the chrono-04 feature flag we don't currently
+    // enable on the bot crate). CqlTimestamp keeps the change local.
+    use scylla::value::CqlTimestamp;
+    let backtest_window_start = row.backtest_window_start.map(CqlTimestamp);
+    let backtest_window_end = row.backtest_window_end.map(CqlTimestamp);
+    let computed_at_ts = CqlTimestamp(computed_at);
+
     context
         .cassandra
         .execute_void(
@@ -1581,11 +1591,11 @@ async fn write_row(
                 row.win_rate_pct,
                 row.sharpe_ratio,
                 row.total_trades,
-                row.backtest_window_start,
-                row.backtest_window_end,
+                backtest_window_start,
+                backtest_window_end,
                 row.status.as_str(),
                 row.error_message.as_deref(),
-                computed_at,
+                computed_at_ts,
             ),
             Consistency::One,
         )
