@@ -2430,11 +2430,16 @@ pub async fn delete_bot(
     // trading_bots has PRIMARY KEY (user_id, bot_id) — Cassandra requires the
     // full PK on writes. The `id` column has a secondary index used by reads,
     // but secondary indexes are read-only; UPDATE/DELETE WHERE id = ? errors.
+    //
+    // Use execute_void rather than execute_rows: DELETE doesn't return rows,
+    // and execute_rows fails when it tries to materialize them — the row
+    // actually gets deleted, but the handler then returns a spurious 500
+    // (as observed in production: "Cassandra query did not return rows").
     let query = "DELETE FROM trading_bots WHERE user_id = ? AND bot_id = ?";
 
     app_state
         .cassandra
-        .execute_rows(query, (owner_id, bot_id), Consistency::Quorum)
+        .execute_void(query, (owner_id, bot_id), Consistency::Quorum)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, bot_id = %bot_id, "delete_bot: cassandra delete failed");
