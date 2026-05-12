@@ -5,7 +5,7 @@ use axum::{
     response::Json,
 };
 use chrono::Utc;
-use scylla::{DeserializeRow, statement::Consistency};
+use scylla::{DeserializeRow, statement::Consistency, value::CqlTimestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -73,13 +73,13 @@ struct LeadUserProfileRow {
     email: Option<String>,
     tier: Option<String>,
     newsletter_subscribed: Option<bool>,
-    account_created_at: Option<i64>,
-    first_login_at: Option<i64>,
-    last_login_at: Option<i64>,
+    account_created_at: Option<CqlTimestamp>,
+    first_login_at: Option<CqlTimestamp>,
+    last_login_at: Option<CqlTimestamp>,
     login_count: Option<i32>,
     free_tier_enrolled: Option<bool>,
     free_trial_started: Option<bool>,
-    free_trial_started_at: Option<i64>,
+    free_trial_started_at: Option<CqlTimestamp>,
     pricing_page_views: Option<i32>,
     business_requests: Option<i32>,
     bots_created: Option<i32>,
@@ -91,10 +91,10 @@ struct LeadUserProfileRow {
     sniper_configs_created: Option<i32>,
     trades_executed: Option<i32>,
     api_actions_30d: Option<i32>,
-    last_activity_at: Option<i64>,
+    last_activity_at: Option<CqlTimestamp>,
     lead_score: Option<i32>,
     lead_bucket: Option<String>,
-    updated_at: Option<i64>,
+    updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -104,22 +104,22 @@ struct LeadUserScoreIndexRow {
     tier: Option<String>,
     lead_score: i32,
     lead_bucket: String,
-    last_activity_at: Option<i64>,
+    last_activity_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, DeserializeRow)]
 struct LeadEmailMetricsRow {
     email: String,
     newsletter_subscribed: Option<bool>,
-    newsletter_subscribed_at: Option<i64>,
+    newsletter_subscribed_at: Option<CqlTimestamp>,
     free_trial_started: Option<bool>,
-    free_trial_started_at: Option<i64>,
+    free_trial_started_at: Option<CqlTimestamp>,
     pricing_page_views: Option<i32>,
     business_requests: Option<i32>,
-    last_activity_at: Option<i64>,
+    last_activity_at: Option<CqlTimestamp>,
     lead_score: Option<i32>,
     lead_bucket: Option<String>,
-    updated_at: Option<i64>,
+    updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -127,7 +127,7 @@ struct LeadEmailScoreIndexRow {
     email: String,
     lead_score: i32,
     lead_bucket: String,
-    last_activity_at: Option<i64>,
+    last_activity_at: Option<CqlTimestamp>,
     newsletter_subscribed: Option<bool>,
     free_trial_started: Option<bool>,
     business_requests: Option<i32>,
@@ -229,7 +229,7 @@ pub async fn list_hot_leads(
             tier: row.tier.unwrap_or_else(|| "free".to_string()),
             lead_score: row.lead_score,
             lead_bucket: row.lead_bucket,
-            last_activity_at: row.last_activity_at,
+            last_activity_at: row.last_activity_at.map(|t| t.0),
         })
         .collect();
 
@@ -257,7 +257,7 @@ pub async fn list_hot_leads(
             email: row.email,
             lead_score: row.lead_score,
             lead_bucket: row.lead_bucket,
-            last_activity_at: row.last_activity_at,
+            last_activity_at: row.last_activity_at.map(|t| t.0),
             newsletter_subscribed: row.newsletter_subscribed.unwrap_or(false),
             free_trial_started: row.free_trial_started.unwrap_or(false),
             business_requests: row.business_requests.unwrap_or(0),
@@ -353,13 +353,13 @@ struct InsertLeadUserMetricsParams {
     email: Option<String>,
     tier: String,
     newsletter_subscribed: bool,
-    account_created_at: Option<i64>,
-    first_login_at: Option<i64>,
-    last_login_at: Option<i64>,
+    account_created_at: Option<CqlTimestamp>,
+    first_login_at: Option<CqlTimestamp>,
+    last_login_at: Option<CqlTimestamp>,
     login_count: i32,
     free_tier_enrolled: bool,
     free_trial_started: bool,
-    free_trial_started_at: Option<i64>,
+    free_trial_started_at: Option<CqlTimestamp>,
     pricing_page_views: i32,
     business_requests: i32,
     bots_created: i32,
@@ -371,10 +371,10 @@ struct InsertLeadUserMetricsParams {
     sniper_configs_created: i32,
     trades_executed: i32,
     api_actions_30d: i32,
-    last_activity_at: Option<i64>,
+    last_activity_at: Option<CqlTimestamp>,
     lead_score: i32,
     lead_bucket: String,
-    updated_at: i64,
+    updated_at: CqlTimestamp,
 }
 
 #[derive(Clone)]
@@ -548,13 +548,13 @@ async fn apply_user_event(
         email: profile.email.clone(),
         tier: profile.tier.clone(),
         newsletter_subscribed: profile.newsletter_subscribed,
-        account_created_at: profile.account_created_at,
-        first_login_at: profile.first_login_at,
-        last_login_at: profile.last_login_at,
+        account_created_at: profile.account_created_at.map(CqlTimestamp),
+        first_login_at: profile.first_login_at.map(CqlTimestamp),
+        last_login_at: profile.last_login_at.map(CqlTimestamp),
         login_count: profile.login_count,
         free_tier_enrolled: profile.free_tier_enrolled,
         free_trial_started: profile.free_trial_started,
-        free_trial_started_at: profile.free_trial_started_at,
+        free_trial_started_at: profile.free_trial_started_at.map(CqlTimestamp),
         pricing_page_views: profile.pricing_page_views,
         business_requests: profile.business_requests,
         bots_created: profile.bots_created,
@@ -566,10 +566,10 @@ async fn apply_user_event(
         sniper_configs_created: profile.sniper_configs_created,
         trades_executed: profile.trades_executed,
         api_actions_30d: profile.api_actions_30d,
-        last_activity_at: profile.last_activity_at,
+        last_activity_at: profile.last_activity_at.map(CqlTimestamp),
         lead_score: profile.lead_score,
         lead_bucket: profile.lead_bucket.clone(),
-        updated_at: profile.updated_at,
+        updated_at: CqlTimestamp(profile.updated_at),
     };
 
     app_state
@@ -592,8 +592,8 @@ async fn apply_user_event(
                 profile.user_id,
                 profile.email.clone(),
                 profile.tier.clone(),
-                profile.last_activity_at,
-                profile.updated_at,
+                profile.last_activity_at.map(CqlTimestamp),
+                CqlTimestamp(profile.updated_at),
             ),
             Consistency::Quorum,
         )
@@ -680,15 +680,15 @@ async fn apply_email_event(
             (
                 profile.email.clone(),
                 profile.newsletter_subscribed,
-                profile.newsletter_subscribed_at,
+                profile.newsletter_subscribed_at.map(CqlTimestamp),
                 profile.free_trial_started,
-                profile.free_trial_started_at,
+                profile.free_trial_started_at.map(CqlTimestamp),
                 profile.pricing_page_views,
                 profile.business_requests,
-                profile.last_activity_at,
+                profile.last_activity_at.map(CqlTimestamp),
                 profile.lead_score,
                 profile.lead_bucket.clone(),
-                profile.updated_at,
+                CqlTimestamp(profile.updated_at),
             ),
             Consistency::Quorum,
         )
@@ -703,11 +703,11 @@ async fn apply_email_event(
                 profile.lead_bucket.clone(),
                 profile.lead_score,
                 profile.email.clone(),
-                profile.last_activity_at,
+                profile.last_activity_at.map(CqlTimestamp),
                 profile.newsletter_subscribed,
                 profile.free_trial_started,
                 profile.business_requests,
-                profile.updated_at,
+                CqlTimestamp(profile.updated_at),
             ),
             Consistency::Quorum,
         )
@@ -759,13 +759,13 @@ async fn load_user_profile(
         email: row.email,
         tier: row.tier.unwrap_or_else(|| "free".to_string()),
         newsletter_subscribed: row.newsletter_subscribed.unwrap_or(false),
-        account_created_at: row.account_created_at,
-        first_login_at: row.first_login_at,
-        last_login_at: row.last_login_at,
+        account_created_at: row.account_created_at.map(|t| t.0),
+        first_login_at: row.first_login_at.map(|t| t.0),
+        last_login_at: row.last_login_at.map(|t| t.0),
         login_count: row.login_count.unwrap_or(0),
         free_tier_enrolled: row.free_tier_enrolled.unwrap_or(false),
         free_trial_started: row.free_trial_started.unwrap_or(false),
-        free_trial_started_at: row.free_trial_started_at,
+        free_trial_started_at: row.free_trial_started_at.map(|t| t.0),
         pricing_page_views: row.pricing_page_views.unwrap_or(0),
         business_requests: row.business_requests.unwrap_or(0),
         bots_created: row.bots_created.unwrap_or(0),
@@ -777,11 +777,12 @@ async fn load_user_profile(
         sniper_configs_created: row.sniper_configs_created.unwrap_or(0),
         trades_executed: row.trades_executed.unwrap_or(0),
         api_actions_30d: row.api_actions_30d.unwrap_or(0),
-        last_activity_at: row.last_activity_at,
+        last_activity_at: row.last_activity_at.map(|t| t.0),
         lead_score: row.lead_score.unwrap_or(0),
         lead_bucket: row.lead_bucket.unwrap_or_else(|| "cold".to_string()),
         updated_at: row
             .updated_at
+            .map(|t| t.0)
             .unwrap_or_else(|| Utc::now().timestamp_millis()),
     }))
 }
@@ -803,16 +804,17 @@ async fn load_email_profile(
     Ok(rows.into_iter().next().map(|row| LeadEmailProfile {
         email: row.email,
         newsletter_subscribed: row.newsletter_subscribed.unwrap_or(false),
-        newsletter_subscribed_at: row.newsletter_subscribed_at,
+        newsletter_subscribed_at: row.newsletter_subscribed_at.map(|t| t.0),
         free_trial_started: row.free_trial_started.unwrap_or(false),
-        free_trial_started_at: row.free_trial_started_at,
+        free_trial_started_at: row.free_trial_started_at.map(|t| t.0),
         pricing_page_views: row.pricing_page_views.unwrap_or(0),
         business_requests: row.business_requests.unwrap_or(0),
-        last_activity_at: row.last_activity_at,
+        last_activity_at: row.last_activity_at.map(|t| t.0),
         lead_score: row.lead_score.unwrap_or(0),
         lead_bucket: row.lead_bucket.unwrap_or_else(|| "cold".to_string()),
         updated_at: row
             .updated_at
+            .map(|t| t.0)
             .unwrap_or_else(|| Utc::now().timestamp_millis()),
     }))
 }
@@ -855,7 +857,9 @@ async fn log_lead_user_event(
                 event_type.to_string(),
                 source.unwrap_or_else(|| "unknown".to_string()),
                 metadata.and_then(|m| serde_json::to_string(&m).ok()),
-                now_ms,
+                // Cassandra `timestamp` columns reject raw i64 in scylla 1.x —
+                // wrap in CqlTimestamp (newtype around i64 millis).
+                scylla::value::CqlTimestamp(now_ms),
             ),
             Consistency::One,
         )
@@ -884,7 +888,8 @@ async fn log_lead_email_event(
                 event_type.to_string(),
                 source.unwrap_or_else(|| "unknown".to_string()),
                 metadata.and_then(|m| serde_json::to_string(&m).ok()),
-                now_ms,
+                // Cassandra `timestamp` reject raw i64; wrap in CqlTimestamp.
+                scylla::value::CqlTimestamp(now_ms),
             ),
             Consistency::One,
         )
