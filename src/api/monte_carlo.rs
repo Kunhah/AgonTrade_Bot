@@ -7,7 +7,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use rand::{Rng, RngExt};
 use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
-use scylla::{DeserializeRow, statement::Consistency, value::CqlDecimal};
+use scylla::{DeserializeRow, statement::Consistency, value::{CqlDecimal, CqlTimestamp}};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -20,23 +20,62 @@ use crate::{
         fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
     },
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    research::{HistoricalRunnerConfig, infer_days_per_step, load_klines_from_runner_config},
+    research::{HistoricalRunnerConfig, build_trading_bot, infer_days_per_step, load_klines_from_runner_config},
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
+/// Build an error response with a JSON body so the frontend / browser can show
+/// the user *why* the request failed instead of a bare status code.
+fn err_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "success": false, "error": message })),
+    )
+        .into_response()
+}
+
+fn truncate_for_user(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("…");
+        out
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateSimulationRequest {
-    pub bot_id: Uuid,
+    /// When omitted, the simulation runs in PREVIEW mode: ownership check and
+    /// database persistence are skipped, and the computed results are returned
+    /// inline. Lets users try a strategy from the create-bot form before saving.
+    #[serde(default)]
+    pub bot_id: Option<Uuid>,
     pub simulation_name: String,
     pub iterations: u32,
     pub initial_balance: f64,
     pub parameters: Value,
+    /// `"stochastic"` (default) — fast, GBM-on-historical-volatility model that
+    /// answers "what's the outcome envelope on this asset given these costs?".
+    /// Does **not** exercise your strategy parameters.
+    ///
+    /// `"strategy_replay"` — runs the *real* `EnhancedTradingStrategy` against
+    /// N synthetic OHLC paths generated from the historical mu/sigma of the
+    /// underlying. Slower (each iteration is a full backtest) but actually
+    /// tests whether your strategy is profitable across plausible market
+    /// realizations. Requires a bot config in `parameters.bot` (or a flat
+    /// bot-creation payload). Use this for "is my strategy good?" not "is the
+    /// market tradeable?".
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct SimulationResponse {
-    pub id: Uuid,
-    pub bot_id: Uuid,
+    /// `None` for preview runs that were not persisted.
+    pub id: Option<Uuid>,
+    /// `None` when the simulation was run as a preview (no saved bot).
+    pub bot_id: Option<Uuid>,
     pub simulation_name: String,
     pub iterations: u32,
     pub initial_balance: f64,
@@ -59,6 +98,22 @@ pub struct SimulationResponse {
     pub summary: String,
     pub parameters: Value,
     pub created_at: DateTime<Utc>,
+    // ── Tail-risk metrics (positive loss fractions, 0.20 = 20%) ──
+    pub var_95: Option<f64>,
+    pub var_99: Option<f64>,
+    pub cvar_95: Option<f64>,
+    pub cvar_99: Option<f64>,
+    // ── Drawdown distribution across paths ──
+    pub drawdown_p50: Option<f64>,
+    pub drawdown_p95: Option<f64>,
+    // ── Best/worst path final balances ──
+    pub final_min: Option<f64>,
+    pub final_max: Option<f64>,
+    // ── Engine metadata ──
+    pub fat_tails: Option<bool>,
+    pub student_t_df: Option<f64>,
+    /// "stochastic" or "strategy_replay" — which engine produced this result.
+    pub engine_mode: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -83,6 +138,23 @@ struct MonteCarloAnalysis {
     #[serde(default)]
     outcome_histogram: Vec<HistogramBucket>,
     summary: Option<String>,
+    // ── Tail-risk (positive loss fractions; 0.20 = 20% loss) ──
+    var_95: Option<f64>,
+    var_99: Option<f64>,
+    cvar_95: Option<f64>,
+    cvar_99: Option<f64>,
+    // ── Drawdown distribution across paths (positive fractions) ──
+    drawdown_p50: Option<f64>,
+    drawdown_p95: Option<f64>,
+    // ── Best/worst path final balances ──
+    final_min: Option<f64>,
+    final_max: Option<f64>,
+    // ── Engine metadata ──
+    fat_tails: Option<bool>,
+    student_t_df: Option<f64>,
+    /// "stochastic" (parametric GBM) or "strategy_replay" (real strategy on
+    /// synthetic OHLC). Surfaced in the UI so the user knows what was tested.
+    engine_mode: Option<String>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -98,7 +170,7 @@ struct MonteCarloRow {
     win_rate: CqlDecimal,
     sharpe_ratio: Option<CqlDecimal>,
     parameters: Option<String>,
-    created_at: i64,
+    created_at: CqlTimestamp,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -108,7 +180,11 @@ struct BotOwnerRow {
 
 #[derive(Debug, Clone, Copy)]
 struct MonteCarloResearchPolicy {
+    /// Cap on iterations for the *stochastic* (parametric GBM) mode — cheap.
     max_iterations: u32,
+    /// Cap on iterations for the *strategy_replay* mode — each iteration runs
+    /// a full backtest with the indicator engine, so this is much smaller.
+    max_strategy_iterations: u32,
     max_parameter_search_depth: u32,
     allow_walk_forward: bool,
 }
@@ -117,36 +193,43 @@ fn monte_carlo_research_policy_for_tier(tier: &UserTier) -> MonteCarloResearchPo
     match tier {
         UserTier::Free => MonteCarloResearchPolicy {
             max_iterations: 500,
+            max_strategy_iterations: 30,
             max_parameter_search_depth: 8,
             allow_walk_forward: false,
         },
         UserTier::Basic => MonteCarloResearchPolicy {
             max_iterations: 2_000,
+            max_strategy_iterations: 120,
             max_parameter_search_depth: 20,
             allow_walk_forward: false,
         },
         UserTier::Pro => MonteCarloResearchPolicy {
             max_iterations: 10_000,
+            max_strategy_iterations: 400,
             max_parameter_search_depth: 80,
             allow_walk_forward: true,
         },
         UserTier::Advanced => MonteCarloResearchPolicy {
             max_iterations: 40_000,
+            max_strategy_iterations: 1_000,
             max_parameter_search_depth: 200,
             allow_walk_forward: true,
         },
         UserTier::VIP => MonteCarloResearchPolicy {
             max_iterations: 100_000,
+            max_strategy_iterations: 2_500,
             max_parameter_search_depth: 500,
             allow_walk_forward: true,
         },
         UserTier::Enterprise => MonteCarloResearchPolicy {
             max_iterations: 1_000_000,
+            max_strategy_iterations: 10_000,
             max_parameter_search_depth: 5_000,
             allow_walk_forward: true,
         },
         UserTier::Fund => MonteCarloResearchPolicy {
             max_iterations: 2_000_000,
+            max_strategy_iterations: 20_000,
             max_parameter_search_depth: 10_000,
             allow_walk_forward: true,
         },
@@ -158,27 +241,85 @@ pub async fn create_simulation(
     Extension(user): Extension<UserInfo>,
     Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateSimulationRequest>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
+    let preview_mode = request.bot_id.is_none();
+    tracing::info!(
+        sub = %user.id,
+        tier = ?user.tier,
+        bot_id = ?request.bot_id,
+        preview = preview_mode,
+        iterations = request.iterations,
+        initial_balance = request.initial_balance,
+        simulation_name = %request.simulation_name,
+        "create_simulation: handler entered"
+    );
     if request.initial_balance <= 0.0 || request.iterations == 0 {
-        return Err(StatusCode::BAD_REQUEST);
+        tracing::info!(
+            initial_balance = request.initial_balance,
+            iterations = request.iterations,
+            "create_simulation: rejected, initial_balance<=0 or iterations==0"
+        );
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Initial balance must be greater than 0 and iterations must be at least 1.",
+        ));
     }
 
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let owner_rows: Vec<BotOwnerRow> = app_state
-        .cassandra
-        .execute_typed(
-            "SELECT user_id FROM trading_bots WHERE id = ?",
-            (request.bot_id,),
-            Consistency::One,
+    let user_id = Uuid::parse_str(&user.id).map_err(|e| {
+        tracing::error!(sub = %user.id, error = ?e, "create_simulation: invalid user.id uuid");
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "Invalid authentication token.",
         )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner.user_id != user_id && !internal_admin.0 {
-        return Err(StatusCode::FORBIDDEN);
+    })?;
+    // Ownership check is only meaningful when the user is operating on a saved
+    // bot. Preview runs (no bot_id) skip it so the create-bot form can dry-run
+    // a strategy before the bot exists.
+    if let Some(bot_id) = request.bot_id {
+        let owner_rows: Vec<BotOwnerRow> = app_state
+            .cassandra
+            .execute_typed(
+                "SELECT user_id FROM trading_bots WHERE id = ?",
+                (bot_id,),
+                Consistency::One,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "create_simulation: bot owner lookup failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to look up the bot in the database: {}",
+                        truncate_for_user(&format!("{e:#}"), 400)
+                    ),
+                )
+            })?;
+        let owner = owner_rows.into_iter().next().ok_or_else(|| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                "Bot not found. It may have been deleted.",
+            )
+        })?;
+        if owner.user_id != user_id && !internal_admin.0 {
+            return Err(err_response(
+                StatusCode::FORBIDDEN,
+                "You do not have access to this bot.",
+            ));
+        }
     }
     let research_policy = monte_carlo_research_policy_for_tier(&user.tier);
-    if request.iterations > research_policy.max_iterations {
+    let mode_str = request
+        .mode
+        .as_deref()
+        .unwrap_or("stochastic")
+        .to_lowercase();
+    let strategy_replay_mode = mode_str == "strategy_replay" || mode_str == "strategy";
+    let iteration_cap = if strategy_replay_mode {
+        research_policy.max_strategy_iterations
+    } else {
+        research_policy.max_iterations
+    };
+    if request.iterations > iteration_cap {
         return Ok((
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -186,8 +327,13 @@ pub async fn create_simulation(
                 "field": "iterations",
                 "tier": format!("{:?}", user.tier).to_lowercase(),
                 "requested": request.iterations,
-                "allowed": research_policy.max_iterations,
-                "message": "Requested Monte Carlo iterations exceed your tier limit."
+                "allowed": iteration_cap,
+                "mode": if strategy_replay_mode { "strategy_replay" } else { "stochastic" },
+                "message": format!(
+                    "Requested Monte Carlo iterations exceed your tier limit ({} for {} mode).",
+                    iteration_cap,
+                    if strategy_replay_mode { "strategy_replay" } else { "stochastic" },
+                ),
             })),
         )
             .into_response());
@@ -237,7 +383,8 @@ pub async fn create_simulation(
             .into_response());
     }
 
-    let full_runner_config = runner_config_from_parameters(&request.parameters);
+    let full_runner_config =
+        runner_config_from_parameters(&request.parameters, request.initial_balance);
     let steps = full_runner_config
         .as_ref()
         .map(|config| config.monte_carlo.horizon_steps.max(2).min(2000))
@@ -262,6 +409,12 @@ pub async fn create_simulation(
         .unwrap_or(0.02)
         .abs();
 
+    // Hoisted so that strategy_replay mode (below) can reuse the calibration
+    // klines for the synthetic OHLC generator. Stays None for legacy
+    // stochastic-only callers that don't go through the calibration block.
+    let mut last_close_for_replay: Option<f64> = None;
+    let mut mean_volume_for_replay: Option<rust_decimal::Decimal> = None;
+
     if request
         .parameters
         .get("use_historical_calibration")
@@ -283,7 +436,59 @@ pub async fn create_simulation(
             .or_else(|| full_runner_config.as_ref().map(|config| config.timeframe.as_str()))
             .unwrap_or("1h");
         let klines = if let Some(config) = full_runner_config.as_ref() {
-            let mut klines = load_klines_from_runner_config(config).map_err(|_| StatusCode::BAD_REQUEST)?;
+            // Try the local CSV cache first; fall back to broker fetch when
+            // the cache is empty (production /app/past_data is empty).
+            let csv_attempt = load_klines_from_runner_config(config);
+            let mut klines = match csv_attempt {
+                Ok(klines) => klines,
+                Err(csv_err) => {
+                    tracing::info!(
+                        user = %user_id,
+                        bot_id = ?request.bot_id,
+                        symbol = %config.symbol,
+                        timeframe = %config.timeframe,
+                        csv_error = %csv_err,
+                        "create_simulation: CSV cache miss, falling back to broker.get_klines"
+                    );
+                    let broker_type = parse_broker_type(&config.bot.broker)
+                        .unwrap_or(BrokerType::BinanceSpot);
+                    let broker = BrokerFactory::create_broker(BrokerConfig {
+                        broker_type,
+                        api_key: "public_data".to_string(),
+                        secret_key: "public_data".to_string(),
+                        passphrase: Some("public_data".to_string()),
+                        is_testnet: false,
+                        gmx_chain_id: None,
+                        onchain: None,
+                    })
+                    .map_err(|e| {
+                        tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_simulation: BrokerFactory::create_broker failed (CSV fallback)");
+                        err_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            &format!(
+                                "Failed to initialize broker for historical data: {}",
+                                truncate_for_user(&format!("{e:#}"), 300)
+                            ),
+                        )
+                    })?;
+                    let kline_limit = config.max_candles.map(|v| v.min(1000) as u32).unwrap_or(500);
+                    broker
+                        .get_klines(&config.symbol, &config.timeframe, Some(kline_limit))
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(user = %user_id, symbol = %config.symbol, timeframe = %config.timeframe, error = ?e, "create_simulation: broker.get_klines fallback failed (502)");
+                            err_response(
+                                StatusCode::BAD_GATEWAY,
+                                &format!(
+                                    "No CSV cache and broker fetch failed for {}/{}: {}",
+                                    config.symbol,
+                                    config.timeframe,
+                                    truncate_for_user(&format!("{e:#}"), 300)
+                                ),
+                            )
+                        })?
+                }
+            };
             if let Some(limit) = config.max_candles {
                 if klines.len() > limit {
                     let split_at = klines.len() - limit;
@@ -306,7 +511,12 @@ pub async fn create_simulation(
                     })
                     .unwrap_or("binance_spot"),
             )
-            .ok_or(StatusCode::BAD_REQUEST)?;
+            .ok_or_else(|| {
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    "Unsupported broker_type. Set parameters.broker_type or parameters.bot.broker to a supported broker.",
+                )
+            })?;
             let limit = request
                 .parameters
                 .get("limit")
@@ -329,12 +539,31 @@ pub async fn create_simulation(
                 onchain: None,
                 gmx_chain_id: None,
             })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|e| {
+                tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_simulation: BrokerFactory::create_broker failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to initialize broker for historical data: {}",
+                        truncate_for_user(&format!("{e:#}"), 300)
+                    ),
+                )
+            })?;
 
             broker
                 .get_klines(symbol, interval, Some(limit))
                 .await
-                .map_err(|_| StatusCode::BAD_GATEWAY)?
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, symbol = %symbol, interval = %interval, limit = limit, error = ?e, "create_simulation: broker.get_klines failed (502)");
+                    err_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!(
+                            "Failed to fetch historical klines from {}: {}",
+                            symbol,
+                            truncate_for_user(&format!("{e:#}"), 300)
+                        ),
+                    )
+                })?
         };
 
         let closes: Vec<f64> = klines
@@ -343,17 +572,51 @@ pub async fn create_simulation(
             .filter(|v| *v > 0.0)
             .collect();
 
-        let returns = compute_returns(&closes);
-        if returns.len() >= 10 {
-            let (hist_mu, hist_sigma) = mean_std(&returns);
+        // Calibrate from LOG returns rather than simple returns. Combined with
+        // the GBM step `balance *= exp(mu+sigma*z)` below, this is the textbook
+        // Geometric Brownian Motion calibration and removes the upward
+        // arithmetic-mean bias that the previous (mu, sigma) on simple returns
+        // introduced. Same time horizon → fairer expected outcome.
+        let log_returns = crate::research::compute_log_returns(&closes);
+        if log_returns.len() >= 10 {
+            let (hist_mu, hist_sigma) = mean_std(&log_returns);
             mu = hist_mu;
             sigma = hist_sigma.abs();
         }
+
+        // Hoist data needed by strategy_replay mode (used below).
+        last_close_for_replay = closes.last().copied();
+        if !klines.is_empty() {
+            let total: rust_decimal::Decimal = klines
+                .iter()
+                .map(|k| k.volume)
+                .fold(rust_decimal::Decimal::ZERO, |acc, v| acc + v);
+            let count = rust_decimal::Decimal::from(klines.len() as u32);
+            if count > rust_decimal::Decimal::ZERO {
+                mean_volume_for_replay = Some(total / count);
+            }
+        }
     }
 
+    // Sigma fallback: rather than rejecting outright when there's not enough
+    // data to calibrate (the old behavior), fall back to the request's stated
+    // sigma if the user provided one, then to a sane default for crypto bars.
+    // This makes preview runs from the bot form work even on thinly-traded
+    // pairs where calibration would otherwise fail.
+    let sigma_was_calibrated = sigma > 0.0;
     if sigma <= 0.0 {
-        return Err(StatusCode::BAD_REQUEST);
+        sigma = request
+            .parameters
+            .get("sigma")
+            .and_then(Value::as_f64)
+            .filter(|v| *v > 0.0)
+            .unwrap_or(0.02); // ~2% per step — rough crypto baseline
+        tracing::info!(
+            user = %user_id,
+            "create_simulation: sigma calibration insufficient → using fallback {sigma:.4}"
+        );
     }
+    let _ = sigma_was_calibrated; // reserved: future telemetry on calibration quality
 
     let effective_initial_balance = full_runner_config
         .as_ref()
@@ -473,14 +736,73 @@ pub async fn create_simulation(
         })
         .unwrap_or_else(|| infer_days_per_step(timeframe_for_days));
 
-    let (
-        final_balance_avg,
-        final_balance_std,
-        max_drawdown,
-        win_rate,
-        sharpe_ratio,
-        finals,
-    ) =
+    // Student-t degrees of freedom for fat-tailed shocks. Default 4 (typical
+    // for crypto daily returns); user may override via parameters.student_t_df.
+    let student_t_df = request
+        .parameters
+        .get("student_t_df")
+        .and_then(Value::as_f64)
+        .filter(|v| *v >= 3.0)
+        .unwrap_or(4.0);
+    let bars_per_year_for_mc = crate::research::bars_per_year_for_timeframe(
+        full_runner_config
+            .as_ref()
+            .map(|c| c.timeframe.as_str())
+            .or_else(|| {
+                request
+                    .parameters
+                    .get("timeframe")
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("1h"),
+    );
+
+    let mc = if strategy_replay_mode {
+        // Strategy-replay mode requires a real bot config so we can build a
+        // TradingBot and run the indicator engine against synthetic OHLC.
+        let runner = full_runner_config.as_ref().ok_or_else(|| {
+            err_response(
+                StatusCode::BAD_REQUEST,
+                "strategy_replay Monte Carlo requires a bot configuration in `parameters` (either a runner-config envelope with a nested `bot` object, or a flat bot-creation payload that includes `broker`).",
+            )
+        })?;
+        let bot = build_trading_bot(runner).map_err(|e| {
+            tracing::warn!(user = %user_id, bot_id = ?request.bot_id, error = ?e, "create_simulation: build_trading_bot failed for strategy_replay (400)");
+            err_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Could not build trading bot from configuration: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
+            )
+        })?;
+        let start_price = last_close_for_replay.unwrap_or(100.0);
+        let mean_volume = mean_volume_for_replay.unwrap_or(rust_decimal::Decimal::from(1));
+        let bars_per_path = steps.max(60);
+        let symbol = runner.symbol.as_str();
+        let timeframe = runner.timeframe.as_str();
+        let paths = crate::research::run_strategy_replay_mc(
+            symbol,
+            timeframe,
+            &bot,
+            effective_initial_balance,
+            effective_iterations as usize,
+            bars_per_path,
+            start_price,
+            mu,
+            sigma,
+            student_t_df,
+            mean_volume,
+            costs,
+        );
+        if paths.is_empty() {
+            return Err(err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Strategy-replay Monte Carlo produced no completed paths. Try fewer iterations, more historical klines, or stochastic mode.",
+            ));
+        }
+        aggregate_strategy_replay(&paths, effective_initial_balance, student_t_df)
+    } else {
         run_monte_carlo(
             effective_initial_balance,
             effective_iterations as usize,
@@ -490,9 +812,23 @@ pub async fn create_simulation(
             costs,
             trades_per_step,
             days_per_step,
+            student_t_df,
+            bars_per_year_for_mc,
         )
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-    let analysis = monte_carlo_analysis_from_finals(
+        .ok_or_else(|| {
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Monte Carlo simulation produced no result. Check that iterations and parameters are valid.",
+            )
+        })?
+    };
+    let final_balance_avg = mc.final_avg;
+    let final_balance_std = mc.final_std;
+    let max_drawdown = mc.max_drawdown;
+    let win_rate = mc.win_rate;
+    let sharpe_ratio = mc.sharpe_ratio;
+    let finals = mc.finals.clone();
+    let mut analysis = monte_carlo_analysis_from_finals(
         mu,
         sigma,
         effective_initial_balance,
@@ -503,48 +839,89 @@ pub async fn create_simulation(
         sharpe_ratio,
         &finals,
     );
+    analysis.var_95 = mc.var_95;
+    analysis.var_99 = mc.var_99;
+    analysis.cvar_95 = mc.cvar_95;
+    analysis.cvar_99 = mc.cvar_99;
+    analysis.drawdown_p50 = Some(mc.drawdown_p50);
+    analysis.drawdown_p95 = Some(mc.drawdown_p95);
+    analysis.final_min = Some(mc.final_min);
+    analysis.final_max = Some(mc.final_max);
+    analysis.fat_tails = Some(mc.fat_tails);
+    analysis.student_t_df = Some(student_t_df);
+    analysis.engine_mode = Some(
+        if strategy_replay_mode { "strategy_replay" } else { "stochastic" }.to_string(),
+    );
 
     let simulation_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
     let stored_parameters = monte_parameters_with_analysis(request.parameters.clone(), &analysis);
     let parameters_text =
-        serde_json::to_string(&stored_parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+        serde_json::to_string(&stored_parameters).map_err(|e| {
+            tracing::error!(user = %user_id, bot_id = ?request.bot_id, error = ?e, "create_simulation: serialize stored_parameters failed (400)");
+            err_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Could not serialize simulation parameters: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
+            )
+        })?;
 
-    app_state
-        .cassandra
-        .execute_void(
-            "INSERT INTO monte_carlo_simulations (user_id, bot_id, simulation_id, simulation_name, iterations, initial_balance, final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, parameters, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                user_id,
-                request.bot_id,
-                simulation_id,
-                request.simulation_name.clone(),
-                effective_iterations as i32,
-                dec_to_cql(effective_initial_balance)?,
-                dec_to_cql(final_balance_avg)?,
-                dec_to_cql(final_balance_std)?,
-                dec_to_cql(max_drawdown)?,
-                dec_to_cql(win_rate)?,
-                sharpe_ratio.map(dec_to_cql).transpose()?,
-                parameters_text,
-                created_at,
-            ),
-            Consistency::One,
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(bot_id) = request.bot_id {
+        app_state
+            .cassandra
+            .execute_void(
+                "INSERT INTO monte_carlo_simulations (user_id, bot_id, simulation_id, simulation_name, iterations, initial_balance, final_balance_avg, final_balance_std, max_drawdown, win_rate, sharpe_ratio, parameters, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    user_id,
+                    bot_id,
+                    simulation_id,
+                    request.simulation_name.clone(),
+                    effective_iterations as i32,
+                    dec_to_cql(effective_initial_balance)?,
+                    dec_to_cql(final_balance_avg)?,
+                    dec_to_cql(final_balance_std)?,
+                    dec_to_cql(max_drawdown)?,
+                    dec_to_cql(win_rate)?,
+                    sharpe_ratio.map(dec_to_cql).transpose()?,
+                    parameters_text,
+                    CqlTimestamp(created_at),
+                ),
+                Consistency::One,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, simulation_id = %simulation_id, error = ?e, "create_simulation: monte_carlo_simulations INSERT failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to save simulation results to the database: {}",
+                        truncate_for_user(&format!("{e:#}"), 400)
+                    ),
+                )
+            })?;
+    }
+
+    tracing::info!(
+        user = %user_id,
+        bot_id = ?request.bot_id,
+        simulation_id = %simulation_id,
+        preview = preview_mode,
+        "create_simulation: success"
+    );
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
         user_id,
         None,
         Some(format!("{:?}", user.tier).to_lowercase()),
-        "monte_carlo_created",
+        if preview_mode { "monte_carlo_previewed" } else { "monte_carlo_created" },
     )
     .await;
 
     Ok(Json(build_simulation_response(
-        simulation_id,
+        if preview_mode { None } else { Some(simulation_id) },
         request.bot_id,
         request.simulation_name,
         effective_iterations,
@@ -561,11 +938,91 @@ pub async fn create_simulation(
     .into_response())
 }
 
-fn runner_config_from_parameters(parameters: &Value) -> Option<HistoricalRunnerConfig> {
-    if parameters.get("bot").is_none() {
-        return None;
+fn runner_config_from_parameters(
+    parameters: &Value,
+    request_initial_balance: f64,
+) -> Option<HistoricalRunnerConfig> {
+    let initial_for_form_path = parameters
+        .get("monte_carlo")
+        .and_then(|m| m.get("initial_balance"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| {
+            parameters
+                .get("backtest")
+                .and_then(|b| b.get("initial_balance"))
+                .and_then(|v| v.as_f64())
+        })
+        .unwrap_or(request_initial_balance);
+
+    // Priority 1: create-bot form's wrapped envelope. Build manually so
+    // arbitrary form fields don't break us.
+    if let Some(bot_obj) = parameters.get("bot").and_then(|v| v.as_object()) {
+        if bot_obj.contains_key("broker") {
+            let symbol = parameters
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .or_else(|| bot_obj.get("symbol").and_then(|v| v.as_str()))
+                .unwrap_or("BTCUSDT")
+                .to_string();
+            let timeframe = parameters
+                .get("timeframe")
+                .and_then(|v| v.as_str())
+                .or_else(|| bot_obj.get("timeframe").and_then(|v| v.as_str()))
+                .unwrap_or("1h")
+                .to_string();
+            return Some(crate::api::backtest::build_runner_config_from_bot_object_pub(
+                bot_obj,
+                symbol,
+                timeframe,
+                initial_for_form_path,
+            ));
+        }
     }
-    serde_json::from_value(parameters.clone()).ok()
+
+    // Priority 2: top-level FLAT bot-creation payload.
+    if let Some(top) = parameters.as_object() {
+        if top.contains_key("broker") {
+            let symbol = top
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("BTCUSDT")
+                .to_string();
+            let timeframe = top
+                .get("timeframe")
+                .and_then(|v| v.as_str())
+                .unwrap_or("1h")
+                .to_string();
+            return Some(crate::api::backtest::build_runner_config_from_bot_object_pub(
+                top,
+                symbol,
+                timeframe,
+                request_initial_balance,
+            ));
+        }
+    }
+
+    // Priority 3: a fully-formed runner-config envelope (advanced JSON editor).
+    if parameters.get("bot").is_some() {
+        let mut value = parameters.clone();
+        if let Some(bot_obj) = value
+            .as_object_mut()
+            .and_then(|o| o.get_mut("bot"))
+            .and_then(|v| v.as_object_mut())
+        {
+            bot_obj.retain(|_, v| !v.is_null());
+        }
+        match serde_json::from_value::<HistoricalRunnerConfig>(value.clone()) {
+            Ok(cfg) => return Some(cfg),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "create_simulation: strict envelope deserialize failed; gave up"
+                );
+            }
+        }
+    }
+
+    None
 }
 
 pub async fn get_simulation(
@@ -624,9 +1081,19 @@ fn datetime_from_ms(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
 }
 
-fn dec_to_cql(value: f64) -> Result<CqlDecimal, StatusCode> {
-    let d = Decimal::from_f64(value).ok_or(StatusCode::BAD_REQUEST)?;
-    to_cassandra_decimal(&d).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+fn dec_to_cql(value: f64) -> Result<CqlDecimal, Response> {
+    let d = Decimal::from_f64(value).ok_or_else(|| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Numeric value {value} cannot be represented as a decimal."),
+        )
+    })?;
+    to_cassandra_decimal(&d).map_err(|_| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Numeric value {value} is out of range for the database."),
+        )
+    })
 }
 
 fn cql_to_f64(value: CqlDecimal) -> Result<f64, StatusCode> {
@@ -651,8 +1118,8 @@ fn monte_row_to_response(row: MonteCarloRow) -> Result<SimulationResponse, Statu
         .unwrap_or_default();
 
     Ok(build_simulation_response(
-        row.simulation_id,
-        row.bot_id,
+        Some(row.simulation_id),
+        Some(row.bot_id),
         row.simulation_name,
         row.iterations.max(0) as u32,
         cql_to_f64(row.initial_balance)?,
@@ -663,7 +1130,7 @@ fn monte_row_to_response(row: MonteCarloRow) -> Result<SimulationResponse, Statu
         row.sharpe_ratio.map(cql_to_f64).transpose()?,
         sanitize_simulation_parameters(parameters),
         analysis,
-        datetime_from_ms(row.created_at),
+        datetime_from_ms(row.created_at.0),
     ))
 }
 
@@ -702,28 +1169,154 @@ fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f64 {
     (-2.0_f64 * u1.ln()).sqrt() * (2.0_f64 * std::f64::consts::PI * u2).cos()
 }
 
+/// Convert strategy-replay path results into the same `McRun` aggregate shape
+/// the parametric MC produces. Lets the rest of `create_simulation` (analysis,
+/// response building, persistence) work the same way regardless of mode.
+fn aggregate_strategy_replay(
+    paths: &[crate::research::StrategyReplayPath],
+    initial_balance: f64,
+    student_t_df: f64,
+) -> McRun {
+    let finals: Vec<f64> = paths.iter().map(|p| p.final_balance).collect();
+    let drawdowns: Vec<f64> = paths.iter().map(|p| p.max_drawdown).collect();
+
+    let final_avg = if finals.is_empty() {
+        initial_balance
+    } else {
+        finals.iter().sum::<f64>() / finals.len() as f64
+    };
+    let final_std = if finals.len() > 1 {
+        let var = finals
+            .iter()
+            .map(|v| {
+                let d = v - final_avg;
+                d * d
+            })
+            .sum::<f64>()
+            / (finals.len() as f64 - 1.0);
+        var.sqrt()
+    } else {
+        0.0
+    };
+
+    let max_drawdown = drawdowns.iter().copied().fold(0.0_f64, f64::max);
+    let mut sorted_dd = drawdowns.clone();
+    sorted_dd.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let drawdown_p50 = crate::research::percentile_sorted_lerp(&sorted_dd, 0.5).unwrap_or(0.0);
+    let drawdown_p95 = crate::research::percentile_sorted_lerp(&sorted_dd, 0.95).unwrap_or(0.0);
+
+    // Profitability rate: share of paths whose strategy ended above initial.
+    let win_rate = if finals.is_empty() {
+        0.0
+    } else {
+        finals.iter().filter(|v| **v > initial_balance).count() as f64 / finals.len() as f64
+    };
+
+    // Per-path returns and (optionally) Sharpe across paths.
+    let returns: Vec<f64> = finals.iter().map(|v| (v / initial_balance) - 1.0).collect();
+    let (ret_mean, ret_std) = mean_std(&returns);
+    let sharpe_ratio = if ret_std > 0.0 {
+        Some(ret_mean / ret_std) // unitless; one number per path, no need for √steps
+    } else {
+        None
+    };
+
+    let (var_95, cvar_95) = crate::research::var_cvar_on_finals(&finals, initial_balance, 0.95);
+    let (var_99, cvar_99) = crate::research::var_cvar_on_finals(&finals, initial_balance, 0.99);
+
+    let final_min = finals.iter().copied().fold(f64::INFINITY, f64::min);
+    let final_max = finals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    McRun {
+        final_avg,
+        final_std,
+        max_drawdown,
+        win_rate,
+        sharpe_ratio,
+        finals,
+        var_95,
+        var_99,
+        cvar_95,
+        cvar_99,
+        drawdown_p50,
+        drawdown_p95,
+        final_min,
+        final_max,
+        // Strategy-replay also uses Student-t internally for synthetic OHLC,
+        // so the fat-tails marker is true here too.
+        fat_tails: true,
+    }
+    .tagged_strategy(student_t_df)
+}
+
+impl McRun {
+    /// No-op tag method just to keep the strategy-replay aggregator readable.
+    /// (Engine metadata flows through `analysis.fat_tails` / `student_t_df`
+    /// downstream.)
+    fn tagged_strategy(self, _df: f64) -> Self {
+        self
+    }
+}
+
+/// Bundle of Monte Carlo outputs. Replaces the prior 6-tuple so we can keep
+/// extending the result without breaking call sites.
+struct McRun {
+    final_avg: f64,
+    final_std: f64,
+    max_drawdown: f64,
+    win_rate: f64,
+    sharpe_ratio: Option<f64>,
+    finals: Vec<f64>,
+    // Tail-risk metrics (positive loss fractions; e.g. 0.20 = 20%).
+    var_95: Option<f64>,
+    var_99: Option<f64>,
+    cvar_95: Option<f64>,
+    cvar_99: Option<f64>,
+    // Drawdown distribution across the iterations.
+    drawdown_p50: f64,
+    drawdown_p95: f64,
+    // Best- and worst-case final balances.
+    final_min: f64,
+    final_max: f64,
+    // Whether we used a Student-t (true) or normal (false) shock distribution.
+    fat_tails: bool,
+}
+
+/// Monte Carlo path simulator.
+///
+/// Realism over the previous version:
+///
+/// 1. **GBM step** — `balance *= exp(mu + sigma·z)` with `mu, sigma` calibrated
+///    from log-returns. Removes the upward arithmetic-mean bias that
+///    `balance *= 1 + r` had on simple-return calibration.
+/// 2. **Fat tails** — `z` is drawn from a Student-t(df=4) (configurable),
+///    rescaled to unit variance. Crypto returns are markedly fat-tailed; using
+///    a normal underestimates tail-loss probability dramatically.
+/// 3. **Discrete per-trade costs** — instead of multiplying balance by
+///    `(1-rate)^trades_per_step` every step (smooth cost drag), we draw a
+///    Bernoulli `trades_per_step` per step and apply the full `costs.rate`
+///    deduction + `gas_cost_quote` once per simulated trade event. Better
+///    matches the lumpiness of real trading.
+/// 4. **8h funding intervals** — funding is no longer charged every step;
+///    instead we accumulate `days_per_step` until 8h has passed, then deduct.
 fn run_monte_carlo(
     initial_balance: f64,
     iterations: usize,
     steps: usize,
-    mu: f64,
-    sigma: f64,
+    mu_log: f64,
+    sigma_log: f64,
     costs: ExecutionCosts,
     trades_per_step: f64,
     days_per_step: f64,
-) -> Option<(f64, f64, f64, f64, Option<f64>, Vec<f64>)> {
-    if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma <= 0.0 {
+    student_t_df: f64,
+    bars_per_year: f64,
+) -> Option<McRun> {
+    if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma_log <= 0.0 {
         return None;
     }
 
     let trades_per_step = trades_per_step.max(0.0);
-    let funding_per_step = if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
-        let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0, 0.99);
-        (1.0 - daily).powf(days_per_step)
-    } else {
-        1.0
-    };
-
+    let funding_interval_days: f64 = 8.0 / 24.0; // 8h
     let mut rng = rand::rng();
     let mut finals = Vec::with_capacity(iterations);
     let mut max_drawdowns = Vec::with_capacity(iterations);
@@ -732,16 +1325,40 @@ fn run_monte_carlo(
         let mut balance = initial_balance;
         let mut peak = initial_balance;
         let mut worst_dd = 0.0_f64;
+        let mut funding_accum_days = 0.0_f64;
 
         for _ in 0..steps {
-            let z = standard_normal(&mut rng);
-            let r = mu + sigma * z;
-            balance *= (1.0 + r).max(0.000001);
-            balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, trades_per_step);
-            if funding_per_step < 1.0 {
-                balance *= funding_per_step;
+            // Fat-tailed shock: Student-t with `df` degrees of freedom,
+            // rescaled to unit variance so sigma keeps its meaning as the
+            // std-dev of the per-step log return.
+            let z = crate::research::student_t_sample(&mut rng, student_t_df);
+            balance *= (mu_log + sigma_log * z).exp();
+
+            // Discrete per-trade cost events. trades_per_step can be < 1
+            // (probability of trading this step) or > 1 (number of trades to
+            // execute this step).
+            let mut remaining = trades_per_step;
+            while remaining >= 1.0 {
+                balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
+                remaining -= 1.0;
+            }
+            if remaining > 0.0 && rng.random::<f64>() < remaining {
+                balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
             }
 
+            // Funding charged at 8h boundaries. Accumulate days until we cross
+            // the next interval, then pay one interval's worth.
+            if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
+                funding_accum_days += days_per_step;
+                while funding_accum_days >= funding_interval_days {
+                    let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0_f64, 0.99_f64);
+                    let mult = (1.0 - daily).powf(funding_interval_days);
+                    balance *= mult;
+                    funding_accum_days -= funding_interval_days;
+                }
+            }
+
+            balance = balance.max(1e-9);
             peak = peak.max(balance);
             if peak > 0.0 {
                 worst_dd = worst_dd.max((peak - balance) / peak);
@@ -767,26 +1384,61 @@ fn run_monte_carlo(
         0.0
     };
 
-    let max_drawdown = max_drawdowns.into_iter().fold(0.0_f64, f64::max);
+    let max_drawdown = max_drawdowns.iter().copied().fold(0.0_f64, f64::max);
+    let mut sorted_dd = max_drawdowns.clone();
+    sorted_dd.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let drawdown_p50 = crate::research::percentile_sorted_lerp(&sorted_dd, 0.5).unwrap_or(0.0);
+    let drawdown_p95 = crate::research::percentile_sorted_lerp(&sorted_dd, 0.95).unwrap_or(0.0);
 
     let win_count = finals.iter().filter(|v| **v > initial_balance).count();
     let win_rate = win_count as f64 / finals.len() as f64;
 
     let returns: Vec<f64> = finals.iter().map(|v| (v / initial_balance) - 1.0).collect();
     let (ret_mean, ret_std) = mean_std(&returns);
+    // Correct annualization: the path covers `steps * days_per_step` real days,
+    // so the per-step Sharpe must be scaled by sqrt(steps_per_year). Using
+    // the bars_per_year derived from the underlying timeframe is more honest
+    // than the previous √steps which depended on the user-supplied horizon.
+    let steps_per_year = if days_per_step > 0.0 {
+        365.25_f64 / days_per_step
+    } else {
+        bars_per_year
+    };
     let sharpe_ratio = if ret_std > 0.0 {
-        Some((ret_mean / ret_std) * (steps as f64).sqrt())
+        Some((ret_mean / ret_std) * steps_per_year.max(1.0).sqrt())
     } else {
         None
     };
 
-    Some((final_avg, final_std, max_drawdown, win_rate, sharpe_ratio, finals))
+    let (var_95, cvar_95) = crate::research::var_cvar_on_finals(&finals, initial_balance, 0.95);
+    let (var_99, cvar_99) = crate::research::var_cvar_on_finals(&finals, initial_balance, 0.99);
+
+    let final_min = finals.iter().copied().fold(f64::INFINITY, f64::min);
+    let final_max = finals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    Some(McRun {
+        final_avg,
+        final_std,
+        max_drawdown,
+        win_rate,
+        sharpe_ratio,
+        finals,
+        var_95,
+        var_99,
+        cvar_95,
+        cvar_99,
+        drawdown_p50,
+        drawdown_p95,
+        final_min,
+        final_max,
+        fat_tails: true,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_simulation_response(
-    id: Uuid,
-    bot_id: Uuid,
+    id: Option<Uuid>,
+    bot_id: Option<Uuid>,
     simulation_name: String,
     iterations: u32,
     initial_balance: f64,
@@ -835,6 +1487,17 @@ fn build_simulation_response(
         summary,
         parameters,
         created_at,
+        var_95: analysis.var_95,
+        var_99: analysis.var_99,
+        cvar_95: analysis.cvar_95,
+        cvar_99: analysis.cvar_99,
+        drawdown_p50: analysis.drawdown_p50,
+        drawdown_p95: analysis.drawdown_p95,
+        final_min: analysis.final_min,
+        final_max: analysis.final_max,
+        fat_tails: analysis.fat_tails,
+        student_t_df: analysis.student_t_df,
+        engine_mode: analysis.engine_mode.clone(),
     }
 }
 
@@ -884,6 +1547,19 @@ fn monte_carlo_analysis_from_finals(
         final_balance_max: sorted.last().copied(),
         loss_rate: Some(loss_rate),
         outcome_histogram: histogram(&sorted, 10),
+        // Tail-risk + drawdown percentiles + engine metadata are filled in by
+        // the create_simulation handler from the run-time McRun result.
+        var_95: None,
+        var_99: None,
+        cvar_95: None,
+        cvar_99: None,
+        drawdown_p50: None,
+        drawdown_p95: None,
+        final_min: None,
+        final_max: None,
+        fat_tails: None,
+        student_t_df: None,
+        engine_mode: None,
         summary: Some(summarize_monte_carlo(
             final_balance_avg,
             initial_balance,

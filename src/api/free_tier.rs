@@ -19,6 +19,11 @@ use crate::security::auth::{TierLimits, UserInfo, UserTier, generate_jwt_token};
 use crate::security::crypto::hash_password_secure;
 use crate::utils::validation::{validate_email, validate_password, validate_username};
 
+#[derive(Debug, scylla::DeserializeRow)]
+struct CountRow {
+    count: i64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct FreeTierLimits {
     pub tier_name: String,
@@ -676,8 +681,12 @@ struct StarterBotInsertParams<'a> {
     profit: scylla::value::CqlDecimal,
     total_trades: i32,
     winning_trades: i32,
-    created_at: i64,
-    updated_at: i64,
+    created_at: scylla::value::CqlTimestamp,
+    updated_at: scylla::value::CqlTimestamp,
+    // Cassandra normalizes unquoted identifiers to lowercase, so `isVolumeBased`
+    // in the schema becomes `isvolumebased` in the prepared-statement metadata.
+    // Field name MUST match exactly for scylla's by-name SerializeRow.
+    isvolumebased: bool,
     is_active: bool,
 }
 
@@ -764,8 +773,9 @@ async fn provision_starter_bot(state: &AppState, user_id: Uuid) -> Result<(), St
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         total_trades: 0,
         winning_trades: 0,
-        created_at: now_ms,
-        updated_at: now_ms,
+        created_at: scylla::value::CqlTimestamp(now_ms),
+        updated_at: scylla::value::CqlTimestamp(now_ms),
+        isvolumebased: false,
         is_active: true,
     };
 
@@ -785,12 +795,12 @@ async fn provision_starter_bot(state: &AppState, user_id: Uuid) -> Result<(), St
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
             created_at, updated_at, isVolumeBased, is_active
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
     state
         .cassandra
-        .execute_rows(insert_q, params, Consistency::Quorum)
+        .execute_void(insert_q, params, Consistency::Quorum)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
@@ -838,9 +848,19 @@ pub async fn get_free_tier_usage(
         }
     }
 
+    let active_bot_rows: Vec<CountRow> = state
+        .cassandra
+        .execute_typed(
+            "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING",
+            (user_id,),
+            Consistency::Quorum,
+        )
+        .await
+        .unwrap_or_default();
+    let active_bot_count = active_bot_rows.first().map(|row| row.count).unwrap_or(0) as i32;
+
     let mut usage_map: std::collections::HashMap<String, i32> = std::collections::HashMap::new();
     let tracked_actions = [
-        "active_bots",
         "api_calls_per_day",
         "backtests",
         "copy_trading_wallets",
@@ -881,7 +901,7 @@ pub async fn get_free_tier_usage(
         "tier": tier_name,
         "usage_date": today,
         "usage": {
-            "active_bots": { "used": usage_map.get("active_bots").copied().unwrap_or(0), "limit": limits.active_bots as i32 },
+            "active_bots": { "used": active_bot_count, "limit": limits.active_bots as i32 },
             "api_calls_today": { "used": usage_map.get("api_calls_per_day").copied().unwrap_or(0), "limit": limits.api_calls_per_day as i32 },
             "backtests_today": { "used": usage_map.get("backtests").copied().unwrap_or(0), "limit": limits.backtests as i32 },
             "copy_trading_wallets": { "used": usage_map.get("copy_trading_wallets").copied().unwrap_or(0), "limit": limits.copy_trading_wallets as i32 },

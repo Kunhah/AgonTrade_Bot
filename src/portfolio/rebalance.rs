@@ -53,15 +53,18 @@ pub fn plan_from_row(row: RebalancePlanRow) -> Result<RebalancePlan> {
         is_active: row.is_active,
         last_rebalanced_at: row
             .last_rebalanced_at
+            .map(|t| t.0)
             .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis),
         last_check_at: row
             .last_check_at
+            .map(|t| t.0)
             .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis),
         last_error: row.last_error,
-        created_at: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(row.created_at)
+        created_at: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(row.created_at.0)
             .ok_or_else(|| anyhow!("invalid created_at on rebalance plan"))?,
         updated_at: row
             .updated_at
+            .map(|t| t.0)
             .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis),
     })
 }

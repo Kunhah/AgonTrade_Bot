@@ -3,7 +3,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
-use scylla::value::CqlDecimal;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 use uuid::Uuid;
 
 use crate::api::{AppState, lead_scoring};
@@ -49,9 +49,9 @@ struct InsertSniperParams<'a> {
     successful_snipes: i32,
     failed_snipes: i32,
     total_profit_loss: CqlDecimal,
-    last_snipe_at: Option<i64>,
-    created_at: i64,
-    updated_at: Option<i64>,
+    last_snipe_at: Option<CqlTimestamp>,
+    created_at: CqlTimestamp,
+    updated_at: Option<CqlTimestamp>,
 }
 
 pub async fn create_sniper_config(
@@ -157,7 +157,7 @@ pub async fn create_sniper_config(
         failed_snipes: 0,
         total_profit_loss: zero_decimal,
         last_snipe_at: None,
-        created_at: now_ms,
+        created_at: CqlTimestamp(now_ms),
         updated_at: None,
     };
 
@@ -272,7 +272,8 @@ pub async fn list_sniper_configs(
         let total_profit_loss = from_cassandra_decimal(typed.total_profit_loss)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let last_snipe_at = typed.last_snipe_at.map(|ms| {
+        let last_snipe_at = typed.last_snipe_at.map(|t| {
+            let ms = t.0;
             DateTime::<Utc>::from_utc(
                 NaiveDateTime::from_timestamp_opt(ms / 1000, ((ms % 1000) * 1_000_000) as u32)
                     .unwrap_or_default(),
@@ -280,14 +281,14 @@ pub async fn list_sniper_configs(
             )
         });
 
-        let created_at = DateTime::<Utc>::from_utc(
-            NaiveDateTime::from_timestamp_opt(
-                typed.created_at / 1000,
-                ((typed.created_at % 1000) * 1_000_000) as u32,
+        let created_at = {
+            let ms = typed.created_at.0;
+            DateTime::<Utc>::from_utc(
+                NaiveDateTime::from_timestamp_opt(ms / 1000, ((ms % 1000) * 1_000_000) as u32)
+                    .unwrap_or_default(),
+                Utc,
             )
-            .unwrap_or_default(),
-            Utc,
-        );
+        };
 
         configs.push(SniperConfigResponse {
             sniper_id: typed.sniper_id,
@@ -372,7 +373,8 @@ pub async fn get_sniper_config(
     let total_profit_loss = from_cassandra_decimal(typed.total_profit_loss)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let last_snipe_at = typed.last_snipe_at.map(|ms| {
+    let last_snipe_at = typed.last_snipe_at.map(|t| {
+        let ms = t.0;
         DateTime::<Utc>::from_utc(
             NaiveDateTime::from_timestamp_opt(ms / 1000, ((ms % 1000) * 1_000_000) as u32)
                 .unwrap_or_default(),
@@ -380,14 +382,14 @@ pub async fn get_sniper_config(
         )
     });
 
-    let created_at = DateTime::<Utc>::from_utc(
-        NaiveDateTime::from_timestamp_opt(
-            typed.created_at / 1000,
-            ((typed.created_at % 1000) * 1_000_000) as u32,
+    let created_at = {
+        let ms = typed.created_at.0;
+        DateTime::<Utc>::from_utc(
+            NaiveDateTime::from_timestamp_opt(ms / 1000, ((ms % 1000) * 1_000_000) as u32)
+                .unwrap_or_default(),
+            Utc,
         )
-        .unwrap_or_default(),
-        Utc,
-    );
+    };
 
     Ok(Json(SniperConfigResponse {
         sniper_id: typed.sniper_id,

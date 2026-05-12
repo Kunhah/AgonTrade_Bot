@@ -2,7 +2,7 @@ use axum::{
     Json as JsonBody,
     extract::{Extension, Path, Query},
     http::StatusCode,
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -13,7 +13,7 @@ use std::str::FromStr;
 
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
-use scylla::value::CqlDecimal;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 
 use crate::{
     api::AppState,
@@ -32,8 +32,36 @@ use crate::{
 /// Converts a `Decimal` into Cassandra's `CqlDecimal` and surfaces conversion errors as a
 /// `400 Bad Request` instead of a panic. Used in bot-creation/update handlers where the
 /// `Decimal` values come from user JSON and may (rarely) be out of range for Cassandra.
-fn to_cass_dec_or_400(d: &Decimal) -> Result<CqlDecimal, StatusCode> {
-    to_cassandra_decimal(d).map_err(|_| StatusCode::BAD_REQUEST)
+fn to_cass_dec_or_400(d: &Decimal) -> Result<CqlDecimal, Response> {
+    to_cassandra_decimal(d).map_err(|_| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "One of the numeric fields is out of range. Please check your input.",
+        )
+    })
+}
+
+/// Build an error response with a JSON body so the frontend / browser can show
+/// the user *why* the request failed instead of a bare status code.
+fn err_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "success": false, "error": message })),
+    )
+        .into_response()
+}
+
+/// Cap a string for inclusion in a user-facing error message. We want the
+/// upstream error text to surface so the user can act on it, but a multi-page
+/// stack trace would be hostile.
+fn truncate_for_user(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("…");
+        out
+    }
 }
 
 #[derive(Deserialize)]
@@ -69,8 +97,8 @@ struct BotInfoRow {
     symbol: String,
     is_active: bool,
     simulation_mode: bool,
-    created_at: i64,
-    updated_at: i64,
+    created_at: CqlTimestamp,
+    updated_at: CqlTimestamp,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -112,7 +140,7 @@ struct TradingBotSummaryRow {
     broker: String,
     symbol: String,
     is_active: bool,
-    created_at: i64,
+    created_at: CqlTimestamp,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -342,6 +370,13 @@ async fn verify_bot_owner(
     Ok(())
 }
 
+async fn invalidate_usage_snapshot_cache(app_state: &AppState, user_id: Uuid) {
+    app_state
+        .auth_service
+        .invalidate_usage_snapshot_cache(user_id)
+        .await;
+}
+
 async fn verify_bot_reader(
     app_state: &AppState,
     bot_id: Uuid,
@@ -464,11 +499,11 @@ async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot
         total_trades: row.total_trades,
         winning_trades: row.winning_trades,
         instance_id: row.instance_id,
-        heartbeat_at: ts_to_datetime_opt(row.heartbeat_at),
-        lease_expires_at: ts_to_datetime_opt(row.lease_expires_at),
-        last_signal_at: ts_to_datetime_opt(row.last_signal_at),
-        created_at: ts_to_datetime(row.created_at),
-        updated_at: ts_to_datetime(row.updated_at),
+        heartbeat_at: ts_to_datetime_opt(row.heartbeat_at.map(|t| t.0)),
+        lease_expires_at: ts_to_datetime_opt(row.lease_expires_at.map(|t| t.0)),
+        last_signal_at: ts_to_datetime_opt(row.last_signal_at.map(|t| t.0)),
+        created_at: ts_to_datetime(row.created_at.0),
+        updated_at: ts_to_datetime(row.updated_at.0),
         indicator_config: row
             .indicator_config
             .and_then(|cfg| serde_json::from_str(&cfg).ok()),
@@ -497,7 +532,7 @@ fn bot_state_from_summary_row(row: &TradingBotSummaryRow) -> BotState {
         name: row.name.clone(),
         broker: row.broker.clone(),
         symbol: row.symbol.clone(),
-        created_at: Some(row.created_at),
+        created_at: Some(row.created_at.0),
         is_active: row.is_active,
         instance_id: None,
         heartbeat_at: None,
@@ -519,7 +554,7 @@ fn trading_bot_summary_from_row(row: TradingBotSummaryRow) -> TradingBotSummary 
         total_trades: 0,
         winning_trades: 0,
         win_rate: 0.0,
-        created_at: ts_to_datetime(row.created_at),
+        created_at: ts_to_datetime(row.created_at.0),
     }
 }
 
@@ -633,12 +668,17 @@ pub async fn train_ml_model(
     let snapshot = model.to_snapshot();
     let model_json =
         serde_json::to_string(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let update_q = "UPDATE trading_bots SET ml_model = ? WHERE id = ?";
+    // Writes need full PK (user_id, bot_id) — secondary index on `id` is reads-only.
+    let update_q =
+        "UPDATE trading_bots SET ml_model = ? WHERE user_id = ? AND bot_id = ?";
     app_state
         .cassandra
-        .execute_void(update_q, (model_json, bot_id), Consistency::Quorum)
+        .execute_void(update_q, (model_json, user_id, bot_id), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "train_ml_model: cassandra update failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     Ok(Json(serde_json::json!({
         "success": true,
@@ -969,11 +1009,11 @@ struct TradingBotRow {
     total_trades: i32,
     winning_trades: i32,
     instance_id: Option<String>,
-    heartbeat_at: Option<i64>,
-    lease_expires_at: Option<i64>,
-    last_signal_at: Option<i64>,
-    created_at: i64,
-    updated_at: i64,
+    heartbeat_at: Option<CqlTimestamp>,
+    lease_expires_at: Option<CqlTimestamp>,
+    last_signal_at: Option<CqlTimestamp>,
+    created_at: CqlTimestamp,
+    updated_at: CqlTimestamp,
     indicator_config: Option<String>,
 }
 
@@ -1163,8 +1203,12 @@ struct InsertTradingBotParams<'a> {
     total_trades: i32,
     winning_trades: i32,
 
-    created_at: i64,
-    updated_at: i64,
+    created_at: CqlTimestamp,
+    updated_at: CqlTimestamp,
+    // Cassandra normalizes unquoted identifiers to lowercase, so `isVolumeBased`
+    // in the schema becomes `isvolumebased` in the prepared statement metadata.
+    // The field name MUST match exactly for scylla's by-name SerializeRow.
+    isvolumebased: bool,
     is_active: bool,
     indicator_config: Option<&'a str>,
     chain: Option<&'a str>,
@@ -1192,8 +1236,10 @@ struct UpdateTradingBotParams {
     indicator_config: Option<String>,
     watchlist: Option<Vec<String>>,
     only_best_signal: Option<bool>,
-    updated_at: i64,
-    id: Uuid,
+    updated_at: CqlTimestamp,
+    // PK on trading_bots is (user_id, bot_id); both are required on writes.
+    user_id: Uuid,
+    bot_id: Uuid,
 }
 
 //
@@ -1455,7 +1501,10 @@ pub async fn list_bots(
             .cassandra
             .execute_typed(&query, (), Consistency::One)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|e| {
+                tracing::error!(error = ?e, query = %query, "REST list_bots: cassandra query failed (no filter)");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
         warm_cache_from_summary_rows(&app_state, &rows).await;
 
         let summaries = rows
@@ -1469,11 +1518,15 @@ pub async fn list_bots(
 
         match (effective_user_id, params.symbol) {
             (Some(user_id), Some(symbol)) => {
+                let symbol_for_log = symbol.clone();
                 let rows: Vec<TradingBotSummaryRow> = app_state
                     .cassandra
                     .execute_typed(&query, (user_id, symbol), Consistency::One)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| {
+                        tracing::error!(error = ?e, user = %user_id, symbol = %symbol_for_log, query = %query, "REST list_bots: cassandra query failed (user+symbol)");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
@@ -1486,7 +1539,10 @@ pub async fn list_bots(
                     .cassandra
                     .execute_typed(&query, (user_id,), Consistency::One)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| {
+                        tracing::error!(error = ?e, user = %user_id, query = %query, "REST list_bots: cassandra query failed (user)");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
@@ -1495,11 +1551,15 @@ pub async fn list_bots(
                 ))
             }
             (None, Some(symbol)) => {
+                let symbol_for_log = symbol.clone();
                 let rows: Vec<TradingBotSummaryRow> = app_state
                     .cassandra
                     .execute_typed(&query, (symbol,), Consistency::One)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| {
+                        tracing::error!(error = ?e, symbol = %symbol_for_log, query = %query, "REST list_bots: cassandra query failed (symbol)");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
@@ -1512,7 +1572,10 @@ pub async fn list_bots(
                     .cassandra
                     .execute_typed(&query, (), Consistency::One)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    .map_err(|e| {
+                        tracing::error!(error = ?e, query = %query, "REST list_bots: cassandra query failed (no filter, branch)");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
                 Ok(Json(
                     rows.into_iter()
@@ -1532,12 +1595,32 @@ pub async fn create_bot(
     Extension(claims): Extension<Claims>,
     Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateTradingBot>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+) -> Result<Json<serde_json::Value>, Response> {
+    tracing::info!(
+        sub = %claims.sub,
+        target_user_id = ?request.target_user_id,
+        broker = %request.broker,
+        symbol = %request.symbol,
+        name = %request.name,
+        chain = ?request.chain,
+        has_api_key = request.api_key.is_some(),
+        has_secret_key = request.secret_key.is_some(),
+        has_credential_id = request.credential_id.is_some(),
+        org_id = ?request.org_id,
+        strategy_id = ?request.strategy_id,
+        "create_bot: handler entered"
+    );
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|e| {
+        tracing::error!(sub = %claims.sub, error = ?e, "create_bot: invalid claims.sub uuid");
+        err_response(StatusCode::UNAUTHORIZED, "Invalid authentication token.")
+    })?;
     let user_id = match request.target_user_id {
         Some(target_user_id) => {
             if require_internal_admin(internal_admin).is_err() {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(err_response(
+                    StatusCode::FORBIDDEN,
+                    "Only internal admins can create bots for other users.",
+                ));
             }
             target_user_id
         }
@@ -1547,13 +1630,25 @@ pub async fn create_bot(
     if let Some(org_id) = request.org_id {
         require_org_role(&app_state.pg_pool, org_id, requester_id, OrgRole::Trader)
             .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+            .map_err(|e| {
+                tracing::warn!(user = %requester_id, org_id = %org_id, error = ?e, "create_bot: require_org_role denied");
+                err_response(
+                    StatusCode::FORBIDDEN,
+                    "You do not have the Trader role on this organization.",
+                )
+            })?;
     }
     let (effective_tier, tier_limits) = app_state
         .auth_service
         .get_effective_limits_for_user(user_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(user = %user_id, error = ?e, "create_bot: get_effective_limits_for_user failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to load your account tier. Please try again or contact support.",
+            )
+        })?;
     let limit = tier_limits.active_bots as i32;
 
     let count_query = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
@@ -1561,11 +1656,18 @@ pub async fn create_bot(
         .cassandra
         .execute_typed(count_query, (user_id,), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(user = %user_id, error = ?e, "create_bot: count active bots query failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to check your active bot count. Please try again or contact support.",
+            )
+        })?;
 
     let active_count = rows.first().map(|r| r.count).unwrap_or(0);
 
     if active_count as i32 >= limit {
+        tracing::info!(user = %user_id, active = active_count, limit = limit, tier = ?effective_tier, "create_bot: rejected, active bot limit reached");
         return Ok(Json(serde_json::json!({
             "success": false,
             "error": "Active bots limit reached",
@@ -1579,6 +1681,7 @@ pub async fn create_bot(
     }
 
     if !validate_symbol(&request.symbol) {
+        tracing::info!(user = %user_id, symbol = %request.symbol, "create_bot: rejected, invalid symbol");
         return Ok(Json(serde_json::json!({
             "success": false,
             "error": "Invalid trading symbol format"
@@ -1586,6 +1689,7 @@ pub async fn create_bot(
     }
 
     if !validate_broker(&request.broker) {
+        tracing::info!(user = %user_id, broker = %request.broker, "create_bot: rejected, unsupported broker");
         return Ok(Json(serde_json::json!({
             "success": false,
             "error": "Unsupported broker"
@@ -1599,6 +1703,7 @@ pub async fn create_bot(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if chain.is_none() {
+            tracing::info!(user = %user_id, "create_bot: rejected, onchain bot missing chain");
             return Ok(Json(serde_json::json!({
                 "success": false,
                 "error": "On-chain bots require a chain (e.g. \"polygon\")."
@@ -1607,6 +1712,7 @@ pub async fn create_bot(
     }
 
     if request.quantity <= Decimal::ZERO {
+        tracing::info!(user = %user_id, quantity = %request.quantity, "create_bot: rejected, quantity <= 0");
         return Ok(Json(serde_json::json!({
             "success": false,
             "error": "Quantity must be greater than 0"
@@ -1646,7 +1752,13 @@ pub async fn create_bot(
     let only_best_signal = request.only_best_signal.unwrap_or(false);
     let watchlist =
         normalize_watchlist(&request.symbol, request.watchlist.clone(), only_best_signal)
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            .map_err(|e| {
+                tracing::warn!(user = %user_id, symbol = %request.symbol, only_best_signal = only_best_signal, error = ?e, "create_bot: normalize_watchlist failed (400)");
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid watchlist. Check that every symbol is valid and that the primary symbol is included.",
+                )
+            })?;
 
     let ml_requested = request
         .indicator_config
@@ -1681,19 +1793,43 @@ pub async fn create_bot(
             (None, None, None)
         } else if request.api_key.is_some() || request.secret_key.is_some() {
             let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, error = ?e, "create_bot: MASTER_ENCRYPTION_KEY env var missing");
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Server is not configured to store API credentials. Please contact support.",
+                    )
+                })?;
             let api_key = request.api_key.clone().unwrap_or_default();
             let secret_key = request.secret_key.clone().unwrap_or_default();
             let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt api_key failed");
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to encrypt your API key. Please contact support.",
+                    )
+                })?;
             let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt secret_key failed");
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to encrypt your secret key. Please contact support.",
+                    )
+                })?;
             let passphrase_encrypted = request
                 .passphrase
                 .as_ref()
                 .map(|p| encrypt_api_key(p, &master_key))
                 .transpose()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt passphrase failed");
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to encrypt your passphrase. Please contact support.",
+                    )
+                })?;
             (
                 Some(api_key_encrypted),
                 Some(secret_key_encrypted),
@@ -1719,7 +1855,7 @@ pub async fn create_bot(
             timeframe, leverage, margin_type, position_side, indicator_config,
             profit, total_trades, winning_trades,
             created_at, updated_at, isVolumeBased, is_active, chain
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
 
     let params = InsertTradingBotParams {
@@ -1834,8 +1970,9 @@ pub async fn create_bot(
         total_trades: 0,
         winning_trades: 0,
 
-        created_at: now_ms,
-        updated_at: now_ms,
+        created_at: CqlTimestamp(now_ms),
+        updated_at: CqlTimestamp(now_ms),
+        isvolumebased: false,
         is_active: true,
         indicator_config: indicator_config_json.as_deref(),
         chain: request
@@ -1847,12 +1984,31 @@ pub async fn create_bot(
 
     app_state
         .cassandra
-        .execute_rows(insert_q, params, Consistency::Quorum)
+        .execute_void(insert_q, params, Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(user = %user_id, bot_id = %bot_id, broker = %request.broker, symbol = %request.symbol, error = ?e, "create_bot: trading_bots INSERT failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "Failed to save trading bot to the database: {}",
+                    truncate_for_user(&format!("{e:#}"), 400)
+                ),
+            )
+        })?;
 
-    if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
-        let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
+    // Populate the cache so the next list call (which hits the cache fast path)
+    // reflects the new bot. set_bot SADDs the bot_id to the user's set inside
+    // valkey, so this is atomic from list_bots' point of view.
+    match load_bot_by_id(&app_state, bot_id).await {
+        Ok(bot) => {
+            if let Err(e) = cache_bot_preserving_live_state(&app_state, &bot).await {
+                tracing::warn!(user = %user_id, bot_id = %bot_id, error = ?e, "create_bot: cache_bot_preserving_live_state failed (bot is in DB but not cached → next list may miss it until cache refresh)");
+            }
+        }
+        Err(e) => {
+            tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "create_bot: load_bot_by_id failed after INSERT (bot in DB but cache not updated; list_bots fast path will not show it until something forces a re-read)");
+        }
     }
 
     let _ = app_state
@@ -1860,6 +2016,7 @@ pub async fn create_bot(
         .valkey()
         .publish_bot_changed(&bot_id)
         .await;
+    invalidate_usage_snapshot_cache(&app_state, user_id).await;
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
@@ -1870,6 +2027,7 @@ pub async fn create_bot(
     )
     .await;
 
+    tracing::info!(user = %user_id, bot_id = %bot_id, broker = %request.broker, symbol = %request.symbol, "create_bot: success");
     Ok(Json(serde_json::json!({
         "success": true,
         "bot_id": bot_id,
@@ -1979,11 +2137,11 @@ pub async fn get_bot(
         total_trades: row.total_trades,
         winning_trades: row.winning_trades,
         instance_id: row.instance_id,
-        heartbeat_at: ts_to_datetime_opt(row.heartbeat_at),
-        lease_expires_at: ts_to_datetime_opt(row.lease_expires_at),
-        last_signal_at: ts_to_datetime_opt(row.last_signal_at),
-        created_at: ts_to_datetime(row.created_at),
-        updated_at: ts_to_datetime(row.updated_at),
+        heartbeat_at: ts_to_datetime_opt(row.heartbeat_at.map(|t| t.0)),
+        lease_expires_at: ts_to_datetime_opt(row.lease_expires_at.map(|t| t.0)),
+        last_signal_at: ts_to_datetime_opt(row.last_signal_at.map(|t| t.0)),
+        created_at: ts_to_datetime(row.created_at.0),
+        updated_at: ts_to_datetime(row.updated_at.0),
         indicator_config: row
             .indicator_config
             .and_then(|cfg| serde_json::from_str(&cfg).ok()),
@@ -2179,8 +2337,9 @@ pub async fn update_bot(
         credential_id: update.credential_id,
         strategy_id: update.strategy_id,
         org_id: update.org_id,
-        updated_at: now_ms,
-        id: bot_id,
+        updated_at: CqlTimestamp(now_ms),
+        user_id: owner_row.user_id,
+        bot_id,
         indicator_config: update
             .indicator_config
             .as_ref()
@@ -2211,14 +2370,17 @@ pub async fn update_bot(
             watchlist = COALESCE(?, watchlist),
             only_best_signal = COALESCE(?, only_best_signal),
             updated_at = ?
-        WHERE id = ?
+        WHERE user_id = ? AND bot_id = ?
     "#;
 
     app_state
         .cassandra
-        .execute_rows(update_q, params, Consistency::Quorum)
+        .execute_void(update_q, params, Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "update_bot: cassandra update failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
@@ -2229,6 +2391,7 @@ pub async fn update_bot(
         .valkey()
         .publish_bot_changed(&bot_id)
         .await;
+    invalidate_usage_snapshot_cache(&app_state, owner_row.user_id).await;
 
     Ok(Json(json!({
         "success": true,
@@ -2262,13 +2425,19 @@ pub async fn delete_bot(
             .map_err(|_| StatusCode::FORBIDDEN)?;
     }
 
-    let query = "DELETE FROM trading_bots WHERE id = ?";
+    // trading_bots has PRIMARY KEY (user_id, bot_id) — Cassandra requires the
+    // full PK on writes. The `id` column has a secondary index used by reads,
+    // but secondary indexes are read-only; UPDATE/DELETE WHERE id = ? errors.
+    let query = "DELETE FROM trading_bots WHERE user_id = ? AND bot_id = ?";
 
     app_state
         .cassandra
-        .execute_rows(query, (bot_id,), Consistency::Quorum)
+        .execute_rows(query, (owner_id, bot_id), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "delete_bot: cassandra delete failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let _ = app_state.bot_cache.delete_bot(&bot_id, &owner_id).await;
     let _ = app_state
@@ -2276,6 +2445,7 @@ pub async fn delete_bot(
         .valkey()
         .publish_bot_changed(&bot_id)
         .await;
+    invalidate_usage_snapshot_cache(&app_state, owner_id).await;
 
     Ok(Json(json!({
         "success": true,
@@ -2342,13 +2512,23 @@ pub async fn start_bot(
         })));
     }
 
-    let update_q = "UPDATE trading_bots SET is_active = true, updated_at = ? WHERE id = ?";
+    // PK on this table is (user_id, bot_id); writes can't use the `id` secondary
+    // index, so include both partition + clustering keys explicitly.
+    let update_q =
+        "UPDATE trading_bots SET is_active = true, updated_at = ? WHERE user_id = ? AND bot_id = ?";
     let now_ts = Utc::now().timestamp_millis();
     app_state
         .cassandra
-        .execute_rows(update_q, (now_ts, bot_id), Consistency::Quorum)
+        .execute_void(
+            update_q,
+            (CqlTimestamp(now_ts), owner_row.user_id, bot_id),
+            Consistency::Quorum,
+        )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "start_bot: cassandra update failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
@@ -2359,6 +2539,7 @@ pub async fn start_bot(
         .valkey()
         .publish_bot_changed(&bot_id)
         .await;
+    invalidate_usage_snapshot_cache(&app_state, owner_row.user_id).await;
 
     Ok(Json(json!({
         "success": true,
@@ -2390,13 +2571,22 @@ pub async fn stop_bot(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    let update_q = "UPDATE trading_bots SET is_active = false, updated_at = ? WHERE id = ?";
+    // Writes need the full PK (user_id, bot_id); `id` is only a secondary index.
+    let update_q =
+        "UPDATE trading_bots SET is_active = false, updated_at = ? WHERE user_id = ? AND bot_id = ?";
     let now_ts = Utc::now().timestamp_millis();
     app_state
         .cassandra
-        .execute_rows(update_q, (now_ts, bot_id), Consistency::Quorum)
+        .execute_void(
+            update_q,
+            (CqlTimestamp(now_ts), owner_id, bot_id),
+            Consistency::Quorum,
+        )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "stop_bot: cassandra update failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     if let Ok(bot) = load_bot_by_id(&app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(&app_state, &bot).await;
@@ -2407,6 +2597,7 @@ pub async fn stop_bot(
         .valkey()
         .publish_bot_changed(&bot_id)
         .await;
+    invalidate_usage_snapshot_cache(&app_state, owner_id).await;
 
     Ok(Json(json!({
         "success": true,
@@ -2574,8 +2765,8 @@ pub async fn get_bot_performance(
             "best_trade": max_profit,
             "worst_trade": max_loss
         },
-        "created_at": bot_info.created_at,
-        "updated_at": bot_info.updated_at
+        "created_at": bot_info.created_at.0,
+        "updated_at": bot_info.updated_at.0
     })))
 }
 

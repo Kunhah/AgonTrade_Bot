@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
-use scylla::value::CqlDecimal;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -39,10 +39,10 @@ struct InsertParams<'a> {
     zero1: CqlDecimal,
     zero2: CqlDecimal,
     last_error: Option<String>,
-    created_at: i64,
-    last_execution_at: Option<i64>,
-    updated_at: Option<i64>,
-    expires_at: Option<i64>,
+    created_at: CqlTimestamp,
+    last_execution_at: Option<CqlTimestamp>,
+    updated_at: Option<CqlTimestamp>,
+    expires_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -114,10 +114,10 @@ pub async fn create_dca_strategy(
         zero1: zero_decimal.clone(),
         zero2: zero_decimal,
         last_error: None,
-        created_at: now.timestamp_millis(),
+        created_at: CqlTimestamp(now.timestamp_millis()),
         last_execution_at: None,
         updated_at: None,
-        expires_at: request.expires_at.map(|dt| dt.timestamp_millis()),
+        expires_at: request.expires_at.map(|dt| CqlTimestamp(dt.timestamp_millis())),
     };
 
     app_state
@@ -167,13 +167,15 @@ pub async fn list_dca_strategies(
         let remaining_budget = from_cassandra_decimal(row.remaining_budget)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at);
-        let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at);
+        let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at.0);
+        let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at.0);
         let last_execution_at = row
             .last_execution_at
+            .map(|t| t.0)
             .and_then(DateTime::<Utc>::from_timestamp_millis);
         let updated_at = row
             .updated_at
+            .map(|t| t.0)
             .and_then(DateTime::<Utc>::from_timestamp_millis);
 
         strategies.push(json!({
@@ -198,7 +200,7 @@ pub async fn list_dca_strategies(
             "created_at": created_at,
             "last_execution_at": last_execution_at,
             "updated_at": updated_at,
-            "expires_at": row.expires_at.and_then(DateTime::<Utc>::from_timestamp_millis),
+            "expires_at": row.expires_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis),
         }));
     }
 
@@ -229,13 +231,15 @@ pub async fn get_dca_strategy(
     let remaining = from_cassandra_decimal(row.remaining_budget)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at);
-    let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at);
+    let next_execution_at = DateTime::<Utc>::from_timestamp_millis(row.next_execution_at.0);
+    let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at.0);
     let last_execution_at = row
         .last_execution_at
+        .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis);
     let updated_at = row
         .updated_at
+        .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis);
 
     Ok(Json(json!({
@@ -260,7 +264,7 @@ pub async fn get_dca_strategy(
         "created_at": created_at,
         "last_execution_at": last_execution_at,
         "updated_at": updated_at,
-        "expires_at": row.expires_at.and_then(DateTime::<Utc>::from_timestamp_millis),
+        "expires_at": row.expires_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis),
     })))
 }
 
@@ -394,7 +398,7 @@ pub async fn update_dca_strategy(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let refreshed = refreshed_rows.into_iter().next();
     let next_execution_at = refreshed
-        .and_then(|updated| DateTime::<Utc>::from_timestamp_millis(updated.next_execution_at));
+        .and_then(|updated| DateTime::<Utc>::from_timestamp_millis(updated.next_execution_at.0));
 
     Ok(Json(DCAStrategyResponse {
         success: true,

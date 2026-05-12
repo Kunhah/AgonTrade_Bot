@@ -599,6 +599,15 @@ impl AuthService {
         format!("usage:snapshot:{}:{}", user_id, date.format("%Y-%m-%d"))
     }
 
+    pub async fn invalidate_usage_snapshot_cache(&self, user_id: Uuid) {
+        let today = Utc::now().date_naive();
+        if let Ok(mut conn) = self.valkey.get_conn().await {
+            let _: redis::RedisResult<()> = conn
+                .del(Self::usage_snapshot_cache_key(&user_id, today))
+                .await;
+        }
+    }
+
     pub async fn get_effective_limits_for_user(
         &self,
         user_id: Uuid,
@@ -693,12 +702,7 @@ impl AuthService {
             .await?;
 
         // Keep usage snapshot cache coherent with latest usage counter updates.
-        let today = Utc::now().date_naive();
-        if let Ok(mut conn) = self.valkey.get_conn().await {
-            let _: redis::RedisResult<()> = conn
-                .del(Self::usage_snapshot_cache_key(&user_uuid, today))
-                .await;
-        }
+        self.invalidate_usage_snapshot_cache(user_uuid).await;
 
         Ok(allowed)
     }

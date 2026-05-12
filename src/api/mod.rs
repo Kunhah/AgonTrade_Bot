@@ -1,4 +1,6 @@
+pub mod solana_state;
 pub mod solana_treasury;
+pub mod solana_user_actions;
 pub mod audit;
 pub mod auth;
 pub mod backtest;
@@ -123,6 +125,16 @@ pub fn create_router(
         .route("/api/solana/quote", post(solana_swaps::get_swap_quote))
         .route("/api/solana/swap", post(solana_swaps::execute_swap))
         .route("/api/v1/solana/treasury", get(solana_treasury::get_solana_treasury))
+        .route("/api/solana/config", get(solana_state::get_protocol_config))
+        .route("/api/solana/presets", get(solana_state::get_presets))
+        .route("/api/solana/vault/{owner}", get(solana_state::get_user_vault))
+        .route("/api/solana/risk_config/{owner}", get(solana_state::get_risk_config))
+        .route("/api/solana/build/init_vault", post(solana_user_actions::build_init_vault_tx))
+        .route("/api/solana/build/deposit", post(solana_user_actions::build_deposit_tx))
+        .route("/api/solana/build/withdraw", post(solana_user_actions::build_withdraw_tx))
+        .route("/api/solana/build/update_risk_config", post(solana_user_actions::build_update_risk_config_tx))
+        .route("/api/solana/build/relay_swap", post(solana_user_actions::build_relay_swap_tx))
+        .route("/api/solana/submit_signed_tx", post(solana_user_actions::submit_signed_tx))
         .route(
             "/api/solana/status/{signature}",
             get(solana_swaps::get_transaction_status),
@@ -510,6 +522,16 @@ pub fn create_router(
         .route(
             "/api/copy-trading/sources/{source_bot_id}/follow",
             post(copy_trading::follow_public_copy_trading_source),
+        )
+        // Featured-leader copy: takes the strategy id from the
+        // featured_leaders registry (same id surfaced by the
+        // /api/marketplace/featured-leaders endpoint), picks one of the
+        // user's saved broker keys whose broker class matches the
+        // strategy, and creates a trading_bots row pre-wired with the
+        // leader's symbol / timeframe / EMA params.
+        .route(
+            "/api/copy-trading/featured/{leader_id}/follow",
+            post(copy_trading::follow_featured_leader),
         )
         .route(
             "/api/copy-trading/{id}",

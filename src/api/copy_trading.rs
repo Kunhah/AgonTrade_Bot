@@ -18,7 +18,9 @@ use crate::models::copy_trading::{
     CopyTradingConfigResponse, CreateCopyTradingConfig, FollowCopyTradingSourceResponse,
     PublicCopyTradingSourceResponse, UpdateCopyTradingConfig,
 };
+use crate::models::featured_leaders::{featured_leaders, BrokerClass, FeaturedLeader};
 use crate::security::auth::UserInfo;
+use crate::security::vault::VaultService;
 
 pub const PUBLIC_COPY_SOURCE_USER_ID: &str = "00000000-0000-0000-0000-00000000c0de";
 
@@ -158,10 +160,10 @@ struct InsertCopyTradingConfigParams<'a> {
     successful_copies: i32,
     failed_copies: i32,
     total_profit_loss: scylla::value::CqlDecimal,
-    last_copied_at: Option<i64>,
-    last_source_trade_at: Option<i64>,
-    created_at: i64,
-    updated_at: Option<i64>,
+    last_copied_at: Option<CqlTimestamp>,
+    last_source_trade_at: Option<CqlTimestamp>,
+    created_at: CqlTimestamp,
+    updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(scylla::SerializeRow)]
@@ -312,6 +314,354 @@ pub async fn follow_public_copy_trading_source(
         created_new_bot,
         message: "Public source connected to your copy-trading bot.".to_string(),
     }))
+}
+
+/// Body accepted by `POST /api/copy-trading/featured/{leader_id}/follow`.
+/// `credential_id` is optional — if omitted we auto-pick the user's
+/// oldest active credential whose broker matches the strategy's required
+/// `BrokerClass`. Sending it explicitly lets the dashboard offer a picker
+/// when the user has more than one compatible key.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct FollowFeaturedLeaderRequest {
+    pub credential_id: Option<Uuid>,
+    /// Optional: simulation_mode override. Defaults to true so the first
+    /// run is paper-traded — the user can flip the bot to live from the
+    /// dashboard once they've confirmed it behaves as expected.
+    pub simulation_mode: Option<bool>,
+}
+
+#[derive(serde::Serialize)]
+pub struct FollowFeaturedLeaderResponse {
+    pub bot_id: Uuid,
+    pub leader_id: String,
+    pub leader_name: String,
+    pub broker: String,
+    pub credential_id: Uuid,
+    pub credential_label: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub simulation_mode: bool,
+    pub message: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct NoCompatibleBrokerResponse {
+    pub error: &'static str,
+    pub leader_id: String,
+    pub required_broker_class: &'static str,
+    pub hint: &'static str,
+}
+
+/// Create a copy-bot from a featured leader, wiring it to one of the
+/// user's saved broker credentials.
+///
+/// Decisions:
+/// - **Broker**: comes from the credential we resolve (either the one the
+///   user passed in, or the auto-picked compatible one). Never hardcoded.
+/// - **Symbol / watchlist / timeframe / EMAs / leverage**: come from the
+///   leader's `StrategyKind` so the bot trades the same pair the dashboard
+///   card advertised, with parameters consistent with the backtest that
+///   produced the displayed metrics.
+/// - **simulation_mode**: defaults to true. The user can flip live from the
+///   bot details page once they've watched it for a session.
+///
+/// Failure modes:
+/// - Unknown leader_id → 404
+/// - User has no credential of the required `BrokerClass` → 422 with a
+///   hint explaining which exchanges to connect (so the dashboard can show
+///   a helpful CTA instead of a generic error).
+/// - Provided credential_id doesn't belong to the user, isn't active, or
+///   is the wrong broker class → 422.
+pub async fn follow_featured_leader(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(leader_id): Path<String>,
+    Json(request): Json<FollowFeaturedLeaderRequest>,
+) -> Result<Json<FollowFeaturedLeaderResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "invalid_user_id"})),
+        )
+    })?;
+
+    // 1. Resolve the leader by id from the registry. The registry is the
+    //    single source of truth for both the backtester (`featured_leaders_recompute`)
+    //    and this endpoint, so the params we hand to the bot match the
+    //    metrics the user just saw on the card.
+    let leader: FeaturedLeader = featured_leaders()
+        .into_iter()
+        .find(|l| l.id == leader_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "leader_not_found", "leader_id": leader_id})),
+            )
+        })?;
+
+    let required_class = leader.params.required_broker_class();
+
+    // 2. Pull the user's broker credentials. We do this for every request
+    //    even when credential_id is provided so we can still validate
+    //    ownership + class.
+    let vault = VaultService::new();
+    let creds = vault.list_credentials(user_id, None).await.map_err(|err| {
+        tracing::error!(user = %user_id, error = ?err, "follow_featured_leader: list_credentials failed");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": "vault_unavailable"})),
+        )
+    })?;
+
+    // 3. Pick the credential. Caller-supplied id wins (with validation),
+    //    otherwise auto-pick the first active one matching the broker class.
+    let chosen = if let Some(req_cid) = request.credential_id {
+        creds
+            .iter()
+            .find(|(cid, _, _, is_active)| *cid == req_cid && *is_active)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({
+                        "error": "credential_not_found_or_inactive",
+                        "credential_id": req_cid.to_string(),
+                    })),
+                )
+            })?
+    } else {
+        creds
+            .iter()
+            .find(|(_, broker, _, is_active)| *is_active && required_class.matches_slug(broker))
+            .cloned()
+            .ok_or_else(|| {
+                let body = NoCompatibleBrokerResponse {
+                    error: "no_compatible_broker_connected",
+                    leader_id: leader.id.clone(),
+                    required_broker_class: match required_class {
+                        BrokerClass::Spot => "spot",
+                        BrokerClass::Futures => "futures",
+                        BrokerClass::OnChain => "onchain",
+                    },
+                    hint: required_class.user_hint(),
+                };
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::to_value(body).unwrap_or_default()),
+                )
+            })?
+    };
+
+    let (chosen_credential_id, chosen_broker, chosen_label, _) = chosen;
+
+    // Class-mismatch guard for the explicit-credential path. Without this
+    // a user could pass a Coinbase Spot credential to a Futures strategy
+    // and we'd happily create a bot that can't place orders.
+    if !required_class.matches_slug(&chosen_broker) {
+        let body = NoCompatibleBrokerResponse {
+            error: "credential_broker_class_mismatch",
+            leader_id: leader.id.clone(),
+            required_broker_class: match required_class {
+                BrokerClass::Spot => "spot",
+                BrokerClass::Futures => "futures",
+                BrokerClass::OnChain => "onchain",
+            },
+            hint: required_class.user_hint(),
+        };
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(serde_json::to_value(body).unwrap_or_default()),
+        ));
+    }
+
+    // 4. Translate the leader's StrategyKind into bot-row params.
+    //    primary_symbol() is what the dashboard card advertised; the rest
+    //    of the universe (multi-asset / DCA / rotation strategies) goes
+    //    into watchlist so the trading engine still sees the full set.
+    let symbol = leader.params.primary_symbol().to_string();
+    let watchlist = leader.params.trading_symbols();
+    let timeframe = leader.params.primary_timeframe().to_string();
+    let (ema_short, ema_long) = leader.params.primary_ema_periods();
+    let leverage = leader.params.leverage();
+    let bot_name = format!("Copy: {}", leader.name);
+    let simulation_mode = request.simulation_mode.unwrap_or(true);
+
+    // 5. Insert the bot row. We build off the existing seed-bot helper so
+    //    every default (stop loss, indicator exponents, etc.) stays in one
+    //    place — see `insert_seed_bot` for the full set of conservative
+    //    defaults the trading engine expects.
+    let bot_id = insert_featured_leader_bot(
+        &app_state,
+        InsertFeaturedLeaderBotArgs {
+            user_id,
+            credential_id: chosen_credential_id,
+            broker: &chosen_broker,
+            name: &bot_name,
+            symbol: &symbol,
+            watchlist,
+            timeframe: &timeframe,
+            ema_short_period: ema_short,
+            ema_long_period: ema_long,
+            leverage,
+            simulation_mode,
+        },
+    )
+    .await
+    .map_err(|status| {
+        (
+            status,
+            Json(serde_json::json!({"error": "bot_insert_failed"})),
+        )
+    })?;
+
+    tracing::info!(
+        user = %user_id,
+        leader_id = %leader.id,
+        bot_id = %bot_id,
+        broker = %chosen_broker,
+        symbol = %symbol,
+        "follow_featured_leader: created copy bot"
+    );
+
+    Ok(Json(FollowFeaturedLeaderResponse {
+        bot_id,
+        leader_id: leader.id.clone(),
+        leader_name: leader.name.clone(),
+        broker: chosen_broker,
+        credential_id: chosen_credential_id,
+        credential_label: chosen_label,
+        symbol,
+        timeframe,
+        simulation_mode,
+        message: format!(
+            "Copy bot created from \"{}\" using your saved key — open it in your bot list to flip simulation off when you're ready.",
+            leader.name
+        ),
+    }))
+}
+
+struct InsertFeaturedLeaderBotArgs<'a> {
+    user_id: Uuid,
+    credential_id: Uuid,
+    broker: &'a str,
+    name: &'a str,
+    symbol: &'a str,
+    watchlist: Vec<String>,
+    timeframe: &'a str,
+    ema_short_period: i32,
+    ema_long_period: i32,
+    leverage: Option<i32>,
+    simulation_mode: bool,
+}
+
+/// Sister of `insert_seed_bot` for featured-leader copies. Differs from the
+/// default seed only in: it accepts a `credential_id` (so the bot is
+/// already wired to the user's broker key), takes a real timeframe and
+/// watchlist from the leader's params, and respects the requested
+/// simulation_mode + leverage.
+async fn insert_featured_leader_bot<'a>(
+    app_state: &AppState,
+    args: InsertFeaturedLeaderBotArgs<'a>,
+) -> Result<Uuid, StatusCode> {
+    let bot_id = Uuid::new_v4();
+    let now = CqlTimestamp(Utc::now().timestamp_millis());
+    let params = InsertTradingBotParams {
+        id: bot_id,
+        user_id: args.user_id,
+        bot_id,
+        strategy_id: None,
+        org_id: None,
+        name: args.name,
+        broker: args.broker,
+        symbol: args.symbol,
+        watchlist: Some(args.watchlist),
+        only_best_signal: false,
+        is_minimal: false,
+        simulation_mode: args.simulation_mode,
+        sensitivity_buy: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_sell: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        threshold: to_cassandra_decimal(&Decimal::new(95, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        quantity: to_cassandra_decimal(&Decimal::new(1, 3)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        position_sizing_mode: "fixed_quantity",
+        balance_allocation_pct: None,
+        risk_per_trade_pct: None,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::new(2, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::new(1, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::new(1, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::new(15, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::new(2, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::new(3, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ema_short_period: args.ema_short_period,
+        ema_long_period: args.ema_long_period,
+        bollinger_period: 250,
+        signal_period: 9,
+        tenkan_period: 9,
+        kijun_period: 26,
+        senkou_span_b_period: 52,
+        chikou_span_period: 26,
+        ema_exponent: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        vwap_exponent: to_cassandra_decimal(&Decimal::new(3, 0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        selling_exponent: to_cassandra_decimal(&Decimal::new(25, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        api_key_encrypted: None,
+        secret_key_encrypted: None,
+        passphrase_encrypted: None,
+        credential_id: Some(args.credential_id),
+        timeframe: args.timeframe,
+        leverage: args.leverage,
+        margin_type: args.leverage.map(|_| "isolated"),
+        position_side: None,
+        indicator_config: None,
+        profit: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        total_trades: 0,
+        winning_trades: 0,
+        created_at: now,
+        updated_at: now,
+        isvolumebased: true,
+    };
+
+    let insert_q = r#"
+        INSERT INTO trading_bots (
+            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
+            sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
+            stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+            stop_loss_trailing_start, stop_loss_trailing_end,
+            take_profit_partial, take_profit_lower_half_average, take_profit_last,
+            take_profit_trailing_start, take_profit_trailing_end,
+            ema_short_period, ema_long_period, bollinger_period, signal_period,
+            tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
+            ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+            vwap_exponent, ichimoku_exponent, selling_exponent,
+            api_key_encrypted, secret_key_encrypted, passphrase_encrypted, credential_id,
+            timeframe, leverage, margin_type, position_side, indicator_config,
+            profit, total_trades, winning_trades,
+            created_at, updated_at, isvolumebased, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, true)
+    "#;
+
+    app_state
+        .cassandra
+        .execute_void(insert_q, params, Consistency::Quorum)
+        .await
+        .inspect_err(|err| {
+            tracing::error!(
+                "Failed to insert featured-leader copy bot '{}' for user {}: {:?}",
+                args.name,
+                args.user_id,
+                err
+            );
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(bot_id)
 }
 
 pub async fn list_copy_trading_configs(
@@ -536,7 +886,7 @@ async fn create_copy_trading_config_for_user(
         total_profit_loss: zero_decimal,
         last_copied_at: None,
         last_source_trade_at: None,
-        created_at: now,
+        created_at: CqlTimestamp(now),
         updated_at: None,
     };
 
@@ -606,9 +956,9 @@ fn copy_config_response_from_row(row: CopyTradingConfigRow) -> Result<CopyTradin
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         last_copied_at: row
             .last_copied_at
-            .and_then(|ts| chrono::DateTime::from_timestamp(ts / 1000, 0)),
+            .and_then(|t| chrono::DateTime::from_timestamp(t.0 / 1000, 0)),
         // A corrupt `row.created_at` would be a DB integrity issue; surface as 500 instead of panic.
-        created_at: chrono::DateTime::from_timestamp(row.created_at / 1000, 0)
+        created_at: chrono::DateTime::from_timestamp(row.created_at.0 / 1000, 0)
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
     })
 }

@@ -7,6 +7,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
+use scylla::value::CqlTimestamp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -56,8 +57,8 @@ struct InsertOnChainInvestmentParams<'a> {
     wallet_address: Option<&'a str>,
     tx_hash: Option<&'a str>,
     notes: Option<&'a str>,
-    created_at: i64,
-    updated_at: Option<i64>,
+    created_at: CqlTimestamp,
+    updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(scylla::SerializeRow)]
@@ -79,9 +80,9 @@ struct InsertHoldingParams<'a> {
     wallet_address: Option<&'a str>,
     exchange_name: Option<&'a str>,
     protocol_name: Option<&'a str>,
-    last_synced_at: i64,
-    created_at: i64,
-    updated_at: Option<i64>,
+    last_synced_at: CqlTimestamp,
+    created_at: CqlTimestamp,
+    updated_at: Option<CqlTimestamp>,
 }
 
 fn holding_key(source_type: &str, source_id: &str, symbol: &str) -> String {
@@ -292,8 +293,8 @@ pub async fn get_portfolio_summary(
         entry.1 += unrealized + realized;
         entry.2 += 1;
 
-        if latest_synced_at.map_or(true, |ts| row.last_synced_at > ts) {
-            latest_synced_at = Some(row.last_synced_at);
+        if latest_synced_at.map_or(true, |ts: i64| row.last_synced_at.0 > ts) {
+            latest_synced_at = Some(row.last_synced_at.0);
         }
 
         let quantity =
@@ -321,10 +322,11 @@ pub async fn get_portfolio_summary(
             wallet_address: row.wallet_address,
             exchange_name: row.exchange_name,
             protocol_name: row.protocol_name,
-            last_synced_at: DateTime::<Utc>::from_timestamp_millis(row.last_synced_at)
+            last_synced_at: DateTime::<Utc>::from_timestamp_millis(row.last_synced_at.0)
                 .unwrap_or_else(Utc::now),
             updated_at: row
                 .updated_at
+                .map(|t| t.0)
                 .and_then(DateTime::<Utc>::from_timestamp_millis)
                 .unwrap_or_else(Utc::now),
         });
@@ -536,7 +538,7 @@ pub async fn get_portfolio_summary(
 
     let sources_count = sources.len() as i32;
     let last_synced_at = latest_synced_at
-        .or_else(|| sources.iter().filter_map(|s| s.last_synced_at).max())
+        .or_else(|| sources.iter().filter_map(|s| s.last_synced_at.map(|t| t.0)).max())
         .and_then(DateTime::<Utc>::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
 
@@ -818,8 +820,8 @@ pub async fn add_onchain_investment(
         wallet_address: request.wallet_address.as_deref(),
         tx_hash: request.tx_hash.as_deref(),
         notes: request.notes.as_deref(),
-        created_at: now,
-        updated_at: Some(now),
+        created_at: CqlTimestamp(now),
+        updated_at: Some(CqlTimestamp(now)),
     };
 
     app_state
@@ -933,9 +935,10 @@ pub async fn list_onchain_investments(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
         let created_at =
-            DateTime::<Utc>::from_timestamp_millis(row.created_at).unwrap_or_else(Utc::now);
+            DateTime::<Utc>::from_timestamp_millis(row.created_at.0).unwrap_or_else(Utc::now);
         let updated_at = row
             .updated_at
+            .map(|t| t.0)
             .and_then(DateTime::<Utc>::from_timestamp_millis)
             .unwrap_or_else(|| created_at);
         let metrics = compute_onchain_metrics(
@@ -1040,9 +1043,9 @@ fn holding_row_to_json(
         "protocol_name": row.protocol_name,
         "notes": notes,
         "hidden": hidden.unwrap_or(false),
-        "last_synced_at": row.last_synced_at,
-        "created_at": row.created_at,
-        "updated_at": row.updated_at,
+        "last_synced_at": row.last_synced_at.0,
+        "created_at": row.created_at.0,
+        "updated_at": row.updated_at.map(|t| t.0),
     })
 }
 
@@ -1077,9 +1080,9 @@ fn source_row_to_json(row: PortfolioSourceRow) -> Value {
         "protocol_name": row.protocol_name,
         "has_api_key": row.api_key.is_some(),
         "has_api_secret": row.api_secret.is_some(),
-        "last_synced_at": row.last_synced_at.and_then(DateTime::<Utc>::from_timestamp_millis),
-        "created_at": DateTime::<Utc>::from_timestamp_millis(row.created_at),
-        "updated_at": row.updated_at.and_then(DateTime::<Utc>::from_timestamp_millis),
+        "last_synced_at": row.last_synced_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis),
+        "created_at": DateTime::<Utc>::from_timestamp_millis(row.created_at.0),
+        "updated_at": row.updated_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis),
     })
 }
 
@@ -1497,8 +1500,8 @@ async fn process_source_for_sync(
                     wallet_address: Some(position.wallet_address.as_str()),
                     tx_hash: None,
                     notes: position.notes.as_deref(),
-                    created_at: now,
-                    updated_at: Some(now),
+                    created_at: CqlTimestamp(now),
+                    updated_at: Some(CqlTimestamp(now)),
                 },
                 Consistency::One,
             )
@@ -1693,9 +1696,9 @@ async fn process_cex_source_for_sync(
                     wallet_address: None,
                     exchange_name: Some(exchange_name),
                     protocol_name: None,
-                    last_synced_at: now,
-                    created_at: now,
-                    updated_at: Some(now),
+                    last_synced_at: CqlTimestamp(now),
+                    created_at: CqlTimestamp(now),
+                    updated_at: Some(CqlTimestamp(now)),
                 },
                 Consistency::One,
             )
@@ -1775,9 +1778,10 @@ fn investment_row_to_response(
     );
 
     let created_at =
-        DateTime::<Utc>::from_timestamp_millis(row.created_at).unwrap_or_else(Utc::now);
+        DateTime::<Utc>::from_timestamp_millis(row.created_at.0).unwrap_or_else(Utc::now);
     let updated_at = row
         .updated_at
+        .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis)
         .unwrap_or(created_at);
 
@@ -2091,7 +2095,7 @@ pub async fn patch_holding_override(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let prior = existing.into_iter().next();
-    let created_at = prior.as_ref().map(|p| p.created_at).unwrap_or(now);
+    let created_at: CqlTimestamp = prior.as_ref().map(|p| p.created_at).unwrap_or(CqlTimestamp(now));
     let notes = request
         .notes
         .or_else(|| prior.as_ref().and_then(|p| p.notes.clone()));
@@ -2105,7 +2109,7 @@ pub async fn patch_holding_override(
             r#"INSERT INTO portfolio_holding_overrides
                    (user_id, holding_id, notes, hidden, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)"#,
-            (user_id, holding_id, notes.as_deref(), hidden, created_at, now),
+            (user_id, holding_id, notes.as_deref(), hidden, created_at, CqlTimestamp(now)),
             Consistency::One,
         )
         .await

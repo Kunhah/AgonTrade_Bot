@@ -135,7 +135,7 @@ async fn enqueue_source_bot_trades(
         return Ok(());
     }
 
-    let last_seen = config.last_source_trade_at.unwrap_or_default();
+    let last_seen: i64 = config.last_source_trade_at.map(|t| t.0).unwrap_or(0);
     let target_symbol_rows: Vec<BotSymbolRow> = context
         .cassandra
         .execute_typed(
@@ -198,7 +198,12 @@ async fn enqueue_source_bot_trades(
             .cassandra
             .execute_void(
                 "UPDATE copy_trading_configs SET last_source_trade_at = ?, updated_at = ? WHERE user_id = ? AND config_id = ?",
-                (newest_seen, chrono::Utc::now().timestamp_millis(), config.user_id, config.config_id),
+                (
+                    scylla::value::CqlTimestamp(newest_seen),
+                    scylla::value::CqlTimestamp(chrono::Utc::now().timestamp_millis()),
+                    config.user_id,
+                    config.config_id,
+                ),
                 Consistency::One,
             )
             .await;

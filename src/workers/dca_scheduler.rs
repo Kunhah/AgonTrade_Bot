@@ -47,17 +47,21 @@ async fn execute_due_dca_strategies(
     
     for strategy in strategies {
         if let Some(expires_at) = strategy.expires_at {
-            if expires_at <= now {
+            if expires_at.0 <= now {
                 let deactivate_query = "UPDATE dca_strategies SET is_active = ?, updated_at = ? WHERE user_id = ? AND strategy_id = ?";
                 let _ = context.cassandra
-                    .execute_void(deactivate_query, (false, now, strategy.user_id, strategy.strategy_id), Consistency::One)
+                    .execute_void(
+                        deactivate_query,
+                        (false, scylla::value::CqlTimestamp(now), strategy.user_id, strategy.strategy_id),
+                        Consistency::One,
+                    )
                     .await;
                 continue;
             }
         }
 
         // Check if execution is due
-        if strategy.next_execution_at > now {
+        if strategy.next_execution_at.0 > now {
             continue;
         }
         if let Some(event_bus) = event_bus {
@@ -65,7 +69,7 @@ async fn execute_due_dca_strategies(
                 "strategy_id": strategy.strategy_id,
                 "bot_id": strategy.bot_id,
                 "symbol": strategy.symbol,
-                "next_execution_at": strategy.next_execution_at,
+                "next_execution_at": strategy.next_execution_at.0,
             });
             if let Err(err) = event_bus
                 .publish(

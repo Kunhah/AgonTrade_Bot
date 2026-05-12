@@ -1,6 +1,7 @@
 use chrono::Utc;
 use reqwest::Client;
 use scylla::statement::Consistency;
+use scylla::value::CqlTimestamp;
 use scylla::DeserializeRow;
 use std::time::Duration;
 use tonic::{Request, Response, Status};
@@ -115,7 +116,10 @@ impl BotGrpcService {
             )
             .await
             .map_err(|_| Status::deadline_exceeded("bot query timed out"))?
-            .map_err(|_| Status::internal("failed to query bots"))?
+            .map_err(|e| {
+                tracing::error!(user = %user_id, symbol = %payload.symbol, error = ?e, "grpc list_bots: filtered query failed");
+                Status::internal("failed to query bots")
+            })?
         } else {
             timeout(
                 GRPC_BACKEND_TIMEOUT,
@@ -125,7 +129,10 @@ impl BotGrpcService {
             )
             .await
             .map_err(|_| Status::deadline_exceeded("bot query timed out"))?
-            .map_err(|_| Status::internal("failed to query bots"))?
+            .map_err(|e| {
+                tracing::error!(user = %user_id, error = ?e, "grpc list_bots: query failed");
+                Status::internal("failed to query bots")
+            })?
         };
 
         Ok(rows
@@ -142,7 +149,7 @@ impl BotGrpcService {
                 total_trades: 0,
                 winning_trades: 0,
                 win_rate: 0.0,
-                created_at: row.created_at,
+                created_at: row.created_at.0,
             })
             .collect())
     }
@@ -192,7 +199,11 @@ struct TradingBotSummaryRow {
     broker: String,
     symbol: String,
     is_active: bool,
-    created_at: i64,
+    // Cassandra `timestamp` column → must use CqlTimestamp on scylla 1.x.
+    // Reading as `i64` fails with "Failed to type check Rust type i64 against
+    // CQL type Native(Timestamp)" and the whole list query returns Err →
+    // gRPC returns internal error → frontend shows an empty sidebar.
+    created_at: CqlTimestamp,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -282,9 +293,12 @@ impl BotService for BotGrpcService {
         let now_ts = Utc::now().timestamp_millis();
         self.app_state
             .cassandra
-            .execute_rows(update_q, (now_ts, bot_id), Consistency::Quorum)
+            .execute_void(update_q, (CqlTimestamp(now_ts), bot_id), Consistency::Quorum)
             .await
-            .map_err(|_| Status::internal("failed to start bot"))?;
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "grpc start_bot: UPDATE failed");
+                Status::internal("failed to start bot")
+            })?;
 
         Ok(Response::new(BotActionResponse {
             ok: true,
@@ -316,9 +330,12 @@ impl BotService for BotGrpcService {
         let now_ts = Utc::now().timestamp_millis();
         self.app_state
             .cassandra
-            .execute_rows(update_q, (now_ts, bot_id), Consistency::Quorum)
+            .execute_void(update_q, (CqlTimestamp(now_ts), bot_id), Consistency::Quorum)
             .await
-            .map_err(|_| Status::internal("failed to stop bot"))?;
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "grpc stop_bot: UPDATE failed");
+                Status::internal("failed to stop bot")
+            })?;
 
         Ok(Response::new(BotActionResponse {
             ok: true,

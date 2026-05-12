@@ -6,7 +6,7 @@ use axum::{
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
-use scylla::{DeserializeRow, statement::Consistency, value::CqlDecimal};
+use scylla::{DeserializeRow, statement::Consistency, value::{CqlDecimal, CqlTimestamp}};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -27,9 +27,33 @@ use crate::{
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
+/// Build an error response with a JSON body so the frontend / browser can show
+/// the user *why* the request failed instead of a bare status code.
+fn err_response(status: StatusCode, message: &str) -> Response {
+    (
+        status,
+        Json(json!({ "success": false, "error": message })),
+    )
+        .into_response()
+}
+
+fn truncate_for_user(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("…");
+        out
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateBacktestRequest {
-    pub bot_id: Uuid,
+    /// When omitted, the backtest runs in PREVIEW mode: ownership check and
+    /// database persistence are skipped, and the computed results are returned
+    /// inline. Lets users try a strategy from the create-bot form before saving.
+    #[serde(default)]
+    pub bot_id: Option<Uuid>,
     pub backtest_name: String,
     pub initial_balance: f64,
     pub start_date: String,
@@ -39,8 +63,10 @@ pub struct CreateBacktestRequest {
 
 #[derive(Debug, Serialize)]
 pub struct BacktestResponse {
-    pub id: Uuid,
-    pub bot_id: Uuid,
+    /// `None` for preview runs that were not persisted.
+    pub id: Option<Uuid>,
+    /// `None` when the backtest was run as a preview (no saved bot).
+    pub bot_id: Option<Uuid>,
     pub backtest_name: String,
     pub start_date: String,
     pub end_date: String,
@@ -58,6 +84,14 @@ pub struct BacktestResponse {
     pub summary: String,
     pub parameters: Value,
     pub created_at: DateTime<Utc>,
+    // ── Realism additions: how much the costs added up to + which exits fired
+    pub slippage_paid: Option<f64>,
+    pub funding_paid: Option<f64>,
+    pub stop_loss_hits: Option<u32>,
+    pub take_profit_hits: Option<u32>,
+    pub liquidations: Option<u32>,
+    /// Bars-per-year used to annualize Sharpe (informational).
+    pub bars_per_year: Option<f64>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -91,8 +125,8 @@ struct InsertBacktestParams<'a> {
     bot_id: Uuid,
     backtest_id: Uuid,
     backtest_name: &'a str,
-    start_date: i64,
-    end_date: i64,
+    start_date: CqlTimestamp,
+    end_date: CqlTimestamp,
     initial_balance: CqlDecimal,
     final_balance: CqlDecimal,
     total_trades: i32,
@@ -103,7 +137,7 @@ struct InsertBacktestParams<'a> {
     max_drawdown: CqlDecimal,
     sharpe_ratio: Option<CqlDecimal>,
     parameters: &'a str,
-    created_at: i64,
+    created_at: CqlTimestamp,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -158,24 +192,65 @@ pub async fn create_backtest(
     Extension(user): Extension<UserInfo>,
     Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateBacktestRequest>,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, Response> {
+    let preview_mode = request.bot_id.is_none();
+    tracing::info!(
+        sub = %user.id,
+        tier = ?user.tier,
+        bot_id = ?request.bot_id,
+        preview = preview_mode,
+        backtest_name = %request.backtest_name,
+        start_date = ?request.start_date,
+        end_date = ?request.end_date,
+        initial_balance = request.initial_balance,
+        "create_backtest: handler entered"
+    );
     if request.initial_balance <= 0.0 {
-        return Err(StatusCode::BAD_REQUEST);
+        tracing::info!(initial_balance = request.initial_balance, "create_backtest: rejected, initial_balance <= 0");
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Initial balance must be greater than 0.",
+        ));
     }
 
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let owner_rows: Vec<BotOwnerRow> = app_state
-        .cassandra
-        .execute_typed(
-            "SELECT user_id FROM trading_bots WHERE id = ?",
-            (request.bot_id,),
-            Consistency::One,
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let owner = owner_rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner.user_id != user_id && !internal_admin.0 {
-        return Err(StatusCode::FORBIDDEN);
+    let user_id = Uuid::parse_str(&user.id).map_err(|e| {
+        tracing::error!(sub = %user.id, error = ?e, "create_backtest: invalid user.id uuid");
+        err_response(StatusCode::BAD_REQUEST, "Invalid authentication token.")
+    })?;
+    // Ownership check is only meaningful when the user is operating on a saved
+    // bot. Preview runs (no bot_id) skip it so the create-bot form can dry-run
+    // a strategy before the bot exists.
+    if let Some(bot_id) = request.bot_id {
+        let owner_rows: Vec<BotOwnerRow> = app_state
+            .cassandra
+            .execute_typed(
+                "SELECT user_id FROM trading_bots WHERE id = ?",
+                (bot_id,),
+                Consistency::One,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "create_backtest: bot owner lookup failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to look up the bot in the database: {}",
+                        truncate_for_user(&format!("{e:#}"), 400)
+                    ),
+                )
+            })?;
+        let owner = owner_rows.into_iter().next().ok_or_else(|| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                "Bot not found. It may have been deleted.",
+            )
+        })?;
+        if owner.user_id != user_id && !internal_admin.0 {
+            return Err(err_response(
+                StatusCode::FORBIDDEN,
+                "You do not have access to this bot.",
+            ));
+        }
     }
     let research_policy = backtest_research_policy_for_tier(&user.tier);
     let requested_runs = request
@@ -242,10 +317,23 @@ pub async fn create_backtest(
             .into_response());
     }
 
-    let start_ts = parse_iso_date_to_ms(&request.start_date).ok_or(StatusCode::BAD_REQUEST)?;
-    let end_ts = parse_iso_date_to_ms(&request.end_date).ok_or(StatusCode::BAD_REQUEST)?;
+    let start_ts = parse_iso_date_to_ms(&request.start_date).ok_or_else(|| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "start_date is not a valid ISO date (expected YYYY-MM-DD).",
+        )
+    })?;
+    let end_ts = parse_iso_date_to_ms(&request.end_date).ok_or_else(|| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "end_date is not a valid ISO date (expected YYYY-MM-DD).",
+        )
+    })?;
     if end_ts <= start_ts {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "end_date must be after start_date.",
+        ));
     }
 
     let symbol = request
@@ -259,10 +347,70 @@ pub async fn create_backtest(
         .and_then(Value::as_str)
         .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
-    let full_runner_config = runner_config_from_parameters(&request.parameters, symbol, interval);
+    let full_runner_config = runner_config_from_parameters(
+        &request.parameters,
+        symbol,
+        interval,
+        request.initial_balance,
+    );
 
     let filtered: Vec<Kline> = if let Some(config) = full_runner_config.as_ref() {
-        let mut klines = load_klines_from_runner_config(config).map_err(|_| StatusCode::BAD_REQUEST)?;
+        // Try the local CSV cache first (fast, deterministic). If it isn't
+        // populated — common in production where /app/past_data is empty —
+        // fall back to fetching from the broker's public klines API using the
+        // runner config's broker / symbol / timeframe. This keeps backtests
+        // working out of the box without requiring a CSV pre-load step.
+        let csv_attempt = load_klines_from_runner_config(config);
+        let mut klines = match csv_attempt {
+            Ok(klines) => klines,
+            Err(csv_err) => {
+                tracing::info!(
+                    user = %user_id,
+                    bot_id = ?request.bot_id,
+                    symbol = %config.symbol,
+                    timeframe = %config.timeframe,
+                    csv_error = %csv_err,
+                    "create_backtest: CSV cache miss, falling back to broker.get_klines"
+                );
+                let broker_type = parse_broker_type(&config.bot.broker)
+                    .unwrap_or(BrokerType::BinanceSpot);
+                let broker = BrokerFactory::create_broker(BrokerConfig {
+                    broker_type,
+                    api_key: "public_data".to_string(),
+                    secret_key: "public_data".to_string(),
+                    passphrase: Some("public_data".to_string()),
+                    is_testnet: false,
+                    gmx_chain_id: None,
+                    onchain: None,
+                })
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_backtest: BrokerFactory::create_broker failed (CSV fallback path)");
+                    err_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!(
+                            "Failed to initialize broker for historical data: {}",
+                            truncate_for_user(&format!("{e:#}"), 300)
+                        ),
+                    )
+                })?;
+                let limit = config.max_candles.map(|v| v.min(1000) as u32).unwrap_or(1000);
+                broker
+                    .get_klines(&config.symbol, &config.timeframe, Some(limit))
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(user = %user_id, symbol = %config.symbol, timeframe = %config.timeframe, error = ?e, "create_backtest: broker.get_klines fallback failed (502)");
+                        err_response(
+                            StatusCode::BAD_GATEWAY,
+                            &format!(
+                                "No CSV cache and broker fetch failed for {}/{}: {}",
+                                config.symbol,
+                                config.timeframe,
+                                truncate_for_user(&format!("{e:#}"), 300)
+                            ),
+                        )
+                    })?
+            }
+        };
         if let Some(limit) = config.max_candles {
             if klines.len() > limit {
                 let split_at = klines.len() - limit;
@@ -288,7 +436,12 @@ pub async fn create_backtest(
                 })
                 .unwrap_or("binance_spot"),
         )
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| {
+            err_response(
+                StatusCode::BAD_REQUEST,
+                "Unsupported broker_type. Set parameters.broker_type or parameters.bot.broker to a supported broker.",
+            )
+        })?;
         let limit = request
             .parameters
             .get("limit")
@@ -306,12 +459,31 @@ pub async fn create_backtest(
             gmx_chain_id: None,
             onchain: None,
         })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_backtest: BrokerFactory::create_broker failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "Failed to initialize broker for historical data: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
+            )
+        })?;
 
         let klines = broker
             .get_klines(symbol, interval, Some(limit))
             .await
-            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+            .map_err(|e| {
+                tracing::error!(user = %user_id, symbol = %symbol, interval = %interval, limit = limit, error = ?e, "create_backtest: broker.get_klines failed (502)");
+                err_response(
+                    StatusCode::BAD_GATEWAY,
+                    &format!(
+                        "Failed to fetch historical klines from {}: {}",
+                        symbol,
+                        truncate_for_user(&format!("{e:#}"), 300)
+                    ),
+                )
+            })?;
 
         klines
             .into_iter()
@@ -320,12 +492,28 @@ pub async fn create_backtest(
     };
 
     if filtered.len() < 30 {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Not enough historical klines in the selected window ({} found, at least 30 required). Widen the date range or check the symbol/timeframe.",
+                filtered.len()
+            ),
+        ));
     }
 
+    let mut backtest_extras = BacktestExtras::default();
     let (effective_initial_balance, final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
         if let Some(config) = full_runner_config {
-            let bot = build_trading_bot(&config).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let bot = build_trading_bot(&config).map_err(|e| {
+                tracing::warn!(user = %user_id, bot_id = ?request.bot_id, error = ?e, "create_backtest: build_trading_bot failed (400)");
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "Could not build trading bot from configuration: {}",
+                        truncate_for_user(&format!("{e:#}"), 300)
+                    ),
+                )
+            })?;
             let costs = resolve_costs_from_config(&config);
             let report = run_strategy_backtest_on_klines(
                 &config.symbol,
@@ -335,7 +523,24 @@ pub async fn create_backtest(
                 config.backtest.initial_balance,
                 costs,
             )
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+            .map_err(|e| {
+                tracing::warn!(user = %user_id, bot_id = ?request.bot_id, symbol = %config.symbol, timeframe = %config.timeframe, klines = filtered.len(), error = ?e, "create_backtest: run_strategy_backtest_on_klines failed (400)");
+                err_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "Backtest run failed: {}",
+                        truncate_for_user(&format!("{e:#}"), 300)
+                    ),
+                )
+            })?;
+            backtest_extras = BacktestExtras {
+                slippage_paid: Some(report.slippage_paid),
+                funding_paid: Some(report.funding_paid),
+                stop_loss_hits: Some(report.stop_loss_hits),
+                take_profit_hits: Some(report.take_profit_hits),
+                liquidations: Some(report.liquidations),
+                bars_per_year: Some(report.bars_per_year),
+            };
             (
                 report.initial_balance,
                 report.final_balance,
@@ -346,103 +551,14 @@ pub async fn create_backtest(
                 report.sharpe_ratio,
             )
         } else {
-            let short_window = request
-                .parameters
-                .get("short_window")
-                .and_then(Value::as_u64)
-                .map(|v| v.max(2).min(200) as usize)
-                .unwrap_or(10);
-            let long_window = request
-                .parameters
-                .get("long_window")
-                .and_then(Value::as_u64)
-                .map(|v| v.max(3).min(400) as usize)
-                .unwrap_or(30);
-            if short_window >= long_window || filtered.len() < long_window + 1 {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-
-            // Resolve fees from the broker schedule; explicit overrides win.
-            let broker_str = request
-                .parameters
-                .get("broker_type")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    request
-                        .parameters
-                        .get("bot")
-                        .and_then(|bot| bot.get("broker"))
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("binance_spot");
-            let broker_type_resolved =
-                parse_broker_type(broker_str).unwrap_or(BrokerType::BinanceSpot);
-            let contract_type = parse_contract_type(
-                request
-                    .parameters
-                    .get("contract_type")
-                    .and_then(Value::as_str),
-            );
-            let chain_hint = request
-                .parameters
-                .get("chain")
-                .and_then(Value::as_str);
-            let mut schedule = baseline_schedule(broker_type_resolved, contract_type);
-            // Apply per-chain gas override for on-chain brokers.
-            if matches!(
-                broker_type_resolved,
-                BrokerType::PancakeSwap
-                    | BrokerType::SushiSwap
-                    | BrokerType::OnChain
-                    | BrokerType::GmxV2
-            ) {
-                schedule.gas_cost_quote = resolve_gas_cost_quote(broker_type_resolved, chain_hint);
-            }
-
-            let fee_override = request
-                .parameters
-                .get("broker_fee_bps")
-                .and_then(Value::as_f64)
-                .or_else(|| request.parameters.get("fee_bps").and_then(Value::as_f64));
-            let slippage_override = request
-                .parameters
-                .get("slippage_bps")
-                .and_then(Value::as_f64);
-            let gas_override = request
-                .parameters
-                .get("gas_cost_quote")
-                .and_then(Value::as_f64);
-            let funding_override = request
-                .parameters
-                .get("funding_bps_per_day")
-                .and_then(Value::as_f64);
-
-            let costs = ExecutionCosts::resolve(
-                schedule,
-                fee_override,
-                slippage_override,
-                gas_override,
-                funding_override,
-            );
-
-            let (final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
-                run_ma_crossover_backtest(
-                    &filtered,
-                    request.initial_balance,
-                    short_window,
-                    long_window,
-                    costs,
-                )
-                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-            (
-                request.initial_balance,
-                final_balance,
-                total_trades,
-                winning_trades,
-                losing_trades,
-                max_drawdown,
-                sharpe_ratio,
-            )
+            // Hard error rather than silently running a generic MA crossover.
+            // The previous fallback was misleading: clients sending a payload
+            // that wasn't a runner config got a backtest result that ignored
+            // their strategy entirely. Better to fail loudly so they know.
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                "Backtest requires a bot configuration. Send the request payload either as a runner-config envelope ({\"symbol\":\"…\",\"timeframe\":\"…\",\"bot\":{…}}) or as a flat bot-creation payload that includes at least `broker` and `symbol`. The dashboard / create-bot form do this automatically; direct API callers must include the bot fields.",
+            ));
         };
 
     let profit_loss = final_balance - effective_initial_balance;
@@ -455,49 +571,78 @@ pub async fn create_backtest(
     let backtest_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
     let parameters_text =
-        serde_json::to_string(&request.parameters).map_err(|_| StatusCode::BAD_REQUEST)?;
+        serde_json::to_string(&request.parameters).map_err(|e| {
+            tracing::error!(user = %user_id, bot_id = ?request.bot_id, error = ?e, "create_backtest: serialize parameters failed (400)");
+            err_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Could not serialize backtest parameters: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
+            )
+        })?;
 
-    let insert = InsertBacktestParams {
-        user_id,
-        bot_id: request.bot_id,
-        backtest_id,
-        backtest_name: request.backtest_name.as_str(),
-        start_date: start_ts,
-        end_date: end_ts,
-        initial_balance: dec_to_cql(effective_initial_balance)?,
-        final_balance: dec_to_cql(final_balance)?,
-        total_trades: total_trades as i32,
-        winning_trades: winning_trades as i32,
-        losing_trades: losing_trades as i32,
-        win_rate: dec_to_cql(win_rate)?,
-        profit_loss: dec_to_cql(profit_loss)?,
-        max_drawdown: dec_to_cql(max_drawdown)?,
-        sharpe_ratio: sharpe_ratio.map(dec_to_cql).transpose()?,
-        parameters: parameters_text.as_str(),
-        created_at,
-    };
+    if let Some(bot_id) = request.bot_id {
+        let insert = InsertBacktestParams {
+            user_id,
+            bot_id,
+            backtest_id,
+            backtest_name: request.backtest_name.as_str(),
+            start_date: CqlTimestamp(start_ts),
+            end_date: CqlTimestamp(end_ts),
+            initial_balance: dec_to_cql(effective_initial_balance)?,
+            final_balance: dec_to_cql(final_balance)?,
+            total_trades: total_trades as i32,
+            winning_trades: winning_trades as i32,
+            losing_trades: losing_trades as i32,
+            win_rate: dec_to_cql(win_rate)?,
+            profit_loss: dec_to_cql(profit_loss)?,
+            max_drawdown: dec_to_cql(max_drawdown)?,
+            sharpe_ratio: sharpe_ratio.map(dec_to_cql).transpose()?,
+            parameters: parameters_text.as_str(),
+            created_at: CqlTimestamp(created_at),
+        };
 
-    app_state
-        .cassandra
-        .execute_void(
-            "INSERT INTO backtest_results (user_id, bot_id, backtest_id, backtest_name, start_date, end_date, initial_balance, final_balance, total_trades, winning_trades, losing_trades, win_rate, profit_loss, max_drawdown, sharpe_ratio, parameters, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            insert,
-            Consistency::One,
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        app_state
+            .cassandra
+            .execute_void(
+                "INSERT INTO backtest_results (user_id, bot_id, backtest_id, backtest_name, start_date, end_date, initial_balance, final_balance, total_trades, winning_trades, losing_trades, win_rate, profit_loss, max_drawdown, sharpe_ratio, parameters, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                insert,
+                Consistency::One,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, backtest_id = %backtest_id, error = ?e, "create_backtest: backtest_results INSERT failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to save backtest results to the database: {}",
+                        truncate_for_user(&format!("{e:#}"), 400)
+                    ),
+                )
+            })?;
+    }
+
+    tracing::info!(
+        user = %user_id,
+        bot_id = ?request.bot_id,
+        backtest_id = %backtest_id,
+        preview = preview_mode,
+        total_trades = total_trades,
+        "create_backtest: success"
+    );
 
     lead_scoring::track_user_event_best_effort(
         &app_state,
         user_id,
         None,
         Some(format!("{:?}", user.tier).to_lowercase()),
-        "backtest_created",
+        if preview_mode { "backtest_previewed" } else { "backtest_created" },
     )
     .await;
 
     Ok(Json(build_backtest_response(
-        backtest_id,
+        if preview_mode { None } else { Some(backtest_id) },
         request.bot_id,
         request.backtest_name,
         request.start_date,
@@ -513,6 +658,7 @@ pub async fn create_backtest(
         sharpe_ratio,
         request.parameters,
         datetime_from_ms(created_at),
+        backtest_extras,
     ))
     .into_response())
 }
@@ -521,21 +667,226 @@ fn runner_config_from_parameters(
     parameters: &Value,
     default_symbol: &str,
     default_timeframe: &str,
+    request_initial_balance: f64,
 ) -> Option<HistoricalRunnerConfig> {
-    if parameters.get("bot").is_none() {
-        return None;
+    let initial_for_form_path = parameters
+        .get("backtest")
+        .and_then(|b| b.get("initial_balance"))
+        .and_then(|v| v.as_f64())
+        .unwrap_or(request_initial_balance);
+
+    // Priority 1 (most common, most permissive): the create-bot form's wrapped
+    // envelope — `{ symbol, timeframe, bot: <flat bot-creation payload>, ... }`.
+    // Build the runner config FIELD-BY-FIELD with safe extractors so we don't
+    // depend on serde's strict matching. This avoids the long history of
+    // "deserialize failed silently" bugs on this path.
+    if let Some(bot_obj) = parameters
+        .get("bot")
+        .and_then(|v| v.as_object())
+    {
+        if bot_obj.contains_key("broker") {
+            let symbol = parameters
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .or_else(|| bot_obj.get("symbol").and_then(|v| v.as_str()))
+                .unwrap_or(default_symbol)
+                .to_string();
+            let timeframe = parameters
+                .get("timeframe")
+                .and_then(|v| v.as_str())
+                .or_else(|| bot_obj.get("timeframe").and_then(|v| v.as_str()))
+                .unwrap_or(default_timeframe)
+                .to_string();
+            return Some(build_runner_config_from_bot_object(
+                bot_obj,
+                symbol,
+                timeframe,
+                initial_for_form_path,
+            ));
+        }
     }
 
-    let mut value = parameters.clone();
-    let object = value.as_object_mut()?;
-    object
-        .entry("symbol".to_string())
-        .or_insert_with(|| Value::String(default_symbol.to_string()));
-    object
-        .entry("timeframe".to_string())
-        .or_insert_with(|| Value::String(default_timeframe.to_string()));
+    // Priority 2: top-level FLAT bot-creation payload (no wrapping). Used by
+    // direct API callers that POST the same shape they'd POST to `/api/bots`.
+    if let Some(top) = parameters.as_object() {
+        if top.contains_key("broker") {
+            let symbol = top
+                .get("symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_symbol)
+                .to_string();
+            let timeframe = top
+                .get("timeframe")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_timeframe)
+                .to_string();
+            return Some(build_runner_config_from_bot_object(
+                top,
+                symbol,
+                timeframe,
+                request_initial_balance,
+            ));
+        }
+    }
 
-    serde_json::from_value(value).ok()
+    // Priority 3: a hand-written runner-config envelope from the dashboard's
+    // advanced JSON editor (e.g. with explicit `csv`, `data_dir`, `monte_carlo`
+    // overrides). Try strict serde deserialization for that case.
+    if parameters.get("bot").is_some() {
+        let mut value = parameters.clone();
+        let object = value.as_object_mut()?;
+        object
+            .entry("symbol".to_string())
+            .or_insert_with(|| Value::String(default_symbol.to_string()));
+        object
+            .entry("timeframe".to_string())
+            .or_insert_with(|| Value::String(default_timeframe.to_string()));
+        if let Some(bot_obj) = object.get_mut("bot").and_then(|v| v.as_object_mut()) {
+            bot_obj.retain(|_, v| !v.is_null());
+        }
+        match serde_json::from_value::<HistoricalRunnerConfig>(value.clone()) {
+            Ok(cfg) => return Some(cfg),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "runner_config_from_parameters: strict envelope deserialize failed; gave up"
+                );
+            }
+        }
+    }
+
+    None
+}
+
+/// Field-by-field builder. Tolerant of any input shape; missing or wrongly
+/// typed fields get sensible defaults from `HistoricalBotConfig::default()`.
+/// Used for both the create-bot form's wrapped payload and direct-API flat
+/// payloads. Replaces the earlier serde round-trip that silently failed on
+/// e.g. `indicator_config: null` or unknown enum variants.
+pub fn build_runner_config_from_bot_object_pub(
+    bot: &serde_json::Map<String, Value>,
+    symbol: String,
+    timeframe: String,
+    initial_balance: f64,
+) -> HistoricalRunnerConfig {
+    build_runner_config_from_bot_object(bot, symbol, timeframe, initial_balance)
+}
+
+fn build_runner_config_from_bot_object(
+    bot: &serde_json::Map<String, Value>,
+    symbol: String,
+    timeframe: String,
+    initial_balance: f64,
+) -> HistoricalRunnerConfig {
+    let defaults = crate::research::HistoricalBotConfig::default();
+    let mc_defaults = crate::research::MonteCarloRunSettings::default();
+    let f64_or = |key: &str, default: f64| {
+        bot.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+    };
+    let opt_f64 = |key: &str| bot.get(key).and_then(|v| v.as_f64());
+    let i32_or = |key: &str, default: i32| {
+        bot.get(key)
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32)
+            .unwrap_or(default)
+    };
+    let opt_i32 = |key: &str| {
+        bot.get(key)
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32)
+    };
+    let str_or = |key: &str, default: &str| {
+        bot.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or(default)
+            .to_string()
+    };
+    let opt_str = |key: &str| {
+        bot.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let bool_or = |key: &str, default: bool| {
+        bot.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
+    };
+    let watchlist = bot
+        .get("watchlist")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|| vec![symbol.clone()]);
+
+    let bot_cfg = crate::research::HistoricalBotConfig {
+        name: str_or("name", &defaults.name),
+        broker: str_or("broker", &defaults.broker),
+        watchlist,
+        only_best_signal: bool_or("only_best_signal", defaults.only_best_signal),
+        is_minimal: bool_or("is_minimal", defaults.is_minimal),
+        simulation_mode: bool_or("simulation_mode", defaults.simulation_mode),
+        sensitivity_buy: f64_or("sensitivity_buy", defaults.sensitivity_buy),
+        sensitivity_sell: f64_or("sensitivity_sell", defaults.sensitivity_sell),
+        threshold: f64_or("threshold", defaults.threshold),
+        quantity: f64_or("quantity", defaults.quantity),
+        position_sizing_mode: str_or("position_sizing_mode", &defaults.position_sizing_mode),
+        balance_allocation_pct: opt_f64("balance_allocation_pct"),
+        risk_per_trade_pct: opt_f64("risk_per_trade_pct"),
+        stop_loss_partial: f64_or("stop_loss_partial", defaults.stop_loss_partial),
+        stop_loss_lower_half_average: f64_or("stop_loss_lower_half_average", defaults.stop_loss_lower_half_average),
+        stop_loss_last: f64_or("stop_loss_last", defaults.stop_loss_last),
+        stop_loss_trailing_start: f64_or("stop_loss_trailing_start", defaults.stop_loss_trailing_start),
+        stop_loss_trailing_end: f64_or("stop_loss_trailing_end", defaults.stop_loss_trailing_end),
+        take_profit_partial: f64_or("take_profit_partial", defaults.take_profit_partial),
+        take_profit_lower_half_average: f64_or("take_profit_lower_half_average", defaults.take_profit_lower_half_average),
+        take_profit_last: f64_or("take_profit_last", defaults.take_profit_last),
+        take_profit_trailing_start: f64_or("take_profit_trailing_start", defaults.take_profit_trailing_start),
+        take_profit_trailing_end: f64_or("take_profit_trailing_end", defaults.take_profit_trailing_end),
+        ema_short_period: i32_or("ema_short_period", defaults.ema_short_period),
+        ema_long_period: i32_or("ema_long_period", defaults.ema_long_period),
+        bollinger_period: i32_or("bollinger_period", defaults.bollinger_period),
+        signal_period: i32_or("signal_period", defaults.signal_period),
+        tenkan_period: i32_or("tenkan_period", defaults.tenkan_period),
+        kijun_period: i32_or("kijun_period", defaults.kijun_period),
+        senkou_span_b_period: i32_or("senkou_span_b_period", defaults.senkou_span_b_period),
+        chikou_span_period: i32_or("chikou_span_period", defaults.chikou_span_period),
+        ema_exponent: f64_or("ema_exponent", defaults.ema_exponent),
+        bollinger_exponent: f64_or("bollinger_exponent", defaults.bollinger_exponent),
+        macd_exponent: f64_or("macd_exponent", defaults.macd_exponent),
+        rsi_exponent: f64_or("rsi_exponent", defaults.rsi_exponent),
+        vwap_exponent: f64_or("vwap_exponent", defaults.vwap_exponent),
+        ichimoku_exponent: f64_or("ichimoku_exponent", defaults.ichimoku_exponent),
+        selling_exponent: f64_or("selling_exponent", defaults.selling_exponent),
+        leverage: opt_i32("leverage"),
+        margin_type: opt_str("margin_type"),
+        position_side: opt_str("position_side"),
+        // For now keep the indicator-engine defaults. The form's
+        // `indicator_config` is an arbitrary JSON object that doesn't always
+        // map cleanly to `HistoricalIndicatorConfig`; honoring it correctly
+        // is a separate scoping decision.
+        indicator_config: defaults.indicator_config,
+    };
+
+    HistoricalRunnerConfig {
+        data_dir: HistoricalRunnerConfig::default().data_dir,
+        data_path: None,
+        data_timeframe: None,
+        symbol,
+        timeframe,
+        max_candles: bot.get("max_candles").and_then(|v| v.as_u64()).map(|n| n as usize),
+        csv: crate::research::HistoricalCsvConfig::default(),
+        bot: bot_cfg,
+        backtest: crate::research::BacktestRunSettings {
+            initial_balance,
+            ..crate::research::BacktestRunSettings::default()
+        },
+        monte_carlo: crate::research::MonteCarloRunSettings {
+            initial_balance,
+            ..mc_defaults
+        },
+    }
 }
 
 pub async fn get_backtest(
@@ -607,9 +958,19 @@ fn datetime_from_ms(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
 }
 
-fn dec_to_cql(value: f64) -> Result<CqlDecimal, StatusCode> {
-    let d = Decimal::from_f64(value).ok_or(StatusCode::BAD_REQUEST)?;
-    to_cassandra_decimal(&d).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+fn dec_to_cql(value: f64) -> Result<CqlDecimal, Response> {
+    let d = Decimal::from_f64(value).ok_or_else(|| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Numeric value {value} cannot be represented as a decimal."),
+        )
+    })?;
+    to_cassandra_decimal(&d).map_err(|_| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Numeric value {value} is out of range for the database."),
+        )
+    })
 }
 
 fn cql_to_f64(value: CqlDecimal) -> Result<f64, StatusCode> {
@@ -627,8 +988,8 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
         .unwrap_or(Value::Null);
 
     Ok(build_backtest_response(
-        row.backtest_id,
-        row.bot_id,
+        Some(row.backtest_id),
+        Some(row.bot_id),
         row.backtest_name,
         datetime_from_ms(row.start_date).to_rfc3339(),
         datetime_from_ms(row.end_date).to_rfc3339(),
@@ -643,13 +1004,28 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
         row.sharpe_ratio.map(cql_to_f64).transpose()?,
         parameters,
         datetime_from_ms(row.created_at),
+        BacktestExtras::default(), // legacy persisted rows don't carry the realism extras
     ))
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Realism extras populated when we have a full BacktestReport (strategy
+/// path). The DB-row → response converter and the MA-crossover fallback path
+/// pass `None` so legacy behavior is preserved.
+#[derive(Default, Clone, Copy)]
+struct BacktestExtras {
+    slippage_paid: Option<f64>,
+    funding_paid: Option<f64>,
+    stop_loss_hits: Option<u32>,
+    take_profit_hits: Option<u32>,
+    liquidations: Option<u32>,
+    bars_per_year: Option<f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_backtest_response(
-    id: Uuid,
-    bot_id: Uuid,
+    id: Option<Uuid>,
+    bot_id: Option<Uuid>,
     backtest_name: String,
     start_date: String,
     end_date: String,
@@ -664,6 +1040,7 @@ fn build_backtest_response(
     sharpe_ratio: Option<f64>,
     parameters: Value,
     created_at: DateTime<Utc>,
+    extras: BacktestExtras,
 ) -> BacktestResponse {
     let return_pct = if initial_balance > 0.0 {
         ((final_balance / initial_balance) - 1.0) * 100.0
@@ -692,6 +1069,12 @@ fn build_backtest_response(
         summary: summarize_backtest(profit_loss, return_pct, win_rate, max_drawdown),
         parameters,
         created_at,
+        slippage_paid: extras.slippage_paid,
+        funding_paid: extras.funding_paid,
+        stop_loss_hits: extras.stop_loss_hits,
+        take_profit_hits: extras.take_profit_hits,
+        liquidations: extras.liquidations,
+        bars_per_year: extras.bars_per_year,
     }
 }
 
@@ -708,131 +1091,6 @@ fn summarize_backtest(profit_loss: f64, return_pct: f64, win_rate: f64, max_draw
     )
 }
 
-fn run_ma_crossover_backtest(
-    klines: &[Kline],
-    initial_balance: f64,
-    short_window: usize,
-    long_window: usize,
-    costs: ExecutionCosts,
-) -> Option<(f64, u32, u32, u32, f64, Option<f64>)> {
-    if klines.len() < long_window + 2 || initial_balance <= 0.0 {
-        return None;
-    }
-
-    let closes: Vec<f64> = klines
-        .iter()
-        .map(|k| k.close.to_f64().unwrap_or(0.0))
-        .collect();
-    if closes.iter().any(|c| *c <= 0.0) {
-        return None;
-    }
-
-    let funding_per_step = if costs.funding_bps_per_day > 0.0 {
-        let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0, 0.99);
-        1.0 - daily
-    } else {
-        1.0
-    };
-
-    let mut cash = initial_balance;
-    let mut units = 0.0_f64;
-    let mut in_position = false;
-
-    let mut total_trades = 0_u32;
-    let mut winning_trades = 0_u32;
-    let mut losing_trades = 0_u32;
-    let mut entry_value = 0.0_f64;
-
-    let mut portfolio_values = Vec::with_capacity(closes.len());
-    let mut peak = initial_balance;
-    let mut max_drawdown = 0.0_f64;
-
-    for i in long_window..closes.len() {
-        let price = closes[i];
-
-        let short_avg = closes[i - short_window..i].iter().sum::<f64>() / short_window as f64;
-        let long_avg = closes[i - long_window..i].iter().sum::<f64>() / long_window as f64;
-
-        if short_avg > long_avg && !in_position {
-            let net_cash = costs.apply_to_notional(cash);
-            units = if price > 0.0 { net_cash / price } else { 0.0 };
-            entry_value = cash;
-            cash = 0.0;
-            in_position = true;
-            total_trades = total_trades.saturating_add(1);
-        } else if short_avg < long_avg && in_position {
-            cash = costs.apply_to_notional(units * price);
-            units = 0.0;
-            in_position = false;
-            total_trades = total_trades.saturating_add(1);
-
-            if cash >= entry_value {
-                winning_trades = winning_trades.saturating_add(1);
-            } else {
-                losing_trades = losing_trades.saturating_add(1);
-            }
-        }
-
-        if in_position && funding_per_step < 1.0 {
-            units *= funding_per_step;
-        }
-
-        let value = if in_position { units * price } else { cash };
-        peak = peak.max(value);
-        let drawdown = if peak > 0.0 {
-            (peak - value) / peak
-        } else {
-            0.0
-        };
-        max_drawdown = max_drawdown.max(drawdown);
-        portfolio_values.push(value);
-    }
-
-    let final_balance = if in_position {
-        let last_price = *closes.last()?;
-        costs.apply_to_notional(units * last_price)
-    } else {
-        cash
-    };
-
-    let mut period_returns = Vec::new();
-    for i in 1..portfolio_values.len() {
-        let prev = portfolio_values[i - 1];
-        let cur = portfolio_values[i];
-        if prev > 0.0 {
-            period_returns.push((cur / prev) - 1.0);
-        }
-    }
-
-    let sharpe_ratio = if period_returns.len() >= 2 {
-        let mean = period_returns.iter().sum::<f64>() / period_returns.len() as f64;
-        let variance = period_returns
-            .iter()
-            .map(|r| {
-                let d = r - mean;
-                d * d
-            })
-            .sum::<f64>()
-            / (period_returns.len() as f64 - 1.0);
-        let std = variance.sqrt();
-        if std > 0.0 {
-            Some((mean / std) * (252.0_f64).sqrt())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    Some((
-        final_balance,
-        total_trades,
-        winning_trades,
-        losing_trades,
-        max_drawdown,
-        sharpe_ratio,
-    ))
-}
 
 #[cfg(test)]
 fn calculate_performance_fee_from_backtest_profit(profit_loss: f64, fee_bps: i32) -> f64 {

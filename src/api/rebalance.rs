@@ -13,7 +13,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
-use scylla::value::CqlDecimal;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 use scylla::DeserializeRow;
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -42,11 +42,11 @@ struct InsertRebalancePlanParams {
     min_trade_value: CqlDecimal,
     cooldown_seconds: i32,
     is_active: bool,
-    last_rebalanced_at: Option<i64>,
-    last_check_at: Option<i64>,
+    last_rebalanced_at: Option<CqlTimestamp>,
+    last_check_at: Option<CqlTimestamp>,
     last_error: Option<String>,
-    created_at: i64,
-    updated_at: Option<i64>,
+    created_at: CqlTimestamp,
+    updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -121,7 +121,7 @@ pub async fn create_rebalance_plan(
         last_rebalanced_at: None,
         last_check_at: None,
         last_error: None,
-        created_at: now,
+        created_at: CqlTimestamp(now),
         updated_at: None,
     };
     app_state
@@ -342,12 +342,14 @@ fn row_to_response_json(row: RebalancePlanRow) -> anyhow::Result<Value> {
     let min_trade_value = from_cassandra_decimal(row.min_trade_value)?;
     let last_rebalanced_at = row
         .last_rebalanced_at
+        .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis);
     let last_check_at = row
         .last_check_at
+        .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis);
-    let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at);
-    let updated_at = row.updated_at.and_then(DateTime::<Utc>::from_timestamp_millis);
+    let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at.0);
+    let updated_at = row.updated_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis);
     Ok(json!({
         "plan_id": row.plan_id,
         "bot_id": row.bot_id,

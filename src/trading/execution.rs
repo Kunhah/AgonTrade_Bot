@@ -77,6 +77,14 @@ async fn load_credentials(
         return Ok((String::new(), String::new(), None));
     }
 
+    // Simulation bots never reach an authenticated broker call — `place_market_order`
+    // short-circuits to a synthetic OrderResponse, and `get_market_data` uses public
+    // endpoints. Skip credential loading entirely so preset/demo bots without keys
+    // don't spam "Missing API key" on every kline tick.
+    if bot.simulation_mode && bot.credential_id.is_none() && bot.api_key_encrypted.is_none() {
+        return Ok((String::new(), String::new(), None));
+    }
+
     if let Some(credential_id) = bot.credential_id {
         let vault = VaultService::new();
         let creds = vault

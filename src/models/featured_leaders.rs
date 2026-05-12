@@ -51,6 +51,162 @@ pub enum StrategyKind {
     StablecoinYield(StablecoinYieldParams),
 }
 
+/// What family of broker a strategy needs in order to actually trade.
+/// Used by the copy-from-featured-leader flow to pick a saved credential
+/// that's compatible with the leader's params (a futures strategy can't
+/// run against a Coinbase Spot key, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerClass {
+    /// Centralized spot exchange (Binance Spot, Coinbase, Kraken, KuCoin,
+    /// Bybit, MEXC, OKX, CoinEx, CoinW).
+    Spot,
+    /// Centralized derivatives venue (Binance Futures today; Bybit Futures
+    /// when added).
+    Futures,
+    /// On-chain wallet (PancakeSwap, SushiSwap, GMX V2). Authenticated by
+    /// signing with the user's wallet rather than API keys.
+    OnChain,
+}
+
+impl BrokerClass {
+    /// Return true if `broker_slug` (as returned by the brokers gRPC list
+    /// and stored on `credential_vault.broker`) belongs to this class.
+    /// Single source of truth so the matching logic doesn't drift between
+    /// the copy endpoint and any future caller.
+    pub fn matches_slug(self, broker_slug: &str) -> bool {
+        match self {
+            BrokerClass::Spot => matches!(
+                broker_slug,
+                "binance_spot"
+                    | "coinbase"
+                    | "kraken"
+                    | "kucoin"
+                    | "okx"
+                    | "bybit"
+                    | "mexc"
+                    | "coinex"
+                    | "coinw"
+            ),
+            BrokerClass::Futures => matches!(broker_slug, "binance_futures"),
+            BrokerClass::OnChain => matches!(broker_slug, "pancakeswap" | "sushiswap" | "gmx_v2"),
+        }
+    }
+
+    /// Human-readable hint surfaced in the "no compatible broker connected"
+    /// error so the dashboard can tell the user what to set up.
+    pub fn user_hint(self) -> &'static str {
+        match self {
+            BrokerClass::Spot => "Connect a spot exchange API key (Binance Spot, Coinbase, Kraken, KuCoin, OKX, Bybit, MEXC, CoinEx or CoinW) to copy this strategy.",
+            BrokerClass::Futures => "Connect a futures API key (Binance Futures) to copy this strategy.",
+            BrokerClass::OnChain => "Connect an on-chain wallet (PancakeSwap / SushiSwap / GMX V2) to copy this strategy.",
+        }
+    }
+}
+
+impl StrategyKind {
+    /// Which broker family the strategy needs. Drives credential matching
+    /// in the copy-from-featured-leader endpoint.
+    pub fn required_broker_class(&self) -> BrokerClass {
+        match self {
+            StrategyKind::SingleVenueFundingArbitrage(_)
+            | StrategyKind::CrossExchangeFundingHunter(_)
+            | StrategyKind::LeveragedTrend(_) => BrokerClass::Futures,
+            StrategyKind::StablecoinYield(_) => BrokerClass::OnChain,
+            StrategyKind::TrendFollower(_)
+            | StrategyKind::MultiAssetSwing(_)
+            | StrategyKind::BreakoutScalper(_)
+            | StrategyKind::Dca(_)
+            | StrategyKind::MomentumRotation(_)
+            | StrategyKind::MeanReversionRsi(_)
+            | StrategyKind::Grid(_)
+            | StrategyKind::SentimentSwing(_) => BrokerClass::Spot,
+        }
+    }
+
+    /// The primary trading symbol the new copy-bot should mirror. For
+    /// multi-asset strategies this is the first symbol — the rest go into
+    /// `watchlist` via `trading_symbols()`. The pairs the dashboard card
+    /// advertises (`symbol_label`) come from the leader registry; this
+    /// returns what actually gets stored on the bot row.
+    pub fn primary_symbol(&self) -> &str {
+        match self {
+            StrategyKind::SingleVenueFundingArbitrage(p) => &p.symbol,
+            StrategyKind::TrendFollower(p) => &p.symbol,
+            StrategyKind::MultiAssetSwing(p) => p.symbols.first().map(|s| s.as_str()).unwrap_or("BTCUSDT"),
+            StrategyKind::BreakoutScalper(p) => &p.symbol,
+            StrategyKind::Dca(p) => p.symbols.first().map(|s| s.as_str()).unwrap_or("BTCUSDT"),
+            StrategyKind::MomentumRotation(p) => p.universe.first().map(|s| s.as_str()).unwrap_or("BTCUSDT"),
+            StrategyKind::MeanReversionRsi(p) => &p.symbol,
+            StrategyKind::Grid(p) => &p.symbol,
+            StrategyKind::CrossExchangeFundingHunter(p) => &p.symbol,
+            StrategyKind::LeveragedTrend(p) => &p.symbol,
+            StrategyKind::SentimentSwing(p) => &p.symbol,
+            StrategyKind::StablecoinYield(_) => "USDC",
+        }
+    }
+
+    /// Full symbol list to populate `trading_bots.watchlist` so the bot
+    /// engine can run any rotation/multi-asset logic without losing the
+    /// strategy's universe.
+    pub fn trading_symbols(&self) -> Vec<String> {
+        match self {
+            StrategyKind::MultiAssetSwing(p) => p.symbols.clone(),
+            StrategyKind::Dca(p) => p.symbols.clone(),
+            StrategyKind::MomentumRotation(p) => p.universe.clone(),
+            other => vec![other.primary_symbol().to_string()],
+        }
+    }
+
+    /// Candle timeframe to use for the bot's main signal. Defaults to "1h"
+    /// for strategies whose params don't carry a timeframe (DCA picks a
+    /// daily bar, momentum rotation rebalances on a multi-day cadence).
+    pub fn primary_timeframe(&self) -> &str {
+        match self {
+            StrategyKind::TrendFollower(p) => &p.timeframe,
+            StrategyKind::MultiAssetSwing(p) => &p.timeframe,
+            StrategyKind::BreakoutScalper(p) => &p.timeframe,
+            StrategyKind::MeanReversionRsi(p) => &p.timeframe,
+            StrategyKind::Grid(p) => &p.timeframe,
+            StrategyKind::LeveragedTrend(p) => &p.timeframe,
+            StrategyKind::SentimentSwing(p) => &p.timeframe,
+            StrategyKind::Dca(_) => "1d",
+            StrategyKind::MomentumRotation(_) => "1d",
+            StrategyKind::SingleVenueFundingArbitrage(_)
+            | StrategyKind::CrossExchangeFundingHunter(_) => "8h",
+            StrategyKind::StablecoinYield(_) => "1d",
+        }
+    }
+
+    /// EMA periods to seed the bot's signal generator with. Strategies that
+    /// already specify EMAs use those; the rest get defaults that match the
+    /// strategy's broad style (slower for DCA, faster for scalpers).
+    pub fn primary_ema_periods(&self) -> (i32, i32) {
+        match self {
+            StrategyKind::TrendFollower(p) => (p.ema_short_period, p.ema_long_period),
+            StrategyKind::MultiAssetSwing(p) => (p.ema_short_period, p.ema_long_period),
+            StrategyKind::LeveragedTrend(p) => (p.ema_short_period, p.ema_long_period),
+            StrategyKind::Dca(p) => (50, p.trend_filter_ma_period.unwrap_or(200)),
+            StrategyKind::BreakoutScalper(_) => (5, 20),
+            StrategyKind::MomentumRotation(_) => (20, 50),
+            StrategyKind::MeanReversionRsi(_) => (10, 30),
+            StrategyKind::Grid(_) => (12, 26),
+            StrategyKind::SentimentSwing(_) => (12, 50),
+            StrategyKind::SingleVenueFundingArbitrage(_)
+            | StrategyKind::CrossExchangeFundingHunter(_)
+            | StrategyKind::StablecoinYield(_) => (12, 26),
+        }
+    }
+
+    /// Optional leverage knob — only futures strategies request leverage,
+    /// the rest default to None so the bot row stores spot semantics.
+    pub fn leverage(&self) -> Option<i32> {
+        match self {
+            StrategyKind::LeveragedTrend(p) => Some(p.leverage),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SingleVenueFundingArbParams {
     pub symbol: String,

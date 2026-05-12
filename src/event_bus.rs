@@ -115,7 +115,34 @@ impl EventBus {
             .get_multiplexed_async_connection()
             .await
             .context("failed to connect to Valkey")?;
-        let value = redis::cmd("XREADGROUP")
+        let value = match self
+            .xreadgroup(&mut conn, group, consumer, count, block_ms)
+            .await
+        {
+            Ok(value) => value,
+            // NOGROUP: stream or group was wiped (Valkey restart, eviction, or
+            // ensure_group failed at startup). Recreate the group and retry once
+            // instead of letting the worker spin forever logging warnings.
+            Err(err) if err.to_string().contains("NOGROUP") => {
+                self.ensure_group(group).await?;
+                self.xreadgroup(&mut conn, group, consumer, count, block_ms)
+                    .await
+                    .context("failed to read Valkey stream")?
+            }
+            Err(err) => return Err(err).context("failed to read Valkey stream"),
+        };
+        parse_stream_events(value)
+    }
+
+    async fn xreadgroup(
+        &self,
+        conn: &mut redis::aio::MultiplexedConnection,
+        group: &str,
+        consumer: &str,
+        count: usize,
+        block_ms: usize,
+    ) -> redis::RedisResult<RedisValue> {
+        redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(group)
             .arg(consumer)
@@ -126,10 +153,8 @@ impl EventBus {
             .arg("STREAMS")
             .arg(&self.stream)
             .arg(">")
-            .query_async::<RedisValue>(&mut conn)
+            .query_async::<RedisValue>(conn)
             .await
-            .context("failed to read Valkey stream")?;
-        parse_stream_events(value)
     }
 
     pub async fn ack(&self, group: &str, stream_id: &str) -> Result<()> {

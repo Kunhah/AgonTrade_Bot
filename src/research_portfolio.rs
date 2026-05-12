@@ -195,6 +195,8 @@ pub fn run_portfolio_backtest_on_klines(
         .collect::<Vec<_>>()
         .join("+");
 
+    let bars_per_year = crate::research::bars_per_year_for_timeframe(&request.timeframe);
+
     Ok(BacktestReport {
         symbol: symbol_label,
         timeframe: request.timeframe,
@@ -210,6 +212,12 @@ pub fn run_portfolio_backtest_on_klines(
         profit_loss,
         max_drawdown,
         sharpe_ratio,
+        slippage_paid: 0.0,
+        funding_paid: 0.0,
+        stop_loss_hits: 0,
+        take_profit_hits: 0,
+        liquidations: 0,
+        bars_per_year,
     })
 }
 

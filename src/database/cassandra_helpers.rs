@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use scylla::DeserializeRow;
-use scylla::value::CqlDecimal;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 use uuid::Uuid;
 
 /// Convert rust_decimal::Decimal to Cassandra Decimal
@@ -43,13 +43,13 @@ pub struct LimitOrderRow {
     pub quantity: CqlDecimal,
     pub max_slippage: CqlDecimal,
     pub status: String,
-    pub executed_at: Option<i64>,
+    pub executed_at: Option<CqlTimestamp>,
     pub execution_price: Option<CqlDecimal>,
     pub execution_quantity: Option<CqlDecimal>,
     pub error_message: Option<String>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
-    pub expires_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
+    pub expires_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -62,7 +62,7 @@ pub struct DCAStrategyRow {
     pub is_active: bool,
     pub interval_type: String,
     pub interval_value: i32,
-    pub next_execution_at: i64,
+    pub next_execution_at: CqlTimestamp,
     pub amount_per_execution: CqlDecimal,
     pub total_budget: CqlDecimal,
     pub remaining_budget: CqlDecimal,
@@ -71,11 +71,11 @@ pub struct DCAStrategyRow {
     pub failed_executions: i32,
     pub total_invested: CqlDecimal,
     pub average_buy_price: CqlDecimal,
-    pub last_execution_at: Option<i64>,
+    pub last_execution_at: Option<CqlTimestamp>,
     pub last_error: Option<String>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
-    pub expires_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
+    pub expires_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -97,9 +97,9 @@ pub struct PortfolioHoldingRow {
     pub wallet_address: Option<String>,
     pub exchange_name: Option<String>,
     pub protocol_name: Option<String>,
-    pub last_synced_at: i64,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub last_synced_at: CqlTimestamp,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -113,9 +113,9 @@ pub struct PortfolioSourceRow {
     pub protocol_name: Option<String>,
     pub api_key: Option<String>,
     pub api_secret: Option<String>,
-    pub last_synced_at: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub last_synced_at: Option<CqlTimestamp>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -142,8 +142,8 @@ pub struct PortfolioOnChainInvestmentRow {
     pub wallet_address: Option<String>,
     pub tx_hash: Option<String>,
     pub notes: Option<String>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -167,10 +167,10 @@ pub struct CopyTradingConfigRow {
     pub successful_copies: i32,
     pub failed_copies: i32,
     pub total_profit_loss: CqlDecimal,
-    pub last_copied_at: Option<i64>,
-    pub last_source_trade_at: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub last_copied_at: Option<CqlTimestamp>,
+    pub last_source_trade_at: Option<CqlTimestamp>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -182,7 +182,7 @@ pub struct CopyTradeSignalRow {
     pub symbol: String,
     pub side: String,
     pub quantity: CqlDecimal,
-    pub created_at: i64,
+    pub created_at: CqlTimestamp,
     pub processed: bool,
 }
 
@@ -195,7 +195,7 @@ pub struct SniperSignalRow {
     pub symbol: String,
     pub side: String,
     pub quantity: CqlDecimal,
-    pub created_at: i64,
+    pub created_at: CqlTimestamp,
     pub processed: bool,
 }
 
@@ -211,8 +211,8 @@ pub struct TradeTaskRow {
     pub quantity: CqlDecimal,
     pub status: String,
     pub error_message: Option<String>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -245,9 +245,9 @@ pub struct SniperConfigRow {
     pub successful_snipes: i32,
     pub failed_snipes: i32,
     pub total_profit_loss: CqlDecimal,
-    pub last_snipe_at: Option<i64>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub last_snipe_at: Option<CqlTimestamp>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -264,8 +264,8 @@ pub struct UserRow {
     pub max_online_backtests: i32,
     pub amount_online_backtests: i32,
     pub reset_timestamp: i64,
-    pub created_at: i64,
-    pub updated_at: i64,
+    pub created_at: CqlTimestamp,
+    pub updated_at: CqlTimestamp,
     pub is_active: bool,
 }
 
@@ -288,8 +288,8 @@ pub struct PortfolioHoldingOverrideRow {
     pub holding_id: Uuid,
     pub notes: Option<String>,
     pub hidden: Option<bool>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
 
 #[derive(Debug, Clone, DeserializeRow)]
@@ -306,9 +306,9 @@ pub struct RebalancePlanRow {
     pub min_trade_value: CqlDecimal,
     pub cooldown_seconds: i32,
     pub is_active: bool,
-    pub last_rebalanced_at: Option<i64>,
-    pub last_check_at: Option<i64>,
+    pub last_rebalanced_at: Option<CqlTimestamp>,
+    pub last_check_at: Option<CqlTimestamp>,
     pub last_error: Option<String>,
-    pub created_at: i64,
-    pub updated_at: Option<i64>,
+    pub created_at: CqlTimestamp,
+    pub updated_at: Option<CqlTimestamp>,
 }
