@@ -2166,7 +2166,9 @@ pub async fn update_bot(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
+    // BotOwnerRow has 6 fields — scylla's DeserializeRow requires SELECTed
+    // columns to match the struct's field count and order.
+    let select_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)
@@ -2464,12 +2466,17 @@ pub async fn start_bot(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
-    let select_q = "SELECT user_id, is_active, org_id FROM trading_bots WHERE id = ?";
+    // BotOwnerRow has 6 fields — scylla's DeserializeRow requires SELECTed
+    // columns to match the struct's field count and order.
+    let select_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
     let rows: Vec<BotOwnerRow> = app_state
         .cassandra
         .execute_typed(select_q, (bot_id,), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(error = %e, bot_id = %bot_id, "start_bot: cassandra select owner failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let owner_row = match rows.into_iter().next() {
         Some(r) => r,
@@ -2491,7 +2498,15 @@ pub async fn start_bot(
         .auth_service
         .get_effective_limits_for_user(owner_row.user_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(
+                error = ?e,
+                bot_id = %bot_id,
+                user_id = %owner_row.user_id,
+                "start_bot: get_effective_limits_for_user failed",
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     let limit = tier_limits.active_bots as i32;
     let count_q = "SELECT COUNT(*) as count FROM trading_bots WHERE user_id = ? AND is_active = true ALLOW FILTERING";
 
@@ -2499,7 +2514,15 @@ pub async fn start_bot(
         .cassandra
         .execute_typed(count_q, (owner_row.user_id,), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(
+                error = %e,
+                bot_id = %bot_id,
+                user_id = %owner_row.user_id,
+                "start_bot: cassandra count active bots failed",
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let active_count = rows.first().map(|r| r.count).unwrap_or(0);
 
