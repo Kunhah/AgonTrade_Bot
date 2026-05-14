@@ -18,6 +18,23 @@ fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
         .and_then(|s| s.parse().ok())
 }
 
+/// Binance REST returns errors as HTTP-200 JSON of the shape
+/// `{"code":-1234,"msg":"…"}`. Surface them as `Err` instead of letting them
+/// flow through as a phantom success.
+fn binance_check_error(response: &Value) -> BrokerResult<()> {
+    if let Some(code) = response.get("code").and_then(Value::as_i64) {
+        // Success bodies omit `code`; informational payloads use 200.
+        if code != 200 {
+            let msg = response
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("Binance Futures error {code}: {msg}").into());
+        }
+    }
+    Ok(())
+}
+
 fn split_compact_symbol(symbol: &str) -> (Option<String>, Option<String>) {
     const QUOTES: [&str; 11] = [
         "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
@@ -269,22 +286,47 @@ impl Broker for BinanceFuturesBroker {
             params.insert("stopPrice".to_string(), stop_price.to_string());
         }
 
+        // Binance Futures requires timeInForce on LIMIT and STOP variants.
+        if matches!(
+            order.order_type,
+            OrderType::Limit | OrderType::StopLimit
+        ) {
+            params.insert(
+                "timeInForce".to_string(),
+                match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                    TimeInForce::GTC => "GTC".to_string(),
+                    TimeInForce::IOC => "IOC".to_string(),
+                    TimeInForce::FOK => "FOK".to_string(),
+                },
+            );
+        }
+
         // The trading API will already have called set_leverage / set_margin_mode
         // beforehand for derivatives — but we accept either flow.
 
         let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
+
+        let order_id = response
+            .get("orderId")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        if order_id.is_empty() {
+            return Err("Binance Futures place_order ack had empty orderId".into());
+        }
 
         let executed_price = parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO);
         let execution_fee_cost = self
-            .fetch_order_fee_cost(&order.symbol, &response.get("orderId").map(|v| v.to_string()).unwrap_or_default(), executed_price)
+            .fetch_order_fee_cost(&order.symbol, &order_id, executed_price)
             .await
             .ok();
 
         Ok(OrderResponse {
-            id: response
-                .get("orderId")
-                .map(|v| v.to_string())
-                .unwrap_or_default(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
@@ -303,7 +345,8 @@ impl Broker for BinanceFuturesBroker {
         params.insert("symbol".to_string(), symbol.to_string());
         params.insert("orderId".to_string(), order_id.to_string());
 
-        self.signed_request("order", &mut params).await?;
+        let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
         Ok(())
     }
 
@@ -313,6 +356,7 @@ impl Broker for BinanceFuturesBroker {
         params.insert("orderId".to_string(), order_id.to_string());
 
         let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
 
         let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
             "SELL" => OrderSide::Sell,

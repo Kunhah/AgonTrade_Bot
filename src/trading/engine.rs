@@ -883,7 +883,14 @@ impl TradingEngine {
         if !state.initialized {
             let actions = grid::bootstrap(&mut state, &cfg, current_price);
             self.bot_cache.set_grid_state(&bot.id, &state).await?;
-            self.apply_grid_actions(bot, &mut state, actions).await;
+            self.apply_grid_actions(
+                bot,
+                &mut state,
+                actions,
+                cfg.price_scale,
+                cfg.quantity_scale,
+            )
+            .await;
             self.bot_cache.set_grid_state(&bot.id, &state).await?;
             return Ok(());
         }
@@ -891,7 +898,14 @@ impl TradingEngine {
         // Poll every Open order; treat status == Filled as a fill event.
         let pending_followups = self.poll_and_record_fills(bot, &mut state).await;
         if !pending_followups.is_empty() {
-            self.apply_grid_actions(bot, &mut state, pending_followups).await;
+            self.apply_grid_actions(
+                bot,
+                &mut state,
+                pending_followups,
+                cfg.price_scale,
+                cfg.quantity_scale,
+            )
+            .await;
         }
         self.bot_cache.set_grid_state(&bot.id, &state).await?;
         Ok(())
@@ -905,6 +919,8 @@ impl TradingEngine {
         bot: &TradingBot,
         state: &mut GridState,
         actions: Vec<GridAction>,
+        price_scale: Option<u32>,
+        quantity_scale: Option<u32>,
     ) {
         for action in actions {
             match action {
@@ -913,13 +929,54 @@ impl TradingEngine {
                         GridSide::Buy => crate::brokers::traits::OrderSide::Buy,
                         GridSide::Sell => crate::brokers::traits::OrderSide::Sell,
                     };
+                    // Snap to the venue's tick if configured, so the price
+                    // satisfies PRICE_FILTER. Maker rounding keeps the limit
+                    // safely on the passive side of the touch.
+                    let send_price = match price_scale {
+                        Some(scale) => crate::brokers::symbols::round_price_to_tick(
+                            price,
+                            scale,
+                            order_side,
+                            crate::brokers::symbols::OrderRole::Maker,
+                        ),
+                        None => price,
+                    };
+                    // Snap qty down to the venue's LOT_SIZE step. ToZero is
+                    // critical: rust_decimal division produces scale=28 strings
+                    // that trip Binance's -1100 ("illegal characters") and
+                    // -1013 ("LOT_SIZE"); rounding UP could also overshoot
+                    // available balance.
+                    let send_quantity = match quantity_scale {
+                        Some(scale) => quantity.round_dp_with_strategy(
+                            scale,
+                            rust_decimal::RoundingStrategy::ToZero,
+                        ),
+                        None => quantity,
+                    };
+                    if send_quantity <= Decimal::ZERO {
+                        if let Some(entry) = state.orders.iter_mut().rev().find(|o| {
+                            o.level_index == level_index
+                                && o.side == side
+                                && o.status == GridOrderStatus::Pending
+                        }) {
+                            entry.status = GridOrderStatus::Canceled;
+                        }
+                        tracing::warn!(
+                            "grid bot {} skipping {:?} at {}: rounded quantity {} <= 0",
+                            bot.id,
+                            side,
+                            send_price,
+                            send_quantity
+                        );
+                        continue;
+                    }
                     let result = crate::trading::execution::place_limit_order_for_bot(
                         &self.cassandra,
                         bot.user_id,
                         bot.id,
                         order_side,
-                        price,
-                        quantity,
+                        send_price,
+                        send_quantity,
                     )
                     .await;
                     // Find the most recent matching pending entry for this level+side and
@@ -941,12 +998,37 @@ impl TradingEngine {
                             }
                             Err(err) => {
                                 entry.status = GridOrderStatus::Canceled;
+                                let reason = err.to_string();
                                 tracing::warn!(
-                                    "grid bot {} failed to place {:?} at {}: {err:?}",
+                                    "grid bot {} failed to place {:?} at {}: {reason}",
                                     bot.id,
                                     side,
-                                    price
+                                    send_price,
                                 );
+                                // Surface the venue's actual rejection reason on
+                                // the order lifecycle log so the dashboard can
+                                // show *why* (e.g. PRICE_FILTER, LOT_SIZE,
+                                // insufficient balance) instead of a bare
+                                // "canceled".
+                                let lifecycle =
+                                    crate::observability::audit::OrderLifecycleService::new();
+                                let _ = lifecycle
+                                    .record_event(
+                                        bot.user_id,
+                                        bot.org_id,
+                                        &format!("grid-{}-{}", bot.id, level_index),
+                                        "rejected",
+                                        Some(&reason),
+                                        serde_json::json!({
+                                            "bot_id": bot.id.to_string(),
+                                            "symbol": bot.symbol,
+                                            "side": format!("{:?}", side).to_lowercase(),
+                                            "price": send_price.to_string(),
+                                            "quantity": send_quantity.to_string(),
+                                            "level_index": level_index,
+                                        }),
+                                    )
+                                    .await;
                             }
                         }
                     }

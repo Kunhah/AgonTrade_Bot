@@ -273,7 +273,17 @@ impl Broker for MexcBroker {
                 _ => "LIMIT".to_string(),
             },
         );
-        params.insert("timeInForce".to_string(), "IOC".to_string());
+        // LIMIT orders need a TIF; MARKET orders ignore it. Map from caller
+        // intent instead of hardcoding IOC, which silently turned every grid
+        // GTC into an immediate-or-cancel.
+        if !matches!(order.order_type, OrderType::Market) {
+            let tif = match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                TimeInForce::GTC => "GTC",
+                TimeInForce::IOC => "IOC",
+                TimeInForce::FOK => "FOK",
+            };
+            params.insert("timeInForce".to_string(), tif.to_string());
+        }
         params.insert("quantity".to_string(), order.quantity.to_string());
         if let Some(price) = order.price {
             params.insert("price".to_string(), price.to_string());
@@ -285,13 +295,24 @@ impl Broker for MexcBroker {
         // MEXC's POST /api/v3/order returns the filled state synchronously
         // for IOC; using `executedQty` here is what gives the adapter an
         // accurate fill amount instead of a silent zero.
+        let order_id = response
+            .get("orderId")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if order_id.is_empty() {
+            return Err("MEXC place_order ack had empty orderId".into());
+        }
         let executed_price = mexc_decimal(&response, "price").max(order.price.unwrap_or(Decimal::ZERO));
         let execution_fee_cost = self
-            .fetch_order_fee_cost(&order.symbol, &response["orderId"].to_string(), executed_price)
+            .fetch_order_fee_cost(&order.symbol, &order_id, executed_price)
             .await
             .ok();
         Ok(OrderResponse {
-            id: response["orderId"].to_string(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
@@ -328,8 +349,16 @@ impl Broker for MexcBroker {
             .fetch_order_fee_cost(symbol, order_id, executed_price)
             .await
             .ok();
+        let returned_id = response
+            .get("orderId")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| order_id.to_string());
         Ok(OrderResponse {
-            id: response["orderId"].to_string(),
+            id: returned_id,
             symbol: symbol.to_string(),
             side: match response["side"].as_str() {
                 Some("SELL") => OrderSide::Sell,

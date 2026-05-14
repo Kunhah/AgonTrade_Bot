@@ -6,6 +6,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rand::{Rng, RngExt};
+use rayon::prelude::*;
 use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
 use scylla::{DeserializeRow, statement::Consistency, value::{CqlDecimal, CqlTimestamp}};
 use serde::{Deserialize, Serialize};
@@ -1317,57 +1318,63 @@ fn run_monte_carlo(
 
     let trades_per_step = trades_per_step.max(0.0);
     let funding_interval_days: f64 = 8.0 / 24.0; // 8h
-    let mut rng = rand::rng();
-    let mut finals = Vec::with_capacity(iterations);
-    let mut max_drawdowns = Vec::with_capacity(iterations);
 
-    for _ in 0..iterations {
-        let mut balance = initial_balance;
-        let mut peak = initial_balance;
-        let mut worst_dd = 0.0_f64;
-        let mut funding_accum_days = 0.0_f64;
+    // Iterations are fully independent: each owns its balance trajectory,
+    // its drawdown peak, and its RNG. Rayon's work-stealing pool collects
+    // (final_balance, worst_dd) pairs and we unzip afterwards. `rand::rng()`
+    // returns the per-thread RNG, so we instantiate one inside each task
+    // rather than sharing a single rng across threads.
+    let (finals, max_drawdowns): (Vec<f64>, Vec<f64>) = (0..iterations)
+        .into_par_iter()
+        .map(|_| {
+            let mut rng = rand::rng();
+            let mut balance = initial_balance;
+            let mut peak = initial_balance;
+            let mut worst_dd = 0.0_f64;
+            let mut funding_accum_days = 0.0_f64;
 
-        for _ in 0..steps {
-            // Fat-tailed shock: Student-t with `df` degrees of freedom,
-            // rescaled to unit variance so sigma keeps its meaning as the
-            // std-dev of the per-step log return.
-            let z = crate::research::student_t_sample(&mut rng, student_t_df);
-            balance *= (mu_log + sigma_log * z).exp();
+            for _ in 0..steps {
+                // Fat-tailed shock: Student-t with `df` degrees of freedom,
+                // rescaled to unit variance so sigma keeps its meaning as the
+                // std-dev of the per-step log return.
+                let z = crate::research::student_t_sample(&mut rng, student_t_df);
+                balance *= (mu_log + sigma_log * z).exp();
 
-            // Discrete per-trade cost events. trades_per_step can be < 1
-            // (probability of trading this step) or > 1 (number of trades to
-            // execute this step).
-            let mut remaining = trades_per_step;
-            while remaining >= 1.0 {
-                balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
-                remaining -= 1.0;
-            }
-            if remaining > 0.0 && rng.random::<f64>() < remaining {
-                balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
-            }
+                // Discrete per-trade cost events. trades_per_step can be < 1
+                // (probability of trading this step) or > 1 (number of trades to
+                // execute this step).
+                let mut remaining = trades_per_step;
+                while remaining >= 1.0 {
+                    balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
+                    remaining -= 1.0;
+                }
+                if remaining > 0.0 && rng.random::<f64>() < remaining {
+                    balance = apply_trade_cost(balance, costs.rate, costs.gas_cost_quote, 1.0);
+                }
 
-            // Funding charged at 8h boundaries. Accumulate days until we cross
-            // the next interval, then pay one interval's worth.
-            if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
-                funding_accum_days += days_per_step;
-                while funding_accum_days >= funding_interval_days {
-                    let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0_f64, 0.99_f64);
-                    let mult = (1.0 - daily).powf(funding_interval_days);
-                    balance *= mult;
-                    funding_accum_days -= funding_interval_days;
+                // Funding charged at 8h boundaries. Accumulate days until we cross
+                // the next interval, then pay one interval's worth.
+                if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
+                    funding_accum_days += days_per_step;
+                    while funding_accum_days >= funding_interval_days {
+                        let daily =
+                            (costs.funding_bps_per_day / 10_000.0).clamp(0.0_f64, 0.99_f64);
+                        let mult = (1.0 - daily).powf(funding_interval_days);
+                        balance *= mult;
+                        funding_accum_days -= funding_interval_days;
+                    }
+                }
+
+                balance = balance.max(1e-9);
+                peak = peak.max(balance);
+                if peak > 0.0 {
+                    worst_dd = worst_dd.max((peak - balance) / peak);
                 }
             }
 
-            balance = balance.max(1e-9);
-            peak = peak.max(balance);
-            if peak > 0.0 {
-                worst_dd = worst_dd.max((peak - balance) / peak);
-            }
-        }
-
-        finals.push(balance);
-        max_drawdowns.push(worst_dd);
-    }
+            (balance, worst_dd)
+        })
+        .unzip();
 
     let final_avg = finals.iter().sum::<f64>() / finals.len() as f64;
     let final_std = if finals.len() > 1 {

@@ -333,6 +333,7 @@ pub fn create_router(
             "/api/orders/{order_id}/lifecycle",
             get(audit::get_order_lifecycle),
         )
+        .route("/api/bots/{bot_id}/orders", get(audit::list_bot_orders))
         // Organization endpoints
         .route("/api/orgs", post(orgs::create_org))
         .route("/api/orgs", get(orgs::list_orgs))

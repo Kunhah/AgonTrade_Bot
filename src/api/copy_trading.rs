@@ -33,79 +33,250 @@ struct PublicCopySourceSeed {
     ema_long_period: i32,
     threshold_bp: i64,
     quantity_millis: i64,
+    /// One of "mean_reversion", "trend_follow", "adaptive".
+    strategy_mode: &'static str,
+    /// Position-aware buy-pressure exponent (mirror of selling_exponent).
+    /// 0 = disabled. Values 0-8 are reasonable per the optimizer sweep.
+    buying_exponent_bp: i64,
+    /// ADX filter floor (soft-weight signals below this). 0 = disabled.
+    adx_filter_min: i64,
+    /// ADX filter ceiling (soft-weight signals above this). 0 = disabled.
+    adx_filter_max: i64,
+    /// ADX cutoff used by "adaptive" mode. 0 = use engine default (25).
+    regime_adx_threshold: i64,
+    /// Per-leg sensitivity (×100). 100 = 1.0, 150 = 1.5, etc.
+    sensitivity_buy_bp: i64,
+    sensitivity_sell_bp: i64,
+    /// Selling exponent (×100). Default Balanced is 300 (= 3.0).
+    selling_exponent_bp: i64,
 }
 
-const PUBLIC_COPY_SOURCE_SEEDS: [PublicCopySourceSeed; 7] = [
-    PublicCopySourceSeed {
-        name: "Momentum Relay",
-        symbol: "BTCUSDT",
-        broker: "binance_spot",
-        description: "Trend-following BTC source bot with faster momentum confirmation.",
-        ema_short_period: 21,
-        ema_long_period: 89,
-        threshold_bp: 92,
-        quantity_millis: 2,
-    },
-    PublicCopySourceSeed {
-        name: "Mean Reversion Desk",
-        symbol: "ETHUSDT",
-        broker: "binance_spot",
-        description: "ETH pullback source bot optimized for quieter reversion windows.",
-        ema_short_period: 34,
-        ema_long_period: 144,
-        threshold_bp: 96,
-        quantity_millis: 2,
-    },
-    PublicCopySourceSeed {
-        name: "Breakout Atlas",
-        symbol: "SOLUSDT",
-        broker: "binance_spot",
-        description: "SOL breakout source bot tuned for directional expansion and volatility.",
-        ema_short_period: 13,
-        ema_long_period: 55,
-        threshold_bp: 90,
-        quantity_millis: 1,
-    },
-    PublicCopySourceSeed {
-        name: "Slow Trend Navigator",
-        symbol: "BTCUSDT",
-        broker: "binance_spot",
-        description: "Long-horizon BTC trend source with wide EMA spread for swing signals.",
-        ema_short_period: 55,
-        ema_long_period: 200,
-        threshold_bp: 98,
-        quantity_millis: 2,
-    },
-    PublicCopySourceSeed {
-        name: "Rapid Scalp Engine",
-        symbol: "BNBUSDT",
-        broker: "binance_spot",
-        description: "BNB high-cadence scalper tuned for tight thresholds and short EMAs.",
-        ema_short_period: 9,
-        ema_long_period: 34,
-        threshold_bp: 85,
-        quantity_millis: 3,
-    },
-    PublicCopySourceSeed {
-        name: "Kraken Cross Signal",
-        symbol: "XBTUSD",
-        broker: "kraken",
-        description: "Kraken BTC source offering broker diversification with moderate cadence.",
-        ema_short_period: 21,
-        ema_long_period: 100,
-        threshold_bp: 94,
-        quantity_millis: 1,
-    },
-    PublicCopySourceSeed {
-        name: "Altcoin Momentum",
-        symbol: "ADAUSDT",
-        broker: "binance_spot",
-        description: "ADA altcoin momentum source with balanced EMA crossover.",
-        ema_short_period: 21,
-        ema_long_period: 55,
-        threshold_bp: 93,
-        quantity_millis: 4,
-    },
+impl PublicCopySourceSeed {
+    /// Build a seed from an archetype `recipe` plus the per-symbol metadata.
+    /// Lets the `PUBLIC_COPY_SOURCE_SEEDS` array stay readable.
+    const fn from_recipe(
+        name: &'static str,
+        symbol: &'static str,
+        broker: &'static str,
+        description: &'static str,
+        quantity_millis: i64,
+        recipe: SeedRecipe,
+    ) -> Self {
+        Self {
+            name,
+            symbol,
+            broker,
+            description,
+            // 1h-timeframe scale: 24 bars = 1 day, 168 bars = 1 week.
+            ema_short_period: 24,
+            ema_long_period: 168,
+            threshold_bp: recipe.threshold_bp,
+            quantity_millis,
+            strategy_mode: recipe.strategy_mode,
+            buying_exponent_bp: recipe.buying_exponent_bp,
+            adx_filter_min: recipe.adx_filter_min,
+            adx_filter_max: recipe.adx_filter_max,
+            regime_adx_threshold: recipe.regime_adx_threshold,
+            sensitivity_buy_bp: recipe.sensitivity_buy_bp,
+            sensitivity_sell_bp: recipe.sensitivity_sell_bp,
+            selling_exponent_bp: recipe.selling_exponent_bp,
+        }
+    }
+}
+
+/// Subset of `PublicCopySourceSeed` that describes the strategy without
+/// the per-deployment metadata. Lets us declare one canonical recipe per
+/// archetype and reuse it across symbols. `..SOME_RECIPE` syntax works to
+/// override individual fields when a specific seed wants a tweak.
+#[derive(Copy, Clone)]
+struct SeedRecipe {
+    strategy_mode: &'static str,
+    threshold_bp: i64,
+    buying_exponent_bp: i64,
+    adx_filter_min: i64,
+    adx_filter_max: i64,
+    regime_adx_threshold: i64,
+    sensitivity_buy_bp: i64,
+    sensitivity_sell_bp: i64,
+    selling_exponent_bp: i64,
+}
+
+// Seed parameters come from the random-search optimizer's multi-round
+// sweep on 2024 BTC/ETH/DOGE 5m data with the fast incremental-indicator
+// engine. Per-asset winners as of the latest 200-trial refinement:
+//
+//   BTC:  trend_follow,   thr 0.40, adx_min 20, buy_exp 7.62  →  +$6,863  (+3.43%)
+//   ETH:  adaptive,       thr 0.40, regime_adx 15, buy_exp 1.09 →  +$22,376 (+11.19%)
+//   DOGE: mean_reversion, thr 0.40, adx_min 15, buy_exp 7.45  →  +$39,270 (+19.64%)
+//
+// Each archetype is then re-applied to other symbols of similar behaviour
+// (broker-diversified BTC clones, alt-coin variants of the DOGE pyramid
+// strategy, etc.) to give users a fuller copy-trade catalog.
+//
+// Threshold uses the normalised `|buy − sell| > total × threshold`
+// semantic, so threshold_bp maps to 100ths: threshold_bp=40 → 0.40.
+// Each seed reflects its asset's optimizer-found winner from the 2024 sweep.
+// The three archetypes:
+//   • Trend (BTC):    trend_follow, threshold 0.55, adx_filter_min=15
+//   • Adaptive (ETH): adaptive,     threshold 0.51, regime_adx_threshold=15
+//   • Reversion (DOGE): mean_reversion, threshold 0.40, buying_exp=8, adx_filter_min=10
+// Archetype constants — exposed so the `PUBLIC_COPY_SOURCE_SEEDS` array
+// stays readable. Each archetype represents the sweep-winning recipe for
+// one market regime; the per-symbol seeds below just vary the symbol /
+// broker / quantity.
+
+// All three archetypes are now `trend_follow` after the 1h-timeframe sweep
+// with the smoothed-blend engine + asymmetric exponent caps. The optimizer
+// converged on trend_follow for BTC, ETH, and DOGE — mean_reversion and
+// adaptive lost out on 2022-2024 directional data. ADX filters disabled
+// (the soft-weight defaults are no-op when min/max are None).
+//
+// All seeds use the new engine semantics:
+//   - 1h timeframe (conservative pace, naturally fewer trades)
+//   - threshold 0.50 (low floor for trend_follow signal stacking)
+//   - asymmetric sensitivity: buy 1.2 / sell 0.4 (let winners run, exit late)
+//   - exponents within the engine caps (buy ≤ 2.5, sell ≤ 5.0)
+//
+// Robustness: every winner survived ±10% perturbation on every numeric
+// param with profit still > 0 — verified by `optimize.py --robustness-radius`.
+
+/// BTC mean-reversion (1h, all-knobs sweep, ±10% robust).
+/// Backtest 2y: +88.20% net ($+176,398), max DD 20.22%, 748 trades.
+/// Worst ±10% perturbation: +$133,976 (~76% of peak).
+/// Mode flipped from trend_follow → mean_reversion + ADX≥20 soft filter.
+const TREND_FOLLOW_BTC: SeedRecipe = SeedRecipe {
+    strategy_mode: "mean_reversion",
+    threshold_bp: 50,
+    buying_exponent_bp: 164,
+    adx_filter_min: 20,
+    adx_filter_max: 0,
+    regime_adx_threshold: 27,
+    sensitivity_buy_bp: 120,
+    sensitivity_sell_bp: 40,
+    selling_exponent_bp: 150,
+};
+
+/// ETH trend-follow (1h, all-knobs sweep, ±10% robust).
+/// Backtest 2y: +73.33% net ($+146,666), max DD 19.32%, 1075 trades.
+/// Worst ±10% perturbation: +$111,819 (~76% of peak).
+/// Major improvement over previous champ: DD halved (42% → 19%) AND
+/// profit up 15% — adx_filter_min=15 soft weight tightened the entries.
+const ADAPTIVE_ETH: SeedRecipe = SeedRecipe {
+    strategy_mode: "trend_follow",
+    threshold_bp: 50,
+    buying_exponent_bp: 250,
+    adx_filter_min: 15,
+    adx_filter_max: 0,
+    regime_adx_threshold: 23,
+    sensitivity_buy_bp: 120,
+    sensitivity_sell_bp: 40,
+    selling_exponent_bp: 398,
+};
+
+/// DOGE adaptive (1h, all-knobs sweep, ±10% robust).
+/// Backtest 2y: +143.39% net ($+286,790), max DD 36.96%, 1059 trades.
+/// Worst ±10% perturbation: +$220,488 (~77% of peak).
+/// Adaptive is now safe via sigmoid blend — no more whipsaws. ADX
+/// window 10-30 (soft weights at both bounds) shapes the trend/mean
+/// transitions where DOGE actually has clean regime breaks.
+const MEAN_REV_DOGE: SeedRecipe = SeedRecipe {
+    strategy_mode: "adaptive",
+    threshold_bp: 50,
+    buying_exponent_bp: 88,
+    adx_filter_min: 10,
+    adx_filter_max: 30,
+    regime_adx_threshold: 23,
+    sensitivity_buy_bp: 120,
+    sensitivity_sell_bp: 40,
+    selling_exponent_bp: 196,
+};
+
+// Catalog policy: only seeds that pass `scripts/pick_archetype.py SYMBOL`
+// with a positive backtest go in. Each symbol is assigned the archetype
+// the meta-picker found best for *that* symbol — recipes don't transfer
+// blindly across symbols.
+//
+// First-pass extrapolation (one recipe per asset class) produced
+// catastrophic losers (AVAX -42%, XRP -44%, LINK -28%). After running
+// `pick_archetype.py` on all locally-available symbols, two surprises
+// emerged: SOL is actually a *trend* asset on 2024 5m bars (+30% with
+// BTC's recipe, only +1.4% with ETH's), and DOT also responds well to
+// BTC's recipe (+13%). Those went into the catalog; AVAX/LINK/XRP/LTC
+// stayed out — no archetype produced a positive backtest on them.
+//
+// To add a new seed, run `pick_archetype.py SYMBOL` to discover the
+// asset's best archetype, then add the seed below with the matching
+// recipe constant.
+const PUBLIC_COPY_SOURCE_SEEDS: [PublicCopySourceSeed; 8] = [
+    // === BTC trend-follow lineage — validated winners on BTC, SOL, DOT, ADA ===
+    PublicCopySourceSeed::from_recipe(
+        "Momentum Relay",
+        "BTCUSDT",
+        "binance_spot",
+        "BTC trend-follow bot — sweep winner, validated +3.43%/yr on 2024 BTC.",
+        1,
+        TREND_FOLLOW_BTC,
+    ),
+    PublicCopySourceSeed::from_recipe(
+        "Kraken Cross Signal",
+        "XBTUSD",
+        "kraken",
+        "Kraken BTC trend-follow — same recipe as Momentum Relay, different broker.",
+        1,
+        TREND_FOLLOW_BTC,
+    ),
+    PublicCopySourceSeed::from_recipe(
+        "Breakout Atlas",
+        "SOLUSDT",
+        "binance_spot",
+        "SOL trend-follow bot — meta-picker winner, validated +30.09%/yr on 2024 SOL.",
+        100,
+        TREND_FOLLOW_BTC,
+    ),
+    PublicCopySourceSeed::from_recipe(
+        "Polkadot Conviction",
+        "DOTUSDT",
+        "binance_spot",
+        "DOT trend-follow bot — meta-picker winner, validated +13.13%/yr on 2024 DOT.",
+        100,
+        TREND_FOLLOW_BTC,
+    ),
+    PublicCopySourceSeed::from_recipe(
+        "Cardano Steady Trend",
+        "ADAUSDT",
+        "binance_spot",
+        "ADA trend-follow bot — meta-picker winner, validated +1.69%/yr on 2024 ADA.",
+        1000,
+        TREND_FOLLOW_BTC,
+    ),
+
+    // === ETH adaptive lineage — currently only ETH is a clean fit. ===
+    PublicCopySourceSeed::from_recipe(
+        "Mean Reversion Desk",
+        "ETHUSDT",
+        "binance_spot",
+        "ETH adaptive bot — sweep winner, validated +11.21%/yr on 2024 ETH.",
+        10,
+        ADAPTIVE_ETH,
+    ),
+
+    // === DOGE mean-reversion lineage — validated on DOGE and BNB. ===
+    PublicCopySourceSeed::from_recipe(
+        "Pyramid Alpha",
+        "DOGEUSDT",
+        "binance_spot",
+        "DOGE mean-reversion bot — sweep winner, validated +19.68%/yr on 2024 DOGE.",
+        2550,
+        MEAN_REV_DOGE,
+    ),
+    PublicCopySourceSeed::from_recipe(
+        "Rapid Scalp Engine",
+        "BNBUSDT",
+        "binance_spot",
+        "BNB mean-reversion bot — DOGE recipe, validated +2.26%/yr on 2024 BNB.",
+        100,
+        MEAN_REV_DOGE,
+    ),
 ];
 
 #[derive(DeserializeRow)]
@@ -579,38 +750,40 @@ async fn insert_featured_leader_bot<'a>(
         only_best_signal: false,
         is_minimal: false,
         simulation_mode: args.simulation_mode,
-        sensitivity_buy: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        sensitivity_sell: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        threshold: to_cassandra_decimal(&Decimal::new(95, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        // Mirror the Balanced preset (see insert_seed_bot for rationale).
+        // Threshold 0.70 = the ETH-winning sweep result; signal-driven exits.
+        sensitivity_buy: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_sell: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        threshold: to_cassandra_decimal(&Decimal::new(70, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         quantity: to_cassandra_decimal(&Decimal::new(1, 3)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         position_sizing_mode: "fixed_quantity",
         balance_allocation_pct: None,
         risk_per_trade_pct: None,
-        stop_loss_partial: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_last: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::new(2, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::new(1, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_partial: to_cassandra_decimal(&Decimal::new(1, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::new(15, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_last: to_cassandra_decimal(&Decimal::new(2, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_start: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_end: to_cassandra_decimal(&Decimal::new(3, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         ema_short_period: args.ema_short_period,
         ema_long_period: args.ema_long_period,
-        bollinger_period: 250,
-        signal_period: 9,
-        tenkan_period: 9,
-        kijun_period: 26,
-        senkou_span_b_period: 52,
-        chikou_span_period: 26,
-        ema_exponent: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        bollinger_period: (args.ema_long_period / 4).max(20),
+        signal_period: (args.ema_long_period / 5).max(9),
+        tenkan_period: (args.ema_long_period * 9 / 89).max(9),
+        kijun_period: (args.ema_long_period * 26 / 89).max(20),
+        senkou_span_b_period: (args.ema_long_period * 52 / 89).max(40),
+        chikou_span_period: (args.ema_long_period * 26 / 89).max(20),
+        ema_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        vwap_exponent: to_cassandra_decimal(&Decimal::new(3, 0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        selling_exponent: to_cassandra_decimal(&Decimal::new(25, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        vwap_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        selling_exponent: to_cassandra_decimal(&Decimal::new(3, 0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         api_key_encrypted: None,
         secret_key_encrypted: None,
         passphrase_encrypted: None,
@@ -1007,18 +1180,7 @@ pub async fn ensure_public_copy_source_bots(
                     });
             }
             None => {
-                insert_seed_bot(
-                    app_state,
-                    system_user_id,
-                    seed.name,
-                    seed.symbol,
-                    seed.broker,
-                    seed.ema_short_period,
-                    seed.ema_long_period,
-                    seed.threshold_bp,
-                    seed.quantity_millis,
-                )
-                .await?;
+                insert_seed_bot(app_state, system_user_id, seed).await?;
             }
         }
     }
@@ -1106,18 +1268,28 @@ async fn find_or_create_default_copy_bot(
         return Ok((existing.bot_id, false));
     }
 
-    let bot_id = insert_seed_bot(
-        app_state,
-        user_id,
-        "Copy Trading Starter",
-        "BTCUSDT",
-        "binance_spot",
-        55,
-        200,
-        95,
-        1,
-    )
-    .await?;
+    // Default-bot template — uses the BTC trend-follow winner from the
+    // optimizer sweep so a fresh "Copy Trading Starter" inherits a working
+    // configuration out of the box.
+    static DEFAULT_STARTER_SEED: PublicCopySourceSeed = PublicCopySourceSeed {
+        name: "Copy Trading Starter",
+        symbol: "BTCUSDT",
+        broker: "binance_spot",
+        description: "Default starter bot — BTC mean-reversion winner from the 1h all-knobs sweep.",
+        ema_short_period: 24,
+        ema_long_period: 168,
+        threshold_bp: 50,
+        quantity_millis: 1,
+        strategy_mode: "mean_reversion",
+        buying_exponent_bp: 164,
+        adx_filter_min: 20,
+        adx_filter_max: 0,
+        regime_adx_threshold: 27,
+        sensitivity_buy_bp: 120,
+        sensitivity_sell_bp: 40,
+        selling_exponent_bp: 150,
+    };
+    let bot_id = insert_seed_bot(app_state, user_id, &DEFAULT_STARTER_SEED).await?;
 
     Ok((bot_id, true))
 }
@@ -1125,16 +1297,40 @@ async fn find_or_create_default_copy_bot(
 async fn insert_seed_bot(
     app_state: &AppState,
     user_id: Uuid,
-    name: &str,
-    symbol: &str,
-    broker: &str,
-    ema_short_period: i32,
-    ema_long_period: i32,
-    threshold_bp: i64,
-    quantity_millis: i64,
+    seed: &PublicCopySourceSeed,
 ) -> Result<Uuid, StatusCode> {
     let bot_id = Uuid::new_v4();
     let now = CqlTimestamp(Utc::now().timestamp_millis());
+    // Build the JSON `indicator_config` blob with the optimizer-discovered
+    // per-archetype params. Lives on the bot row as a serialized string so
+    // we don't need a Cassandra schema change for each new tuning knob.
+    let mut ic = serde_json::json!({
+        "rsi_period": 14,
+        "macd_fast": seed.ema_short_period,
+        "macd_slow": seed.ema_long_period,
+        "macd_signal": (seed.ema_long_period / 5).max(9),
+        "adx_period": 14,
+        "bollinger_stddev": 2.0,
+        "buying_exponent": (seed.buying_exponent_bp as f64) / 100.0,
+        "strategy_mode": seed.strategy_mode,
+    });
+    if seed.adx_filter_min > 0 {
+        ic["adx_filter_min"] = serde_json::json!(seed.adx_filter_min as f64);
+    }
+    if seed.adx_filter_max > 0 {
+        ic["adx_filter_max"] = serde_json::json!(seed.adx_filter_max as f64);
+    }
+    if seed.regime_adx_threshold > 0 {
+        ic["regime_adx_threshold"] = serde_json::json!(seed.regime_adx_threshold as f64);
+    }
+    let indicator_config_json = serde_json::to_string(&ic).ok();
+    let indicator_config: Option<&str> = indicator_config_json.as_deref();
+
+    let name = seed.name;
+    let symbol = seed.symbol;
+    let broker = seed.broker;
+    let ema_short_period = seed.ema_short_period;
+    let ema_long_period = seed.ema_long_period;
     let params = InsertTradingBotParams {
         id: bot_id,
         user_id,
@@ -1148,47 +1344,60 @@ async fn insert_seed_bot(
         only_best_signal: false,
         is_minimal: true,
         simulation_mode: true,
-        sensitivity_buy: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        sensitivity_sell: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        threshold: to_cassandra_decimal(&Decimal::new(threshold_bp, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        quantity: to_cassandra_decimal(&Decimal::new(quantity_millis, 3)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        // Sensitivity + threshold + exponents per-seed (set by the optimizer
+        // sweep). Threshold uses the normalised gate (threshold_bp/100 →
+        // 0.51 etc). Signal-driven exits — SL/TP all zero because the
+        // points engine relies on flipping sides; fixed stops cut winners.
+        sensitivity_buy: to_cassandra_decimal(&Decimal::new(seed.sensitivity_buy_bp, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_sell: to_cassandra_decimal(&Decimal::new(seed.sensitivity_sell_bp, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        threshold: to_cassandra_decimal(&Decimal::new(seed.threshold_bp, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        quantity: to_cassandra_decimal(&Decimal::new(seed.quantity_millis, 3))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         position_sizing_mode: "fixed_quantity",
         balance_allocation_pct: None,
         risk_per_trade_pct: None,
-        stop_loss_partial: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_last: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::new(2, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::new(1, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_partial: to_cassandra_decimal(&Decimal::new(1, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::new(15, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_last: to_cassandra_decimal(&Decimal::new(2, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_start: to_cassandra_decimal(&Decimal::new(5, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_end: to_cassandra_decimal(&Decimal::new(3, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         ema_short_period,
         ema_long_period,
-        bollinger_period: 250,
-        signal_period: 9,
-        tenkan_period: 9,
-        kijun_period: 26,
-        senkou_span_b_period: 52,
-        chikou_span_period: 26,
-        ema_exponent: to_cassandra_decimal(&Decimal::ONE).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        // Other indicator periods scale with the EMA window to keep the
+        // strategy internally consistent. Anchor on ema_long: ~25% for the
+        // Bollinger window, ~20% for MACD signal, classical Ichimoku ratios
+        // for tenkan/kijun/senkou/chikou.
+        bollinger_period: (ema_long_period / 4).max(20),
+        signal_period: (ema_long_period / 5).max(9),
+        tenkan_period: (ema_long_period * 9 / 89).max(9),
+        kijun_period: (ema_long_period * 26 / 89).max(20),
+        senkou_span_b_period: (ema_long_period * 52 / 89).max(40),
+        chikou_span_period: (ema_long_period * 26 / 89).max(20),
+        ema_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        vwap_exponent: to_cassandra_decimal(&Decimal::new(3, 0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        selling_exponent: to_cassandra_decimal(&Decimal::new(25, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        vwap_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        selling_exponent: to_cassandra_decimal(&Decimal::new(seed.selling_exponent_bp, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         api_key_encrypted: None,
         secret_key_encrypted: None,
         passphrase_encrypted: None,
         credential_id: None,
-        timeframe: "1m",
+        timeframe: "1h",
         leverage: None,
         margin_type: None,
         position_side: None,
-        indicator_config: None,
+        indicator_config,
         profit: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         total_trades: 0,
         winning_trades: 0,

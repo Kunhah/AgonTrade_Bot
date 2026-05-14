@@ -201,7 +201,9 @@ impl Broker for BybitBroker {
         if let Some(price) = order.price {
             body["price"] = json!(price.to_string());
         }
-        let tif = match order.time_in_force.unwrap_or(TimeInForce::IOC) {
+        // Default to GTC: an unset TIF on a resting limit (e.g. grid) should
+        // sit on the book, not silently IOC-cancel.
+        let tif = match order.time_in_force.unwrap_or(TimeInForce::GTC) {
             TimeInForce::GTC => "GTC",
             TimeInForce::IOC => "IOC",
             TimeInForce::FOK => "FOK",
@@ -211,11 +213,15 @@ impl Broker for BybitBroker {
         let response = self.signed_post("/v5/order/create", body).await?;
         Self::check_ret_code(&response).map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
 
+        let order_id = response["result"]["orderId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if order_id.is_empty() {
+            return Err("Bybit place_order ack had empty orderId".into());
+        }
         Ok(OrderResponse {
-            id: response["result"]["orderId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,

@@ -39,6 +39,8 @@ pub use okx::OkxBroker as OKX;
 pub use onchain::{MevProtection, OnChainConfig, OnChainToken};
 pub use pancakeswap::PancakeSwapBroker as PancakeSwap;
 pub use sushiswap::SushiSwapBroker as SushiSwap;
-pub use symbols::{canonical_broker_symbol, kraken_rest_symbol, split_symbol};
+pub use symbols::{
+    canonical_broker_symbol, kraken_rest_symbol, round_price_to_tick, split_symbol, OrderRole,
+};
 pub use traits::*;
 pub use websocket_manager::*;

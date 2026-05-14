@@ -23,7 +23,7 @@ use arraydeque::{ArrayDeque, Wrapping};
 
 const FAKE_KEY: &str = "fake_key";
 
-const ARGS_AMOUNT: usize = 29;
+const ARGS_AMOUNT: usize = 34;
 
 const ORDER_TYPES: [&str; 2] = ["MARKET", "LIMIT"];
 

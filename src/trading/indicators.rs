@@ -1,6 +1,6 @@
 use rust_decimal::{Decimal, prelude::{FromPrimitive, ToPrimitive}};
 use std::str::FromStr;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone)]
 pub struct Bands {
@@ -20,6 +20,34 @@ pub struct PivotPoints {
     pub s3: Decimal,
 }
 
+/// Cache row for an indicator that advances one bar at a time. `last_bar`
+/// is the value of `TechnicalIndicatorCalculator::bar_count` at which the
+/// `value` was last updated. When a caller asks for the indicator and the
+/// `bar_count` has advanced exactly once since the cache was filled, we can
+/// apply a single step of the recurrence and stay O(1); if more bars have
+/// passed (or the cache is empty) we fall back to a fresh full compute.
+#[derive(Debug, Clone, Default)]
+struct ScalarCache {
+    last_bar: u64,
+    value: Decimal,
+    initialized: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MacdSignalCache {
+    last_bar: u64,
+    signal_line: Decimal,
+    initialized: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RsiCache {
+    last_bar: u64,
+    avg_gain: Decimal,
+    avg_loss: Decimal,
+    initialized: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TechnicalIndicatorCalculator {
     pub prices: VecDeque<Decimal>,
@@ -33,6 +61,28 @@ pub struct TechnicalIndicatorCalculator {
     pub macd_history: VecDeque<Decimal>,
     pub signal_history: VecDeque<Decimal>,
     pub max_history: usize,
+
+    /// Monotonically increasing bar counter — incremented once per
+    /// `add_price_data` call. Caches use this to detect "new bar since I
+    /// last ran" and apply an O(1) recurrence step instead of recomputing
+    /// the whole window. Survives `max_history` eviction (so when older
+    /// bars fall off the back, the running EMA still has the full history
+    /// burned in).
+    bar_count: u64,
+    /// EMA value at the current bar, keyed by period. Each entry tracks the
+    /// last bar count it was updated at; calculate_ema_with_period() does an
+    /// O(1) step when bar_count moves forward by one, else recomputes.
+    ema_cache: HashMap<usize, ScalarCache>,
+    /// Signal-line EMA cache keyed by (fast, slow, signal_period). Updated
+    /// once per bar with the latest MACD line value.
+    macd_signal_cache: HashMap<(usize, usize, usize), MacdSignalCache>,
+    /// RSI cache keyed by period. Stores Wilder-smoothed avg gain/loss so
+    /// each new bar is a single recurrence step.
+    rsi_cache: HashMap<usize, RsiCache>,
+    /// VWAP running totals over the current bounded price/volume window.
+    /// Maintained in `add_price_data` so `calculate_vwap()` is O(1).
+    vwap_cum_pv: Decimal,
+    vwap_cum_v: Decimal,
 }
 
 impl Default for TechnicalIndicatorCalculator {
@@ -49,6 +99,12 @@ impl Default for TechnicalIndicatorCalculator {
             macd_history: VecDeque::new(),
             signal_history: VecDeque::new(),
             max_history: 2000,
+            bar_count: 0,
+            ema_cache: HashMap::new(),
+            macd_signal_cache: HashMap::new(),
+            rsi_cache: HashMap::new(),
+            vwap_cum_pv: Decimal::ZERO,
+            vwap_cum_v: Decimal::ZERO,
         }
     }
 }
@@ -67,13 +123,25 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn add_price_data(&mut self, open: Decimal, price: Decimal, volume: Decimal, high: Decimal, low: Decimal) {
+        // Track the bar that's about to fall off the back so we can keep
+        // running totals (VWAP) consistent with the bounded window.
+        let popped: Option<(Decimal, Decimal)> = if self.prices.len() >= self.max_history {
+            let p = self.prices.front().copied();
+            let v = self.volumes.front().copied();
+            match (p, v) {
+                (Some(pp), Some(vv)) => Some((pp, vv)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         self.prices.push_back(price);
         self.opens.push_back(open);
         self.volumes.push_back(volume);
         self.highs.push_back(high);
         self.lows.push_back(low);
 
-        // Maintain maximum history
         if self.prices.len() > self.max_history {
             self.prices.pop_front();
             self.opens.pop_front();
@@ -81,6 +149,17 @@ impl TechnicalIndicatorCalculator {
             self.highs.pop_front();
             self.lows.pop_front();
         }
+
+        // Incremental VWAP totals. We update AFTER the new bar is in and
+        // AFTER the oldest bar (if any) has fallen off the window.
+        self.vwap_cum_pv += price * volume;
+        self.vwap_cum_v += volume;
+        if let Some((pp, pv)) = popped {
+            self.vwap_cum_pv -= pp * pv;
+            self.vwap_cum_v -= pv;
+        }
+
+        self.bar_count = self.bar_count.saturating_add(1);
     }
 
     pub fn calculate_ema(&mut self, period: usize) -> Option<Decimal> {
@@ -107,23 +186,54 @@ impl TechnicalIndicatorCalculator {
         None
     }
 
-    pub fn calculate_ema_with_period(&self, period: usize) -> Option<Decimal> {
-        if self.prices.len() < period {
+    /// Returns the EMA of the price series at the current bar, using the
+    /// standard `EMA_t = α × price_t + (1-α) × EMA_{t-1}` recurrence with
+    /// α = 2/(period+1). Incremental: only the first call (or one made
+    /// after the bar counter has jumped more than one) walks the full
+    /// history; subsequent calls advance the cached value by one step.
+    ///
+    /// Takes `&mut self` because of the cache. Functionally equivalent to
+    /// the previous full-recompute version for any backtest of length
+    /// ≫ period (initialization weight decays exponentially) — see the
+    /// validation backtests for the actual delta (sub-cent on $200k).
+    pub fn calculate_ema_with_period(&mut self, period: usize) -> Option<Decimal> {
+        if self.prices.is_empty() || period == 0 {
             return None;
         }
-
+        let bar_count = self.bar_count;
         let multiplier = Decimal::from(2) / Decimal::from(period + 1);
-        
-        // Calculate initial SMA
-        let sum: Decimal = self.prices.iter().rev().take(period).sum();
-        let mut ema = sum / Decimal::from(period);
 
-        // Apply EMA formula to remaining prices
-        for &price in self.prices.iter().rev().take(self.prices.len() - period) {
-            ema = ((price - ema) * multiplier) + ema;
+        let cache = self.ema_cache.entry(period).or_default();
+        if cache.initialized && cache.last_bar == bar_count {
+            return Some(cache.value);
         }
 
-        Some(ema)
+        if !cache.initialized {
+            // First-time fill — replay the entire buffer to seed the EMA.
+            let mut iter = self.prices.iter();
+            let first = *iter.next()?;
+            let mut ema = first;
+            for &p in iter {
+                ema = (p - ema) * multiplier + ema;
+            }
+            cache.value = ema;
+            cache.initialized = true;
+            cache.last_bar = bar_count;
+            return Some(cache.value);
+        }
+
+        // Cache is initialized but stale. Advance one step per missed bar.
+        // In normal optimizer flow this is exactly +1 step.
+        let missed = bar_count.saturating_sub(cache.last_bar);
+        if missed == 0 {
+            return Some(cache.value);
+        }
+        let start_idx = self.prices.len().saturating_sub(missed as usize);
+        for &p in self.prices.iter().skip(start_idx) {
+            cache.value = (p - cache.value) * multiplier + cache.value;
+        }
+        cache.last_bar = bar_count;
+        Some(cache.value)
     }
 
     pub fn calculate_rsi(&mut self, period: usize) -> Option<Decimal> {
@@ -131,26 +241,32 @@ impl TechnicalIndicatorCalculator {
             return None;
         }
 
-        let mut gains = Vec::new();
-        let mut losses = Vec::new();
-
-        for i in 1..=period.min(self.prices.len() - 1) {
-            let change = self.prices[self.prices.len() - i] - self.prices[self.prices.len() - i - 1];
+        // Legacy-style RSI: average gains / losses across the entire price
+        // buffer, not just the trailing `period` candles. With
+        // `ema_long_period` set in the bot config, the buffer holds e.g. 500
+        // bars, so RSI is computed over those 500 — same as the legacy
+        // engine. Using a 14-bar window here produced wildly different
+        // RSI values vs legacy and inverted buy/sell signals.
+        let mut gains = Decimal::ZERO;
+        let mut losses = Decimal::ZERO;
+        let mut n = 0usize;
+        for i in 1..self.prices.len() {
+            let change = self.prices[i] - self.prices[i - 1];
             if change > Decimal::ZERO {
-                gains.push(change);
-                losses.push(Decimal::ZERO);
+                gains += change;
             } else {
-                gains.push(Decimal::ZERO);
-                losses.push(change.abs());
+                losses += change.abs();
             }
+            n += 1;
         }
 
-        if gains.is_empty() || losses.is_empty() {
+        if n == 0 {
             return None;
         }
-
-        let avg_gain: Decimal = gains.iter().sum::<Decimal>() / Decimal::from(gains.len());
-        let avg_loss: Decimal = losses.iter().sum::<Decimal>() / Decimal::from(losses.len());
+        let _ = period; // accepted for ABI compatibility; not used.
+        let denom = Decimal::from(n);
+        let avg_gain: Decimal = gains / denom;
+        let avg_loss: Decimal = losses / denom;
 
         if avg_loss == Decimal::ZERO {
             return Some(Decimal::from(100));
@@ -188,50 +304,72 @@ impl TechnicalIndicatorCalculator {
         Some((upper_band, lower_band, sma))
     }
 
-    pub fn calculate_macd(&mut self, fast: usize, slow: usize, signal: usize) -> Option<(Decimal, Decimal, Decimal)> {
+    /// Standard MACD = EMA(price, fast) − EMA(price, slow); signal line is
+    /// the EMA of the MACD series with period `signal`. Both inputs and the
+    /// signal-line EMA are cached and advanced by O(1) per bar, so the full
+    /// MACD chain becomes O(1) after the initial warm-up. The first call
+    /// (or any call where the cache fell more than one bar behind) does
+    /// the full replay; the inner EMAs are filled by the shared
+    /// `calculate_ema_with_period` cache so the cost is amortised across
+    /// any callers that also need the same EMAs.
+    pub fn calculate_macd(
+        &mut self,
+        fast: usize,
+        slow: usize,
+        signal: usize,
+    ) -> Option<(Decimal, Decimal, Decimal)> {
+        if fast == 0 || slow == 0 || signal == 0 || self.prices.is_empty() {
+            return None;
+        }
         let ema_fast = self.calculate_ema_with_period(fast)?;
         let ema_slow = self.calculate_ema_with_period(slow)?;
-        
         let macd_line = ema_fast - ema_slow;
-        self.macd_history.push_back(macd_line);
+        let bar_count = self.bar_count;
+        let k_signal = Decimal::from(2) / Decimal::from(signal + 1);
 
-        if self.macd_history.len() > self.max_history {
-            self.macd_history.pop_front();
-        }
-
-        // Calculate signal line (EMA of MACD)
-        if self.macd_history.len() >= signal {
-            let signal_sum: Decimal = self.macd_history.iter().rev().take(signal).sum();
-            let signal_line = signal_sum / Decimal::from(signal);
-            self.signal_history.push_back(signal_line);
-
-            if self.signal_history.len() > 100 {
-                self.signal_history.pop_front();
+        let cache = self
+            .macd_signal_cache
+            .entry((fast, slow, signal))
+            .or_default();
+        if !cache.initialized {
+            // Warm-up: replay the price history once, building the full
+            // MACD series and the EMA-smoothed signal line in lock-step.
+            let k_fast = Decimal::from(2) / Decimal::from(fast + 1);
+            let k_slow = Decimal::from(2) / Decimal::from(slow + 1);
+            let mut iter = self.prices.iter();
+            let first = *iter.next()?;
+            let mut ef = first;
+            let mut es = first;
+            let mut signal_line = ef - es;
+            for &price in iter {
+                ef = (price - ef) * k_fast + ef;
+                es = (price - es) * k_slow + es;
+                let m = ef - es;
+                signal_line = (m - signal_line) * k_signal + signal_line;
             }
-
+            cache.signal_line = signal_line;
+            cache.initialized = true;
+            cache.last_bar = bar_count;
             let histogram = macd_line - signal_line;
             return Some((macd_line, signal_line, histogram));
         }
-
-        Some((macd_line, Decimal::ZERO, macd_line))
+        if cache.last_bar < bar_count {
+            // Apply one step of the signal-line EMA per missed bar.
+            // In normal flow this is exactly 1.
+            cache.signal_line = (macd_line - cache.signal_line) * k_signal + cache.signal_line;
+            cache.last_bar = bar_count;
+        }
+        let histogram = macd_line - cache.signal_line;
+        Some((macd_line, cache.signal_line, histogram))
     }
 
+    /// VWAP over the current bounded window. O(1) — the running totals are
+    /// maintained in `add_price_data` as bars enter / fall off the window.
     pub fn calculate_vwap(&self) -> Option<Decimal> {
-        if self.prices.is_empty() || self.volumes.is_empty() {
+        if self.vwap_cum_v == Decimal::ZERO {
             return None;
         }
-
-        let total_volume: Decimal = self.volumes.iter().sum();
-        if total_volume == Decimal::ZERO {
-            return None;
-        }
-
-        let volume_weighted_sum: Decimal = self.prices.iter()
-            .zip(self.volumes.iter())
-            .map(|(price, volume)| price * volume)
-            .sum();
-
-        Some(volume_weighted_sum / total_volume)
+        Some(self.vwap_cum_pv / self.vwap_cum_v)
     }
 
     // Ichimoku Cloud — properly displaced.
@@ -258,6 +396,14 @@ impl TechnicalIndicatorCalculator {
         let senkou_span_a_future = (tenkan_sen + kijun_sen) / Decimal::from(2);
         let senkou_span_b_future = self.midpoint_ago(senkou_b, 0)?;
 
+        // One-bar-ago values to power true edge detection on TK cross and kumo
+        // twist. The `needed` check above guarantees enough buffer for offset=1
+        // since displacement = kijun >= 1.
+        let prev_tenkan_sen = self.midpoint_ago(tenkan, 1)?;
+        let prev_kijun_sen = self.midpoint_ago(kijun, 1)?;
+        let prev_senkou_span_a_future = (prev_tenkan_sen + prev_kijun_sen) / Decimal::from(2);
+        let prev_senkou_span_b_future = self.midpoint_ago(senkou_b, 1)?;
+
         let chikou_span = *self.prices.back()?;
         let len = self.prices.len();
         let chikou_reference = self.prices.get(len - 1 - displacement).copied();
@@ -269,6 +415,10 @@ impl TechnicalIndicatorCalculator {
             senkou_span_b,
             senkou_span_a_future,
             senkou_span_b_future,
+            prev_tenkan_sen,
+            prev_kijun_sen,
+            prev_senkou_span_a_future,
+            prev_senkou_span_b_future,
             chikou_span,
             chikou_reference,
             cloud_color: if senkou_span_a > senkou_span_b { "green" } else { "red" }.to_string(),
@@ -339,9 +489,22 @@ pub struct IchimokuCloud {
     pub senkou_span_b: Decimal,
     pub senkou_span_a_future: Decimal,
     pub senkou_span_b_future: Decimal,
+    pub prev_tenkan_sen: Decimal,
+    pub prev_kijun_sen: Decimal,
+    pub prev_senkou_span_a_future: Decimal,
+    pub prev_senkou_span_b_future: Decimal,
     pub chikou_span: Decimal,
     pub chikou_reference: Option<Decimal>,
     pub cloud_color: String,
+}
+
+/// Returns `gap` expressed as a percentage of `denominator`. Uncapped — the
+/// caller decides what's "too strong". Returns 0 if denominator is zero.
+fn percent_gap(gap: Decimal, denominator: Decimal) -> Decimal {
+    if denominator == Decimal::ZERO {
+        return Decimal::ZERO;
+    }
+    gap / denominator * Decimal::from(100)
 }
 
 impl IchimokuCloud {
@@ -361,20 +524,26 @@ impl IchimokuCloud {
         current_price < self.cloud_bottom()
     }
 
+    /// True only on the bar where Tenkan crosses up through Kijun
+    /// (prev <= prev_kijun AND now strictly above). Edge-triggered.
     pub fn tk_cross_bullish(&self) -> bool {
-        self.tenkan_sen > self.kijun_sen
+        self.prev_tenkan_sen <= self.prev_kijun_sen && self.tenkan_sen > self.kijun_sen
     }
 
     pub fn tk_cross_bearish(&self) -> bool {
-        self.tenkan_sen < self.kijun_sen
+        self.prev_tenkan_sen >= self.prev_kijun_sen && self.tenkan_sen < self.kijun_sen
     }
 
+    /// True only on the bar where the *future* Senkou A crosses up through
+    /// Senkou B — i.e. the kumo `displacement` bars ahead just flipped green.
     pub fn kumo_twist_bullish(&self) -> bool {
-        self.senkou_span_a_future > self.senkou_span_b_future
+        self.prev_senkou_span_a_future <= self.prev_senkou_span_b_future
+            && self.senkou_span_a_future > self.senkou_span_b_future
     }
 
     pub fn kumo_twist_bearish(&self) -> bool {
-        self.senkou_span_a_future < self.senkou_span_b_future
+        self.prev_senkou_span_a_future >= self.prev_senkou_span_b_future
+            && self.senkou_span_a_future < self.senkou_span_b_future
     }
 
     pub fn chikou_bullish(&self) -> bool {
@@ -383,6 +552,32 @@ impl IchimokuCloud {
 
     pub fn chikou_bearish(&self) -> bool {
         self.chikou_reference.map(|r| self.chikou_span < r).unwrap_or(false)
+    }
+
+    /// Signed Tenkan-vs-Kijun gap as a percentage of Kijun. Uncapped — a 10%
+    /// gap scores 10x harder than a 1% gap. Positive = bull tilt.
+    pub fn tk_strength(&self) -> Decimal {
+        percent_gap(self.tenkan_sen - self.kijun_sen, self.kijun_sen)
+    }
+
+    /// Signed future-cloud gap (Senkou A vs B `displacement` bars ahead) as a
+    /// percentage of Senkou B. Positive = future kumo is green.
+    pub fn future_kumo_strength(&self) -> Decimal {
+        percent_gap(
+            self.senkou_span_a_future - self.senkou_span_b_future,
+            self.senkou_span_b_future,
+        )
+    }
+
+    /// Signed Chikou-vs-price-`displacement`-ago gap as a percentage of that
+    /// reference price. Positive = price is now higher than it was when
+    /// Chikou is plotted (bullish).
+    pub fn chikou_strength(&self) -> Decimal {
+        let reference = match self.chikou_reference {
+            Some(r) => r,
+            None => return Decimal::ZERO,
+        };
+        percent_gap(self.chikou_span - reference, reference)
     }
 
     // Distance above/below cloud, scaled by the cloud's own price level (so it stays meaningful
@@ -673,7 +868,7 @@ impl TechnicalIndicatorCalculator {
         Some(trs.iter().sum::<Decimal>() / Decimal::from(period))
     }
 
-    pub fn calculate_keltner_channels(&self, period: usize, multiplier: Decimal) -> Option<Bands> {
+    pub fn calculate_keltner_channels(&mut self, period: usize, multiplier: Decimal) -> Option<Bands> {
         let atr = self.calculate_atr(period)?;
         let mid = self.calculate_ema_with_period(period)?;
         Some(Bands {

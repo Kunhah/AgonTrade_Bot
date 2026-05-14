@@ -26,6 +26,35 @@ fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
         .and_then(|s| s.parse().ok())
 }
 
+/// Binance REST returns errors as HTTP-200 JSON of the shape
+/// `{"code":-1234,"msg":"…"}`. Surface them as `Err` instead of letting them
+/// flow through as a phantom success.
+fn binance_check_error(response: &Value) -> BrokerResult<()> {
+    if let Some(code) = response.get("code").and_then(Value::as_i64) {
+        // Success bodies omit `code`; informational payloads use 200.
+        if code != 200 {
+            let msg = response
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(format!("Binance Spot error {code}: {msg}").into());
+        }
+    }
+    Ok(())
+}
+
+/// Extract Binance's `orderId` field as a string regardless of whether the
+/// venue sent it as a number or a string. Returns `None` on missing/invalid
+/// so the caller can surface the actual rejection reason instead of the
+/// literal `"null"` string that `Value::to_string()` would produce.
+fn binance_order_id(value: &Value, key: &str) -> Option<String> {
+    match value.get(key)? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 fn split_compact_symbol(symbol: &str) -> (Option<String>, Option<String>) {
     const QUOTES: [&str; 11] = [
         "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
@@ -310,8 +339,16 @@ impl BinanceSpotBroker {
             }
 
             let result = &response["result"];
+            let order_id = binance_order_id(result, "orderId").ok_or_else(|| {
+                let msg = result
+                    .get("msg")
+                    .and_then(Value::as_str)
+                    .or_else(|| response.get("msg").and_then(Value::as_str))
+                    .unwrap_or("missing orderId");
+                format!("Binance Spot WS place_order: {msg}")
+            })?;
             return Ok(OrderResponse {
-                id: result["orderId"].to_string(),
+                id: order_id,
                 symbol: order.symbol,
                 side: order.side,
                 quantity: order.quantity,
@@ -423,6 +460,15 @@ impl Broker for BinanceSpotBroker {
         }
 
         let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
+
+        let order_id = binance_order_id(&response, "orderId").ok_or_else(|| {
+            let msg = response
+                .get("msg")
+                .and_then(Value::as_str)
+                .unwrap_or("missing orderId");
+            format!("Binance Spot place_order: {msg}")
+        })?;
 
         let executed_price = parse_str_field(&response, "price").unwrap_or(Decimal::ZERO);
         let execution_fee_cost = match response.get("fills").and_then(Value::as_array) {
@@ -431,7 +477,7 @@ impl Broker for BinanceSpotBroker {
         };
 
         Ok(OrderResponse {
-            id: response["orderId"].to_string(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
@@ -465,7 +511,8 @@ impl Broker for BinanceSpotBroker {
         params.insert("symbol".to_string(), symbol.to_string());
         params.insert("orderId".to_string(), order_id.to_string());
 
-        self.signed_request("order", &mut params).await?;
+        let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
         Ok(())
     }
 
@@ -475,6 +522,8 @@ impl Broker for BinanceSpotBroker {
         params.insert("orderId".to_string(), order_id.to_string());
 
         let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
+
 
         let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
             "SELL" => OrderSide::Sell,

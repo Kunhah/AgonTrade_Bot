@@ -96,43 +96,84 @@ impl FeeSchedule {
 
 /// Resolve the published baseline fee schedule for a (broker, contract_type).
 ///
-/// Numbers reflect the publicly advertised retail tier as of late 2025; users
-/// with VIP tiers at the venue will pay less, but for forecasting we model the
-/// worst plausible case the bot would hit on a fresh account.
+/// Numbers reflect the publicly advertised retail tier as of late 2025 / early
+/// 2026, sourced from each venue's published fee page:
+///
+///   - BinanceSpot:    10/10 bps spot taker (no BNB discount assumed). Slippage
+///                     ~5 bps on majors; 8 bps default keeps a margin for alts.
+///   - Coinbase:       Advanced Trade retail tier: 60 bps maker / 80 bps taker
+///                     under $10k 30-day volume. Retail web app is even worse
+///                     (~120 bps) but we assume Advanced.
+///   - Kraken:         16 bps maker / 26 bps taker at the entry tier ($0–$50k
+///                     30-day volume).
+///   - KuCoin:         10 bps maker / 10 bps taker at Lv0 spot (KCS discount
+///                     not assumed).
+///   - CoinEx:         20 bps flat both sides at retail.
+///   - CoinW:          20 bps flat at retail.
+///   - MEXC:           0 bps maker / 5 bps taker on most spot pairs.
+///   - OKX:            8 bps maker / 10 bps taker on spot Lv1.
+///
+/// Slippage defaults are tuned by venue liquidity: 5–8 bps on top-tier majors
+/// venues (Binance, OKX, Bybit), 10–15 bps on mid-tier (Kraken, KuCoin,
+/// Coinbase), 15–25 bps on lower-liquidity venues (CoinEx, CoinW, MEXC where
+/// many tickers have wide spreads).
+///
+/// Perp funding is set per-venue: BTC/ETH perp funding has averaged ~10 bps/day
+/// long-run, but venues like Bybit and Binance can see 15–20 bps/day on
+/// trending pairs — we use 11–12 bps/day to lean conservative.
 pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSchedule {
     match broker {
         // ---- Centralised spot venues ----
-        BrokerType::BinanceSpot => FeeSchedule::cex(10.0, 10.0, 10.0),
-        BrokerType::Coinbase => FeeSchedule::cex(40.0, 60.0, 15.0),
+        // Binance: 10 bps maker/taker on spot (no BNB discount).
+        BrokerType::BinanceSpot => FeeSchedule::cex(10.0, 10.0, 5.0),
+        // Coinbase Advanced Trade retail tier: 60/80 bps under $10k vol.
+        BrokerType::Coinbase => FeeSchedule::cex(60.0, 80.0, 15.0),
+        // Kraken Pro Starter tier: 16/26 bps.
         BrokerType::Kraken => FeeSchedule::cex(16.0, 26.0, 10.0),
-        BrokerType::KuCoin => FeeSchedule::cex(10.0, 10.0, 10.0),
-        BrokerType::CoinEx => FeeSchedule::cex(20.0, 20.0, 15.0),
-        BrokerType::CoinW => FeeSchedule::cex(20.0, 20.0, 15.0),
-        BrokerType::MEXC => FeeSchedule::cex(0.0, 5.0, 10.0),
-        BrokerType::OKX => FeeSchedule::cex(8.0, 10.0, 10.0),
+        // KuCoin Lv0 spot: 10/10 bps. Slippage wider than Binance — alts.
+        BrokerType::KuCoin => FeeSchedule::cex(10.0, 10.0, 12.0),
+        // CoinEx retail: 20/20 bps. Mid-tier liquidity.
+        BrokerType::CoinEx => FeeSchedule::cex(20.0, 20.0, 18.0),
+        // CoinW retail: 20/20 bps. Lower liquidity than CoinEx.
+        BrokerType::CoinW => FeeSchedule::cex(20.0, 20.0, 25.0),
+        // MEXC: 0/5 bps, but spreads are wider — set slippage accordingly.
+        BrokerType::MEXC => FeeSchedule::cex(0.0, 5.0, 20.0),
+        // OKX Lv1 spot: 8/10 bps.
+        BrokerType::OKX => FeeSchedule::cex(8.0, 10.0, 6.0),
 
         // ---- Centralised derivatives ----
         BrokerType::BinanceFutures => match contract {
-            ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 10.0),
-            _ => FeeSchedule::perp(2.0, 5.0, 8.0, 10.0),
+            // Spot side of a futures account inherits spot schedule.
+            ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 5.0),
+            // USDT-M perp retail: 2/5 bps. ~11 bps/day average funding cost
+            // across BTC/ETH (long-side) — 10 bps was too optimistic during
+            // bull-market trending tape.
+            _ => FeeSchedule::perp(2.0, 5.0, 6.0, 11.0),
         },
-        BrokerType::KrakenFutures => FeeSchedule::perp(2.0, 5.0, 10.0, 10.0),
+        // Kraken Pro Futures: 2/5 bps; ~12 bps/day funding (volatile).
+        BrokerType::KrakenFutures => FeeSchedule::perp(2.0, 5.0, 10.0, 12.0),
         BrokerType::Bybit => match contract {
-            ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 10.0),
-            _ => FeeSchedule::perp(2.0, 5.5, 8.0, 10.0),
+            ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 7.0),
+            // Bybit perp retail: 2/5.5 bps; funding similar to Binance.
+            _ => FeeSchedule::perp(2.0, 5.5, 6.0, 11.0),
         },
 
         // ---- DEX / on-chain ----
-        // PancakeSwap V3 → BNB Chain (~$0.10 per swap baseline).
-        BrokerType::PancakeSwap => FeeSchedule::dex(25.0, 50.0, 0.10),
-        // SushiSwap on Ethereum mainnet (~$2.50 per swap baseline).
-        BrokerType::SushiSwap => FeeSchedule::dex(30.0, 50.0, 2.50),
-        // Generic on-chain — assume mainnet-like cost. Override per chain via env.
-        BrokerType::OnChain => FeeSchedule::dex(30.0, 50.0, 2.50),
-        // GMX V2 on Arbitrum: ~5 bps open + close fee, ~$0.10 gas.
+        // PancakeSwap V3 on BNB Chain: 0.01%, 0.05%, 0.25%, 1% pool tiers — most
+        // BTCB/ETH/stable volume in 0.05% (5 bps) pools; we assume the heavier
+        // 25 bps swap fee for less-liquid alt pairs. Gas ≈ $0.10.
+        BrokerType::PancakeSwap => FeeSchedule::dex(25.0, 60.0, 0.10),
+        // SushiSwap V2 on Ethereum: flat 30 bps fee, but mainnet gas ~$3–$5 per
+        // swap; bump to $3.50 baseline.
+        BrokerType::SushiSwap => FeeSchedule::dex(30.0, 60.0, 3.50),
+        // Generic on-chain (mainnet assumption).
+        BrokerType::OnChain => FeeSchedule::dex(30.0, 60.0, 3.50),
+        // GMX V2 on Arbitrum: open/close 5 bps each + price impact + funding.
+        // Slippage on perps is dominated by price-impact + borrow → 25 bps is a
+        // reasonable retail-position assumption; funding ~11 bps/day.
         BrokerType::GmxV2 => match contract {
             ContractType::Spot => FeeSchedule::dex(5.0, 25.0, 0.10),
-            _ => FeeSchedule::dex_perp(7.0, 25.0, 0.10, 10.0),
+            _ => FeeSchedule::dex_perp(7.0, 25.0, 0.10, 11.0),
         },
     }
 }
@@ -155,18 +196,18 @@ pub fn gas_cost_for_chain(chain_id: u64) -> Option<f64> {
         }
     }
     match chain_id {
-        1 => Some(2.50),       // Ethereum mainnet
-        10 => Some(0.05),      // Optimism
-        56 => Some(0.10),      // BNB Smart Chain
-        137 => Some(0.02),     // Polygon PoS
-        324 => Some(0.05),     // zkSync Era
-        8453 => Some(0.05),    // Base
-        42161 => Some(0.10),   // Arbitrum One
-        43114 => Some(0.05),   // Avalanche C-Chain
-        59144 => Some(0.10),   // Linea
-        81457 => Some(0.05),   // Blast
-        534352 => Some(0.10),  // Scroll
-        7777777 => Some(0.05), // Zora
+        1 => Some(3.50),       // Ethereum mainnet — swaps typically $3–$5
+        10 => Some(0.08),      // Optimism — ~$0.05–$0.10
+        56 => Some(0.15),      // BNB Smart Chain — ~$0.10–$0.20 post-EIP-1559
+        137 => Some(0.03),     // Polygon PoS — fractions of a cent typical
+        324 => Some(0.08),     // zkSync Era
+        8453 => Some(0.06),    // Base — ~$0.05 post-Dencun
+        42161 => Some(0.15),   // Arbitrum One — ~$0.10–$0.20
+        43114 => Some(0.08),   // Avalanche C-Chain
+        59144 => Some(0.12),   // Linea
+        81457 => Some(0.06),   // Blast
+        534352 => Some(0.12),  // Scroll
+        7777777 => Some(0.06), // Zora
         _ => None,
     }
 }

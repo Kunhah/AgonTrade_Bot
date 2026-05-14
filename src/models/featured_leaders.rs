@@ -444,90 +444,14 @@ pub fn featured_leaders() -> Vec<FeaturedLeader> {
         // (SOL trend / DOGE pyramid / ETH adaptive / DOT trend) which are
         // measured to be profitable on the same data.
 
-        // Quantities scaled for the featured-leaders worker's $10k initial
-        // balance (vs the $200k used in the optimizer sweep) — each per-lot
-        // notional kept around $5-$30 so ~100 lots fit comfortably within
-        // initial capital. Without this scaling the pyramid can't enter
-        // (single lot ≥ entire balance) and the bot reports 0% return.
-        // Removed: SOL Trend Pro — at $10k initial it turned negative
-        // (Sharpe -0.83) despite the +30% backtest on $200k. The MAX_LOTS
-        // cap clips the pyramid differently at smaller capital. Need its
-        // own per-scale optimizer run before re-listing.
-        FeaturedLeader {
-            id: "doge_pyramid_continuous".to_string(),
-            name: "DOGE Pyramid Pro".to_string(),
-            symbol_label: "DOGEUSDT".to_string(),
-            style: "Continuous-ratio mean-reversion with aggressive buy-pyramid".to_string(),
-            risk_tier: RiskTier::High,
-            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
-                symbol: "DOGEUSDT".to_string(),
-                timeframe: "5m".to_string(),
-                strategy_mode: "mean_reversion".to_string(),
-                threshold: 0.40,
-                sensitivity_buy: 1.65,
-                sensitivity_sell: 2.50,
-                buying_exponent: 7.45,
-                selling_exponent: 2.67,
-                adx_filter_min: Some(15.0),
-                regime_adx_threshold: 20.0,
-                ema_short_period: 128,
-                ema_long_period: 500,
-                // Bumped from 130 → 400. Bench showed Sharpe 1.43 with the
-                // smaller size but absolute return rounded to 0.00% — each
-                // lot was only $26 notional. Larger lots scale the
-                // realized P&L without changing the risk profile much.
-                quantity: 400.0,
-            }),
-        },
-        FeaturedLeader {
-            id: "eth_adaptive_continuous".to_string(),
-            name: "ETH Adaptive Pro".to_string(),
-            symbol_label: "ETHUSDT".to_string(),
-            style: "Per-bar regime swap between mean-reversion and trend-follow".to_string(),
-            risk_tier: RiskTier::Medium,
-            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
-                symbol: "ETHUSDT".to_string(),
-                timeframe: "5m".to_string(),
-                strategy_mode: "adaptive".to_string(),
-                threshold: 0.40,
-                sensitivity_buy: 1.00,
-                sensitivity_sell: 0.95,
-                buying_exponent: 1.09,
-                selling_exponent: 3.82,
-                adx_filter_min: None,
-                regime_adx_threshold: 15.0,
-                ema_short_period: 128,
-                ema_long_period: 500,
-                // Bumped from 0.014 → 0.04. Sharpe was 0.47 at small size;
-                // larger quantity scales the absolute number into a
-                // meaningful copy-trade signal.
-                quantity: 0.04,
-            }),
-        },
-        FeaturedLeader {
-            id: "dot_trend_continuous".to_string(),
-            name: "DOT Trend Pro".to_string(),
-            symbol_label: "DOTUSDT".to_string(),
-            style: "Continuous-ratio trend-follow with ADX filter (Polkadot)".to_string(),
-            risk_tier: RiskTier::Medium,
-            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
-                symbol: "DOTUSDT".to_string(),
-                timeframe: "5m".to_string(),
-                strategy_mode: "trend_follow".to_string(),
-                threshold: 0.40,
-                sensitivity_buy: 0.66,
-                sensitivity_sell: 1.67,
-                buying_exponent: 7.62,
-                selling_exponent: 4.32,
-                adx_filter_min: Some(20.0),
-                regime_adx_threshold: 25.0,
-                ema_short_period: 128,
-                ema_long_period: 500,
-                // Bumped from 5 → 15. Sharpe 1.61 at smaller size; bigger
-                // lots scale the absolute P&L proportionally.
-                quantity: 15.0,
-            }),
-        },
+        // Continuous-ratio archetypes (DOGE/ETH Adaptive/DOT/SOL) are
+        // currently unlisted: their params were optimizer outputs tuned
+        // against the OLD engine (hard ADX gate, 14-bar RSI, MAX_LOTS=128,
+        // buying_exponent disabled). After the engine fixes — soft ADX
+        // weighting, full-history RSI like legacy, MAX_LOTS 4096,
+        // buying_exponent always-on default 1.0 — those exact configs no
+        // longer sit on a profitable peak. Need a fresh optimizer pass
+        // before re-listing.
         FeaturedLeader {
             id: "eth_grid".to_string(),
             name: "ETH Grid Bot".to_string(),

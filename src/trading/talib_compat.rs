@@ -15,7 +15,8 @@ pub fn sma(values: &[Decimal], period: usize) -> Option<Decimal> {
 }
 
 pub fn ema(values: &[Decimal], period: usize) -> Option<Decimal> {
-    build_calculator(values).calculate_ema_with_period(period)
+    let mut calc = build_calculator(values);
+    calc.calculate_ema_with_period(period)
 }
 
 pub fn wma(values: &[Decimal], period: usize) -> Option<Decimal> {

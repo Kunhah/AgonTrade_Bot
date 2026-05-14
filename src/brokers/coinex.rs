@@ -1,7 +1,8 @@
 use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
     AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
-    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, WebSocketSignal,
+    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
+    WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
@@ -286,6 +287,20 @@ impl Broker for CoinExBroker {
     }
 
     async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        // CoinEx v1 spot has no TIF field — orders are implicitly GTC. Refuse
+        // IOC/FOK so the caller doesn't think the venue will respect them.
+        if matches!(
+            order.time_in_force,
+            Some(TimeInForce::IOC) | Some(TimeInForce::FOK)
+        ) && matches!(
+            order.order_type,
+            OrderType::Limit | OrderType::StopLimit
+        ) {
+            return Err(
+                "CoinEx spot v1 does not support IOC/FOK time-in-force; only GTC is available"
+                    .into(),
+            );
+        }
         let mut params = BTreeMap::new();
         params.insert("market".to_string(), order.symbol.clone());
         params.insert(
@@ -313,6 +328,9 @@ impl Broker for CoinExBroker {
             .get("id")
             .and_then(|v| v.as_i64().map(|n| n.to_string()).or_else(|| v.as_str().map(String::from)))
             .unwrap_or_default();
+        if id.is_empty() {
+            return Err("CoinEx place_order ack had empty id".into());
+        }
 
         Ok(OrderResponse {
             id,

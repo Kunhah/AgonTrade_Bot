@@ -41,6 +41,19 @@ pub struct GridConfig {
     /// Halt and cancel all if last price rises strictly above this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_upper: Option<Decimal>,
+    /// Decimal places of the venue's price tick (e.g. Binance BTC/USDT = 2).
+    /// When set, level prices are snapped to this scale before placing orders
+    /// so they satisfy the venue's PRICE_FILTER. If unset, the engine leaves
+    /// prices as-computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_scale: Option<u32>,
+    /// Decimal places of the venue's quantity step (LOT_SIZE filter, e.g.
+    /// Binance BTC/USDT = 5). When set, order quantities are rounded down to
+    /// this scale so `qty % stepSize == 0` and `rust_decimal`'s default
+    /// scale=28 never trips Binance's -1100/-1013 filters. If unset, qty is
+    /// passed through unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantity_scale: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -267,6 +280,8 @@ mod tests {
             spacing: GridSpacing::Arithmetic,
             stop_lower: None,
             stop_upper: None,
+            price_scale: None,
+            quantity_scale: None,
         }
     }
 

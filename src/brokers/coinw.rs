@@ -1,7 +1,8 @@
 use crate::brokers::http_client::build_low_latency_client;
 use crate::brokers::traits::{
     AccountBalance, Broker, BrokerResult, BrokerType, Kline, MarketData, OrderRequest,
-    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, WebSocketSignal,
+    OrderResponse, OrderSide, OrderStatus, OrderType, Position, QuoteSignal, TimeInForce,
+    WebSocketSignal,
 };
 use crate::brokers::websocket_manager::connect_with_retry;
 use async_trait::async_trait;
@@ -298,6 +299,22 @@ impl Broker for CoinWBroker {
     }
 
     async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
+        // CoinW's spot REST API has no native time-in-force field — limits are
+        // implicitly GTC and there's no way to express IOC/FOK. Refuse rather
+        // than silently downgrade, so callers (e.g. an arb leg that requires
+        // IOC) don't end up with a resting order they didn't ask for.
+        if matches!(
+            order.time_in_force,
+            Some(TimeInForce::IOC) | Some(TimeInForce::FOK)
+        ) && matches!(
+            order.order_type,
+            OrderType::Limit | OrderType::StopLimit
+        ) {
+            return Err(
+                "CoinW spot REST does not support IOC/FOK time-in-force; only GTC is available"
+                    .into(),
+            );
+        }
         let symbol = Self::normalize_symbol(&order.symbol);
         let mut params = BTreeMap::new();
         params.insert("symbol".to_string(), symbol.clone());

@@ -182,16 +182,28 @@ impl OkxBroker {
 }
 
 fn okx_check_code(response: &Value) -> BrokerResult<()> {
-    match response["code"].as_str() {
-        Some("0") => Ok(()),
-        Some(code) => {
+    // OKX has two layers: top-level `code` (transport) and per-item `data[i].sCode`
+    // (venue). A bad order can come back as code="0" + sCode="51008"; only the
+    // inner code carries the rejection. Treat either non-zero as an error.
+    let top_code = response["code"].as_str();
+    if let Some(code) = top_code {
+        if code != "0" {
             let msg = response["msg"].as_str().unwrap_or("");
-            // Some endpoints (cancel/get) put real errors inside data[0]; surface them.
             let inner = response["data"][0]["sMsg"].as_str().unwrap_or("");
-            Err(format!("OKX error {code}: {msg} {inner}").trim().into())
+            return Err(format!("OKX error {code}: {msg} {inner}").trim().into());
         }
-        None => Err("OKX response missing code".into()),
+    } else {
+        return Err("OKX response missing code".into());
     }
+    if let Some(scode) = response["data"][0]["sCode"].as_str() {
+        if !scode.is_empty() && scode != "0" {
+            let smsg = response["data"][0]["sMsg"].as_str().unwrap_or("");
+            return Err(format!("OKX item rejected (sCode={scode}): {smsg}")
+                .trim()
+                .into());
+        }
+    }
+    Ok(())
 }
 
 fn okx_decimal(value: &Value, key: &str) -> Decimal {
@@ -309,11 +321,16 @@ impl Broker for OkxBroker {
             request = request.header("x-simulated-trading", "1");
         }
         let response: Value = request.send().await?.json().await?;
+        okx_check_code(&response)?;
+        let order_id = response["data"][0]["ordId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        if order_id.is_empty() {
+            return Err("OKX place_order ack had empty ordId".into());
+        }
         Ok(OrderResponse {
-            id: response["data"][0]["ordId"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,

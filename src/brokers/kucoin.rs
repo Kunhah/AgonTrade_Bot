@@ -327,6 +327,9 @@ impl Broker for KuCoinBroker {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        if id.is_empty() {
+            return Err("KuCoin place_order ack had empty orderId".into());
+        }
 
         Ok(OrderResponse {
             id,

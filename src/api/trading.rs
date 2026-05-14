@@ -323,10 +323,6 @@ fn execution_reference_price(side: OrderSide, market: &crate::brokers::traits::M
     }
 }
 
-fn fill_looks_resolved(price: Decimal, filled_quantity: Decimal) -> bool {
-    price > Decimal::ZERO && filled_quantity > Decimal::ZERO
-}
-
 fn merge_order_response(
     submitted: crate::brokers::traits::OrderResponse,
     refreshed: crate::brokers::traits::OrderResponse,
@@ -358,27 +354,73 @@ fn merge_order_response(
     }
 }
 
+/// Poll-and-confirm a freshly submitted IOC / market order. Brokers return
+/// `status=New` from `place_order` for ~ms while the venue's matching engine
+/// resolves the order — polling once routinely catches that transient window
+/// and reports a false zero-fill. Worse, an order that genuinely stays
+/// resting (venue glitch on an IOC, say) gets leaked because the bot
+/// forgets the id.
+///
+/// Up to 5 calls to `get_order` with 40 ms between each (≤ 200 ms total
+/// budget). Breaks on any definitive status. If the order is still `New`
+/// after the budget, cancels it explicitly before reporting failure, so we
+/// don't leak a resting order on the venue. A cancel failure is logged via
+/// `tracing::warn!` so an operator can clean up — that's the genuine leak
+/// case worth investigating.
+///
+/// Designed for IOC and market chunks (where the venue is supposed to
+/// resolve immediately). Do NOT call this for GTC limits like a grid bot's
+/// resting orders — they're supposed to sit at `New`.
 async fn settle_order_response(
     broker: &Arc<dyn Broker>,
     symbol: &str,
     submitted: crate::brokers::traits::OrderResponse,
-) -> crate::brokers::traits::OrderResponse {
-    if fill_looks_resolved(submitted.price, submitted.filled_quantity) {
-        return submitted;
+) -> Result<crate::brokers::traits::OrderResponse, String> {
+    if !matches!(submitted.status, crate::brokers::traits::OrderStatus::New) {
+        return Ok(submitted);
+    }
+    if submitted.id.is_empty() {
+        return Err("broker ack had empty order id — cannot poll status".to_string());
     }
 
     let mut latest = submitted.clone();
-    for _ in 0..3 {
-        sleep(Duration::from_millis(250)).await;
-        let Ok(refreshed) = broker.get_order(symbol, &submitted.id).await else {
-            continue;
-        };
-        latest = merge_order_response(submitted.clone(), refreshed);
-        if fill_looks_resolved(latest.price, latest.filled_quantity) {
-            break;
+    let mut last_err: Option<String> = None;
+    for _ in 0..5 {
+        sleep(Duration::from_millis(40)).await;
+        match broker.get_order(symbol, &submitted.id).await {
+            Ok(refreshed) => {
+                latest = merge_order_response(submitted.clone(), refreshed);
+                if !matches!(latest.status, crate::brokers::traits::OrderStatus::New) {
+                    return Ok(latest);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+                continue;
+            }
         }
     }
-    latest
+
+    // Still `New` after the poll budget — cancel to avoid leaking a resting
+    // order on the venue.
+    if let Err(cancel_err) = broker.cancel_order(symbol, &submitted.id).await {
+        tracing::warn!(
+            "settle_order_response: order {} stuck at New, cancel also failed: {}. \
+             Manual venue cleanup may be required.",
+            submitted.id,
+            cancel_err
+        );
+        return Err(format!(
+            "order {} stuck at New after 200 ms; cancel-on-stuck failed: {} (last poll error: {})",
+            submitted.id,
+            cancel_err,
+            last_err.unwrap_or_else(|| "none".to_string()),
+        ));
+    }
+    Err(format!(
+        "order {} stuck at New after 200 ms; canceled to avoid leaking a resting order",
+        submitted.id
+    ))
 }
 
 fn fee_cost_for_trade(
@@ -770,7 +812,7 @@ async fn execute_order_with_advanced_controls(
             .place_order(order_request)
             .await
             .map_err(|e| e.to_string())?;
-        let order_response = settle_order_response(broker, &symbol, order_response).await;
+        let order_response = settle_order_response(broker, &symbol, order_response).await?;
         return Ok(ExecutionSummary {
             executed_price: order_response.price,
             executed_quantity: order_response.filled_quantity,
@@ -840,7 +882,7 @@ async fn execute_order_with_advanced_controls(
             .place_order(chunked_request)
             .await
             .map_err(|e| e.to_string())?;
-        let order_response = settle_order_response(broker, &symbol, order_response).await;
+        let order_response = settle_order_response(broker, &symbol, order_response).await?;
         filled_quantity += order_response.filled_quantity;
         filled_notional += order_response.filled_quantity * order_response.price;
         quoted_notional += order_response
@@ -2454,12 +2496,32 @@ pub async fn gmx_prepare_order(
                 unsigned_order: Some(unsigned),
             }))
         }
-        Err(e) => Ok(Json(GmxPrepareResponse {
-            success: false,
-            message: format!("Failed to prepare GMX order: {}", e),
-            trade_intent_id: None,
-            unsigned_order: None,
-        })),
+        Err(e) => {
+            let reason = e.to_string();
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    bot_row.user_id,
+                    bot_row.org_id,
+                    &format!("gmx-prep-{}-{}", bot_row.id, chrono::Utc::now().timestamp_millis()),
+                    "rejected",
+                    Some(&reason),
+                    json!({
+                        "bot_id": bot_row.id.to_string(),
+                        "symbol": bot_row.symbol,
+                        "stage": "prepare",
+                        "leverage": leverage,
+                        "wallet_address": request.wallet_address,
+                    }),
+                )
+                .await;
+            Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: format!("Failed to prepare GMX order: {}", reason),
+                trade_intent_id: None,
+                unsigned_order: None,
+            }))
+        }
     }
 }
 

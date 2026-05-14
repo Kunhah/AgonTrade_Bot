@@ -8,6 +8,10 @@ fn default_position_sizing_mode() -> PositionSizingMode {
     PositionSizingMode::FixedQuantity
 }
 
+fn default_buying_exponent_decimal() -> Decimal {
+    Decimal::ONE
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PositionSizingMode {
@@ -49,6 +53,52 @@ pub struct IndicatorConfig {
     pub fibonacci_weight: Decimal,
     pub candles_weight: Decimal,
     pub ml_weight: Decimal,
+    /// Weight of the unconditional mean-reversion add in
+    /// [crate::trading::strategies::EnhancedTradingStrategy::analyze]. Defaults
+    /// to zero so the add is OFF unless explicitly opted in — the always-on
+    /// behavior over-fires on trending crypto. Set > 0 to re-enable for chop
+    /// / range-bound markets.
+    #[serde(default)]
+    pub mean_reversion_weight: Decimal,
+    /// Position-aware buy-pressure exponent. Mirror of `selling_exponent`:
+    /// the backtest/live engines add
+    /// `(upper_half_avg / current_price)^buying_exponent` to `buy_strength`
+    /// where `upper_half_avg` is the average price of the higher-priced half
+    /// of open lots. The greater the gap between price and basis, the
+    /// stronger the buy signal — i.e. "average down harder when underwater".
+    /// Always-on (default 1.0); set to 0 to disable.
+    #[serde(default = "default_buying_exponent_decimal")]
+    pub buying_exponent: Decimal,
+    /// Trend filter: when `Some(max)`, the mean-reversion scoring engine
+    /// suppresses signals on bars where ADX exceeds `max` — i.e. don't fight
+    /// strong trends. ADX > 25 is the standard "trending" threshold; in
+    /// trending markets the legacy formula's "buy the dip" math gets
+    /// repeatedly stopped out as the trend continues. None = no filter.
+    #[serde(default)]
+    pub adx_filter_max: Option<f64>,
+    /// Inverted trend filter: when `Some(min)`, signals are suppressed on
+    /// bars where ADX is BELOW `min` — i.e. only trade during strong
+    /// directional moves. Useful for assets where mean-reversion catches
+    /// the bottom of continuation legs (ETH in 2024). None = no filter.
+    /// Mutually orthogonal with `adx_filter_max`; both can be set to define
+    /// an ADX window (only trade when min < ADX < max).
+    #[serde(default)]
+    pub adx_filter_min: Option<f64>,
+    /// Strategy mode for the 6 core indicators:
+    ///   - `None` or `"mean_reversion"` (default): legacy formula — buy
+    ///     dips, sell rips. Works best in choppy / range-bound markets.
+    ///   - `"trend_follow"`: inverts EMA / VWAP / Bollinger directions to
+    ///     buy strength + breakouts. Works best in directional markets.
+    ///   - `"adaptive"`: per-bar switch based on ADX. When ADX is above
+    ///     `regime_adx_threshold` (default 25) use trend_follow, otherwise
+    ///     mean_reversion. MACD / RSI / Ichimoku stay direction-aligned in
+    ///     both modes — they don't need switching.
+    #[serde(default)]
+    pub strategy_mode: Option<String>,
+    /// ADX cutoff used by `strategy_mode = "adaptive"` to decide between
+    /// trend-follow and mean-reversion on each bar. None defaults to 25.
+    #[serde(default)]
+    pub regime_adx_threshold: Option<f64>,
 
     pub bollinger_stddev: Option<f64>,
     pub macd_fast: Option<usize>,

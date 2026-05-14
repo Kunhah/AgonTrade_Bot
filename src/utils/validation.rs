@@ -9,8 +9,12 @@ static USERNAME_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"^[a-zA-Z0-9_]{3,30}$").unwrap()
 });
 
+// Accept the broker-canonical concatenated form (BTCUSDT) as well as the three
+// common separator forms users naturally type (BTC/USDT, BTC-USDT, BTC_USDT).
+// Each broker adapter rewrites whichever form arrives into its own preferred
+// shape via `canonical_broker_symbol`, so any of these is equivalent here.
 static SYMBOL_REGEX: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^[A-Z]{2,10}USDT?$").unwrap()
+    Regex::new(r"^[A-Z]{2,10}[/\-_]?USDT?$").unwrap()
 });
 
 pub fn validate_email(email: &str) -> bool {

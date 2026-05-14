@@ -10,8 +10,12 @@ static EMAIL_REGEX: Lazy<Regex> =
 
 static USERNAME_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[a-zA-Z0-9_-]{3,50}$").unwrap());
 
+// Accept the broker-canonical concatenated form (BTCUSDT) as well as the three
+// common separator forms users naturally type (BTC/USDT, BTC-USDT, BTC_USDT).
+// Each broker adapter rewrites whichever form arrives into its own preferred
+// shape via `canonical_broker_symbol`, so any of these is equivalent here.
 static SYMBOL_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"^[A-Z]{2,10}(?:USD|USDT|BTC|ETH)?$").unwrap());
+    Lazy::new(|| Regex::new(r"^[A-Z]{2,10}[/\-_]?(?:USD|USDT|BTC|ETH)?$").unwrap());
 
 static API_KEY_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9+/=]{20,500}$").unwrap());
 
@@ -230,5 +234,10 @@ mod tests {
         assert!(validate_trading_symbol("BTCUSDT").is_ok());
         assert!(validate_trading_symbol("ETH").is_ok());
         assert!(validate_trading_symbol("invalid123").is_err());
+        // Users naturally type separator-delimited pairs; broker adapters
+        // normalize these downstream so all three forms should validate.
+        assert!(validate_trading_symbol("BTC/USDT").is_ok());
+        assert!(validate_trading_symbol("BTC-USDT").is_ok());
+        assert!(validate_trading_symbol("BTC_USDT").is_ok());
     }
 }

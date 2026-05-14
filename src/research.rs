@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -6,6 +6,7 @@ use std::str::FromStr;
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rand::{Rng, RngExt};
+use rayon::prelude::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::prelude::ToPrimitive;
@@ -255,6 +256,29 @@ pub struct HistoricalIndicatorConfig {
     pub fibonacci_weight: f64,
     pub candles_weight: f64,
     pub ml_weight: f64,
+    #[serde(default)]
+    pub mean_reversion_weight: f64,
+    /// Mirror of `selling_exponent`: position-aware buy-pressure exponent.
+    /// Always applied (defaults to 1.0). Set to 0 to disable. Higher values
+    /// average down more aggressively when underwater.
+    #[serde(default = "default_buying_exponent")]
+    pub buying_exponent: f64,
+    /// ADX trend filter: when set, mean-reversion signals are suppressed
+    /// on bars where ADX exceeds this value. None = no filter.
+    #[serde(default)]
+    pub adx_filter_max: Option<f64>,
+    /// Inverted ADX filter: when set, signals are suppressed on bars where
+    /// ADX is below this value. Pairs with `adx_filter_max` to define an
+    /// ADX window.
+    #[serde(default)]
+    pub adx_filter_min: Option<f64>,
+    /// Strategy mode: "mean_reversion" (default), "trend_follow", "adaptive".
+    /// See `IndicatorConfig::strategy_mode` for semantics.
+    #[serde(default)]
+    pub strategy_mode: Option<String>,
+    /// ADX cutoff used by adaptive mode; defaults to 25.
+    #[serde(default)]
+    pub regime_adx_threshold: Option<f64>,
     pub bollinger_stddev: Option<f64>,
     pub macd_fast: Option<usize>,
     pub macd_slow: Option<usize>,
@@ -426,6 +450,10 @@ impl Default for HistoricalBotConfig {
     }
 }
 
+fn default_buying_exponent() -> f64 {
+    1.0
+}
+
 impl Default for HistoricalIndicatorConfig {
     fn default() -> Self {
         Self {
@@ -458,6 +486,12 @@ impl Default for HistoricalIndicatorConfig {
             fibonacci_weight: 0.0,
             candles_weight: 0.3,
             ml_weight: 0.0,
+            mean_reversion_weight: 0.0,
+            buying_exponent: default_buying_exponent(),
+            adx_filter_max: None,
+            adx_filter_min: None,
+            strategy_mode: None,
+            regime_adx_threshold: None,
             bollinger_stddev: Some(2.0),
             macd_fast: Some(12),
             macd_slow: Some(26),
@@ -1554,6 +1588,15 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     }
 
     let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
+    // Bound the strategy's price-history window to match the legacy CLI's
+    // `pop_front` behavior in `bin/backtest.rs::push_price` — legacy keeps only
+    // the most recent `ema_long_period` candles, which is what makes its
+    // EMA/VWAP/RSI computations match the published indicator values for
+    // bounded-window strategies. Without this cap the modern calculator
+    // accumulates up to 2000 candles, producing differently-converged EMAs
+    // that subtly invert the legacy signal direction on multi-month runs.
+    let history_window = (bot.ema_long_period as usize).max(50);
+    strategy.calculator.max_history = history_window;
 
     let leverage = rules
         .leverage_override
@@ -1569,7 +1612,6 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     //     Without the broker context here we treat the entire rate as combined
     //     fee+slippage and approximate the slippage half by quartering the
     //     rate (a conservative split that keeps total drag identical).
-    //   * intra-bar SL/TP using bar high/low (not just close).
     //   * funding charged per real elapsed time, applied at 8-hour boundaries
     //     to mirror perp funding payment intervals.
     let half_spread = (costs.rate * 0.25).clamp(0.0, 0.10);
@@ -1577,26 +1619,137 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     let funding_interval_ms: i64 = 8 * 3600 * 1000; // 8h, standard perp interval
     let bars_per_year = bars_per_year_for_timeframe(timeframe);
 
-    // Stop-loss / take-profit percent (use the most-protective non-zero value
-    // among partial / lower_half / last for SL; widest non-zero for TP).
-    let to_f = |d: Decimal| d.to_f64().unwrap_or(0.0_f64);
-    let sl_pct = [bot.stop_loss_last, bot.stop_loss_partial, bot.stop_loss_lower_half_average]
-        .into_iter()
-        .map(to_f)
-        .filter(|v| *v > 0.0)
-        .fold(0.0_f64, f64::max);
-    let tp_pct = [bot.take_profit_last, bot.take_profit_partial, bot.take_profit_lower_half_average]
-        .into_iter()
-        .map(to_f)
-        .filter(|v| *v > 0.0)
-        .fold(0.0_f64, f64::max);
+    // Port of the legacy-CLI position model: a FIFO queue of pyramid-built
+    // lots, each one a fixed-size buy at the price the BUY signal fired.
+    // Lots are kept sorted ascending by price (matching the legacy
+    // `sort_amount_bought` behavior); SELL signals pop the front of the
+    // queue (the cheapest-priced lot), capturing the largest realised P&L
+    // per round-trip. SL/TP gates inspect both the cheapest lot
+    // (`lots.front()`) and the most-recently-added lot (`last_lot`).
+    #[derive(Debug, Clone, Copy)]
+    struct Lot {
+        price: f64,
+        amount: f64,
+    }
+    fn insert_lot_sorted(lots: &mut VecDeque<Lot>, lot: Lot) {
+        let pos = lots.partition_point(|l| l.price < lot.price);
+        lots.insert(pos, lot);
+    }
+    // Avg of the lower-half-by-price lots (matches legacy
+    // `get_upper_half_average`: `iter().take(len/2)` over an
+    // ascending-sorted queue).
+    fn upper_half_avg(lots: &VecDeque<Lot>) -> f64 {
+        let half = lots.len() / 2;
+        if half == 0 { return 0.0; }
+        lots.iter().take(half).map(|l| l.price).sum::<f64>() / half as f64
+    }
+    // Avg of the upper-half-by-price lots (matches legacy
+    // `get_lower_half_average`: `iter().rev().take(len/2)`).
+    fn lower_half_avg(lots: &VecDeque<Lot>) -> f64 {
+        let half = lots.len() / 2;
+        if half == 0 { return 0.0; }
+        lots.iter().rev().take(half).map(|l| l.price).sum::<f64>() / half as f64
+    }
+    // Sell `amount_to_sell` units FIFO from the front (cheapest lots first).
+    // Returns (realized_pnl_gross, total_basis, total_proceeds).
+    fn sell_lots_fifo(
+        lots: &mut VecDeque<Lot>,
+        mut amount_to_sell: f64,
+        current_price: f64,
+    ) -> (f64, f64, f64) {
+        let mut realized = 0.0;
+        let mut basis = 0.0;
+        let mut proceeds = 0.0;
+        while amount_to_sell > 0.0 && !lots.is_empty() {
+            let take = {
+                let front = lots.front().unwrap();
+                front.amount.min(amount_to_sell)
+            };
+            let front_price = lots.front().unwrap().price;
+            realized += (current_price - front_price) * take;
+            basis += front_price * take;
+            proceeds += current_price * take;
+            amount_to_sell -= take;
+            let drained = {
+                let front = lots.front_mut().unwrap();
+                front.amount -= take;
+                front.amount <= 0.0
+            };
+            if drained {
+                lots.pop_front();
+            }
+        }
+        (realized, basis, proceeds)
+    }
 
+    // Lots are naturally capped by cash-affordability (`max_affordable` and
+    // `cash > 0.0` below). The old 128-cap was a hard ceiling that silently
+    // broke pyramid continuity at small initial balances — a strategy tuned
+    // on $200k would slot-saturate at $10k before its averaging-down
+    // term could realize gains. 4096 is large enough to never trigger in
+    // practice while still bounding memory.
+    const MAX_LOTS: usize = 4096;
+
+    let to_f = |d: Decimal| d.to_f64().unwrap_or(0.0_f64);
+    let user_lot_size = to_f(bot.quantity).max(0.0);
+    // Honour the bot's `position_sizing_mode`. The legacy engine ignored the
+    // mode and always traded `bot.quantity` units, which silently disables
+    // every fixed-quantity bot whose units × price exceeds the initial
+    // balance (e.g. quantity=100 on BTC at $60k with a $10k budget — never
+    // trades). Now:
+    //   * FixedQuantity → user's quantity, capped at what cash can buy.
+    //   * PercentOfEquity → balance_allocation_pct × cash / price.
+    //   * RiskPerTrade  → risk_per_trade_pct × cash / (price × stop_loss_partial).
+    // The cap-at-affordable on FixedQuantity is the key UX fix: backtest
+    // previews trade with whatever the user can spend instead of returning
+    // "0 trades, 0 P&L" when their quantity field is too aggressive.
+    let position_mode = bot.position_sizing_mode.clone();
+    let alloc_pct = bot
+        .balance_allocation_pct
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.10);
+    let risk_pct = bot
+        .risk_per_trade_pct
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.02);
+    // Asymmetric exponent caps. The position-aware add-on terms scale as
+    // `(ratio)^exponent`, and at exponent ≥ 5 a 5% gap from basis already
+    // produces a ~17000× signal multiplier — single bars dominate the
+    // backtest and the strategy stops generalising.
+    //
+    //   * `buying_exponent`  capped at 2.5 — "average down GENTLY". Aggressive
+    //     adds to losing positions are how blow-ups happen.
+    //   * `selling_exponent` capped at 5.0 — "exit AGGRESSIVELY when above
+    //     basis". Cut winners short less, run them. Profit-taking is safer
+    //     than averaging-down, so the asymmetric cap reflects that risk.
+    //
+    // Negative exponents are unconditionally clamped to 0 (disables the term).
+    const BUYING_EXP_CAP: f64 = 2.5;
+    const SELLING_EXP_CAP: f64 = 5.0;
+    let selling_exp = to_f(bot.selling_exponent).max(0.0).min(SELLING_EXP_CAP);
+    // `buying_exponent` lives on the JSON indicator_config blob so we can ship
+    // it without a Cassandra migration. Zero disables the buy-pressure term.
+    let buying_exp = bot
+        .indicator_config
+        .as_ref()
+        .map(|c| to_f(c.buying_exponent))
+        .unwrap_or(default_buying_exponent())
+        .max(0.0)
+        .min(BUYING_EXP_CAP);
+    let sl_partial = to_f(bot.stop_loss_partial);
+    let sl_lower_half = to_f(bot.stop_loss_lower_half_average);
+    let sl_last = to_f(bot.stop_loss_last);
+    let tp_partial = to_f(bot.take_profit_partial);
+    let tp_lower_half = to_f(bot.take_profit_lower_half_average);
+    let tp_last = to_f(bot.take_profit_last);
+    let bot_threshold = to_f(bot.threshold).max(0.0).min(0.999);
+
+    let mut lots: VecDeque<Lot> = VecDeque::new();
+    let mut last_lot: Option<Lot> = None;
     let mut cash = initial_balance;
-    let mut units = 0.0_f64;
-    let mut in_position = false;
-    let mut entry_price = 0.0_f64;
-    let mut entry_collateral = 0.0_f64;
-    let mut entry_value = 0.0_f64;
+    let mut realized_pnl = 0.0_f64;
     let mut total_trades = 0_u32;
     let mut winning_trades = 0_u32;
     let mut losing_trades = 0_u32;
@@ -1611,10 +1764,43 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     let mut liquidations = 0_u32;
     let mut last_funding_ts: Option<i64> = None;
 
+    // Helper closure that liquidates the entire lot queue at `current_price`
+    // and rolls realized P&L + cash forward, incrementing the appropriate
+    // SL/TP counter. Used by the half-average exits + the circuit breaker.
+    let mut liquidate_all = |lots: &mut VecDeque<Lot>,
+                            last_lot: &mut Option<Lot>,
+                            cash: &mut f64,
+                            slippage_paid: &mut f64,
+                            realized_pnl: &mut f64,
+                            total_trades: &mut u32,
+                            winning_trades: &mut u32,
+                            losing_trades: &mut u32,
+                            current_price: f64,
+                            is_take_profit: bool|
+     -> () {
+        if lots.is_empty() {
+            return;
+        }
+        let total_amount = lots.iter().map(|l| l.amount).sum::<f64>();
+        let fill_price = current_price * (1.0 - half_spread);
+        let (real, _basis, gross) = sell_lots_fifo(lots, total_amount, fill_price);
+        let net = costs.apply_to_notional(gross);
+        *slippage_paid += (gross - net).max(0.0);
+        *cash += net;
+        *realized_pnl += real;
+        *last_lot = None;
+        *total_trades = total_trades.saturating_add(1);
+        if real > 0.0 {
+            *winning_trades = winning_trades.saturating_add(1);
+        } else {
+            *losing_trades = losing_trades.saturating_add(1);
+        }
+        let _ = is_take_profit;
+    };
+
     for candle in klines {
         let price = candle.close.to_f64().unwrap_or(0.0);
         let volume = candle.volume;
-        let bar_high = candle.high.to_f64().unwrap_or(price);
         let bar_low = candle.low.to_f64().unwrap_or(price);
         let high = candle.high;
         let low = candle.low;
@@ -1625,96 +1811,274 @@ pub fn run_strategy_backtest_on_klines_with_rules(
             continue;
         }
 
-        // Liquidation check (intrabar): use bar low for longs (worst case).
-        if in_position && is_liquidated(leverage, entry_price, bar_low) {
-            cash = 0.0;
-            units = 0.0;
-            in_position = false;
-            total_trades = total_trades.saturating_add(1);
-            losing_trades = losing_trades.saturating_add(1);
-            liquidations = liquidations.saturating_add(1);
-        }
-
-        // Intra-bar SL/TP. If both could trigger inside the same candle we
-        // assume SL fires first (conservative — we have no way to know the
-        // intra-bar order from OHLC alone).
-        if in_position && (sl_pct > 0.0 || tp_pct > 0.0) {
-            let sl_price = if sl_pct > 0.0 { entry_price * (1.0 - sl_pct) } else { 0.0 };
-            let tp_price = if tp_pct > 0.0 { entry_price * (1.0 + tp_pct) } else { f64::INFINITY };
-            let sl_hit = sl_pct > 0.0 && bar_low <= sl_price;
-            let tp_hit = tp_pct > 0.0 && bar_high >= tp_price && tp_price.is_finite();
-            if sl_hit || tp_hit {
-                let fill_price = if sl_hit { sl_price } else { tp_price };
-                // Apply half-spread on the unfavorable side (selling → fill below mark).
-                let effective_fill = fill_price * (1.0 - half_spread);
-                let exit_equity = if leverage > 1.0 {
-                    leveraged_position_equity(entry_collateral, leverage, entry_price, effective_fill)
-                } else {
-                    units * effective_fill
-                };
-                let net = costs.apply_to_notional(exit_equity);
-                slippage_paid += (exit_equity - net).max(0.0);
-                cash = net;
-                units = 0.0;
-                in_position = false;
+        // Liquidation check (intrabar). With pyramid lots we approximate the
+        // entry price as the volume-weighted basis of the open queue and use
+        // bar low as the worst-case intra-bar price for longs.
+        if !lots.is_empty() && leverage > 1.0 {
+            let total_amt = lots.iter().map(|l| l.amount).sum::<f64>();
+            let total_basis = lots.iter().map(|l| l.amount * l.price).sum::<f64>();
+            let avg_entry = if total_amt > 0.0 { total_basis / total_amt } else { 0.0 };
+            if avg_entry > 0.0 && is_liquidated(leverage, avg_entry, bar_low) {
+                lots.clear();
+                last_lot = None;
                 total_trades = total_trades.saturating_add(1);
-                if cash >= entry_value {
-                    winning_trades = winning_trades.saturating_add(1);
-                } else {
-                    losing_trades = losing_trades.saturating_add(1);
-                }
-                if sl_hit { stop_loss_hits = stop_loss_hits.saturating_add(1); }
-                else      { take_profit_hits = take_profit_hits.saturating_add(1); }
+                losing_trades = losing_trades.saturating_add(1);
+                liquidations = liquidations.saturating_add(1);
             }
         }
 
-        let signal = if halted {
+        // Legacy-style SL/TP triggers, evaluated against the position queue
+        // before the signal. Order matches the legacy `trade()` function:
+        // stop_loss_last → stop_loss_partial → take_profit_last → take_profit_partial
+        // → half-average drift checks. A trigger value of 0 disables that branch
+        // (vs the legacy convention of 1.0 = "100% drop, never fires"; both work,
+        // 0.0 is the cleaner signal-driven default).
+        if !lots.is_empty() {
+            let mut sl_last_hit = false;
+            let mut sl_partial_hit = false;
+            let mut tp_last_hit = false;
+            let mut tp_partial_hit = false;
+
+            if let Some(last) = last_lot {
+                if sl_last > 0.0 && current_price.to_f64().unwrap_or(0.0)
+                    < last.price * (1.0 - sl_last)
+                {
+                    sl_last_hit = true;
+                }
+                if !sl_last_hit && tp_last > 0.0 && current_price.to_f64().unwrap_or(0.0)
+                    > last.price * (1.0 + tp_last)
+                {
+                    tp_last_hit = true;
+                }
+            }
+            if !sl_last_hit && !tp_last_hit {
+                let front = lots.front().copied();
+                if let Some(front) = front {
+                    if sl_partial > 0.0 && price < front.price * (1.0 - sl_partial) {
+                        sl_partial_hit = true;
+                    }
+                    if !sl_partial_hit && tp_partial > 0.0
+                        && price > front.price * (1.0 + tp_partial)
+                    {
+                        tp_partial_hit = true;
+                    }
+                }
+            }
+
+            if sl_last_hit || tp_last_hit {
+                liquidate_all(
+                    &mut lots,
+                    &mut last_lot,
+                    &mut cash,
+                    &mut slippage_paid,
+                    &mut realized_pnl,
+                    &mut total_trades,
+                    &mut winning_trades,
+                    &mut losing_trades,
+                    price,
+                    tp_last_hit,
+                );
+                if sl_last_hit {
+                    stop_loss_hits = stop_loss_hits.saturating_add(1);
+                } else {
+                    take_profit_hits = take_profit_hits.saturating_add(1);
+                }
+            } else if sl_partial_hit || tp_partial_hit {
+                // Partial exit: pop just the cheapest lot (front).
+                if let Some(front) = lots.front().copied() {
+                    let fill_price = price * (1.0 - half_spread);
+                    let (real, _basis, gross) =
+                        sell_lots_fifo(&mut lots, front.amount, fill_price);
+                    let net = costs.apply_to_notional(gross);
+                    slippage_paid += (gross - net).max(0.0);
+                    cash += net;
+                    realized_pnl += real;
+                    total_trades = total_trades.saturating_add(1);
+                    if real > 0.0 {
+                        winning_trades = winning_trades.saturating_add(1);
+                    } else {
+                        losing_trades = losing_trades.saturating_add(1);
+                    }
+                    if sl_partial_hit {
+                        stop_loss_hits = stop_loss_hits.saturating_add(1);
+                    } else {
+                        take_profit_hits = take_profit_hits.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Half-average drift exits. Legacy CLI's branches:
+        //   `lower_half_average < current * (1 - SL_lh)` → liquidate all
+        //   `lower_half_average > current * (1 + TP_lh)` → liquidate all
+        // (variable names are misleading in the legacy code; `lower_half_average`
+        // actually holds the avg of the HIGHER half of buy prices via
+        // rev.take. We preserve the same behavior here.)
+        if !lots.is_empty() {
+            let lha = lower_half_avg(&lots);
+            if lha > 0.0 {
+                if sl_lower_half > 0.0 && lha < price * (1.0 - sl_lower_half) {
+                    liquidate_all(
+                        &mut lots,
+                        &mut last_lot,
+                        &mut cash,
+                        &mut slippage_paid,
+                        &mut realized_pnl,
+                        &mut total_trades,
+                        &mut winning_trades,
+                        &mut losing_trades,
+                        price,
+                        false,
+                    );
+                    stop_loss_hits = stop_loss_hits.saturating_add(1);
+                } else if tp_lower_half > 0.0 && lha > price * (1.0 + tp_lower_half) {
+                    liquidate_all(
+                        &mut lots,
+                        &mut last_lot,
+                        &mut cash,
+                        &mut slippage_paid,
+                        &mut realized_pnl,
+                        &mut total_trades,
+                        &mut winning_trades,
+                        &mut losing_trades,
+                        price,
+                        true,
+                    );
+                    take_profit_hits = take_profit_hits.saturating_add(1);
+                }
+            }
+        }
+
+        let mut signal = if halted {
             None
         } else {
             Some(strategy.analyze(bot, candle.open, current_price, volume, high, low))
         };
 
-        if let Some(sig) = signal.as_ref() {
-            if matches!(sig.recommendation.as_str(), "STRONG_BUY" | "BUY") && !in_position {
-                // Buy fills above the close (we cross the spread on entry).
-                let fill_price = price * (1.0 + half_spread);
-                let net_cash = costs.apply_to_notional(cash);
-                slippage_paid += (cash - net_cash).max(0.0);
-                units = if fill_price > 0.0 { net_cash * leverage / fill_price } else { 0.0 };
-                entry_value = cash;
-                entry_collateral = net_cash;
-                entry_price = fill_price;
-                cash = 0.0;
-                in_position = true;
-                total_trades = total_trades.saturating_add(1);
-            } else if matches!(sig.recommendation.as_str(), "STRONG_SELL" | "SELL") && in_position {
-                // Sell fills below the close (cross the spread on exit).
-                let fill_price = price * (1.0 - half_spread);
-                let exit_equity = if leverage > 1.0 {
-                    leveraged_position_equity(entry_collateral, leverage, entry_price, fill_price)
-                } else {
-                    units * fill_price
-                };
-                let net = costs.apply_to_notional(exit_equity);
-                slippage_paid += (exit_equity - net).max(0.0);
-                cash = net;
-                units = 0.0;
-                in_position = false;
-                total_trades = total_trades.saturating_add(1);
-
-                if cash >= entry_value {
-                    winning_trades = winning_trades.saturating_add(1);
-                } else {
-                    losing_trades = losing_trades.saturating_add(1);
+        // Position-aware sell + buy pressure. Both terms need the lot queue,
+        // so they live in the backtest loop rather than the pure strategy.
+        //
+        // * Legacy sell-pressure: `(price / upper_half_avg)^selling_exp` —
+        //   sells harder once price runs above the avg of the LOWER-priced
+        //   lots. (Legacy's `upper_half_average` returns lower-priced lots
+        //   due to its misleading naming; we preserve that semantic.)
+        // * Buy-pressure (new): `(lower_half_avg / price)^buying_exp` —
+        //   buys harder once price falls below the avg of the HIGHER-priced
+        //   lots. Mirror of selling_exp; user-requested addition that
+        //   averages-down more aggressively when underwater.
+        //
+        // Skipped when there are fewer than 2 lots (the half-average is
+        // undefined). Sensitivity is intentionally NOT applied to these
+        // terms — they're position-management adjustments, not indicator
+        // signals.
+        if let Some(sig) = signal.as_mut() {
+            if lots.len() >= 2 {
+                if selling_exp > 0.0 {
+                    let uha = upper_half_avg(&lots);
+                    if uha > 0.0 {
+                        let ratio = (price / uha).max(0.0);
+                        let extra = ratio.powf(selling_exp);
+                        if extra.is_finite() && extra > 0.0 {
+                            let extra_dec = Decimal::from_f64(extra).unwrap_or(Decimal::ZERO);
+                            sig.sell_strength += extra_dec;
+                        }
+                    }
+                }
+                if buying_exp > 0.0 {
+                    let lha = lower_half_avg(&lots);
+                    if lha > 0.0 && price > 0.0 {
+                        let ratio = (lha / price).max(0.0);
+                        let extra = ratio.powf(buying_exp);
+                        if extra.is_finite() && extra > 0.0 {
+                            let extra_dec = Decimal::from_f64(extra).unwrap_or(Decimal::ZERO);
+                            sig.buy_strength += extra_dec;
+                        }
+                    }
                 }
             }
         }
 
-        // Funding: paid at 8h boundaries on perps. We track the last payment
-        // timestamp and pay every time we cross another 8h interval while
-        // holding a position. Falls back to per-bar charging if timestamps
-        // are unusable.
-        if in_position && costs.funding_bps_per_day > 0.0 {
+        if let Some(sig) = signal.as_ref() {
+            // Legacy normalised threshold: `|buy − sell| > total × threshold`,
+            // where `total = buy_strength + sell_strength`. Both strengths
+            // are already post-sensitivity (TradingSignal::finalize applies
+            // it). Direction comes from the sign of the difference.
+            let buy = sig.buy_strength.to_f64().unwrap_or(0.0);
+            let sell = sig.sell_strength.to_f64().unwrap_or(0.0);
+            let total = buy + sell;
+            let diff = buy - sell;
+            let triggered = total > 0.0 && diff.abs() > total * bot_threshold;
+            if triggered {
+                if diff > 0.0 && lots.len() < MAX_LOTS {
+                    // BUY: pyramid one lot at the close, sized per the bot's
+                    // position_sizing_mode and clamped to what cash affords.
+                    // fee + slippage applied to the notional.
+                    let fill_price = price * (1.0 + half_spread);
+                    if fill_price > 0.0 && cash > 0.0 {
+                        let max_affordable = (cash * 0.99) / fill_price;
+                        let target = match position_mode {
+                            PositionSizingMode::FixedQuantity => {
+                                if user_lot_size > 0.0 {
+                                    user_lot_size.min(max_affordable)
+                                } else {
+                                    // No quantity configured → fall back to
+                                    // 10% of cash per lot so the strategy
+                                    // still trades and the user can see
+                                    // signals firing.
+                                    (cash * 0.10) / fill_price
+                                }
+                            }
+                            PositionSizingMode::PercentOfEquity => {
+                                ((cash * alloc_pct) / fill_price).min(max_affordable)
+                            }
+                            PositionSizingMode::RiskPerTrade => {
+                                let sl = sl_partial.max(0.005); // floor at 0.5% to avoid blow-up
+                                ((cash * risk_pct) / (fill_price * sl)).min(max_affordable)
+                            }
+                        };
+                        // Skip dust trades. Less than $1 notional isn't
+                        // tradeable on any real venue and would skew stats.
+                        let notional = target * fill_price;
+                        if target > 0.0 && notional >= 1.0 {
+                            let net_cash_in_position = costs.apply_to_notional(notional);
+                            let fee_and_slip =
+                                (notional - net_cash_in_position).max(0.0);
+                            cash -= notional;
+                            slippage_paid += fee_and_slip;
+                            let new_lot = Lot { price: fill_price, amount: target };
+                            last_lot = Some(new_lot);
+                            insert_lot_sorted(&mut lots, new_lot);
+                            total_trades = total_trades.saturating_add(1);
+                        }
+                    }
+                } else if diff < 0.0 && !lots.is_empty() {
+                    // SELL: pop one lot's worth from the front (cheapest first).
+                    let fill_price = price * (1.0 - half_spread);
+                    let amount = lots.front().map(|l| l.amount).unwrap_or(0.0);
+                    if amount > 0.0 {
+                        let (real, _basis, gross) =
+                            sell_lots_fifo(&mut lots, amount, fill_price);
+                        let net = costs.apply_to_notional(gross);
+                        slippage_paid += (gross - net).max(0.0);
+                        cash += net;
+                        realized_pnl += real;
+                        total_trades = total_trades.saturating_add(1);
+                        if real > 0.0 {
+                            winning_trades = winning_trades.saturating_add(1);
+                        } else {
+                            losing_trades = losing_trades.saturating_add(1);
+                        }
+                        if lots.is_empty() {
+                            last_lot = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Funding: paid at 8h boundaries on perps, applied to the marked-to-
+        // market value of all open lots.
+        if !lots.is_empty() && costs.funding_bps_per_day > 0.0 {
             let charge_now = match (bar_ts, last_funding_ts) {
                 (ts, Some(last)) if ts - last >= funding_interval_ms => true,
                 (ts, None) => {
@@ -1730,34 +2094,20 @@ pub fn run_strategy_backtest_on_klines_with_rules(
                     .floor();
                 let days = intervals * (funding_interval_ms as f64 / 86_400_000.0);
                 let mult = costs.funding_decay(days);
-                let pre_value = if leverage > 1.0 {
-                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
-                } else {
-                    units * price
-                };
-                units *= mult;
-                entry_collateral *= mult;
-                let post_value = if leverage > 1.0 {
-                    leveraged_position_equity(entry_collateral, leverage, entry_price, price)
-                } else {
-                    units * price
-                };
+                let pre_value: f64 = lots.iter().map(|l| l.amount * price).sum();
+                for lot in lots.iter_mut() {
+                    lot.amount *= mult;
+                }
+                let post_value: f64 = lots.iter().map(|l| l.amount * price).sum();
                 funding_paid += (pre_value - post_value).max(0.0);
                 last_funding_ts = Some(bar_ts);
             }
-        } else if !in_position {
+        } else if lots.is_empty() {
             last_funding_ts = None;
         }
 
-        let value = if in_position {
-            if leverage > 1.0 {
-                leveraged_position_equity(entry_collateral, leverage, entry_price, price)
-            } else {
-                units * price
-            }
-        } else {
-            cash
-        };
+        let lots_value: f64 = lots.iter().map(|l| l.amount * price).sum();
+        let value = cash + lots_value;
         peak = peak.max(value);
         if peak > 0.0 {
             max_drawdown = max_drawdown.max((peak - value) / peak);
@@ -1767,18 +2117,19 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         if !halted {
             if let Some(threshold) = breaker_pct {
                 if peak > 0.0 && (peak - value) / peak >= threshold {
-                    if in_position {
-                        let net = costs.apply_to_notional(value);
-                        slippage_paid += (value - net).max(0.0);
-                        cash = net;
-                        units = 0.0;
-                        in_position = false;
-                        total_trades = total_trades.saturating_add(1);
-                        if cash >= entry_value {
-                            winning_trades = winning_trades.saturating_add(1);
-                        } else {
-                            losing_trades = losing_trades.saturating_add(1);
-                        }
+                    if !lots.is_empty() {
+                        liquidate_all(
+                            &mut lots,
+                            &mut last_lot,
+                            &mut cash,
+                            &mut slippage_paid,
+                            &mut realized_pnl,
+                            &mut total_trades,
+                            &mut winning_trades,
+                            &mut losing_trades,
+                            price,
+                            false,
+                        );
                     }
                     halted = true;
                 }
@@ -1788,23 +2139,22 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     // bars_ms reserved for future use (drift-based funding); silence lint.
     let _ = bars_ms;
 
-    let final_balance = if in_position {
+    // Final balance = cash + mark-to-market of remaining lots at the last close,
+    // with one final fee/slippage applied as if we liquidated everything.
+    let final_balance = if !lots.is_empty() {
         let last_price = klines
             .last()
             .and_then(|k| k.close.to_f64())
             .ok_or_else(|| anyhow!("Missing last price"))?;
         let fill_price = last_price * (1.0 - half_spread);
-        let raw_value = if leverage > 1.0 {
-            leveraged_position_equity(entry_collateral, leverage, entry_price, fill_price)
-        } else {
-            units * fill_price
-        };
+        let raw_value: f64 = lots.iter().map(|l| l.amount * fill_price).sum();
         let net = costs.apply_to_notional(raw_value);
         slippage_paid += (raw_value - net).max(0.0);
-        net
+        cash + net
     } else {
         cash
     };
+    let _ = realized_pnl; // reported via final_balance + portfolio_values
 
     let profit_loss = final_balance - initial_balance;
     let win_rate = if total_trades > 0 {
@@ -1984,6 +2334,12 @@ impl HistoricalIndicatorConfig {
             fibonacci_weight: dec(self.fibonacci_weight)?,
             candles_weight: dec(self.candles_weight)?,
             ml_weight: dec(self.ml_weight)?,
+            mean_reversion_weight: dec(self.mean_reversion_weight)?,
+            buying_exponent: dec(self.buying_exponent)?,
+            adx_filter_max: self.adx_filter_max,
+            adx_filter_min: self.adx_filter_min,
+            strategy_mode: self.strategy_mode.clone(),
+            regime_adx_threshold: self.regime_adx_threshold,
             bollinger_stddev: self.bollinger_stddev,
             macd_fast: self.macd_fast,
             macd_slow: self.macd_slow,
@@ -2094,38 +2450,38 @@ fn run_monte_carlo(
     let trades_per_step = trades_per_step.max(0.0);
     let funding_per_step = funding_decay_per_step(costs.funding_bps_per_day, days_per_step);
 
-    let mut rng = rand::rng();
-    let mut finals = Vec::with_capacity(iterations);
-    let mut max_drawdowns = Vec::with_capacity(iterations);
+    // Each iteration owns its trajectory and RNG; parallelize across cores.
+    let (finals, max_drawdowns): (Vec<f64>, Vec<f64>) = (0..iterations)
+        .into_par_iter()
+        .map(|_| {
+            let mut rng = rand::rng();
+            let mut balance = initial_balance;
+            let mut peak = initial_balance;
+            let mut worst_dd = 0.0_f64;
 
-    for _ in 0..iterations {
-        let mut balance = initial_balance;
-        let mut peak = initial_balance;
-        let mut worst_dd = 0.0_f64;
+            for _ in 0..steps {
+                let z = standard_normal(&mut rng);
+                let r = mu + sigma * z;
+                balance *= (1.0 + r).max(0.000001);
+                balance = apply_trade_cost(
+                    balance,
+                    costs.rate,
+                    costs.gas_cost_quote,
+                    trades_per_step,
+                );
+                if funding_per_step < 1.0 {
+                    balance *= funding_per_step;
+                }
 
-        for _ in 0..steps {
-            let z = standard_normal(&mut rng);
-            let r = mu + sigma * z;
-            balance *= (1.0 + r).max(0.000001);
-            balance = apply_trade_cost(
-                balance,
-                costs.rate,
-                costs.gas_cost_quote,
-                trades_per_step,
-            );
-            if funding_per_step < 1.0 {
-                balance *= funding_per_step;
+                peak = peak.max(balance);
+                if peak > 0.0 {
+                    worst_dd = worst_dd.max((peak - balance) / peak);
+                }
             }
 
-            peak = peak.max(balance);
-            if peak > 0.0 {
-                worst_dd = worst_dd.max((peak - balance) / peak);
-            }
-        }
-
-        finals.push(balance);
-        max_drawdowns.push(worst_dd);
-    }
+            (balance, worst_dd)
+        })
+        .unzip();
 
     let final_avg = finals.iter().sum::<f64>() / finals.len() as f64;
     let final_std = if finals.len() > 1 {
@@ -2633,38 +2989,50 @@ pub fn run_strategy_replay_mc(
     if iterations == 0 || bars_per_path < 30 || initial_balance <= 0.0 || sigma_log <= 0.0 {
         return Vec::new();
     }
-    let mut rng = rand::rng();
-    let mut out = Vec::with_capacity(iterations);
     let bar_ms = bar_duration_ms(timeframe).max(60_000);
     let start_ts: i64 = chrono::Utc::now().timestamp_millis() - (bars_per_path as i64) * bar_ms;
 
-    for _ in 0..iterations {
-        let synth = synthesize_ohlc_path(
-            &mut rng,
-            bars_per_path,
-            start_price,
-            mu_log,
-            sigma_log,
-            student_t_df,
-            mean_volume,
-            bar_ms,
-            start_ts,
-        );
-        match run_strategy_backtest_on_klines(symbol, timeframe, &synth, bot, initial_balance, costs) {
-            Ok(report) => out.push(StrategyReplayPath {
+    // Each iteration synthesises its own OHLC path and runs a full strategy
+    // backtest on it. The work is embarrassingly parallel — paths share no
+    // state and the strategy is rebuilt per call inside
+    // run_strategy_backtest_on_klines_with_rules. We use a fresh per-thread
+    // RNG per iteration so workers don't contend on a shared rng.
+    //
+    // Errored paths (e.g. <3 candles after a pathological synth) are silently
+    // skipped via filter_map — the empirical distribution still converges
+    // with the rest, matching the pre-rayon behavior.
+    (0..iterations)
+        .into_par_iter()
+        .filter_map(|_| {
+            let mut rng = rand::rng();
+            let synth = synthesize_ohlc_path(
+                &mut rng,
+                bars_per_path,
+                start_price,
+                mu_log,
+                sigma_log,
+                student_t_df,
+                mean_volume,
+                bar_ms,
+                start_ts,
+            );
+            run_strategy_backtest_on_klines(
+                symbol,
+                timeframe,
+                &synth,
+                bot,
+                initial_balance,
+                costs,
+            )
+            .ok()
+            .map(|report| StrategyReplayPath {
                 final_balance: report.final_balance,
                 max_drawdown: report.max_drawdown,
                 winning_trades: report.winning_trades,
                 total_trades: report.total_trades,
-            }),
-            Err(_) => {
-                // Pathological synthetic path (e.g., < 3 candles after we
-                // somehow lost some). Skip and continue — distribution still
-                // converges with the rest.
-            }
-        }
-    }
-    out
+            })
+        })
+        .collect()
 }
 
 /// 95% / 99% Value-at-Risk and Conditional VaR (Expected Shortfall) on a slice

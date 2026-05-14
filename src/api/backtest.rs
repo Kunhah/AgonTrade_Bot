@@ -361,6 +361,7 @@ pub async fn create_backtest(
         // runner config's broker / symbol / timeframe. This keeps backtests
         // working out of the box without requiring a CSV pre-load step.
         let csv_attempt = load_klines_from_runner_config(config);
+        let mut used_broker_fallback = false;
         let mut klines = match csv_attempt {
             Ok(klines) => klines,
             Err(csv_err) => {
@@ -372,6 +373,7 @@ pub async fn create_backtest(
                     csv_error = %csv_err,
                     "create_backtest: CSV cache miss, falling back to broker.get_klines"
                 );
+                used_broker_fallback = true;
                 let broker_type = parse_broker_type(&config.bot.broker)
                     .unwrap_or(BrokerType::BinanceSpot);
                 let broker = BrokerFactory::create_broker(BrokerConfig {
@@ -417,10 +419,21 @@ pub async fn create_backtest(
                 klines = klines.split_off(split_at);
             }
         }
+        // Use whatever klines we got (CSV cache or broker fallback), without
+        // re-filtering by the user's start/end dates. The previous behaviour
+        // silently dropped every candle when the user-picked window didn't
+        // overlap the available data — common for brokers that always return
+        // "most recent N" and for stale CSV caches with old timestamps. The
+        // request's start/end are still persisted on the result row for
+        // bookkeeping; they just no longer gate the dataset.
+        let _ = used_broker_fallback;
+        tracing::info!(
+            user = %user_id,
+            bot_id = ?request.bot_id,
+            klines = klines.len(),
+            "create_backtest: using full available kline range (date filter disabled)"
+        );
         klines
-            .into_iter()
-            .filter(|k| k.open_time >= start_ts && k.open_time <= end_ts)
-            .collect()
     } else {
         let broker_type = parse_broker_type(
             request
@@ -485,10 +498,10 @@ pub async fn create_backtest(
                 )
             })?;
 
+        // No runner config = no CSV cache to compare against; the klines we
+        // just got are the broker's most-recent N. Skip the date filter for
+        // the same reason as the runner-config path above.
         klines
-            .into_iter()
-            .filter(|k| k.open_time >= start_ts && k.open_time <= end_ts)
-            .collect()
     };
 
     if filtered.len() < 30 {

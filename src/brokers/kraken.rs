@@ -167,6 +167,22 @@ impl Broker for KrakenBroker {
             params.insert("price", price);
         }
 
+        // Kraken AddOrder honours `timeinforce` on limit orders. The venue
+        // supports GTC and IOC only; FOK isn't available, so we refuse it
+        // rather than silently downgrade.
+        if matches!(order.order_type, OrderType::Limit) {
+            let tif_str = match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                TimeInForce::GTC => "GTC",
+                TimeInForce::IOC => "IOC",
+                TimeInForce::FOK => {
+                    return Err(
+                        "Kraken does not support FOK time-in-force; use IOC or GTC".into(),
+                    );
+                }
+            };
+            params.insert("timeinforce", tif_str);
+        }
+
         let data = params
             .iter()
             .map(|(k, v)| format!("{}={}", k, v))
@@ -228,7 +244,8 @@ impl Broker for KrakenBroker {
         params.insert("txid", order_id);
 
         let url = format!("{}{}", self.base_url, urlpath);
-        self.client
+        let response = self
+            .client
             .post(&url)
             .header("API-Key", &self.api_key)
             .header("API-Sign", signature)
@@ -236,6 +253,8 @@ impl Broker for KrakenBroker {
             .send()
             .await?;
 
+        let json: Value = response.json().await?;
+        check_kraken_error(&json)?;
         Ok(())
     }
 

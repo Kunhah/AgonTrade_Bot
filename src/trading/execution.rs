@@ -9,9 +9,98 @@ use uuid::Uuid;
 
 use crate::brokers::factory::{BrokerFactory, BrokerConfig};
 use crate::brokers::traits::{
-    AccountBalance, Broker, BrokerType, OrderRequest, OrderResponse, OrderSide, OrderType,
-    TimeInForce,
+    AccountBalance, Broker, BrokerType, OrderRequest, OrderResponse, OrderSide, OrderStatus,
+    OrderType, TimeInForce,
 };
+
+/// Whether an `OrderStatus` is a definitive outcome (the venue is done with
+/// this order). `New` is the only transient state — every other variant
+/// means the order has either filled, been canceled, been rejected, or
+/// expired, all of which are safe to surface to the caller.
+fn order_status_is_definitive(status: &OrderStatus) -> bool {
+    !matches!(status, OrderStatus::New)
+}
+
+/// IOC / market orders return `status=New` from the venue for a few ms while
+/// the matching engine resolves them. Polling exactly once after submit
+/// routinely catches that transient window and reports a false zero-fill,
+/// and if the venue genuinely keeps the order on the book we leak a resting
+/// order the bot doesn't track.
+///
+/// This helper polls `get_order` up to 5× with 40 ms between calls
+/// (≤200 ms total budget). Breaks as soon as we see a definitive status.
+/// If the order is still `New` after the budget runs out, cancels it
+/// explicitly so we don't leak a resting order, then returns `Err`. A cancel
+/// failure here is logged via `tracing::warn!` so an operator can chase it
+/// down — *that's* the leak case worth investigating.
+///
+/// Only call this for orders that are expected to resolve immediately
+/// (IOC / market). Don't call it for GTC limits like a grid bot's resting
+/// orders — they're *supposed* to sit at `New`.
+async fn settle_ioc_or_market_order(
+    broker: &Arc<dyn Broker>,
+    symbol: &str,
+    submitted: OrderResponse,
+) -> std::result::Result<OrderResponse, String> {
+    if order_status_is_definitive(&submitted.status) {
+        return Ok(submitted);
+    }
+    if submitted.id.is_empty() {
+        return Err("broker ack had empty order id — cannot poll status".to_string());
+    }
+
+    let mut latest = submitted.clone();
+    let mut last_err: Option<String> = None;
+    for _ in 0..5 {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        match broker.get_order(symbol, &submitted.id).await {
+            Ok(refreshed) => {
+                latest.filled_quantity = if refreshed.filled_quantity > Decimal::ZERO {
+                    refreshed.filled_quantity
+                } else {
+                    latest.filled_quantity
+                };
+                latest.price = if refreshed.price > Decimal::ZERO {
+                    refreshed.price
+                } else {
+                    latest.price
+                };
+                latest.execution_fee_cost = refreshed
+                    .execution_fee_cost
+                    .or(latest.execution_fee_cost);
+                latest.status = refreshed.status;
+                if order_status_is_definitive(&latest.status) {
+                    return Ok(latest);
+                }
+            }
+            Err(err) => {
+                last_err = Some(err.to_string());
+                continue;
+            }
+        }
+    }
+
+    // Still `New` after the poll budget — cancel before reporting failure so
+    // we don't silently leak a resting order on the venue.
+    if let Err(cancel_err) = broker.cancel_order(symbol, &submitted.id).await {
+        tracing::warn!(
+            "settle_ioc_or_market_order: order {} stuck at New, cancel also failed: {}. \
+             Manual venue cleanup may be required.",
+            submitted.id,
+            cancel_err
+        );
+        return Err(format!(
+            "order {} stuck at New after 200 ms; cancel-on-stuck failed: {} (last poll error: {})",
+            submitted.id,
+            cancel_err,
+            last_err.unwrap_or_else(|| "none".to_string()),
+        ));
+    }
+    Err(format!(
+        "order {} stuck at New after 200 ms; canceled to avoid leaking a resting order",
+        submitted.id
+    ))
+}
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::database::cassandra::CassandraClient;
 use crate::models::PositionSizingMode;
@@ -392,10 +481,62 @@ async fn place_market_order(
         collateral: None,
     };
 
-    let response = broker
-        .place_order(order)
-        .await
-        .map_err(|e| anyhow!(e.to_string()))?;
+    let submitted = match broker.place_order(order).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            // Surface the venue's actual rejection reason on the order
+            // lifecycle log so the dashboard can show *why* the trade failed
+            // (e.g. PRICE_FILTER, LOT_SIZE, insufficient balance) instead of
+            // the operator seeing nothing.
+            let reason = err.to_string();
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    user_id,
+                    bot.org_id,
+                    &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
+                    "rejected",
+                    Some(&reason),
+                    serde_json::json!({
+                        "bot_id": bot_id.to_string(),
+                        "symbol": venue_symbol,
+                        "side": format!("{:?}", side).to_lowercase(),
+                        "order_type": "market",
+                        "quantity": quantity.to_string(),
+                    }),
+                )
+                .await;
+            return Err(anyhow!(reason));
+        }
+    };
+
+    // Market orders return status=New from the broker layer for ~ms while the
+    // venue resolves; poll-and-confirm before reporting back, and cancel any
+    // order that stays stuck at New so we don't leak a resting order.
+    let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
+        Ok(resp) => resp,
+        Err(reason) => {
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    user_id,
+                    bot.org_id,
+                    &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
+                    "rejected",
+                    Some(&reason),
+                    serde_json::json!({
+                        "bot_id": bot_id.to_string(),
+                        "symbol": venue_symbol,
+                        "side": format!("{:?}", side).to_lowercase(),
+                        "order_type": "market",
+                        "quantity": quantity.to_string(),
+                        "stage": "settle",
+                    }),
+                )
+                .await;
+            return Err(anyhow!(reason));
+        }
+    };
 
     let lifecycle = OrderLifecycleService::new();
     let _ = lifecycle
@@ -632,6 +773,11 @@ pub async fn place_limit_order_for_bot(
         collateral: None,
     };
 
+    // NOTE: Err-branch lifecycle capture is the caller's responsibility for
+    // limit orders. Today the only caller is `apply_grid_actions`, which
+    // records a "rejected" event with `level_index` metadata before bubbling
+    // up. If a new direct caller is added, mirror that pattern (or move the
+    // failure recorder here).
     let response = broker
         .place_order(order)
         .await

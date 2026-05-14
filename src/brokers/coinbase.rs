@@ -118,7 +118,7 @@ impl Broker for CoinbaseBroker {
         let timestamp = chrono::Utc::now().timestamp().to_string();
         let request_path = "/orders";
 
-        let order_data = serde_json::json!({
+        let mut order_data = serde_json::json!({
             "product_id": order.symbol,
             "side": match order.side {
                 OrderSide::Buy => "buy",
@@ -132,6 +132,17 @@ impl Broker for CoinbaseBroker {
             "size": order.quantity.to_string(),
             "price": order.price.map(|p| p.to_string()),
         });
+
+        // Coinbase Exchange uses GTC/IOC/FOK on limit orders. Market orders
+        // don't accept a TIF field (they're effectively IOC at the venue).
+        if matches!(order.order_type, OrderType::Limit) {
+            let tif = match order.time_in_force.unwrap_or(TimeInForce::GTC) {
+                TimeInForce::GTC => "GTC",
+                TimeInForce::IOC => "IOC",
+                TimeInForce::FOK => "FOK",
+            };
+            order_data["time_in_force"] = Value::String(tif.to_string());
+        }
 
         let body = order_data.to_string();
         let signature = self.generate_signature(&timestamp, "POST", request_path, &body);
@@ -151,16 +162,20 @@ impl Broker for CoinbaseBroker {
 
         let json: Value = response.json().await?;
 
+        // Coinbase Exchange surfaces venue rejections as HTTP 200 bodies of
+        // shape `{"message":"Invalid order"}`. Inspect this BEFORE extracting
+        // `id` so a rejection doesn't slip through as a phantom success.
+        if let Some(msg) = json.get("message").and_then(Value::as_str) {
+            if !msg.is_empty() {
+                return Err(format!("Coinbase place_order rejected: {msg}").into());
+            }
+        }
+
         let id = json
             .get("id")
             .and_then(Value::as_str)
-            .ok_or_else(|| {
-                let err = json
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("missing id");
-                format!("Coinbase place_order: {err}")
-            })?
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Coinbase place_order ack had empty id".to_string())?
             .to_string();
 
         Ok(OrderResponse {
@@ -184,7 +199,8 @@ impl Broker for CoinbaseBroker {
         let signature = self.generate_signature(&timestamp, "DELETE", &request_path, "");
 
         let url = format!("{}{}", self.base_url, request_path);
-        self.client
+        let response = self
+            .client
             .delete(&url)
             .header("CB-ACCESS-KEY", &self.api_key)
             .header("CB-ACCESS-SIGN", signature)
@@ -193,6 +209,15 @@ impl Broker for CoinbaseBroker {
             .send()
             .await?;
 
+        // Coinbase returns the cancelled order id as a bare JSON string on
+        // success, or `{"message":"..."}` on failure. Surface that message
+        // instead of swallowing it.
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        if let Some(msg) = body.get("message").and_then(Value::as_str) {
+            if !msg.is_empty() {
+                return Err(format!("Coinbase cancel_order rejected: {msg}").into());
+            }
+        }
         Ok(())
     }
 
@@ -213,6 +238,15 @@ impl Broker for CoinbaseBroker {
             .await?;
 
         let json: Value = response.json().await?;
+
+        // Coinbase surfaces `{"message":"NotFound"}` etc as HTTP 200 — must
+        // be checked before defaulting fields to zero, otherwise the bot
+        // sees a phantom "active" order.
+        if let Some(msg) = json.get("message").and_then(Value::as_str) {
+            if !msg.is_empty() {
+                return Err(format!("Coinbase get_order rejected: {msg}").into());
+            }
+        }
 
         let symbol = json
             .get("product_id")

@@ -1,4 +1,35 @@
-use crate::brokers::traits::BrokerType;
+use crate::brokers::traits::{BrokerType, OrderSide};
+use rust_decimal::{Decimal, RoundingStrategy};
+
+/// Whether the order is meant to cross the book (Taker) or sit on it (Maker).
+/// Drives the rounding direction in [`round_price_to_tick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderRole {
+    /// Aggressive limit meant to cross — preserve the post-slippage cushion:
+    /// buy rounds UP, sell rounds DOWN.
+    Taker,
+    /// Passive limit posted away from touch (grid, market-making) — keep the
+    /// order safely on the resting side: buy rounds DOWN, sell rounds UP.
+    Maker,
+}
+
+/// Snap `price` to the venue's price tick (`scale` decimal places) without
+/// eroding the order's intended placement. Direction depends on side + role
+/// so a near-touch limit doesn't accidentally swap sides after rounding.
+pub fn round_price_to_tick(
+    price: Decimal,
+    scale: u32,
+    side: OrderSide,
+    role: OrderRole,
+) -> Decimal {
+    let strategy = match (role, side) {
+        (OrderRole::Taker, OrderSide::Buy) => RoundingStrategy::ToPositiveInfinity,
+        (OrderRole::Taker, OrderSide::Sell) => RoundingStrategy::ToNegativeInfinity,
+        (OrderRole::Maker, OrderSide::Buy) => RoundingStrategy::ToNegativeInfinity,
+        (OrderRole::Maker, OrderSide::Sell) => RoundingStrategy::ToPositiveInfinity,
+    };
+    price.round_dp_with_strategy(scale, strategy)
+}
 
 /// Quote tickers we recognise when the user enters a concatenated symbol like
 /// `BTCUSDT`. Order matters: longer suffixes are matched before shorter ones so
@@ -93,6 +124,38 @@ pub fn kraken_rest_symbol(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn maker_buy_rounds_down_to_tick() {
+        // Passive grid buy at $81402.781050 with price_scale=2 must round
+        // *down* to $81402.78 — rounding up could place above the offer.
+        let snapped = round_price_to_tick(dec!(81402.781050), 2, OrderSide::Buy, OrderRole::Maker);
+        assert_eq!(snapped, dec!(81402.78));
+    }
+
+    #[test]
+    fn maker_sell_rounds_up_to_tick() {
+        let snapped =
+            round_price_to_tick(dec!(81402.781050), 2, OrderSide::Sell, OrderRole::Maker);
+        assert_eq!(snapped, dec!(81402.79));
+    }
+
+    #[test]
+    fn taker_buy_rounds_up_to_preserve_crossing_cushion() {
+        // Aggressive limit: 81362.10 * 1.0005 = 81402.781050; need to still
+        // cross the offer, so round *up* to 81402.79.
+        let snapped = round_price_to_tick(dec!(81402.781050), 2, OrderSide::Buy, OrderRole::Taker);
+        assert_eq!(snapped, dec!(81402.79));
+    }
+
+    #[test]
+    fn taker_sell_rounds_down_to_preserve_crossing_cushion() {
+        let snapped =
+            round_price_to_tick(dec!(81402.781050), 2, OrderSide::Sell, OrderRole::Taker);
+        assert_eq!(snapped, dec!(81402.78));
+    }
+
 
     #[test]
     fn split_handles_separators() {

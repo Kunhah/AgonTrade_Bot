@@ -3,6 +3,21 @@ name = "epochalquant"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Off by default. Enables the standalone `gpu_monte_carlo` binary and the
+# build-time CUDA kernel compilation via nvcc. The production server does NOT
+# depend on this feature — it exists for offline research only. See
+# src/bin/gpu_monte_carlo.rs for usage.
+default = []
+gpu = ["dep:cust"]
+
+# The GPU binary is opt-in: cargo will refuse to build it unless --features gpu
+# is passed, so a plain `cargo build` works on machines without CUDA.
+[[bin]]
+name = "gpu_monte_carlo"
+path = "src/bin/gpu_monte_carlo.rs"
+required-features = ["gpu"]
+
 [package.metadata.clippy]
 all-targets = true
 avoid-breaking-exported-api = false
@@ -95,6 +110,17 @@ tracing-subscriber = "0.3"
 
 # Math for Monte Carlo simulation
 statrs = "0.18.0"
+
+# Data parallelism for embarrassingly-parallel Monte Carlo iterations and
+# strategy-replay backtests. Each iteration is independent (own RNG, own
+# balance trajectory / synthetic OHLC path), so a work-stealing thread pool
+# gives near-linear scaling on the number of cores.
+rayon = "1.10"
+
+# Optional: CUDA driver-API bindings for the standalone GPU Monte Carlo
+# binary. Pulled in only when `--features gpu` is passed; build.rs compiles
+# the kernel via nvcc under the same gate. Production code never touches it.
+cust = { version = "0.3", optional = true }
 
 # Additional dependencies for decimal operations
 rust_decimal = { version = "1.0", features = ["serde-with-str", "db-postgres"] }

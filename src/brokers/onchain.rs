@@ -427,6 +427,15 @@ impl OnChainDexBroker {
             .await
             .ok();
 
+        // DEX semantics: once `submit_protected_transactions` returns Ok the
+        // bundle/tx has been accepted by the relay/RPC, which is the
+        // CEX-equivalent of "order acked by the matching engine". Report it
+        // as `Filled` so the bot's IOC-settle helper (which expects to poll
+        // CEX `get_order`) doesn't try to confirm — DEX has no order book
+        // to query and `get_order` below returns Err. The tx could still
+        // revert on-chain (slippage breach, sandwich, insufficient
+        // liquidity); detecting that requires a separate receipt-polling
+        // loop which lives in the trade-confirmation worker, not here.
         Ok(OrderResponse {
             id: tx_hash,
             symbol: symbol.to_string(),
@@ -437,7 +446,7 @@ impl OnChainDexBroker {
             quoted_price: Some(limit_price),
             execution_fee_cost: None,
             network_cost,
-            status: OrderStatus::New,
+            status: OrderStatus::Filled,
             created_at: chrono::Utc::now(),
         })
     }

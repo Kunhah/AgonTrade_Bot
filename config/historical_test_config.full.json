@@ -135,16 +135,12 @@
     }
   },
   "backtest": {
-    "initial_balance": 10000.0,
-    "broker_fee_bps": 6.0,
-    "slippage_bps": 10.0
+    "initial_balance": 10000.0
   },
   "monte_carlo": {
     "initial_balance": 10000.0,
     "iterations": 100,
     "horizon_steps": 288,
-    "broker_fee_bps": 6.0,
-    "slippage_bps": 10.0,
     "trades_per_step": 0.15,
     "mu": null,
     "sigma": null
