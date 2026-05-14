@@ -878,9 +878,17 @@ impl CassandraClient {
                 status text,
                 error_message text,
                 computed_at timestamp,
+                mc_iterations int,
+                mc_expected_monthly_return_pct double,
+                mc_max_drawdown_pct double,
+                mc_win_rate_pct double,
+                mc_sharpe_ratio double,
+                mc_final_balance_p05 double,
+                mc_final_balance_p50 double,
+                mc_final_balance_p95 double,
                 PRIMARY KEY (snapshot, leader_id)
             ) WITH CLUSTERING ORDER BY (leader_id ASC)
-              AND comment = 'Featured leader strategy backtest metrics, recomputed periodically'
+              AND comment = 'Featured leader strategy backtest + Monte Carlo metrics, recomputed periodically'
             "#,
         ];
 
@@ -1069,6 +1077,7 @@ impl CassandraClient {
         self.ensure_portfolio_source_columns().await?;
         self.ensure_copy_trading_columns().await?;
         self.ensure_trading_bots_chain_column().await?;
+        self.ensure_featured_leader_metrics_mc_columns().await?;
         self.optimize_table_options().await?;
 
         // Create index on id for single-column lookups.
@@ -1179,6 +1188,40 @@ impl CassandraClient {
                 return Err(err).context("Failed to add chain column to portfolio_sources");
             }
             info!("portfolio_sources.chain column already exists, skipping alter");
+        }
+        Ok(())
+    }
+
+    /// Ensures the 8 Monte Carlo columns exist on featured_leader_metrics.
+    /// Idempotent — silently skips columns that already exist. Needed for
+    /// deployments where the table was created before MC support landed.
+    async fn ensure_featured_leader_metrics_mc_columns(&self) -> Result<()> {
+        for (column, column_type) in [
+            ("mc_iterations", "int"),
+            ("mc_expected_monthly_return_pct", "double"),
+            ("mc_max_drawdown_pct", "double"),
+            ("mc_win_rate_pct", "double"),
+            ("mc_sharpe_ratio", "double"),
+            ("mc_final_balance_p05", "double"),
+            ("mc_final_balance_p50", "double"),
+            ("mc_final_balance_p95", "double"),
+        ] {
+            let query =
+                format!("ALTER TABLE featured_leader_metrics ADD {column} {column_type}");
+            if let Err(err) = self.session.query_unpaged(query, &[]).await {
+                let msg = err.to_string();
+                let already_exists = msg.contains("already exists")
+                    || msg.contains("conflicts")
+                    || msg.contains("was already defined");
+                if !already_exists {
+                    return Err(err).context(format!(
+                        "Failed to add {column} column to featured_leader_metrics"
+                    ));
+                }
+                info!(
+                    "featured_leader_metrics.{column} column already exists, skipping alter"
+                );
+            }
         }
         Ok(())
     }

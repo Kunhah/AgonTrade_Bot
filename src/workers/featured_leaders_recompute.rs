@@ -29,9 +29,9 @@ use crate::brokers::Kline;
 use crate::data_sources::{binance_funding, bybit_funding, defillama};
 use crate::models::featured_leaders::{
     featured_leaders, AllocationMode, BreakoutScalperParams,
-    CrossExchangeFundingHunterParams, DcaParams, FeaturedLeader, GridStrategyParams,
-    LeveragedTrendParams, MeanReversionRsiParams, MomentumRotationParams,
-    MultiAssetSwingParams, RiskTier, SentimentSwingParams,
+    ContinuousRatioParams, CrossExchangeFundingHunterParams, DcaParams, FeaturedLeader,
+    GridStrategyParams, LeveragedTrendParams, MeanReversionRsiParams,
+    MomentumRotationParams, MultiAssetSwingParams, RiskTier, SentimentSwingParams,
     SingleVenueFundingArbParams, StablecoinYieldParams, StrategyKind,
     TrendFollowerParams,
 };
@@ -175,6 +175,14 @@ fn base_row(leader: &FeaturedLeader) -> LeaderMetricsRow {
         backtest_window_end: None,
         status: LeaderStatus::NotYetImplemented,
         error_message: None,
+        mc_iterations: None,
+        mc_expected_monthly_return_pct: None,
+        mc_max_drawdown_pct: None,
+        mc_win_rate_pct: None,
+        mc_sharpe_ratio: None,
+        mc_final_balance_p05: None,
+        mc_final_balance_p50: None,
+        mc_final_balance_p95: None,
     }
 }
 
@@ -194,6 +202,19 @@ pub struct LeaderMetricsRow {
     pub backtest_window_end: Option<i64>,
     pub status: LeaderStatus,
     pub error_message: Option<String>,
+    // Monte Carlo simulation metrics: stochastic projection from
+    // calibrated mu/sigma over the same kline window as the backtest.
+    // Provides a forward-looking view that complements the single-path
+    // historical backtest above. Optional so legacy rows / strategies
+    // without MC support stay None.
+    pub mc_iterations: Option<i32>,
+    pub mc_expected_monthly_return_pct: Option<f64>,
+    pub mc_max_drawdown_pct: Option<f64>,
+    pub mc_win_rate_pct: Option<f64>,
+    pub mc_sharpe_ratio: Option<f64>,
+    pub mc_final_balance_p05: Option<f64>,
+    pub mc_final_balance_p50: Option<f64>,
+    pub mc_final_balance_p95: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,25 +252,30 @@ pub(crate) struct ComputedMetrics {
     pub total_trades: i32,
     pub backtest_window_start: i64,
     pub backtest_window_end: i64,
+    /// Optional Monte Carlo projection summary. Strategy runners that
+    /// produce a single-asset HistoricalRunnerConfig run MC alongside the
+    /// backtest and fill these in; runners that don't (cross-asset, ad-hoc
+    /// or HTTP-only strategies) leave it None.
+    pub monte_carlo: Option<MonteCarloSummary>,
+}
+
+/// Trimmed projection of `research::MonteCarloReport` carrying only the
+/// fields the dashboard surfaces. Keeps the Cassandra footprint small
+/// and avoids leaking the full MC report shape to the Frontend.
+#[derive(Debug, Clone)]
+pub(crate) struct MonteCarloSummary {
+    pub iterations: i32,
+    pub expected_monthly_return_pct: f64,
+    pub max_drawdown_pct: f64,
+    pub win_rate_pct: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub final_balance_p05: f64,
+    pub final_balance_p50: f64,
+    pub final_balance_p95: f64,
 }
 
 pub(crate) fn compute_metrics(leader: &FeaturedLeader) -> LeaderMetricsRow {
-    let base = LeaderMetricsRow {
-        leader_id: leader.id.clone(),
-        name: leader.name.clone(),
-        symbol_label: leader.symbol_label.clone(),
-        style: leader.style.clone(),
-        risk_tier: risk_tier_label(leader.risk_tier).to_string(),
-        monthly_return_pct: None,
-        max_drawdown_pct: None,
-        win_rate_pct: None,
-        sharpe_ratio: None,
-        total_trades: None,
-        backtest_window_start: None,
-        backtest_window_end: None,
-        status: LeaderStatus::NotYetImplemented,
-        error_message: None,
-    };
+    let base = base_row(leader);
 
     match &leader.params {
         StrategyKind::TrendFollower(p) => apply_result(base, run_trend_follower(p)),
@@ -260,6 +286,7 @@ pub(crate) fn compute_metrics(leader: &FeaturedLeader) -> LeaderMetricsRow {
         StrategyKind::MeanReversionRsi(p) => apply_result(base, run_mean_reversion_rsi(p)),
         StrategyKind::Grid(p) => apply_result(base, run_grid(p)),
         StrategyKind::BreakoutScalper(p) => apply_result(base, run_breakout_scalper(p)),
+        StrategyKind::ContinuousRatio(p) => apply_result(base, run_continuous_ratio(p)),
         // Phase 2: requires data ingestion (funding rates, sentiment, on-chain APR).
         StrategyKind::SingleVenueFundingArbitrage(_)
         | StrategyKind::CrossExchangeFundingHunter(_)
@@ -270,17 +297,28 @@ pub(crate) fn compute_metrics(leader: &FeaturedLeader) -> LeaderMetricsRow {
 
 fn apply_result(base: LeaderMetricsRow, result: Result<ComputedMetrics>) -> LeaderMetricsRow {
     match result {
-        Ok(m) => LeaderMetricsRow {
-            monthly_return_pct: Some(m.monthly_return_pct),
-            max_drawdown_pct: Some(m.max_drawdown_pct),
-            win_rate_pct: Some(m.win_rate_pct),
-            sharpe_ratio: m.sharpe_ratio,
-            total_trades: Some(m.total_trades),
-            backtest_window_start: Some(m.backtest_window_start),
-            backtest_window_end: Some(m.backtest_window_end),
-            status: LeaderStatus::Ok,
-            ..base
-        },
+        Ok(m) => {
+            let mc = m.monte_carlo.as_ref();
+            LeaderMetricsRow {
+                monthly_return_pct: Some(m.monthly_return_pct),
+                max_drawdown_pct: Some(m.max_drawdown_pct),
+                win_rate_pct: Some(m.win_rate_pct),
+                sharpe_ratio: m.sharpe_ratio,
+                total_trades: Some(m.total_trades),
+                backtest_window_start: Some(m.backtest_window_start),
+                backtest_window_end: Some(m.backtest_window_end),
+                status: LeaderStatus::Ok,
+                mc_iterations: mc.map(|s| s.iterations),
+                mc_expected_monthly_return_pct: mc.map(|s| s.expected_monthly_return_pct),
+                mc_max_drawdown_pct: mc.map(|s| s.max_drawdown_pct),
+                mc_win_rate_pct: mc.map(|s| s.win_rate_pct),
+                mc_sharpe_ratio: mc.and_then(|s| s.sharpe_ratio),
+                mc_final_balance_p05: mc.map(|s| s.final_balance_p05),
+                mc_final_balance_p50: mc.map(|s| s.final_balance_p50),
+                mc_final_balance_p95: mc.map(|s| s.final_balance_p95),
+                ..base
+            }
+        }
         Err(e) => LeaderMetricsRow {
             status: LeaderStatus::Error,
             error_message: Some(e.to_string()),
@@ -423,6 +461,7 @@ fn run_trend_follower(p: &TrendFollowerParams) -> Result<ComputedMetrics> {
         total_trades: report.total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -545,6 +584,7 @@ fn run_leveraged_trend(p: &LeveragedTrendParams) -> Result<ComputedMetrics> {
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -656,6 +696,7 @@ fn run_multi_asset_swing(p: &MultiAssetSwingParams) -> Result<ComputedMetrics> {
         total_trades: report.total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -766,6 +807,7 @@ fn run_momentum_rotation(p: &MomentumRotationParams) -> Result<ComputedMetrics> 
         total_trades: report.total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -875,6 +917,7 @@ fn run_dca(p: &DcaParams) -> Result<ComputedMetrics> {
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -951,6 +994,7 @@ fn run_mean_reversion_rsi(p: &MeanReversionRsiParams) -> Result<ComputedMetrics>
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1076,6 +1120,7 @@ fn run_grid(p: &GridStrategyParams) -> Result<ComputedMetrics> {
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1180,7 +1225,172 @@ fn run_breakout_scalper(p: &BreakoutScalperParams) -> Result<ComputedMetrics> {
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
+}
+
+// ----- Strategy 1.9: Continuous-ratio (legacy-formula) bots ----------------
+// Dispatches to the same `EnhancedTradingStrategy::analyze` engine used by
+// user-created bots and copy-trade source bots, so a featured leader and a
+// live bot with identical params produce identical trades. The validated
+// per-archetype winners (BTC trend_follow / ETH adaptive / DOGE pyramid)
+// from the optimizer sweep land here.
+
+fn run_continuous_ratio(p: &ContinuousRatioParams) -> Result<ComputedMetrics> {
+    // Build a HistoricalRunnerConfig that points the shared backtest
+    // engine at this leader's parameters. The `indicator_config` blob
+    // carries the mode + ADX filter + buying_exponent / regime threshold
+    // bits that the engine reads on every bar.
+    let mut config = HistoricalRunnerConfig::default();
+    config.symbol = p.symbol.clone();
+    config.timeframe = p.timeframe.clone();
+    config.max_candles = Some(105_000);
+
+    let bot = &mut config.bot;
+    bot.name = format!("featured_leader_{}_{}", p.symbol, p.strategy_mode);
+    bot.broker = "binance_spot".to_string();
+    bot.watchlist = vec![p.symbol.clone()];
+    bot.simulation_mode = true;
+    bot.sensitivity_buy = p.sensitivity_buy;
+    bot.sensitivity_sell = p.sensitivity_sell;
+    bot.threshold = p.threshold;
+    bot.quantity = p.quantity;
+    bot.position_sizing_mode = "fixed_quantity".to_string();
+    bot.balance_allocation_pct = None;
+    bot.risk_per_trade_pct = None;
+    bot.stop_loss_partial = 0.0;
+    bot.stop_loss_lower_half_average = 0.0;
+    bot.stop_loss_last = 0.0;
+    bot.stop_loss_trailing_start = 0.0;
+    bot.stop_loss_trailing_end = 0.0;
+    bot.take_profit_partial = 0.0;
+    bot.take_profit_lower_half_average = 0.0;
+    bot.take_profit_last = 0.0;
+    bot.take_profit_trailing_start = 0.0;
+    bot.take_profit_trailing_end = 0.0;
+    bot.ema_short_period = p.ema_short_period;
+    bot.ema_long_period = p.ema_long_period;
+    bot.bollinger_period = (p.ema_long_period / 4).max(20);
+    bot.signal_period = (p.ema_long_period / 5).max(9);
+    bot.tenkan_period = (p.ema_long_period * 9 / 89).max(9);
+    bot.kijun_period = (p.ema_long_period * 26 / 89).max(20);
+    bot.senkou_span_b_period = (p.ema_long_period * 52 / 89).max(40);
+    bot.chikou_span_period = bot.kijun_period;
+    bot.ema_exponent = 1.5;
+    bot.bollinger_exponent = 1.15;
+    bot.macd_exponent = 1.25;
+    bot.rsi_exponent = 1.15;
+    bot.vwap_exponent = 1.2;
+    bot.ichimoku_exponent = 1.2;
+    bot.selling_exponent = p.selling_exponent;
+
+    let ic = &mut bot.indicator_config;
+    ic.strategy_mode = Some(p.strategy_mode.clone());
+    ic.buying_exponent = p.buying_exponent;
+    ic.regime_adx_threshold = Some(p.regime_adx_threshold);
+    ic.adx_filter_min = p.adx_filter_min;
+    ic.macd_fast = Some(p.ema_short_period as usize);
+    ic.macd_slow = Some(p.ema_long_period as usize);
+    ic.macd_signal = Some(bot.signal_period as usize);
+
+    config.backtest.initial_balance = INITIAL_BALANCE;
+    config.backtest.broker_fee_bps = Some(BASELINE_FEE_BPS);
+    config.backtest.slippage_bps = Some(BASELINE_SLIPPAGE_BPS);
+    config.monte_carlo.initial_balance = INITIAL_BALANCE;
+    config.monte_carlo.broker_fee_bps = Some(BASELINE_FEE_BPS);
+    config.monte_carlo.slippage_bps = Some(BASELINE_SLIPPAGE_BPS);
+
+    // Make sure the MC settings produce a meaningful projection. The
+    // defaults on MonteCarloRunSettings are conservative (100 iterations,
+    // 288 steps) which is fine for a 1h backtest but underwhelming for
+    // featured-leaders. Bump iterations + horizon so the percentile
+    // bands are stable.
+    config.monte_carlo.iterations = 500;
+    config.monte_carlo.horizon_steps = 365; // ~1 year of daily steps
+
+    let report = crate::research::run_strategy_backtest_from_config(&config)?;
+    // Pull the actual price window from the source klines so
+    // `annualize_to_monthly_pct` gets a real timespan — passing zeros makes
+    // its `window_end_ms <= window_start_ms` guard return 0% return even
+    // when the strategy actually made money.
+    let klines = load_symbol_klines(&p.symbol, &p.timeframe)?;
+    let window_start = klines.first().map(|k| k.open_time).unwrap_or(0);
+    let window_end = klines.last().map(|k| k.close_time).unwrap_or(window_start);
+
+    // Run MC alongside the historical backtest. MC is best-effort — if it
+    // errors (e.g. not enough data to calibrate mu/sigma), keep the
+    // backtest row and skip the MC fields rather than failing the leader.
+    let monte_carlo = match crate::research::run_monte_carlo_from_runner_config(&config) {
+        Ok(mc) => Some(summarize_monte_carlo(&mc, window_start, window_end, p.timeframe.as_str())),
+        Err(e) => {
+            tracing::warn!(
+                "featured_leaders: MC failed for continuous_ratio {} {}: {e:?}",
+                p.symbol,
+                p.strategy_mode
+            );
+            None
+        }
+    };
+
+    Ok(ComputedMetrics {
+        monthly_return_pct: annualize_to_monthly_pct(
+            report.initial_balance,
+            report.final_balance,
+            window_start,
+            window_end,
+        ),
+        max_drawdown_pct: report.max_drawdown * 100.0,
+        win_rate_pct: report.win_rate * 100.0,
+        sharpe_ratio: report.sharpe_ratio,
+        total_trades: report.total_trades as i32,
+        backtest_window_start: window_start,
+        backtest_window_end: window_end,
+        monte_carlo,
+    })
+}
+
+/// Boil a `MonteCarloReport` down to the dashboard-relevant subset.
+/// Expected monthly return is derived from the avg final balance over
+/// the horizon, geometrically annualized so it lines up directly with
+/// the backtest's monthly_return_pct.
+fn summarize_monte_carlo(
+    mc: &crate::research::MonteCarloReport,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    timeframe: &str,
+) -> MonteCarloSummary {
+    // MC's horizon is `horizon_steps * days_per_step` days. Use the actual
+    // historical window if available (so MC vs backtest is apples-to-apples),
+    // otherwise fall back to days inferred from timeframe.
+    let window_months = if window_end_ms > window_start_ms {
+        ((window_end_ms - window_start_ms) as f64 / (30.4 * 86_400_000.0)).max(1.0 / 30.0)
+    } else {
+        let days_per_step = match timeframe {
+            "1m" => 1.0 / 1440.0,
+            "5m" => 5.0 / 1440.0,
+            "15m" => 15.0 / 1440.0,
+            "1h" => 1.0 / 24.0,
+            "4h" => 4.0 / 24.0,
+            "1d" => 1.0,
+            _ => 1.0 / 24.0,
+        };
+        ((mc.horizon_steps as f64 * days_per_step) / 30.4).max(1.0 / 30.0)
+    };
+    let expected_monthly = if mc.initial_balance > 0.0 && mc.final_balance_avg > 0.0 {
+        ((mc.final_balance_avg / mc.initial_balance).powf(1.0 / window_months) - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    MonteCarloSummary {
+        iterations: mc.iterations as i32,
+        expected_monthly_return_pct: expected_monthly,
+        max_drawdown_pct: mc.max_drawdown * 100.0,
+        win_rate_pct: mc.win_rate * 100.0,
+        sharpe_ratio: mc.sharpe_ratio,
+        final_balance_p05: mc.final_balance_p05,
+        final_balance_p50: mc.final_balance_p50,
+        final_balance_p95: mc.final_balance_p95,
+    }
 }
 
 // ----- Strategy 2.4: Stablecoin Yield (Phase 2, async) ---------------------
@@ -1234,6 +1444,7 @@ async fn run_stablecoin_yield(p: &StablecoinYieldParams) -> Result<ComputedMetri
         total_trades: 0,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1302,6 +1513,7 @@ async fn run_funding_arbitrage(p: &SingleVenueFundingArbParams) -> Result<Comput
         total_trades,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1406,6 +1618,7 @@ async fn run_funding_hunter(p: &CrossExchangeFundingHunterParams) -> Result<Comp
         total_trades,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1522,6 +1735,7 @@ async fn run_sentiment_swing(p: &SentimentSwingParams) -> Result<ComputedMetrics
         total_trades: total_trades as i32,
         backtest_window_start: window_start,
         backtest_window_end: window_end,
+        monte_carlo: None,
     })
 }
 
@@ -1553,6 +1767,38 @@ pub async fn write_row_for_cli(
     write_row(context, row, Utc::now().timestamp_millis()).await
 }
 
+/// Wire-format struct for the INSERT. Uses derive(SerializeRow) because
+/// the column list (24 with MC) exceeds scylla's tuple SerializeRow
+/// impl arity (16). Field order doesn't matter for derive(SerializeRow);
+/// the macro matches by name against the named-bind query.
+#[derive(scylla::SerializeRow)]
+struct FeaturedLeaderInsertRow<'a> {
+    snapshot: &'a str,
+    leader_id: &'a str,
+    name: &'a str,
+    symbol_label: &'a str,
+    style: &'a str,
+    risk_tier: &'a str,
+    monthly_return_pct: Option<f64>,
+    max_drawdown_pct: Option<f64>,
+    win_rate_pct: Option<f64>,
+    sharpe_ratio: Option<f64>,
+    total_trades: Option<i32>,
+    backtest_window_start: Option<scylla::value::CqlTimestamp>,
+    backtest_window_end: Option<scylla::value::CqlTimestamp>,
+    status: &'a str,
+    error_message: Option<&'a str>,
+    computed_at: scylla::value::CqlTimestamp,
+    mc_iterations: Option<i32>,
+    mc_expected_monthly_return_pct: Option<f64>,
+    mc_max_drawdown_pct: Option<f64>,
+    mc_win_rate_pct: Option<f64>,
+    mc_sharpe_ratio: Option<f64>,
+    mc_final_balance_p05: Option<f64>,
+    mc_final_balance_p50: Option<f64>,
+    mc_final_balance_p95: Option<f64>,
+}
+
 async fn write_row(
     context: &WorkerContext,
     row: &LeaderMetricsRow,
@@ -1562,43 +1808,43 @@ async fn write_row(
         snapshot, leader_id, name, symbol_label, style, risk_tier, \
         monthly_return_pct, max_drawdown_pct, win_rate_pct, sharpe_ratio, \
         total_trades, backtest_window_start, backtest_window_end, \
-        status, error_message, computed_at\
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        status, error_message, computed_at, \
+        mc_iterations, mc_expected_monthly_return_pct, mc_max_drawdown_pct, \
+        mc_win_rate_pct, mc_sharpe_ratio, \
+        mc_final_balance_p05, mc_final_balance_p50, mc_final_balance_p95\
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-    // Cassandra `timestamp` columns can't be filled from raw i64 in
-    // scylla 1.x — the SerializeValue impl wants either CqlTimestamp
-    // (a newtype around i64 of milliseconds) or chrono::DateTime<Utc>
-    // (which needs the chrono-04 feature flag we don't currently
-    // enable on the bot crate). CqlTimestamp keeps the change local.
     use scylla::value::CqlTimestamp;
-    let backtest_window_start = row.backtest_window_start.map(CqlTimestamp);
-    let backtest_window_end = row.backtest_window_end.map(CqlTimestamp);
-    let computed_at_ts = CqlTimestamp(computed_at);
+    let params = FeaturedLeaderInsertRow {
+        snapshot: SNAPSHOT_KEY,
+        leader_id: row.leader_id.as_str(),
+        name: row.name.as_str(),
+        symbol_label: row.symbol_label.as_str(),
+        style: row.style.as_str(),
+        risk_tier: row.risk_tier.as_str(),
+        monthly_return_pct: row.monthly_return_pct,
+        max_drawdown_pct: row.max_drawdown_pct,
+        win_rate_pct: row.win_rate_pct,
+        sharpe_ratio: row.sharpe_ratio,
+        total_trades: row.total_trades,
+        backtest_window_start: row.backtest_window_start.map(CqlTimestamp),
+        backtest_window_end: row.backtest_window_end.map(CqlTimestamp),
+        status: row.status.as_str(),
+        error_message: row.error_message.as_deref(),
+        computed_at: CqlTimestamp(computed_at),
+        mc_iterations: row.mc_iterations,
+        mc_expected_monthly_return_pct: row.mc_expected_monthly_return_pct,
+        mc_max_drawdown_pct: row.mc_max_drawdown_pct,
+        mc_win_rate_pct: row.mc_win_rate_pct,
+        mc_sharpe_ratio: row.mc_sharpe_ratio,
+        mc_final_balance_p05: row.mc_final_balance_p05,
+        mc_final_balance_p50: row.mc_final_balance_p50,
+        mc_final_balance_p95: row.mc_final_balance_p95,
+    };
 
     context
         .cassandra
-        .execute_void(
-            query,
-            (
-                SNAPSHOT_KEY,
-                row.leader_id.as_str(),
-                row.name.as_str(),
-                row.symbol_label.as_str(),
-                row.style.as_str(),
-                row.risk_tier.as_str(),
-                row.monthly_return_pct,
-                row.max_drawdown_pct,
-                row.win_rate_pct,
-                row.sharpe_ratio,
-                row.total_trades,
-                backtest_window_start,
-                backtest_window_end,
-                row.status.as_str(),
-                row.error_message.as_deref(),
-                computed_at_ts,
-            ),
-            Consistency::One,
-        )
+        .execute_void(query, params, Consistency::One)
         .await
         .map_err(|e| anyhow::anyhow!("cassandra write failed: {e:?}"))?;
     Ok(())

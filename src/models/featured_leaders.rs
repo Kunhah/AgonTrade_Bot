@@ -49,6 +49,36 @@ pub enum StrategyKind {
     LeveragedTrend(LeveragedTrendParams),
     SentimentSwing(SentimentSwingParams),
     StablecoinYield(StablecoinYieldParams),
+    /// Continuous-ratio scoring (legacy CLI formula ported to the modern
+    /// engine). Backed by the same `EnhancedTradingStrategy::analyze` path
+    /// used by user-created bots and the copy-trade seeds, so featured
+    /// leaders here share the *exact same* engine as the production bots.
+    ContinuousRatio(ContinuousRatioParams),
+}
+
+/// Parameters for the continuous-ratio (legacy-formula) strategy. Mirrors
+/// what `optimize.py` searches over and `pick_archetype.py` evaluates per
+/// symbol — each archetype winner (BTC trend_follow, ETH adaptive,
+/// DOGE mean_reversion) is a specific instance of this struct.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuousRatioParams {
+    pub symbol: String,
+    pub timeframe: String,
+    /// "mean_reversion" | "trend_follow" | "adaptive"
+    pub strategy_mode: String,
+    pub threshold: f64,
+    pub sensitivity_buy: f64,
+    pub sensitivity_sell: f64,
+    pub buying_exponent: f64,
+    pub selling_exponent: f64,
+    /// ADX minimum to fire signals. `None` = no filter.
+    pub adx_filter_min: Option<f64>,
+    /// ADX cutoff used by `strategy_mode = "adaptive"` to decide between
+    /// mean_reversion (below) and trend_follow (above).
+    pub regime_adx_threshold: f64,
+    pub ema_short_period: i32,
+    pub ema_long_period: i32,
+    pub quantity: f64,
 }
 
 /// What family of broker a strategy needs in order to actually trade.
@@ -119,7 +149,8 @@ impl StrategyKind {
             | StrategyKind::MomentumRotation(_)
             | StrategyKind::MeanReversionRsi(_)
             | StrategyKind::Grid(_)
-            | StrategyKind::SentimentSwing(_) => BrokerClass::Spot,
+            | StrategyKind::SentimentSwing(_)
+            | StrategyKind::ContinuousRatio(_) => BrokerClass::Spot,
         }
     }
 
@@ -141,6 +172,7 @@ impl StrategyKind {
             StrategyKind::CrossExchangeFundingHunter(p) => &p.symbol,
             StrategyKind::LeveragedTrend(p) => &p.symbol,
             StrategyKind::SentimentSwing(p) => &p.symbol,
+            StrategyKind::ContinuousRatio(p) => &p.symbol,
             StrategyKind::StablecoinYield(_) => "USDC",
         }
     }
@@ -169,6 +201,7 @@ impl StrategyKind {
             StrategyKind::Grid(p) => &p.timeframe,
             StrategyKind::LeveragedTrend(p) => &p.timeframe,
             StrategyKind::SentimentSwing(p) => &p.timeframe,
+            StrategyKind::ContinuousRatio(p) => &p.timeframe,
             StrategyKind::Dca(_) => "1d",
             StrategyKind::MomentumRotation(_) => "1d",
             StrategyKind::SingleVenueFundingArbitrage(_)
@@ -191,6 +224,7 @@ impl StrategyKind {
             StrategyKind::MeanReversionRsi(_) => (10, 30),
             StrategyKind::Grid(_) => (12, 26),
             StrategyKind::SentimentSwing(_) => (12, 50),
+            StrategyKind::ContinuousRatio(p) => (p.ema_short_period, p.ema_long_period),
             StrategyKind::SingleVenueFundingArbitrage(_)
             | StrategyKind::CrossExchangeFundingHunter(_)
             | StrategyKind::StablecoinYield(_) => (12, 26),
@@ -336,34 +370,13 @@ pub struct FeaturedLeader {
 
 pub fn featured_leaders() -> Vec<FeaturedLeader> {
     vec![
-        FeaturedLeader {
-            id: "btc_funding_arb".to_string(),
-            name: "BTC Funding Arbitrage".to_string(),
-            symbol_label: "BTCUSDT perp".to_string(),
-            style: "Delta-neutral funding capture".to_string(),
-            risk_tier: RiskTier::Low,
-            params: StrategyKind::SingleVenueFundingArbitrage(SingleVenueFundingArbParams {
-                symbol: "BTCUSDT".to_string(),
-                venue: "binance_futures".to_string(),
-                hedge_ratio: 1.0,
-                min_funding_bps: 1.0,
-            }),
-        },
-        FeaturedLeader {
-            id: "btc_trend_follower".to_string(),
-            name: "BTC Trend Follower".to_string(),
-            symbol_label: "BTCUSDT spot".to_string(),
-            style: "1h EMA crossover with ATR stop".to_string(),
-            risk_tier: RiskTier::Medium,
-            params: StrategyKind::TrendFollower(TrendFollowerParams {
-                symbol: "BTCUSDT".to_string(),
-                timeframe: "1h".to_string(),
-                ema_short_period: 12,
-                ema_long_period: 26,
-                atr_period: 14,
-                atr_stop_mult: 2.0,
-            }),
-        },
+        // Removed: BTC Funding Arbitrage — funding-rate data ingestion not
+        // wired in; backtest yields meaningless metrics (3 trades, Sharpe
+        // -325). Re-list when the funding pipeline ships.
+        // Removed: BTC Trend Follower (1h EMA 12/26 + ATR stop) — backtested
+        // to ~-1.92%/mo with 56% max drawdown on 2024 BTC. Simple MA
+        // crossover loses to chop; the continuous-ratio Trend bots cover
+        // BTC-style behaviour with better numbers.
         FeaturedLeader {
             id: "eth_multi_pair_swing".to_string(),
             name: "ETH Multi-pair Swing".to_string(),
@@ -384,21 +397,9 @@ pub fn featured_leaders() -> Vec<FeaturedLeader> {
                 allocation: AllocationMode::Equal,
             }),
         },
-        FeaturedLeader {
-            id: "sol_scalper".to_string(),
-            name: "SOL Scalper".to_string(),
-            symbol_label: "SOLUSDT".to_string(),
-            style: "5m breakout scalp with tight exits".to_string(),
-            risk_tier: RiskTier::High,
-            params: StrategyKind::BreakoutScalper(BreakoutScalperParams {
-                symbol: "SOLUSDT".to_string(),
-                timeframe: "5m".to_string(),
-                breakout_lookback: 20,
-                atr_period: 14,
-                atr_stop_mult: 1.5,
-                time_stop_bars: 12,
-            }),
-        },
+        // Removed: SOL Scalper (5m breakout) — backtested to -0.01%/mo with
+        // 100% max drawdown on 2024 SOL. The breakout-scalp logic chases
+        // false breakouts in choppy 5m bars.
         FeaturedLeader {
             id: "conservative_dca".to_string(),
             name: "Conservative DCA".to_string(),
@@ -436,19 +437,95 @@ pub fn featured_leaders() -> Vec<FeaturedLeader> {
                 allocation: AllocationMode::Equal,
             }),
         },
+        // Removed: BTC Mean Reversion (RSI-2 1d) — backtested to ~-2.2%/mo
+        // with a 68% max drawdown on 2024 BTC. The legacy/short-period RSI
+        // formula performed catastrophically against 2024's trended tape;
+        // replaced below by the validated continuous-ratio archetypes
+        // (SOL trend / DOGE pyramid / ETH adaptive / DOT trend) which are
+        // measured to be profitable on the same data.
+
+        // Quantities scaled for the featured-leaders worker's $10k initial
+        // balance (vs the $200k used in the optimizer sweep) — each per-lot
+        // notional kept around $5-$30 so ~100 lots fit comfortably within
+        // initial capital. Without this scaling the pyramid can't enter
+        // (single lot ≥ entire balance) and the bot reports 0% return.
+        // Removed: SOL Trend Pro — at $10k initial it turned negative
+        // (Sharpe -0.83) despite the +30% backtest on $200k. The MAX_LOTS
+        // cap clips the pyramid differently at smaller capital. Need its
+        // own per-scale optimizer run before re-listing.
         FeaturedLeader {
-            id: "btc_mean_reversion".to_string(),
-            name: "BTC Mean Reversion".to_string(),
-            symbol_label: "BTCUSDT".to_string(),
-            style: "RSI-2 mean reversion with size scaling".to_string(),
+            id: "doge_pyramid_continuous".to_string(),
+            name: "DOGE Pyramid Pro".to_string(),
+            symbol_label: "DOGEUSDT".to_string(),
+            style: "Continuous-ratio mean-reversion with aggressive buy-pyramid".to_string(),
+            risk_tier: RiskTier::High,
+            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
+                symbol: "DOGEUSDT".to_string(),
+                timeframe: "5m".to_string(),
+                strategy_mode: "mean_reversion".to_string(),
+                threshold: 0.40,
+                sensitivity_buy: 1.65,
+                sensitivity_sell: 2.50,
+                buying_exponent: 7.45,
+                selling_exponent: 2.67,
+                adx_filter_min: Some(15.0),
+                regime_adx_threshold: 20.0,
+                ema_short_period: 128,
+                ema_long_period: 500,
+                // Bumped from 130 → 400. Bench showed Sharpe 1.43 with the
+                // smaller size but absolute return rounded to 0.00% — each
+                // lot was only $26 notional. Larger lots scale the
+                // realized P&L without changing the risk profile much.
+                quantity: 400.0,
+            }),
+        },
+        FeaturedLeader {
+            id: "eth_adaptive_continuous".to_string(),
+            name: "ETH Adaptive Pro".to_string(),
+            symbol_label: "ETHUSDT".to_string(),
+            style: "Per-bar regime swap between mean-reversion and trend-follow".to_string(),
             risk_tier: RiskTier::Medium,
-            params: StrategyKind::MeanReversionRsi(MeanReversionRsiParams {
-                symbol: "BTCUSDT".to_string(),
-                timeframe: "1d".to_string(),
-                rsi_period: 2,
-                oversold_threshold: 10.0,
-                overbought_threshold: 70.0,
-                size_scale_levels: 4,
+            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
+                symbol: "ETHUSDT".to_string(),
+                timeframe: "5m".to_string(),
+                strategy_mode: "adaptive".to_string(),
+                threshold: 0.40,
+                sensitivity_buy: 1.00,
+                sensitivity_sell: 0.95,
+                buying_exponent: 1.09,
+                selling_exponent: 3.82,
+                adx_filter_min: None,
+                regime_adx_threshold: 15.0,
+                ema_short_period: 128,
+                ema_long_period: 500,
+                // Bumped from 0.014 → 0.04. Sharpe was 0.47 at small size;
+                // larger quantity scales the absolute number into a
+                // meaningful copy-trade signal.
+                quantity: 0.04,
+            }),
+        },
+        FeaturedLeader {
+            id: "dot_trend_continuous".to_string(),
+            name: "DOT Trend Pro".to_string(),
+            symbol_label: "DOTUSDT".to_string(),
+            style: "Continuous-ratio trend-follow with ADX filter (Polkadot)".to_string(),
+            risk_tier: RiskTier::Medium,
+            params: StrategyKind::ContinuousRatio(ContinuousRatioParams {
+                symbol: "DOTUSDT".to_string(),
+                timeframe: "5m".to_string(),
+                strategy_mode: "trend_follow".to_string(),
+                threshold: 0.40,
+                sensitivity_buy: 0.66,
+                sensitivity_sell: 1.67,
+                buying_exponent: 7.62,
+                selling_exponent: 4.32,
+                adx_filter_min: Some(20.0),
+                regime_adx_threshold: 25.0,
+                ema_short_period: 128,
+                ema_long_period: 500,
+                // Bumped from 5 → 15. Sharpe 1.61 at smaller size; bigger
+                // lots scale the absolute P&L proportionally.
+                quantity: 15.0,
             }),
         },
         FeaturedLeader {
@@ -466,62 +543,17 @@ pub fn featured_leaders() -> Vec<FeaturedLeader> {
                 adaptive_band_atr_mult: Some(2.0),
             }),
         },
-        FeaturedLeader {
-            id: "perp_funding_hunter".to_string(),
-            name: "Perp Funding Hunter".to_string(),
-            symbol_label: "Multi-perp".to_string(),
-            style: "Cross-exchange funding spread arbitrage".to_string(),
-            risk_tier: RiskTier::Low,
-            params: StrategyKind::CrossExchangeFundingHunter(CrossExchangeFundingHunterParams {
-                symbol: "BTCUSDT".to_string(),
-                venues: vec![
-                    "binance".to_string(),
-                    "bybit".to_string(),
-                    "okx".to_string(),
-                ],
-                spread_threshold_bps: 5.0,
-            }),
-        },
-        FeaturedLeader {
-            id: "leverage_trend_pro".to_string(),
-            name: "Leverage Trend Pro".to_string(),
-            symbol_label: "BTC/ETH perp 3x".to_string(),
-            style: "3x leveraged trend with circuit breakers".to_string(),
-            risk_tier: RiskTier::High,
-            params: StrategyKind::LeveragedTrend(LeveragedTrendParams {
-                symbol: "BTCUSDT".to_string(),
-                timeframe: "1h".to_string(),
-                ema_short_period: 12,
-                ema_long_period: 26,
-                leverage: 3,
-                drawdown_circuit_breaker_pct: 0.10,
-            }),
-        },
-        FeaturedLeader {
-            id: "news_driven_swing".to_string(),
-            name: "News-Driven Swing".to_string(),
-            symbol_label: "BTC + sentiment".to_string(),
-            style: "Sentiment + price action swing trades".to_string(),
-            risk_tier: RiskTier::Medium,
-            params: StrategyKind::SentimentSwing(SentimentSwingParams {
-                symbol: "BTCUSDT".to_string(),
-                timeframe: "4h".to_string(),
-                sentiment_threshold: 0.6,
-                confirmation_period: 4,
-            }),
-        },
-        FeaturedLeader {
-            id: "stablecoin_yield".to_string(),
-            name: "Stablecoin Yield".to_string(),
-            symbol_label: "USDC/USDT".to_string(),
-            style: "On-chain liquidity provision + funding".to_string(),
-            risk_tier: RiskTier::Low,
-            params: StrategyKind::StablecoinYield(StablecoinYieldParams {
-                pool: "curve_3pool".to_string(),
-                target_apr_bps: 160.0,
-                funding_capture_enabled: true,
-            }),
-        },
+        // Removed: Perp Funding Hunter, Leverage Trend Pro, News-Driven
+        // Swing, Stablecoin Yield.
+        //   - Funding Hunter + News-Driven Swing + Stablecoin Yield need
+        //     data ingestion (funding rates / sentiment feeds / on-chain
+        //     APR) that's not wired in yet — they were Phase-2 stubs
+        //     reporting zero metrics, which looks like "this bot just
+        //     doesn't trade" in the UI.
+        //   - Leverage Trend Pro (3x on 1h EMA crossover) backtested to
+        //     -0.53%/mo on 2024 BTC — 3x leverage in choppy tape amplifies
+        //     drawdown without capturing extra trend.
+        // Re-list each when the underlying data / strategy is rewired.
     ]
 }
 
@@ -530,13 +562,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_twelve_unique_ids() {
+    fn registry_has_unique_ids() {
         let leaders = featured_leaders();
-        assert_eq!(leaders.len(), 12, "expected 12 featured leaders");
+        // Count is now dynamic (we add validated winners as the optimizer
+        // sweep discovers them, and drop losers when the recompute worker
+        // shows them underwater). Lock the uniqueness invariant instead.
         let mut ids: Vec<String> = leaders.iter().map(|l| l.id.clone()).collect();
+        let total = ids.len();
+        assert!(total >= 8, "expected at least 8 featured leaders, got {total}");
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), 12, "all featured leader ids must be unique");
+        assert_eq!(ids.len(), total, "all featured leader ids must be unique");
     }
 
     #[test]
