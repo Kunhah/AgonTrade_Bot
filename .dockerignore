@@ -34,11 +34,12 @@ pids/
 *.pid
 *.seed
 *.pid.lock
-# past_data/ is intentionally NOT ignored — the featured-leaders
-# recompute worker reads these CSVs at runtime. Bundling them into the
-# image (~742MB) is the tradeoff vs. requiring a separate volume mount
-# in every deployment. Set EPOCHALQUANT_PAST_DATA_DIR if you mount
-# them elsewhere.
+# past_data/ is excluded from the build context. It used to be COPYed
+# into the image (~742 MB) but now lives in a named docker volume
+# mounted at /app/past_data. The bot entrypoint seeds the volume on
+# first boot via download_past_data.py; subsequent boots skip the
+# download.
+past_data/
 sdk-mocks/
 docs/
 nohup.out

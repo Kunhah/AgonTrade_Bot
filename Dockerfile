@@ -85,11 +85,17 @@ RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registr
 # Runtime stage
 FROM debian:bookworm-slim
 
-# Install runtime dependencies
+# Install runtime dependencies.
+# python3 + python3-requests are used only by the past_data seed
+# entrypoint (download_past_data.py). They add ~50 MB but let us remove
+# the ~742 MB past_data CSV bake from the image — net image size drops
+# by ~690 MB.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libpq5 \
     curl \
+    python3 \
+    python3-requests \
  && update-ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
@@ -105,12 +111,16 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/epochalquant /app/epo
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations
 
-# Copy past_data CSVs needed by the featured-leaders recompute worker.
-# Without these, every kline-loading strategy errors out with
-# "no klines for SYMBOL TIMEFRAME" and the dashboard shows 12 error
-# cards. ~742MB; set EPOCHALQUANT_PAST_DATA_DIR if you'd rather mount
-# them as a volume.
-COPY --chown=epochalquant:epochalquant past_data /app/past_data
+# past_data CSVs live in a named docker volume mounted at /app/past_data,
+# NOT baked into the image (that used to add ~742MB). The entrypoint
+# below runs download_past_data.py once on first deploy to seed the
+# volume; subsequent deploys see a non-empty volume and skip the
+# download. Volume is declared in the compose files.
+COPY --chown=epochalquant:epochalquant download_past_data.py /app/download_past_data.py
+COPY --chown=epochalquant:epochalquant docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh \
+ && mkdir -p /app/past_data \
+ && chown epochalquant:epochalquant /app/past_data
 
 # Switch to app user
 USER epochalquant
@@ -130,5 +140,6 @@ ENV GRPC_PORT=5001
 # inside the container. Override at deploy time if mounted elsewhere.
 ENV EPOCHALQUANT_PAST_DATA_DIR=/app/past_data
 
-# Start the application
+# Entrypoint seeds /app/past_data if empty, then execs the binary.
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["./epochalquant"]
