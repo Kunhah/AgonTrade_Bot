@@ -119,6 +119,53 @@ struct BotOwnerRow {
     user_id: Uuid,
 }
 
+#[derive(Debug, DeserializeRow)]
+struct SavedBotConfigRow {
+    name: String,
+    broker: String,
+    symbol: String,
+    watchlist: Option<Vec<String>>,
+    only_best_signal: Option<bool>,
+    is_minimal: bool,
+    simulation_mode: bool,
+    sensitivity_buy: CqlDecimal,
+    sensitivity_sell: CqlDecimal,
+    threshold: CqlDecimal,
+    quantity: CqlDecimal,
+    position_sizing_mode: Option<String>,
+    balance_allocation_pct: Option<CqlDecimal>,
+    risk_per_trade_pct: Option<CqlDecimal>,
+    stop_loss_partial: CqlDecimal,
+    stop_loss_lower_half_average: CqlDecimal,
+    stop_loss_last: CqlDecimal,
+    stop_loss_trailing_start: CqlDecimal,
+    stop_loss_trailing_end: CqlDecimal,
+    take_profit_partial: CqlDecimal,
+    take_profit_lower_half_average: CqlDecimal,
+    take_profit_last: CqlDecimal,
+    take_profit_trailing_start: CqlDecimal,
+    take_profit_trailing_end: CqlDecimal,
+    ema_short_period: i32,
+    ema_long_period: i32,
+    bollinger_period: i32,
+    signal_period: i32,
+    tenkan_period: i32,
+    kijun_period: i32,
+    senkou_span_b_period: i32,
+    chikou_span_period: i32,
+    ema_exponent: CqlDecimal,
+    bollinger_exponent: CqlDecimal,
+    macd_exponent: CqlDecimal,
+    rsi_exponent: CqlDecimal,
+    vwap_exponent: CqlDecimal,
+    ichimoku_exponent: CqlDecimal,
+    selling_exponent: CqlDecimal,
+    timeframe: String,
+    leverage: Option<i32>,
+    margin_type: Option<String>,
+    position_side: Option<String>,
+}
+
 #[derive(scylla::SerializeRow)]
 struct InsertBacktestParams<'a> {
     user_id: Uuid,
@@ -347,12 +394,27 @@ pub async fn create_backtest(
         .and_then(Value::as_str)
         .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
-    let full_runner_config = runner_config_from_parameters(
+    let mut full_runner_config = runner_config_from_parameters(
         &request.parameters,
         symbol,
         interval,
         request.initial_balance,
     );
+    // If the request didn't ship a usable bot config inline but did supply a
+    // bot_id, hydrate the runner config from the saved bot. This is what the
+    // dashboard's per-bot Backtest / Monte Carlo buttons rely on.
+    if full_runner_config.is_none() {
+        if let Some(bot_id) = request.bot_id {
+            full_runner_config = Some(
+                runner_config_from_saved_bot(
+                    &app_state.cassandra,
+                    bot_id,
+                    request.initial_balance,
+                )
+                .await?,
+            );
+        }
+    }
 
     let filtered: Vec<Kline> = if let Some(config) = full_runner_config.as_ref() {
         // Try the local CSV cache first (fast, deterministic). If it isn't
@@ -783,6 +845,142 @@ pub fn build_runner_config_from_bot_object_pub(
     initial_balance: f64,
 ) -> HistoricalRunnerConfig {
     build_runner_config_from_bot_object(bot, symbol, timeframe, initial_balance)
+}
+
+/// Hydrate a runner config from a saved trading bot. Used by `/api/backtests`
+/// and `/api/monte-carlo` when the request supplies a `bot_id` but no inline
+/// `parameters.bot` payload — the dashboard's per-bot Backtest / Monte Carlo
+/// buttons rely on this so the user doesn't need to ferry the entire bot
+/// config across the wire.
+pub async fn runner_config_from_saved_bot(
+    cassandra: &crate::database::cassandra::CassandraClient,
+    bot_id: Uuid,
+    initial_balance: f64,
+) -> Result<HistoricalRunnerConfig, Response> {
+    let query = "SELECT name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode, \
+        sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, \
+        balance_allocation_pct, risk_per_trade_pct, \
+        stop_loss_partial, stop_loss_lower_half_average, stop_loss_last, \
+        stop_loss_trailing_start, stop_loss_trailing_end, \
+        take_profit_partial, take_profit_lower_half_average, take_profit_last, \
+        take_profit_trailing_start, take_profit_trailing_end, \
+        ema_short_period, ema_long_period, bollinger_period, signal_period, \
+        tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period, \
+        ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent, \
+        vwap_exponent, ichimoku_exponent, selling_exponent, \
+        timeframe, leverage, margin_type, position_side \
+        FROM trading_bots WHERE id = ?";
+    let rows: Vec<SavedBotConfigRow> = cassandra
+        .execute_typed(query, (bot_id,), Consistency::One)
+        .await
+        .map_err(|e| {
+            tracing::error!(bot_id = %bot_id, error = ?e, "runner_config_from_saved_bot: bot lookup failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!(
+                    "Failed to look up bot {}: {}",
+                    bot_id,
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
+            )
+        })?;
+    let row = rows.into_iter().next().ok_or_else(|| {
+        err_response(
+            StatusCode::NOT_FOUND,
+            "Bot not found. It may have been deleted.",
+        )
+    })?;
+    let dec_to_f = |d: CqlDecimal| -> f64 {
+        from_cassandra_decimal(d)
+            .ok()
+            .and_then(|v| v.to_f64())
+            .unwrap_or(0.0)
+    };
+    let opt_dec_to_f = |d: Option<CqlDecimal>| d.map(dec_to_f);
+    let mut bot_obj = serde_json::Map::new();
+    let symbol = row.symbol.clone();
+    let timeframe = row.timeframe.clone();
+    bot_obj.insert("name".to_string(), Value::String(row.name));
+    bot_obj.insert("broker".to_string(), Value::String(row.broker));
+    bot_obj.insert("symbol".to_string(), Value::String(symbol.clone()));
+    bot_obj.insert("timeframe".to_string(), Value::String(timeframe.clone()));
+    if let Some(watchlist) = row.watchlist {
+        bot_obj.insert(
+            "watchlist".to_string(),
+            Value::Array(watchlist.into_iter().map(Value::String).collect()),
+        );
+    }
+    bot_obj.insert(
+        "only_best_signal".to_string(),
+        Value::Bool(row.only_best_signal.unwrap_or(false)),
+    );
+    bot_obj.insert("is_minimal".to_string(), Value::Bool(row.is_minimal));
+    bot_obj.insert(
+        "simulation_mode".to_string(),
+        Value::Bool(row.simulation_mode),
+    );
+    let put_f = |obj: &mut serde_json::Map<String, Value>, k: &str, v: f64| {
+        if let Some(n) = serde_json::Number::from_f64(v) {
+            obj.insert(k.to_string(), Value::Number(n));
+        }
+    };
+    put_f(&mut bot_obj, "sensitivity_buy", dec_to_f(row.sensitivity_buy));
+    put_f(&mut bot_obj, "sensitivity_sell", dec_to_f(row.sensitivity_sell));
+    put_f(&mut bot_obj, "threshold", dec_to_f(row.threshold));
+    put_f(&mut bot_obj, "quantity", dec_to_f(row.quantity));
+    bot_obj.insert(
+        "position_sizing_mode".to_string(),
+        Value::String(
+            row.position_sizing_mode
+                .unwrap_or_else(|| "fixed_quantity".to_string()),
+        ),
+    );
+    if let Some(v) = opt_dec_to_f(row.balance_allocation_pct) {
+        put_f(&mut bot_obj, "balance_allocation_pct", v);
+    }
+    if let Some(v) = opt_dec_to_f(row.risk_per_trade_pct) {
+        put_f(&mut bot_obj, "risk_per_trade_pct", v);
+    }
+    put_f(&mut bot_obj, "stop_loss_partial", dec_to_f(row.stop_loss_partial));
+    put_f(&mut bot_obj, "stop_loss_lower_half_average", dec_to_f(row.stop_loss_lower_half_average));
+    put_f(&mut bot_obj, "stop_loss_last", dec_to_f(row.stop_loss_last));
+    put_f(&mut bot_obj, "stop_loss_trailing_start", dec_to_f(row.stop_loss_trailing_start));
+    put_f(&mut bot_obj, "stop_loss_trailing_end", dec_to_f(row.stop_loss_trailing_end));
+    put_f(&mut bot_obj, "take_profit_partial", dec_to_f(row.take_profit_partial));
+    put_f(&mut bot_obj, "take_profit_lower_half_average", dec_to_f(row.take_profit_lower_half_average));
+    put_f(&mut bot_obj, "take_profit_last", dec_to_f(row.take_profit_last));
+    put_f(&mut bot_obj, "take_profit_trailing_start", dec_to_f(row.take_profit_trailing_start));
+    put_f(&mut bot_obj, "take_profit_trailing_end", dec_to_f(row.take_profit_trailing_end));
+    bot_obj.insert("ema_short_period".to_string(), Value::Number(row.ema_short_period.into()));
+    bot_obj.insert("ema_long_period".to_string(), Value::Number(row.ema_long_period.into()));
+    bot_obj.insert("bollinger_period".to_string(), Value::Number(row.bollinger_period.into()));
+    bot_obj.insert("signal_period".to_string(), Value::Number(row.signal_period.into()));
+    bot_obj.insert("tenkan_period".to_string(), Value::Number(row.tenkan_period.into()));
+    bot_obj.insert("kijun_period".to_string(), Value::Number(row.kijun_period.into()));
+    bot_obj.insert("senkou_span_b_period".to_string(), Value::Number(row.senkou_span_b_period.into()));
+    bot_obj.insert("chikou_span_period".to_string(), Value::Number(row.chikou_span_period.into()));
+    put_f(&mut bot_obj, "ema_exponent", dec_to_f(row.ema_exponent));
+    put_f(&mut bot_obj, "bollinger_exponent", dec_to_f(row.bollinger_exponent));
+    put_f(&mut bot_obj, "macd_exponent", dec_to_f(row.macd_exponent));
+    put_f(&mut bot_obj, "rsi_exponent", dec_to_f(row.rsi_exponent));
+    put_f(&mut bot_obj, "vwap_exponent", dec_to_f(row.vwap_exponent));
+    put_f(&mut bot_obj, "ichimoku_exponent", dec_to_f(row.ichimoku_exponent));
+    put_f(&mut bot_obj, "selling_exponent", dec_to_f(row.selling_exponent));
+    if let Some(v) = row.leverage {
+        bot_obj.insert("leverage".to_string(), Value::Number(v.into()));
+    }
+    if let Some(v) = row.margin_type {
+        bot_obj.insert("margin_type".to_string(), Value::String(v));
+    }
+    if let Some(v) = row.position_side {
+        bot_obj.insert("position_side".to_string(), Value::String(v));
+    }
+    Ok(build_runner_config_from_bot_object(
+        &bot_obj,
+        symbol,
+        timeframe,
+        initial_balance,
+    ))
 }
 
 fn build_runner_config_from_bot_object(

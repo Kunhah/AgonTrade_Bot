@@ -73,23 +73,19 @@ MEAN_REV_DOGE = {
 # Symbol substitution: XBTUSD (Kraken BTC) and MATICUSDT (no local data)
 # both fall back to a similar symbol so the recipe gets some data to chew.
 SEEDS = [
-    # BTC trend-follow lineage
+    # BTC trend-follow lineage (now: BTC mean-reversion archetype)
     ("Momentum_Relay",         "BTCUSDT", 0.01,   TREND_FOLLOW_BTC, {}),
     ("Kraken_Cross_Signal",    "BTCUSDT", 0.01,   TREND_FOLLOW_BTC, {}),  # XBTUSD ≡ BTCUSDT data-wise
-    ("Slow_Trend_Navigator",   "BTCUSDT", 0.01,   TREND_FOLLOW_BTC, {"threshold": 0.55, "buying_exponent": 7.0}),
+    ("Polkadot_Conviction",    "DOTUSDT", 100.0,  TREND_FOLLOW_BTC, {}),
+    ("Cardano_Steady_Trend",   "ADAUSDT", 1000.0, TREND_FOLLOW_BTC, {}),
 
-    # ETH adaptive lineage
+    # ETH trend-follow lineage (now the ETH archetype)
     ("Mean_Reversion_Desk",    "ETHUSDT", 0.274,  ADAPTIVE_ETH, {}),
     ("Breakout_Atlas",         "SOLUSDT", 100.0,  ADAPTIVE_ETH, {}),
-    ("Avalanche_Pulse",        "AVAXUSDT", 50.0,  ADAPTIVE_ETH, {}),
-    ("Link_Layer_Adaptive",    "LINKUSDT", 100.0, ADAPTIVE_ETH, {}),
 
-    # DOGE mean-reversion lineage
+    # DOGE adaptive lineage
     ("Pyramid_Alpha",          "DOGEUSDT", 2550.435, MEAN_REV_DOGE, {}),
     ("Rapid_Scalp_Engine",     "BNBUSDT", 100.0, MEAN_REV_DOGE, {}),
-    ("Altcoin_Momentum",       "ADAUSDT", 1000.0, MEAN_REV_DOGE, {}),
-    ("XRP_Wave_Catcher",       "XRPUSDT", 500.0, MEAN_REV_DOGE, {}),
-    # MATIC is dropped — no local 2024 5m data; can't fairly validate.
 ]
 
 
@@ -187,15 +183,26 @@ def parse_output(stdout: str) -> dict:
         out["bt_sharpe"] = float(m.group(2))
     if m := re.search(r"trade events:\s+(\d+)\s+total", stdout):
         out["bt_trade_events"] = int(m.group(1))
+    if m := re.search(r"iterations=(\d+)\s+horizon_steps=(\d+)", stdout):
+        out["mc_iterations"] = int(m.group(1))
+        out["mc_horizon_steps"] = int(m.group(2))
     if m := re.search(r"profit probability:\s+([\-0-9.]+)%\s+\|\s+loss probability:\s+([\-0-9.]+)%", stdout):
         out["mc_profit_probability"] = float(m.group(1))
     if m := re.search(r"average ending balance:\s+\$([\-0-9.]+)", stdout):
         out["mc_avg_ending"] = float(m.group(1))
+    if m := re.search(r"median ending balance:\s+\$([\-0-9.]+)", stdout):
+        out["mc_median_ending"] = float(m.group(1))
+    if m := re.search(r"standard deviation:\s+\$([\-0-9.]+)", stdout):
+        out["mc_std_dev"] = float(m.group(1))
     if m := re.search(r"5th-95th percentile:\s+\$([\-0-9.]+) to \$([\-0-9.]+)", stdout):
         out["mc_p05"] = float(m.group(1))
         out["mc_p95"] = float(m.group(2))
+    if m := re.search(r"best/worst simulation:\s+\$([\-0-9.]+) / \$([\-0-9.]+)", stdout):
+        out["mc_best"] = float(m.group(1))
+        out["mc_worst"] = float(m.group(2))
     if m := re.search(r"max drawdown seen:\s+([\-0-9.]+)%\s+\|\s+sharpe ratio:\s+([\-0-9.]+)", stdout):
         out["mc_max_drawdown_pct"] = float(m.group(1))
+        out["mc_sharpe"] = float(m.group(2))
     return out
 
 

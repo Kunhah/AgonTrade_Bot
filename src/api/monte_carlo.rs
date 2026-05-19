@@ -384,8 +384,23 @@ pub async fn create_simulation(
             .into_response());
     }
 
-    let full_runner_config =
+    let mut full_runner_config =
         runner_config_from_parameters(&request.parameters, request.initial_balance);
+    // Hydrate from the saved bot when only bot_id was supplied (per-bot MC
+    // button in the dashboard). Mirrors the same fallback in create_backtest.
+    if full_runner_config.is_none() {
+        if let Some(bot_id) = request.bot_id {
+            full_runner_config = Some(
+                crate::api::backtest::runner_config_from_saved_bot(
+                    &app_state.cassandra,
+                    bot_id,
+                    request.initial_balance,
+                )
+                .await
+                .map_err(|response| response)?,
+            );
+        }
+    }
     let steps = full_runner_config
         .as_ref()
         .map(|config| config.monte_carlo.horizon_steps.max(2).min(2000))

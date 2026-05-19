@@ -70,6 +70,28 @@ pub struct PublicCopyTradingSourceResponse {
     pub winning_trades: i32,
     pub win_rate: Decimal,
     pub profit: Decimal,
+    // ── Validated backtest stats (2y 1h, realistic fees) ──────────────────
+    /// Net return % over the 2-year backtest window.
+    pub backtest_return_pct: f64,
+    /// Max drawdown % during the backtest.
+    pub backtest_max_drawdown_pct: f64,
+    /// Annualised Sharpe ratio.
+    pub backtest_sharpe: f64,
+    /// Win rate % over the backtest's individual trades.
+    pub backtest_win_rate_pct: f64,
+    /// Trade events in the backtest.
+    pub backtest_trade_events: i32,
+    // ── Monte Carlo forward-looking projection ─────────────────────────────
+    /// Probability the bot ends the simulated horizon in profit (0-100%).
+    pub mc_profit_probability: f64,
+    /// 5th percentile final balance over the MC horizon.
+    pub mc_p05: f64,
+    /// Average final balance over the MC horizon.
+    pub mc_avg_ending: f64,
+    /// 95th percentile final balance.
+    pub mc_p95: f64,
+    /// Worst max-drawdown observed across MC paths.
+    pub mc_max_drawdown_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
