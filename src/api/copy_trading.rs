@@ -715,55 +715,50 @@ pub async fn follow_public_copy_trading_source(
         "[follow_public_copy_trading_source] no live existing config for this source — creating per-source bot",
     );
 
-    // Create a new bot per source so the dashboard panel name actually
-    // reflects which leader the user is mirroring. Uses the existing
-    // PublicCopySourceSeed shape but with the leader's name + description
-    // overrides.
+    // Look up the matching source seed so the per-source bot inherits the
+    // source's full strategy params (ema, threshold, mode, exponents, etc.)
+    // AND its validated backtest + MC stats. Without this, the bot's
+    // detail page would show zeros for return/Sharpe/MC and the test/
+    // backtest run would use generic defaults instead of the recipe the
+    // user actually chose to follow.
+    let source_seed = match PUBLIC_COPY_SOURCE_SEEDS
+        .iter()
+        .find(|s| s.name == source.name)
+    {
+        Some(s) => s,
+        None => {
+            tracing::error!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                source_name = %source.name,
+                "[follow_public_copy_trading_source] source name not found in PUBLIC_COPY_SOURCE_SEEDS — cannot inherit recipe, aborting",
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
     let display_name = format!("Copy of {}", source.name);
     let description = format!(
-        "Mirrors trades from {} ({}). Auto-created from one-click follow.",
+        "Mirrors trades from {} ({}). Inherits the source's validated strategy params + backtest stats.",
         source.name, source.symbol
     );
     let per_source_seed = PublicCopySourceSeed {
         name: Box::leak(display_name.into_boxed_str()),
-        symbol: Box::leak(source.symbol.clone().into_boxed_str()),
-        broker: Box::leak(source.broker.clone().into_boxed_str()),
+        symbol: source_seed.symbol,
+        broker: source_seed.broker,
         description: Box::leak(description.into_boxed_str()),
-        // Strategy params copied from the proven starter recipe — the
-        // user's bot doesn't run its own strategy, it just mirrors source
-        // trades, so these only matter as conservative fallbacks.
-        ema_short_period: 24,
-        ema_long_period: 168,
-        threshold_bp: 50,
-        quantity_millis: 1,
-        strategy_mode: "adaptive",
-        buying_exponent_bp: 88,
-        adx_filter_min: 10,
-        adx_filter_max: 30,
-        regime_adx_threshold: 23,
-        sensitivity_buy_bp: 120,
-        sensitivity_sell_bp: 40,
-        selling_exponent_bp: 196,
-        stats: BacktestStats {
-            return_pct: 0.0,
-            monthly_return_pct: 0.0,
-            max_drawdown_pct: 0.0,
-            sharpe: 0.0,
-            win_rate_pct: 0.0,
-            trade_events: 0,
-            mc_iterations: 0,
-            mc_horizon_steps: 0,
-            mc_profit_probability: 0.0,
-            mc_p05: 0.0,
-            mc_median_ending: 0.0,
-            mc_avg_ending: 0.0,
-            mc_p95: 0.0,
-            mc_std_dev: 0.0,
-            mc_best: 0.0,
-            mc_worst: 0.0,
-            mc_max_drawdown_pct: 0.0,
-            mc_sharpe: 0.0,
-        },
+        ema_short_period: source_seed.ema_short_period,
+        ema_long_period: source_seed.ema_long_period,
+        threshold_bp: source_seed.threshold_bp,
+        quantity_millis: source_seed.quantity_millis,
+        strategy_mode: source_seed.strategy_mode,
+        buying_exponent_bp: source_seed.buying_exponent_bp,
+        adx_filter_min: source_seed.adx_filter_min,
+        adx_filter_max: source_seed.adx_filter_max,
+        regime_adx_threshold: source_seed.regime_adx_threshold,
+        sensitivity_buy_bp: source_seed.sensitivity_buy_bp,
+        sensitivity_sell_bp: source_seed.sensitivity_sell_bp,
+        selling_exponent_bp: source_seed.selling_exponent_bp,
+        stats: source_seed.stats,
     };
     let target_bot_id = match insert_seed_bot(&app_state, user_id, &per_source_seed).await {
         Ok(id) => {
