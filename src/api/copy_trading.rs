@@ -651,27 +651,68 @@ pub async fn follow_public_copy_trading_source(
         .into_iter()
         .find(|row| row.source_bot_id == Some(source_bot_id))
     {
-        tracing::info!(
-            user_id = %user_id,
-            source_bot_id = %source_bot_id,
-            existing_bot_id = %existing.bot_id,
-            existing_config_id = %existing.config_id,
-            source_name = %source.name,
-            "[follow_public_copy_trading_source] DEDUP HIT — user already has a bot following this source; returning existing bot (no new bot created)",
-        );
-        return Ok(Json(FollowCopyTradingSourceResponse {
-            config_id: existing.config_id,
-            bot_id: existing.bot_id,
-            source_bot_id,
-            created_new_bot: false,
-            message: format!("Already following {} with one of your copy-trading bots.", source.name),
-        }));
+        // Verify the bot the config points at still exists. The user can
+        // delete a bot without cascading the cleanup to copy_trading_configs,
+        // which leaves an orphan row that this dedup would otherwise honor
+        // — returning a dead bot id that the frontend then can't render.
+        // If the bot is gone, drop the orphan config and fall through to
+        // the create-new-bot path.
+        let bot_exists_query =
+            "SELECT bot_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
+        let bot_rows: Vec<BotExistsRow> = app_state
+            .cassandra
+            .execute_typed(bot_exists_query, (user_id, existing.bot_id), Consistency::Quorum)
+            .await
+            .unwrap_or_default();
+        if bot_rows.is_empty() {
+            tracing::warn!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                orphan_bot_id = %existing.bot_id,
+                orphan_config_id = %existing.config_id,
+                source_name = %source.name,
+                "[follow_public_copy_trading_source] ORPHAN CONFIG — config points at a deleted bot; cleaning up and proceeding to create a new per-source bot",
+            );
+            let _ = app_state
+                .cassandra
+                .execute_void(
+                    "DELETE FROM copy_trading_configs WHERE user_id = ? AND config_id = ?",
+                    (user_id, existing.config_id),
+                    Consistency::Quorum,
+                )
+                .await
+                .inspect_err(|err| {
+                    tracing::error!(
+                        user_id = %user_id,
+                        orphan_config_id = %existing.config_id,
+                        err = ?err,
+                        "[follow_public_copy_trading_source] failed to delete orphan config — will still proceed to create new bot",
+                    );
+                });
+            // Fall through to create-new-bot path below.
+        } else {
+            tracing::info!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                existing_bot_id = %existing.bot_id,
+                existing_config_id = %existing.config_id,
+                source_name = %source.name,
+                "[follow_public_copy_trading_source] DEDUP HIT — user already has a live bot following this source; returning existing bot (no new bot created)",
+            );
+            return Ok(Json(FollowCopyTradingSourceResponse {
+                config_id: existing.config_id,
+                bot_id: existing.bot_id,
+                source_bot_id,
+                created_new_bot: false,
+                message: format!("Already following {} with one of your copy-trading bots.", source.name),
+            }));
+        }
     }
     tracing::info!(
         user_id = %user_id,
         source_bot_id = %source_bot_id,
         source_name = %source.name,
-        "[follow_public_copy_trading_source] no existing config for this source — creating per-source bot",
+        "[follow_public_copy_trading_source] no live existing config for this source — creating per-source bot",
     );
 
     // Create a new bot per source so the dashboard panel name actually
