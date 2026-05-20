@@ -577,11 +577,44 @@ pub async fn follow_public_copy_trading_source(
     Extension(user): Extension<UserInfo>,
     Path(source_bot_id): Path<Uuid>,
 ) -> Result<Json<FollowCopyTradingSourceResponse>, StatusCode> {
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    tracing::info!(
+        user_id_str = %user.id,
+        source_bot_id = %source_bot_id,
+        "[follow_public_copy_trading_source] ENTER — endpoint hit",
+    );
+    let user_id = match Uuid::parse_str(&user.id) {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(
+                user_id_str = %user.id,
+                err = %e,
+                "[follow_public_copy_trading_source] user id is not a uuid — returning 400",
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    };
     let sources = ensure_public_copy_source_bots(&app_state).await?;
     let source = match sources.iter().find(|s| s.bot_id == source_bot_id) {
-        Some(s) => s,
-        None => return Err(StatusCode::NOT_FOUND),
+        Some(s) => {
+            tracing::info!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                source_name = %s.name,
+                source_symbol = %s.symbol,
+                source_broker = %s.broker,
+                "[follow_public_copy_trading_source] resolved source from seed registry",
+            );
+            s
+        }
+        None => {
+            tracing::warn!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                known_source_count = sources.len(),
+                "[follow_public_copy_trading_source] source not in seed registry — returning 404",
+            );
+            return Err(StatusCode::NOT_FOUND);
+        }
     };
 
     // Dedup: if the user already has a bot following this source, reuse it.
@@ -591,16 +624,41 @@ pub async fn follow_public_copy_trading_source(
     // dashboard panel reflects WHICH leader was followed.
     let existing_query =
         "SELECT config_id, bot_id, source_bot_id FROM copy_trading_configs WHERE user_id = ?";
-    let existing_rows: Vec<ExistingCopyConfigRow> = app_state
+    let existing_rows: Vec<ExistingCopyConfigRow> = match app_state
         .cassandra
         .execute_typed(existing_query, (user_id,), Consistency::Quorum)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                err = ?e,
+                "[follow_public_copy_trading_source] cassandra read of copy_trading_configs FAILED — returning 500",
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+    tracing::info!(
+        user_id = %user_id,
+        source_bot_id = %source_bot_id,
+        existing_config_count = existing_rows.len(),
+        "[follow_public_copy_trading_source] loaded user's existing copy_trading_configs",
+    );
 
     if let Some(existing) = existing_rows
         .into_iter()
         .find(|row| row.source_bot_id == Some(source_bot_id))
     {
+        tracing::info!(
+            user_id = %user_id,
+            source_bot_id = %source_bot_id,
+            existing_bot_id = %existing.bot_id,
+            existing_config_id = %existing.config_id,
+            source_name = %source.name,
+            "[follow_public_copy_trading_source] DEDUP HIT — user already has a bot following this source; returning existing bot (no new bot created)",
+        );
         return Ok(Json(FollowCopyTradingSourceResponse {
             config_id: existing.config_id,
             bot_id: existing.bot_id,
@@ -609,6 +667,12 @@ pub async fn follow_public_copy_trading_source(
             message: format!("Already following {} with one of your copy-trading bots.", source.name),
         }));
     }
+    tracing::info!(
+        user_id = %user_id,
+        source_bot_id = %source_bot_id,
+        source_name = %source.name,
+        "[follow_public_copy_trading_source] no existing config for this source — creating per-source bot",
+    );
 
     // Create a new bot per source so the dashboard panel name actually
     // reflects which leader the user is mirroring. Uses the existing
@@ -660,7 +724,27 @@ pub async fn follow_public_copy_trading_source(
             mc_sharpe: 0.0,
         },
     };
-    let target_bot_id = insert_seed_bot(&app_state, user_id, &per_source_seed).await?;
+    let target_bot_id = match insert_seed_bot(&app_state, user_id, &per_source_seed).await {
+        Ok(id) => {
+            tracing::info!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                new_bot_id = %id,
+                new_bot_name = %per_source_seed.name,
+                "[follow_public_copy_trading_source] insert_seed_bot OK — created per-source copy bot",
+            );
+            id
+        }
+        Err(status) => {
+            tracing::error!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                status = %status.as_u16(),
+                "[follow_public_copy_trading_source] insert_seed_bot FAILED",
+            );
+            return Err(status);
+        }
+    };
 
     let created = create_copy_trading_config_for_user(
         &app_state,
@@ -680,8 +764,38 @@ pub async fn follow_public_copy_trading_source(
         },
         &user,
     )
-    .await?;
+    .await;
+    let created = match created {
+        Ok(c) => {
+            tracing::info!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                bot_id = %c.bot_id,
+                config_id = %c.config_id,
+                "[follow_public_copy_trading_source] create_copy_trading_config_for_user OK",
+            );
+            c
+        }
+        Err(status) => {
+            tracing::error!(
+                user_id = %user_id,
+                source_bot_id = %source_bot_id,
+                bot_id = %target_bot_id,
+                status = %status.as_u16(),
+                "[follow_public_copy_trading_source] create_copy_trading_config_for_user FAILED — bot was created but config wasn't",
+            );
+            return Err(status);
+        }
+    };
 
+    tracing::info!(
+        user_id = %user_id,
+        source_bot_id = %source_bot_id,
+        bot_id = %created.bot_id,
+        config_id = %created.config_id,
+        source_name = %source.name,
+        "[follow_public_copy_trading_source] SUCCESS — returning new per-source bot to client",
+    );
     Ok(Json(FollowCopyTradingSourceResponse {
         config_id: created.config_id,
         bot_id: created.bot_id,
