@@ -155,10 +155,9 @@ impl VaultService {
 
         let master_key = match std::env::var("MASTER_ENCRYPTION_KEY") {
             Ok(key) if !key.trim().is_empty() => {
-                info!(
-                    master_key_len = key.len(),
-                    "vault.store_credentials: MASTER_ENCRYPTION_KEY present"
-                );
+                // Don't log anything about the key itself — not even its length,
+                // which leaks information about the secret. Presence is implied
+                // by reaching the store step.
                 key
             }
             Ok(_) => {
@@ -314,6 +313,38 @@ impl VaultService {
             "vault.store_credentials: stored OK"
         );
         Ok(credential_id)
+    }
+
+    /// Return the broker slug a stored credential is filed under, scoped to its
+    /// owner (org vault when `org_id` is set, else the user vault). Cheap
+    /// metadata lookup that decrypts nothing, so a caller can confirm a
+    /// credential matches the venue it is about to be routed to BEFORE any
+    /// secret is loaded and handed to a broker client.
+    pub async fn credential_broker(
+        &self,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+        credential_id: Uuid,
+    ) -> Result<String> {
+        let row: Option<(String,)> = if let Some(org_id) = org_id {
+            sqlx::query_as::<_, (String,)>(
+                "SELECT broker FROM org_credential_vault WHERE org_id = $1 AND credential_id = $2",
+            )
+            .bind(org_id)
+            .bind(credential_id)
+            .fetch_optional(&self.pg_pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, (String,)>(
+                "SELECT broker FROM credential_vault WHERE user_id = $1 AND credential_id = $2",
+            )
+            .bind(user_id)
+            .bind(credential_id)
+            .fetch_optional(&self.pg_pool)
+            .await?
+        };
+        row.map(|(broker,)| broker)
+            .ok_or_else(|| anyhow!("Credential not found"))
     }
 
     pub async fn load_credentials(

@@ -176,6 +176,33 @@ pub async fn create_credential(
             );
         }
         key_scope::WithdrawalScope::Unknown => {
+            // Strict mode (WITHDRAWAL_SCOPE_STRICT=true) rejects any key whose
+            // withdrawal scope we can't positively verify as disabled — for
+            // operators who only want keys on exchanges we can introspect
+            // (e.g. Binance). Default is permissive: proceed with a warning.
+            let strict = std::env::var("WITHDRAWAL_SCOPE_STRICT")
+                .map(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("true") || v == "1"
+                })
+                .unwrap_or(false);
+            if strict {
+                warn!(
+                    user = %user_id,
+                    broker = %request.broker,
+                    "create_credential: withdrawal scope unverifiable and strict mode on -> rejected (400)"
+                );
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "withdrawal_scope_unverifiable",
+                        "message": "We could not verify this key is withdrawal-disabled, \
+                                    and this platform only accepts keys verified as trade-only. \
+                                    Use a supported exchange with withdrawals disabled."
+                    })),
+                )
+                    .into_response());
+            }
             warn!(
                 user = %user_id,
                 broker = %request.broker,

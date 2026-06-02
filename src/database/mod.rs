@@ -14,10 +14,60 @@ use sqlx::{
 use std::{str::FromStr, time::Duration};
 use tracing::{info, warn};
 
+/// Apply the TLS policy for Postgres connections from the environment.
+///
+/// `DATABASE_SSLMODE` (disable|allow|prefer|require|verify-ca|verify-full)
+/// overrides whatever the connection string specifies. For `verify-ca` /
+/// `verify-full`, set `DATABASE_SSL_ROOT_CERT` to the CA bundle path.
+///
+/// Production should set `DATABASE_SSLMODE=verify-full` so the encrypted
+/// credential blobs (and everything else) can't traverse the network in
+/// plaintext or be MITM'd. When it's unset we warn rather than silently allow
+/// sqlx's default `prefer` (which downgrades to plaintext if the server doesn't
+/// offer TLS) — but we don't force it, so non-TLS local/dev Postgres keeps working.
+fn apply_ssl(options: PgConnectOptions) -> PgConnectOptions {
+    use sqlx::postgres::PgSslMode;
+    let mut options = options;
+    match std::env::var("DATABASE_SSLMODE") {
+        Ok(raw) => {
+            let mode = raw.trim().to_ascii_lowercase();
+            let ssl = match mode.as_str() {
+                "disable" => Some(PgSslMode::Disable),
+                "allow" => Some(PgSslMode::Allow),
+                "prefer" => Some(PgSslMode::Prefer),
+                "require" => Some(PgSslMode::Require),
+                "verify-ca" | "verify_ca" => Some(PgSslMode::VerifyCa),
+                "verify-full" | "verify_full" => Some(PgSslMode::VerifyFull),
+                other => {
+                    warn!(mode = %other, "DATABASE_SSLMODE unrecognized; keeping sslmode from connection string");
+                    None
+                }
+            };
+            if let Some(ssl) = ssl {
+                options = options.ssl_mode(ssl);
+            }
+        }
+        Err(_) => {
+            warn!(
+                "DATABASE_SSLMODE not set; Postgres TLS is not enforced. \
+                 Set DATABASE_SSLMODE=verify-full (+ DATABASE_SSL_ROOT_CERT) in production."
+            );
+        }
+    }
+    if let Ok(cert) = std::env::var("DATABASE_SSL_ROOT_CERT") {
+        if !cert.trim().is_empty() {
+            options = options.ssl_root_cert(cert);
+        }
+    }
+    options
+}
+
 pub async fn create_pool(database_url: &str) -> Result<PgPool> {
-    let connect_options = PgConnectOptions::from_str(database_url)?
-        .application_name("epochalquant")
-        .statement_cache_capacity(1000);
+    let connect_options = apply_ssl(
+        PgConnectOptions::from_str(database_url)?
+            .application_name("epochalquant")
+            .statement_cache_capacity(1000),
+    );
 
     let pool = PgPoolOptions::new()
         .min_connections(5)
@@ -34,9 +84,11 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool> {
 /// Return a lazily-connected pool when Postgres is disabled.
 /// This avoids attempting a real network connection at startup.
 pub fn create_pool_disabled(database_url: &str) -> Result<PgPool> {
-    let connect_options = PgConnectOptions::from_str(database_url)?
-        .application_name("epochalquant")
-        .statement_cache_capacity(1000);
+    let connect_options = apply_ssl(
+        PgConnectOptions::from_str(database_url)?
+            .application_name("epochalquant")
+            .statement_cache_capacity(1000),
+    );
 
     Ok(PgPoolOptions::new()
         .min_connections(0)

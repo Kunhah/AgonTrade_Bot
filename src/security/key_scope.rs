@@ -77,12 +77,26 @@ pub async fn binance_withdrawal_scope(api_key: &str, secret_key: &str) -> Withdr
 
 /// Dispatch the withdrawal-scope check by broker name. Returns
 /// [`WithdrawalScope::Unknown`] for exchanges whose check is not implemented.
+///
+/// Per-exchange status:
+/// - Binance (spot/futures): IMPLEMENTED — `/sapi/v1/account/apiRestrictions`.
+/// - Bybit: has `GET /v5/user/query-api` (HMAC-signed) exposing key permissions;
+///   not wired here because the exact withdrawal-permission field needs
+///   verification against a live key before we rely on it for a security gate.
+/// - OKX / KuCoin / Coinbase Advanced / Kraken / MEXC / Bitget: no reliable,
+///   uniform "introspect this key's withdrawal permission" endpoint, so they
+///   stay `Unknown`. Operators who require positive verification can set
+///   `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we can't verify.
+///
+/// When adding an exchange, implement it only after confirming the real
+/// permission-response shape against a live trade-only AND a withdraw-enabled
+/// key — a wrong implementation silently returns `Unknown` (fails open) and
+/// gives false coverage.
 pub async fn withdrawal_scope(broker: &str, api_key: &str, secret_key: &str) -> WithdrawalScope {
     let broker = broker.trim().to_ascii_lowercase();
     if broker.starts_with("binance") {
         binance_withdrawal_scope(api_key, secret_key).await
     } else {
-        // Coinbase, Kraken, KuCoin, OKX, Bybit, MEXC, Bitget, … not yet wired.
         WithdrawalScope::Unknown
     }
 }
