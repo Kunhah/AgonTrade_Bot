@@ -262,13 +262,33 @@ pub struct CredentialRevealResponse {
 /// pre-populate the edit form. The vault layer records the access in the
 /// audit trail; auth middleware ensures the caller owns the record.
 pub async fn reveal_credential(
-    State(_app_state): State<AppState>,
+    State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
     Path(credential_id): Path<Uuid>,
     Query(query): Query<CredentialQuery>,
 ) -> Result<Json<CredentialRevealResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let org_id = query.org_id;
+
+    // Authorize the org path. Without this, the vault queries below filter
+    // org-scoped credentials by org_id ALONE (user_id is ignored for the org
+    // table), so any authenticated user could pass an arbitrary org_id and
+    // read that org's DECRYPTED exchange secrets — a cross-tenant IDOR. The
+    // sibling create/rotate/revoke routes already gate on require_org_role;
+    // reveal returns plaintext secrets, so it requires Admin.
+    if let Some(org_id) = org_id {
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
+            .await
+            .map_err(|err| {
+                warn!(
+                    user = %user_id,
+                    org = %org_id,
+                    error = %err,
+                    "reveal_credential: org role check failed -> 403"
+                );
+                StatusCode::FORBIDDEN
+            })?;
+    }
 
     let vault = VaultService::new();
 

@@ -23,6 +23,16 @@ ENV CARGO_NET_RETRY=10
 ENV CARGO_HTTP_TIMEOUT=60
 ENV CARGO_HTTP_MULTIPLEXING=false
 
+# Bound compile parallelism to keep peak RAM in check. The release profile
+# uses codegen-units=1 + thin LTO, so a handful of heavy crates compiling
+# concurrently can spike past the RAM on smaller build hosts (a 16 GiB box
+# OOMs at the default job count = nproc, which is what crashed local builds).
+# Capping jobs caps concurrent rustc processes and bounds peak memory:
+# verified to peak ~5 GiB for the app build at -j4. Override on bigger hosts:
+#   docker build --build-arg CARGO_BUILD_JOBS=8 ...
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
+
 ARG CARGO_INCREMENTAL=0
 ENV CARGO_INCREMENTAL=${CARGO_INCREMENTAL} \
     CARGO_PROFILE_RELEASE_DEBUG=0 \

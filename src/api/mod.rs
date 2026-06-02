@@ -78,6 +78,26 @@ impl AppState {
     }
 }
 
+/// Logs any response carrying a 5xx status, with the request method and path.
+/// Many handlers map internal errors to a bare `StatusCode::INTERNAL_SERVER_ERROR`,
+/// which otherwise produces a 500 with no server-side trace — invisible during
+/// incident response. This gives every 5xx at least a method+path+status line.
+async fn log_server_errors(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let response = next.run(req).await;
+    let status = response.status();
+    if status.is_server_error() {
+        tracing::error!(
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            "request returned 5xx"
+        );
+    }
+    response
+}
+
 pub fn create_router(
     auth_service: Arc<AuthService>,
     cassandra: Arc<crate::database::cassandra::CassandraClient>,
@@ -349,9 +369,33 @@ pub fn create_router(
         .route("/api/options/vrp", get(options::get_vrp))
         .route("/api/options/chain", get(options::get_chain))
         .route("/api/options/intent", get(options::get_intent))
+        .route("/api/options/positions", get(options::get_positions))
+        .route("/api/options/orders", get(options::get_orders))
+        .route("/api/options/risk", get(options::get_risk))
+        .route(
+            "/api/options/hedge",
+            post(options::hedge).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
+        .route(
+            "/api/options/positions/close",
+            post(options::close_position).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
         .route(
             "/api/options/order",
             post(options::place_order).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
+        .route(
+            "/api/options/order/multi",
+            post(options::place_multi_leg).route_layer(middleware::from_fn_with_state(
                 auth_service.clone(),
                 create_rate_limit_middleware("buy_trade"),
             )),
@@ -870,6 +914,9 @@ pub fn create_router(
         .merge(public_routes)
         .merge(protected_routes)
         .merge(product_credit_routes)
+        // Log any 5xx so handlers that map errors to a bare
+        // INTERNAL_SERVER_ERROR don't fail silently (see log_server_errors).
+        .layer(middleware::from_fn(log_server_errors))
         .layer(Extension(app_state.clone()))
         .with_state(app_state)
         .layer(CorsLayer::permissive())
