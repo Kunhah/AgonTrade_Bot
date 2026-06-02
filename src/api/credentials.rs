@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::api::AppState;
 use crate::security::audit_retention::{self, RetentionConfigError, RetentionStatus};
 use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::key_scope;
 use crate::security::exchange_cap::{
     self, ExchangeCapError, ExchangeCapSource, ExchangeCapStatus,
 };
@@ -141,6 +142,45 @@ pub async fn create_credential(
                 );
                 return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
+        }
+    }
+
+    // Reject keys that can withdraw funds. A trade-only key is the difference
+    // between "bad trades" and "funds drained off the exchange" if the key (or
+    // the platform master key) ever leaks. Verified against the exchange's
+    // permission API; an inconclusive result (testnet key, unsupported
+    // exchange, transient error) proceeds with a warning rather than blocking.
+    match key_scope::withdrawal_scope(&request.broker, &request.api_key, &request.secret_key).await
+    {
+        key_scope::WithdrawalScope::Enabled => {
+            warn!(
+                user = %user_id,
+                broker = %request.broker,
+                "create_credential: API key has withdrawal permission -> rejected (400)"
+            );
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "withdrawal_permission_enabled",
+                    "message": "This API key can withdraw funds. For your security, \
+                                create a trade-only key with withdrawals disabled and try again."
+                })),
+            )
+                .into_response());
+        }
+        key_scope::WithdrawalScope::Disabled => {
+            info!(
+                user = %user_id,
+                broker = %request.broker,
+                "create_credential: API key verified trade-only"
+            );
+        }
+        key_scope::WithdrawalScope::Unknown => {
+            warn!(
+                user = %user_id,
+                broker = %request.broker,
+                "create_credential: could not verify withdrawal scope (testnet/unsupported/transient); proceeding"
+            );
         }
     }
 
