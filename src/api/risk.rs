@@ -25,6 +25,10 @@ pub struct RiskLimitUpsertRequest {
     pub allowed_margin_types: Option<Vec<String>>,
     pub kill_switch: Option<bool>,
     pub is_paused: Option<bool>,
+    #[serde(default)]
+    pub max_aggregate_notional: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub max_symbol_notional: Option<rust_decimal::Decimal>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +60,8 @@ pub async fn upsert_risk_limits(
         allowed_margin_types: request.allowed_margin_types,
         kill_switch: request.kill_switch,
         is_paused: request.is_paused,
+        max_aggregate_notional: request.max_aggregate_notional,
+        max_symbol_notional: request.max_symbol_notional,
     };
 
     if let Some(org_id) = request.org_id {

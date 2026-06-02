@@ -3,6 +3,9 @@ pub mod crypto;
 pub mod validation;
 pub mod rate_limiting;
 pub mod vault;
+pub mod exchange_cap;
+pub mod audit_retention;
+pub mod user_cap;
 
 pub use auth::*;
 pub use crypto::*;

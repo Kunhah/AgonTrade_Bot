@@ -1354,7 +1354,11 @@ pub async fn internal_sync_subscription_tier(
     if normalized_email.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let target_tier = payload.tier.clamp(0, 5);
+    // Clamp at 6 (Enterprise). The internal-sync endpoint is guarded
+    // by INTERNAL_SYNC_SECRET, so the only callers are operator-side
+    // automation (billing/CRM). Self-serve signup stays capped at 5 in
+    // the register handler — Enterprise is sales-assisted only.
+    let target_tier = payload.tier.clamp(0, 6);
     let (
         billing_model,
         payment_mode,

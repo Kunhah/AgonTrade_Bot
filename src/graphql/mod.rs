@@ -146,6 +146,10 @@ fn bot_state_from_graphql_row(row: &GraphqlTradingBotRow) -> BotState {
         heartbeat_at: None,
         lease_expires_at: None,
         last_signal_at: None,
+        // The GraphQL row doesn't currently select credential_id; leaving it
+        // unset means the cached BotState lacks the label, which is fine — the
+        // REST list_bots path repopulates it from Cassandra on the next read.
+        credential_id: None,
     }
 }
 

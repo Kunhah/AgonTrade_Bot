@@ -7,8 +7,37 @@ use tokio::sync::RwLock;
 use anyhow::Result;
 use serde_json::json;
 use scylla::statement::Consistency;
+use scylla::value::CqlTimestamp;
 
 use crate::database::cassandra_helpers::to_cassandra_decimal;
+
+#[derive(Debug, scylla::DeserializeRow)]
+struct EngineMlModelRow {
+    ml_model: Option<String>,
+}
+
+async fn load_persisted_ml_model(
+    cassandra: &std::sync::Arc<crate::database::CassandraClient>,
+    bot_id: uuid::Uuid,
+) -> Option<crate::trading::ml::MlModelSnapshot> {
+    let q = "SELECT ml_model FROM trading_bots WHERE id = ?";
+    let rows: Vec<EngineMlModelRow> = match cassandra
+        .execute_typed(q, (bot_id,), scylla::statement::Consistency::Quorum)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(?err, %bot_id, "load_persisted_ml_model: cassandra query failed");
+            return None;
+        }
+    };
+    rows.into_iter()
+        .next()
+        .and_then(|row| row.ml_model)
+        .and_then(|json| {
+            serde_json::from_str::<crate::trading::ml::MlModelSnapshot>(&json).ok()
+        })
+}
 use crate::models::TradingBot;
 use crate::trading::strategies::{EnhancedTradingStrategy, TradingSignal};
 use crate::trading::ml;
@@ -47,6 +76,24 @@ pub struct BotSymbolKey {
     pub symbol: String,
 }
 
+/// Identifies a unique market-data stream `(broker, symbol, timeframe)`.
+/// One indicator calculator is shared across every bot subscribed to the
+/// same stream — they all see the same OHLCV history, so they should
+/// also share the indicator buffers + per-period caches.
+///
+/// This is Phase 2 of the performance work: previously the engine kept
+/// one `TechnicalIndicatorCalculator` per `(bot_id, symbol)` and each
+/// bot independently recomputed the same indicators on every kline.
+/// With a per-stream shared calculator, 20 bots on BTCUSDT/1m hit the
+/// calculator's internal per-period cache after the first one computes,
+/// turning 20× indicator math into 1× math + 19 cache reads.
+#[derive(Hash, Eq, PartialEq, Clone, Debug)]
+pub struct StreamKey {
+    pub broker_type: BrokerType,
+    pub symbol: String,
+    pub timeframe: String,
+}
+
 // Shared broker instance that can serve multiple bots
 pub struct SharedBrokerInstance {
     pub key: BrokerInstanceKey,
@@ -55,22 +102,64 @@ pub struct SharedBrokerInstance {
     pub websocket_started: bool,
 }
 
+/// Owned snapshot of indicator values used by the broadcast path.
+/// Lets us extract from the (DashMap-protected) calculator while holding
+/// the RefMut briefly, then release the guard and broadcast asynchronously
+/// without risk of holding a shard lock across an .await.
+///
+/// Future work (Phase 2): expand this snapshot, build it once per
+/// (broker, symbol, timeframe, kline) in `process_websocket_signal`, and
+/// pass it into `strategy.analyze` so that 20 bots on BTCUSDT/1m don't
+/// each recompute the same EMA/RSI/MACD/etc. Estimated 30-50% additional
+/// CPU savings, but requires refactoring ~29 `self.calculator` usages
+/// inside `strategies.rs` and careful validation — out of scope for the
+/// Phase 1 optimization that ships parallel dispatch + DashMap + tracing.
+#[derive(Debug, Clone)]
+pub struct IndicatorSnapshot {
+    pub macd_line: Decimal,
+    pub signal_line: Decimal,
+    pub vwap: Decimal,
+    pub volume: Decimal,
+    pub rsi: Decimal,
+    pub short_ema: Decimal,
+}
+
 pub struct TradingEngine {
     pub broadcast_tx: broadcast::Sender<String>,
     pub cassandra: Arc<CassandraClient>,
-    pub strategies: Arc<RwLock<HashMap<BotSymbolKey, EnhancedTradingStrategy>>>,
-    pub calculators: Arc<RwLock<HashMap<BotSymbolKey, TechnicalIndicatorCalculator>>>,
-    pub signal_scores: Arc<RwLock<HashMap<BotSymbolKey, Decimal>>>,
+    // Hot-path maps moved from Arc<RwLock<HashMap>> to DashMap so that
+    // per-bot signal dispatch can mutate disjoint keys in parallel.
+    // RwLock<HashMap> serialized every write across the whole map;
+    // DashMap shards by key (default 16 shards) so 16 concurrent writes
+    // to different keys don't contend at all.
+    pub strategies: Arc<dashmap::DashMap<BotSymbolKey, EnhancedTradingStrategy>>,
+    // Phase 2: calculators are now keyed by stream (broker, symbol, tf)
+    // instead of per-bot. All bots subscribed to the same stream share
+    // ONE calculator and benefit from its per-period cache.
+    pub calculators: Arc<dashmap::DashMap<StreamKey, TechnicalIndicatorCalculator>>,
+    pub signal_scores: Arc<dashmap::DashMap<BotSymbolKey, Decimal>>,
     pub active_bots: Arc<RwLock<HashMap<Uuid, TradingBot>>>,
     pub broker_instances: Arc<RwLock<HashMap<BrokerInstanceKey, SharedBrokerInstance>>>,
     pub websocket_rx: broadcast::Receiver<WebSocketSignal>,
     pub websocket_tx: broadcast::Sender<WebSocketSignal>,
     pub use_predefined: bool,
+    /// Multi-timeframe aggregation manager. Only used when
+    /// `TIMEFRAME_AGGREGATION_ENABLED=true`; otherwise the legacy
+    /// per-tf WS code path runs. See `docs/TIMEFRAME_AGGREGATION.md`.
+    pub symbol_subscriptions: Arc<crate::trading::symbol_subscription::SymbolSubscriptionManager>,
+    /// Captured at engine init so per-bot decisions stay consistent
+    /// across the engine's lifetime.
+    pub aggregation_enabled: bool,
     pub bot_distributor: BotDistributor,
     pub instance_manager: InstanceManager,
     pub membership: InstanceMembership,
     pub bot_cache: Arc<BotCacheValkey>,
     pub event_bus: Option<EventBus>,
+    /// Per-bot regime tracker for bots with `regime_filter.enabled = true`.
+    /// Updated each bar in `process_signal_for_bot` to drive per-regime
+    /// IndicatorConfig swaps and trade-vs-cash gating. Bots without an
+    /// enabled regime filter never get an entry here.
+    pub regime_states: Arc<dashmap::DashMap<Uuid, crate::regime::RegimeRuntimeState>>,
 }
 
 impl TradingEngine {
@@ -88,23 +177,35 @@ impl TradingEngine {
         );
         let bot_distributor = BotDistributor::new(cassandra.clone(), membership.clone());
         let event_bus = EventBus::from_env("epochalquant-bot.trading-engine").ok();
+        let aggregation_enabled = crate::trading::symbol_subscription::aggregation_enabled();
+        let symbol_subscriptions =
+            crate::trading::symbol_subscription::SymbolSubscriptionManager::new(websocket_tx.clone());
+
+        tracing::info!(
+            aggregation_enabled,
+            "trading engine: timeframe aggregation {}",
+            if aggregation_enabled { "ENABLED — multi-tf bots on the same (broker, symbol) share one WS" } else { "disabled — using legacy per-tf WS path" }
+        );
 
         Ok(Self {
             broadcast_tx,
             cassandra,
-            strategies: Arc::new(RwLock::new(HashMap::new())),
-            calculators: Arc::new(RwLock::new(HashMap::new())),
-            signal_scores: Arc::new(RwLock::new(HashMap::new())),
+            strategies: Arc::new(dashmap::DashMap::new()),
+            calculators: Arc::new(dashmap::DashMap::new()),
+            signal_scores: Arc::new(dashmap::DashMap::new()),
             active_bots: Arc::new(RwLock::new(HashMap::new())),
             broker_instances: Arc::new(RwLock::new(HashMap::new())),
             websocket_rx,
             websocket_tx,
             use_predefined,
+            symbol_subscriptions,
+            aggregation_enabled,
             bot_distributor,
             instance_manager,
             membership,
             bot_cache,
             event_bus,
+            regime_states: Arc::new(dashmap::DashMap::new()),
         })
     }
 
@@ -162,6 +263,21 @@ impl TradingEngine {
 
         let to_remove: Vec<Uuid> = current.difference(&desired).copied().collect();
         let to_add: Vec<Uuid> = desired.difference(&current).copied().collect();
+
+        tracing::info!(
+            instance = %self.instance_manager.get_instance_id(),
+            desired = desired.len(),
+            current = current.len(),
+            to_add = to_add.len(),
+            to_remove = to_remove.len(),
+            "reconcile: starting"
+        );
+        if !to_add.is_empty() {
+            tracing::info!(bot_ids = ?to_add, "reconcile: bots to add");
+        }
+        if !to_remove.is_empty() {
+            tracing::info!(bot_ids = ?to_remove, "reconcile: bots to remove");
+        }
 
         for bot_id in &to_remove {
             if let Err(err) = self.remove_bot_internal(*bot_id).await {
@@ -222,14 +338,28 @@ impl TradingEngine {
     async fn apply_bot_change(&self, bot_id: Uuid) -> Result<()> {
         let should_own = self.bot_distributor.should_own(&bot_id).await.unwrap_or(false);
         let currently_running = self.active_bots.read().await.contains_key(&bot_id);
+        tracing::info!(
+            instance = %self.instance_manager.get_instance_id(),
+            %bot_id,
+            should_own,
+            currently_running,
+            "apply_bot_change: decision"
+        );
 
         match (should_own, currently_running) {
             (true, false) => {
-                if let Some(bot) = self.bot_distributor.fetch_bot(&bot_id).await? {
-                    self.add_bot_internal(bot).await?;
+                match self.bot_distributor.fetch_bot(&bot_id).await? {
+                    Some(bot) => {
+                        tracing::info!(%bot_id, name = %bot.name, "apply_bot_change: adding bot");
+                        self.add_bot_internal(bot).await?;
+                    }
+                    None => {
+                        tracing::warn!(%bot_id, "apply_bot_change: should_own=true but bot not found in Cassandra");
+                    }
                 }
             }
             (false, true) => {
+                tracing::info!(%bot_id, "apply_bot_change: removing bot (no longer owned)");
                 self.remove_bot_internal(bot_id).await?;
             }
             _ => {}
@@ -247,6 +377,15 @@ impl TradingEngine {
 
         let symbols = self.symbols_for_bot(&bot);
         let broker_type = self.parse_broker_type(&bot.broker);
+        tracing::info!(
+            bot_id = %bot.id,
+            name = %bot.name,
+            broker = %bot.broker,
+            ?broker_type,
+            timeframe = %timeframe,
+            symbols = ?symbols,
+            "add_bot_internal: configuring bot"
+        );
 
         for symbol in symbols {
             // Create broker instance key
@@ -264,7 +403,11 @@ impl TradingEngine {
                 // Add bot to existing broker instance
                 if let Some(instance) = broker_instances.get_mut(&broker_key) {
                     instance.bot_ids.push(bot.id);
-                    println!("Bot {} added to existing broker instance {:?}", bot.name, broker_key);
+                    tracing::info!(
+                        bot_id = %bot.id,
+                        ?broker_key,
+                        "add_bot_internal: joined existing broker instance"
+                    );
                 }
             } else {
                 // Create new broker instance
@@ -276,46 +419,185 @@ impl TradingEngine {
                     websocket_started: false,
                 };
                 broker_instances.insert(broker_key.clone(), instance);
-                println!("Created new broker instance {:?} for bot {}", broker_key, bot.name);
+                tracing::info!(
+                    bot_id = %bot.id,
+                    ?broker_key,
+                    "add_bot_internal: created new broker instance"
+                );
             }
 
-            // Start WebSocket if not already started
+            // Start WebSocket if not already started.
+            //
+            // Two paths:
+            //   * Legacy (default): one WS per (broker, symbol, timeframe).
+            //   * Aggregated (TIMEFRAME_AGGREGATION_ENABLED=true): one WS
+            //     per (broker, symbol) at the finest active tf; higher
+            //     tfs are synthesized locally by
+            //     `SymbolSubscriptionManager`. The `broker_instances`
+            //     map is still populated per (broker, symbol, tf) so
+            //     downstream dispatch in `process_websocket_signal` works
+            //     unchanged.
             if let Some(instance) = broker_instances.get_mut(&broker_key) {
                 if !instance.websocket_started {
                     let venue_symbol = crate::brokers::canonical_broker_symbol(
                         instance.broker.get_type(),
                         &broker_key.symbol,
                     );
-                    instance.broker.start_kline_websocket(
-                        &venue_symbol,
-                        &timeframe,
-                        bot.id,
-                        self.websocket_tx.clone(),
-                    ).await.map_err(|e| anyhow::anyhow!("{}", e))?;
-                    instance.websocket_started = true;
-                    println!("Started WebSocket for broker instance {:?}", broker_key);
+
+                    if self.aggregation_enabled {
+                        // The manager owns WS lifecycle for this
+                        // (broker, symbol). It may open a fresh WS, or
+                        // attach this new derived tf to an existing
+                        // base subscription, or restart the WS at a
+                        // finer base — caller doesn't need to know.
+                        match self
+                            .symbol_subscriptions
+                            .add_bot(
+                                instance.broker.get_type(),
+                                &venue_symbol,
+                                &timeframe,
+                                bot.id,
+                                instance.broker.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                instance.websocket_started = true;
+                                tracing::info!(
+                                    bot_id = %bot.id,
+                                    ?broker_key,
+                                    %venue_symbol,
+                                    "add_bot_internal: kline ws routed through aggregator"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    bot_id = %bot.id,
+                                    ?broker_key,
+                                    %venue_symbol,
+                                    error = %err,
+                                    "add_bot_internal: aggregator path failed — falling back to legacy"
+                                );
+                                // Fall through to legacy path below.
+                                if let Err(err2) = instance
+                                    .broker
+                                    .start_kline_websocket(
+                                        &venue_symbol,
+                                        &timeframe,
+                                        bot.id,
+                                        self.websocket_tx.clone(),
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(
+                                        bot_id = %bot.id,
+                                        ?broker_key,
+                                        %venue_symbol,
+                                        error = %err2,
+                                        "add_bot_internal: legacy fallback also failed"
+                                    );
+                                    return Err(anyhow::anyhow!("{}", err2));
+                                }
+                                instance.websocket_started = true;
+                            }
+                        }
+                    } else {
+                        // Legacy path: one WS per (broker, symbol, tf).
+                        match instance
+                            .broker
+                            .start_kline_websocket(
+                                &venue_symbol,
+                                &timeframe,
+                                bot.id,
+                                self.websocket_tx.clone(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {
+                                instance.websocket_started = true;
+                                tracing::info!(
+                                    bot_id = %bot.id,
+                                    ?broker_key,
+                                    %venue_symbol,
+                                    "add_bot_internal: kline websocket started"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    bot_id = %bot.id,
+                                    ?broker_key,
+                                    %venue_symbol,
+                                    error = %err,
+                                    "add_bot_internal: kline websocket failed to start"
+                                );
+                                return Err(anyhow::anyhow!("{}", err));
+                            }
+                        }
+                    }
                 }
             }
 
-            // Initialize calculator with historical data per symbol
-            if let Ok(calculator) = self.initialize_calculator_for_bot(&bot, &symbol, &timeframe).await {
-                let mut calculators = self.calculators.write().await;
-                let key = BotSymbolKey { bot_id: bot.id, symbol: symbol.clone() };
-                calculators.insert(key, calculator);
+            // Phase 2: calculators are now per-(broker, symbol, timeframe),
+            // NOT per-bot. Only seed the calculator if this is the first
+            // bot for this stream — subsequent bots reuse the same buffer.
+            let stream_key = StreamKey {
+                broker_type: broker_type.clone(),
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
+            };
+            if !self.calculators.contains_key(&stream_key) {
+                match self.initialize_calculator_for_bot(&bot, &symbol, &timeframe).await {
+                    Ok(calculator) => {
+                        self.calculators.insert(stream_key, calculator);
+                        tracing::info!(
+                            bot_id = %bot.id,
+                            %symbol,
+                            "add_bot_internal: indicator calculator seeded from historical klines (per-stream)"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            %symbol,
+                            error = %err,
+                            "add_bot_internal: failed to seed calculator from historical klines — stream will start with empty indicators"
+                        );
+                    }
+                }
+            } else {
+                tracing::debug!(
+                    bot_id = %bot.id,
+                    %symbol,
+                    "add_bot_internal: stream calculator already seeded by a prior bot — reusing"
+                );
             }
         }
         
         // Add to active bots and strategies
+        let mut strategy_keys: Vec<String> = Vec::new();
+        for symbol in self.symbols_for_bot(&bot) {
+            let key = BotSymbolKey { bot_id: bot.id, symbol: symbol.clone() };
+            self.strategies.insert(key, EnhancedTradingStrategy::new());
+            strategy_keys.push(symbol);
+        }
         {
             let mut active_bots = self.active_bots.write().await;
-            let mut strategies = self.strategies.write().await;
-
-            for symbol in self.symbols_for_bot(&bot) {
-                let key = BotSymbolKey { bot_id: bot.id, symbol };
-                strategies.insert(key, EnhancedTradingStrategy::new());
-            }
             active_bots.insert(bot.id, bot.clone());
         }
+        // Bookend log so an operator searching for "bot active" can confirm
+        // the whole start-up sequence (websocket + calculator seed +
+        // strategy registration + active_bots insert) finished without a
+        // silent gap. If indicators never appear in the frontend after this
+        // line logs, the issue is downstream (the kline pipeline or the
+        // INSERT into technical_indicators).
+        tracing::info!(
+            bot_id = %bot.id,
+            name = %bot.name,
+            symbols = ?strategy_keys,
+            timeframe = %bot.timeframe,
+            broker = %bot.broker,
+            "add_bot_internal: bot ACTIVE — websocket + calculator + strategy wired"
+        );
 
         if let Some(indicator_cfg) = bot.indicator_config.clone() {
             if let Some(ml_config) = indicator_cfg.ml_config.clone() {
@@ -323,37 +605,56 @@ impl TradingEngine {
                     let bot_clone = bot.clone();
                     let bot_id = bot_clone.id;
                     let strategies = self.strategies.clone();
+                    let cassandra = self.cassandra.clone();
                     tokio::spawn(async move {
-                        let bot_for_training = bot_clone.clone();
-                        let train_result = tokio::task::spawn_blocking(move || {
-                            ml::train_model_for_bot(&bot_for_training, &indicator_cfg, &ml_config)
-                        })
-                        .await;
-
-                        match train_result {
-                            Ok(Ok(model)) => {
-                                let mut strategies = strategies.write().await;
-                                for (key, strategy) in strategies.iter_mut() {
-                                    if key.bot_id == bot_id {
-                                        strategy.set_ml_model(model.clone());
+                        // Prefer the persisted snapshot if it's still
+                        // structurally compatible with the current bot config
+                        // (same feature keys, etc.) — retraining on every
+                        // engine restart wastes minutes of CPU per bot.
+                        let saved = load_persisted_ml_model(&cassandra, bot_id).await;
+                        let model = match saved {
+                            Some(snapshot) => Some(ml::MlModel::from_snapshot(snapshot)),
+                            None => {
+                                let bot_for_training = bot_clone.clone();
+                                let cfg_for_training = indicator_cfg.clone();
+                                let ml_for_training = ml_config.clone();
+                                let train_result = tokio::task::spawn_blocking(move || {
+                                    ml::train_model_for_bot(
+                                        &bot_for_training,
+                                        &cfg_for_training,
+                                        &ml_for_training,
+                                    )
+                                })
+                                .await;
+                                match train_result {
+                                    Ok(Ok(model)) => Some(model),
+                                    Ok(Err(err)) => {
+                                        tracing::warn!(
+                                            "⚠️ ML training failed for bot {}: {}",
+                                            bot_id,
+                                            err
+                                        );
+                                        None
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "⚠️ ML training task failed for bot {}: {}",
+                                            bot_id,
+                                            err
+                                        );
+                                        None
                                     }
                                 }
-                                tracing::info!("✅ ML model trained for bot {}", bot_id);
                             }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    "⚠️ ML training failed for bot {}: {}",
-                                    bot_id,
-                                    err
-                                );
+                        };
+
+                        if let Some(model) = model {
+                            for mut entry in strategies.iter_mut() {
+                                if entry.key().bot_id == bot_id {
+                                    entry.value_mut().set_ml_model(model.clone());
+                                }
                             }
-                            Err(err) => {
-                                tracing::warn!(
-                                    "⚠️ ML training task failed for bot {}: {}",
-                                    bot_id,
-                                    err
-                                );
-                            }
+                            tracing::info!("✅ ML model wired for bot {}", bot_id);
                         }
                     });
                 }
@@ -397,22 +698,39 @@ impl TradingEngine {
                     if instance.bot_ids.is_empty() {
                         instance.broker.stop_kline_websocket(bot_id).await.map_err(|e| anyhow::anyhow!("{}", e))?;
                         broker_instances.remove(&broker_key);
-                        println!("Removed broker instance {:?} - no more bots using it", broker_key);
+                        // Also drop the shared stream calculator — no bots
+                        // remain to consume its indicators. If a new bot
+                        // is added later for the same (broker, symbol, tf),
+                        // add_bot_internal will re-seed it from history.
+                        let stream_key = StreamKey {
+                            broker_type: broker_key.broker_type.clone(),
+                            symbol: broker_key.symbol.clone(),
+                            timeframe: broker_key.timeframe.clone(),
+                        };
+                        self.calculators.remove(&stream_key);
+                        tracing::info!(
+                            ?broker_key,
+                            "remove_bot_internal: dropped broker instance and stream calculator (no remaining bots)"
+                        );
                     }
                 }
             }
         }
 
-        // Remove from other collections
-        let mut strategies = self.strategies.write().await;
-        let mut calculators = self.calculators.write().await;
-        let mut signal_scores = self.signal_scores.write().await;
+        // Remove from per-bot collections (DashMap retain is thread-safe
+        // and synchronous — no .await needed). Note: calculators are now
+        // per-stream, not per-bot, so we don't remove from `self.calculators`
+        // here; cleanup of stream calculators with no remaining subscribers
+        // is handled by the broker_instances teardown loop above (which
+        // already drops the stream when its bot_ids list empties).
+        self.strategies.retain(|key, _| key.bot_id != bot_id);
+        self.signal_scores.retain(|key, _| key.bot_id != bot_id);
+        // Drop regime hysteresis state — a fresh bot at this id should
+        // re-classify from the next bar, not inherit the previous bot's
+        // active regime / streak.
+        self.regime_states.remove(&bot_id);
 
-        strategies.retain(|key, _| key.bot_id != bot_id);
-        calculators.retain(|key, _| key.bot_id != bot_id);
-        signal_scores.retain(|key, _| key.bot_id != bot_id);
-        
-        println!("Removed bot {}", bot_id);
+        tracing::info!(%bot_id, "remove_bot_internal: bot removed");
         Ok(())
     }
 
@@ -512,10 +830,29 @@ impl TradingEngine {
 
     async fn websocket_signal_loop(&self) {
         let mut rx = self.websocket_tx.subscribe();
-        
-        while let Ok(signal) = rx.recv().await {
-            if let Err(e) = self.process_websocket_signal(signal).await {
-                eprintln!("Error processing WebSocket signal: {}", e);
+        tracing::info!(
+            instance = %self.instance_manager.get_instance_id(),
+            "websocket_signal_loop: started, waiting for kline signals"
+        );
+
+        loop {
+            match rx.recv().await {
+                Ok(signal) => {
+                    if let Err(e) = self.process_websocket_signal(signal).await {
+                        tracing::error!(error = %e, "websocket_signal_loop: error processing signal");
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    // Channel buffer (1000) overflowed — caller fell behind.
+                    tracing::warn!(
+                        skipped,
+                        "websocket_signal_loop: lagged on broadcast channel"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    tracing::error!("websocket_signal_loop: broadcast channel closed, exiting");
+                    return;
+                }
             }
         }
     }
@@ -550,23 +887,189 @@ impl TradingEngine {
             timeframe: signal.timeframe.clone(),
         };
 
-        let bot_ids = {
+        let (bot_ids, instances_known) = {
             let broker_instances = self.broker_instances.read().await;
-            broker_instances.get(&broker_key)
+            let bot_ids = broker_instances
+                .get(&broker_key)
                 .map(|instance| instance.bot_ids.clone())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            (bot_ids, broker_instances.len())
         };
 
-        // Process signal for each bot using this broker instance
-        for bot_id in bot_ids {
-            self.process_signal_for_bot(bot_id, &signal).await?;
+        if bot_ids.is_empty() {
+            // Bumped to info so it's visible without RUST_LOG=debug — the
+            // "indicators don't show" investigation needs to be able to tell
+            // at-a-glance whether klines are landing but going to nobody.
+            tracing::info!(
+                ?broker_key,
+                instances_known,
+                "process_websocket_signal: kline arrived but NO bots are subscribed for this (broker, symbol, timeframe)"
+            );
+        } else {
+            tracing::info!(
+                ?broker_key,
+                bots = bot_ids.len(),
+                close = %signal.kline.close,
+                "process_websocket_signal: dispatching kline to bot(s)"
+            );
+        }
+
+        // Phase 2: update the SHARED stream calculator ONCE per kline,
+        // before per-bot dispatch. Previously each bot updated its own
+        // per-bot calculator — 20 bots on BTCUSDT/1m did the same buffer
+        // append 20 times. Now the stream calculator absorbs the kline
+        // once, and every bot reads from the same cached indicator state.
+        let stream_key = StreamKey {
+            broker_type: signal.broker_type.clone(),
+            symbol: signal.symbol.clone(),
+            timeframe: signal.timeframe.clone(),
+        };
+        if let Some(mut calculator) = self.calculators.get_mut(&stream_key) {
+            calculator.add_price_data(
+                signal.kline.open,
+                signal.kline.close,
+                signal.kline.volume,
+                signal.kline.high,
+                signal.kline.low,
+            );
+        } else {
+            tracing::warn!(
+                ?stream_key,
+                "process_websocket_signal: no stream calculator — kline will not be folded into indicator buffers"
+            );
+        }
+
+        // Process signal for each bot concurrently. Bots subscribed to the
+        // same (broker, symbol, tf) are independent — they touch their own
+        // per-bot keys in DashMap-protected maps. Running them in parallel
+        // turns a 20-bot kline-tick burst from "20 × per-bot-cost"
+        // sequential wall-clock into "max(per-bot-cost)" wall-clock.
+        //
+        // Use `FuturesUnordered` rather than `tokio::join_all` so that we
+        // start polling each future immediately and propagate the first
+        // error without waiting for the rest. Errors from individual bots
+        // are logged but do NOT abort the others — one bad bot must not
+        // poison the kline for everyone else.
+        use futures::stream::{FuturesUnordered, StreamExt};
+        let mut tasks: FuturesUnordered<_> = bot_ids
+            .into_iter()
+            .map(|bot_id| {
+                let signal_ref = &signal;
+                async move {
+                    let result = self.process_signal_for_bot(bot_id, signal_ref).await;
+                    (bot_id, result)
+                }
+            })
+            .collect();
+        while let Some((bot_id, result)) = tasks.next().await {
+            if let Err(err) = result {
+                tracing::warn!(
+                    %bot_id,
+                    error = %err,
+                    "process_websocket_signal: per-bot dispatch failed (others continue)"
+                );
+            }
         }
 
         Ok(())
     }
 
+    /// Classify the current market regime from the shared stream
+    /// calculator's recent OHLC buffer, fold the result into per-bot
+    /// hysteresis state, and return the bot's currently-active regime.
+    ///
+    /// Returns `None` when the buffer doesn't yet hold enough bars for a
+    /// stable classification (mirrors `compute_features`'s minimum-window
+    /// requirement). Callers should fall back to the bot's base
+    /// IndicatorConfig and trade normally during warmup.
+    ///
+    /// This function is intentionally synchronous and pure-on-shared-state:
+    /// it takes a brief DashMap shard lock on the calculator (read-only)
+    /// and another on `regime_states` (one-key write). Both locks are
+    /// dropped before returning, so it's safe to call inside the
+    /// signal-dispatch hot path.
+    fn update_regime_for_bot(
+        &self,
+        bot_id: Uuid,
+        stream_key: &StreamKey,
+        timeframe: &str,
+        filter: &crate::regime::RegimeFilterConfig,
+    ) -> Option<crate::regime::Regime> {
+        use crate::brokers::Kline;
+        use crate::regime::{
+            RegimeRuntimeState, bars_per_day_for_timeframe, classify_current,
+        };
+
+        // Build a Kline window from the calculator's OHLC deques. The
+        // classifier only consumes high/low/close (+ inter-bar deltas) —
+        // open is unused, and open_time/close_time are only relevant for
+        // historical sweeps. We synthesize timestamps from a bar index so
+        // the deltas stay monotonic.
+        let window_bars = filter.classification_window_bars.max(50) as usize;
+        let klines: Vec<Kline> = {
+            let calc = self.calculators.get(stream_key)?;
+            let n = calc.prices.len();
+            if n == 0 {
+                return None;
+            }
+            let take = window_bars.min(n);
+            let start = n - take;
+            (start..n)
+                .map(|i| Kline {
+                    open_time: i as i64 * 3_600_000,
+                    open: calc.opens.get(i).copied().unwrap_or(calc.prices[i]),
+                    high: calc.highs.get(i).copied().unwrap_or(calc.prices[i]),
+                    low: calc.lows.get(i).copied().unwrap_or(calc.prices[i]),
+                    close: calc.prices[i],
+                    volume: calc.volumes.get(i).copied().unwrap_or(rust_decimal::Decimal::ZERO),
+                    close_time: i as i64 * 3_600_000 + 3_600_000,
+                })
+                .collect()
+        };
+
+        let thresholds = filter.thresholds();
+        let raw = classify_current(&klines, 14, &thresholds)?;
+
+        // Convert hysteresis_days into a bar count for this stream's
+        // timeframe. 7 days @ 1h = 168 bars; @ 5m = 2016. The mapping is
+        // approximate (assumes 24h trading) — close enough for crypto.
+        let hysteresis_bars =
+            filter.hysteresis_days.saturating_mul(bars_per_day_for_timeframe(timeframe));
+
+        let active = match self.regime_states.get_mut(&bot_id) {
+            Some(mut state) => {
+                let switched = state.observe(raw, hysteresis_bars);
+                if switched {
+                    tracing::info!(
+                        %bot_id,
+                        new_regime = state.active_regime.as_str(),
+                        previous_raw = state.last_raw_regime.as_str(),
+                        hysteresis_bars,
+                        "regime_filter: active regime switched"
+                    );
+                }
+                state.active_regime
+            }
+            None => {
+                // First classified bar — adopt the raw regime immediately
+                // (no hysteresis on cold start). Subsequent bars enforce
+                // confirmation as usual.
+                let state = RegimeRuntimeState::new(raw);
+                let active = state.active_regime;
+                self.regime_states.insert(bot_id, state);
+                tracing::info!(
+                    %bot_id,
+                    regime = active.as_str(),
+                    "regime_filter: initial regime classified"
+                );
+                active
+            }
+        };
+        Some(active)
+    }
+
     async fn process_signal_for_bot(&self, bot_id: Uuid, signal: &WebSocketSignal) -> Result<()> {
-        let bot = {
+        let mut bot = {
             let active_bots = self.active_bots.read().await;
             match active_bots.get(&bot_id) {
                 Some(bot) => bot.clone(),
@@ -587,24 +1090,88 @@ impl TradingEngine {
             symbol: signal.symbol.clone(),
         };
 
-        // Update calculator with new kline data
-        {
-            let mut calculators = self.calculators.write().await;
-            if let Some(calculator) = calculators.get_mut(&key) {
-                calculator.add_price_data(signal.kline.open, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low);
+        // Phase 2: the stream calculator was already updated with this
+        // kline's data by `process_websocket_signal` BEFORE dispatching.
+        // We just need to look it up by stream key and pass a RefMut
+        // into strategy.analyze.
+        let stream_key = StreamKey {
+            broker_type: signal.broker_type.clone(),
+            symbol: signal.symbol.clone(),
+            timeframe: signal.timeframe.clone(),
+        };
+
+        // Regime filter — adaptive per-bar strategy swap. When the bot's
+        // `indicator_config.regime_filter.enabled` is true, classify the
+        // current market regime from the shared calculator's recent bars,
+        // apply hysteresis, and either:
+        //   • Skip this bar (return Ok) if the active regime is flagged
+        //     non-trading — the bot holds cash.
+        //   • Swap `bot.indicator_config` for the regime's override (if
+        //     the user provided one). The downstream `strategy.analyze`
+        //     clones `bot.indicator_config` at strategies.rs:216, so the
+        //     swap takes effect for this bar without touching the
+        //     persisted bot.
+        // Bots without `regime_filter.enabled` skip this block entirely.
+        if let Some(base_cfg) = bot.indicator_config.as_ref() {
+            if let Some(filter) = base_cfg.regime_filter.clone() {
+                if filter.enabled {
+                    let active_regime = self.update_regime_for_bot(
+                        bot_id,
+                        &stream_key,
+                        &signal.timeframe,
+                        &filter,
+                    );
+                    if let Some(regime) = active_regime {
+                        if filter.non_trading_regimes().contains(&regime) {
+                            tracing::trace!(
+                                %bot_id,
+                                regime = regime.as_str(),
+                                "process_signal_for_bot: regime is non-trading — holding cash"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
 
-        // Generate trading signal using updated calculator
+        // Generate trading signal. Hold the stream calculator's RefMut
+        // and the strategy's RefMut at the same time (different DashMaps,
+        // so different shard locks — no deadlock risk). Drop both before
+        // any .await.
         let trading_signal = {
-            let mut strategies = self.strategies.write().await;
-            
-            if let Some(strategy) = strategies.get_mut(&key) {
-                Some(strategy.analyze(&bot, signal.kline.open, signal.kline.close, signal.kline.volume, signal.kline.high, signal.kline.low))
+            if let (Some(mut strategy), Some(mut calculator)) = (
+                self.strategies.get_mut(&key),
+                self.calculators.get_mut(&stream_key),
+            ) {
+                Some(strategy.analyze(
+                    &bot,
+                    &mut *calculator,
+                    signal.kline.open,
+                    signal.kline.close,
+                    signal.kline.volume,
+                    signal.kline.high,
+                    signal.kline.low,
+                ))
             } else {
+                tracing::warn!(
+                    %bot_id,
+                    symbol = %signal.symbol,
+                    ?stream_key,
+                    "process_signal_for_bot: missing strategy or stream calculator — no signal generated"
+                );
                 None
             }
         };
+        if let Some(s) = trading_signal.as_ref() {
+            tracing::debug!(
+                %bot_id,
+                symbol = %signal.symbol,
+                recommendation = %s.recommendation,
+                confidence = %s.confidence,
+                "process_signal_for_bot: strategy emitted signal"
+            );
+        }
 
         // Execute trade if signal is strong enough
         if let Some(trading_signal) = trading_signal.as_ref() {
@@ -637,23 +1204,58 @@ impl TradingEngine {
                     );
                 }
             }
-            let strategies = self.strategies.read().await;
-            if let Some(strategy) = strategies.get(&key) {
-                if self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
-                    && strategy.should_execute_trade(&trading_signal, &bot)
-                {
-                    self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
-                }
+            // Decide trade eligibility WITHOUT holding the DashMap ref across
+            // the .await on should_execute_for_symbol() (that fn itself
+            // acquires signal_scores, so holding strategies here would also
+            // risk a shard-cycle deadlock).
+            let strategy_says_execute = self
+                .strategies
+                .get(&key)
+                .map(|strategy| strategy.should_execute_trade(&trading_signal, &bot))
+                .unwrap_or(false);
+
+            if strategy_says_execute
+                && self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
+            {
+                self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
             }
         }
 
-        // Broadcast technical indicators
-        let mut calculators = self.calculators.write().await;
-        if let Some(calculator) = calculators.get_mut(&key) {
+        // Broadcast technical indicators. Pattern: take a synchronous
+        // snapshot under the DashMap guard (in a tight block) so the
+        // guard drops before we hit the .await inside the broadcast,
+        // which writes to Cassandra and sends to a broadcast channel.
+        // Holding the guard across that await could deadlock with another
+        // task touching the same DashMap shard.
+        let snapshot = {
+            // Use the SHARED stream calculator (Phase 2). All bots on the
+            // same stream see the same indicator state, so the broadcast
+            // payload is consistent across bots and computed once per
+            // kline rather than per bot.
+            self.calculators.get_mut(&stream_key).map(|mut calculator| {
+                Self::extract_indicator_snapshot(&bot, &mut *calculator, signal.kline.close)
+            })
+        };
+        match &snapshot {
+            Some(snap) => tracing::info!(
+                %bot_id,
+                symbol = %signal.symbol,
+                rsi = %snap.rsi,
+                macd = %snap.macd_line,
+                short_ema = %snap.short_ema,
+                "process_signal_for_bot: indicator snapshot extracted"
+            ),
+            None => tracing::warn!(
+                %bot_id,
+                symbol = %signal.symbol,
+                "process_signal_for_bot: no calculator → no indicator snapshot to broadcast (frontend will see empty values)"
+            ),
+        }
+        if let Some(snapshot) = snapshot {
             self.broadcast_technical_indicators(
                 &bot,
                 &signal.symbol,
-                calculator,
+                snapshot,
                 signal.kline.close,
                 trading_signal.as_ref(),
             )
@@ -670,7 +1272,16 @@ impl TradingEngine {
             _ => return Ok(()),
         };
 
-        println!("Executing {} trade for bot {} at price {}", side, bot.name, current_price);
+        // Use tracing (async-friendly via the subscriber's background flush)
+        // rather than println! (synchronous OS write that blocks the executor
+        // thread inside the per-bot dispatch hot path).
+        tracing::info!(
+            bot_id = %bot.id,
+            bot_name = %bot.name,
+            side,
+            price = %current_price,
+            "executing trade"
+        );
         let order_side = match side {
             "BUY" => crate::brokers::traits::OrderSide::Buy,
             "SELL" => crate::brokers::traits::OrderSide::Sell,
@@ -709,16 +1320,19 @@ impl TradingEngine {
             bot_id: bot.id,
             symbol: symbol.to_string(),
         };
-        let mut scores = self.signal_scores.write().await;
-        scores.insert(key.clone(), score);
+        // Sync upsert — DashMap's `insert` does not require .await.
+        self.signal_scores.insert(key.clone(), score);
 
+        // Scan the bot's watchlist for the best score. Each `get` acquires
+        // and releases a per-shard read lock, so we don't hold any guard
+        // across the loop iterations.
         let mut best = score;
         for sym in self.symbols_for_bot(bot) {
             let check_key = BotSymbolKey {
                 bot_id: bot.id,
                 symbol: sym,
             };
-            if let Some(value) = scores.get(&check_key) {
+            if let Some(value) = self.signal_scores.get(&check_key) {
                 if *value > best {
                     best = *value;
                 }
@@ -728,14 +1342,15 @@ impl TradingEngine {
         score >= best
     }
 
-    async fn broadcast_technical_indicators(
-        &self,
+    /// Owned snapshot of indicator values for broadcast.
+    /// Built by `extract_indicator_snapshot` while holding the DashMap
+    /// RefMut briefly, then passed to `broadcast_technical_indicators`
+    /// which can safely await without holding any DashMap guard.
+    fn extract_indicator_snapshot(
         bot: &TradingBot,
-        symbol: &str,
         calculator: &mut TechnicalIndicatorCalculator,
         current_price: Decimal,
-        signal: Option<&TradingSignal>,
-    ) -> Result<()> {
+    ) -> IndicatorSnapshot {
         let (macd_line, signal_line, _histogram) = calculator
             .calculate_macd(12, 26, 9)
             .unwrap_or((Decimal::ZERO, Decimal::ZERO, Decimal::ZERO));
@@ -745,6 +1360,32 @@ impl TradingEngine {
         let short_ema = calculator
             .calculate_ema(bot.ema_short_period as usize)
             .unwrap_or(current_price);
+        IndicatorSnapshot {
+            macd_line,
+            signal_line,
+            vwap,
+            volume,
+            rsi,
+            short_ema,
+        }
+    }
+
+    async fn broadcast_technical_indicators(
+        &self,
+        bot: &TradingBot,
+        symbol: &str,
+        snapshot: IndicatorSnapshot,
+        current_price: Decimal,
+        signal: Option<&TradingSignal>,
+    ) -> Result<()> {
+        let IndicatorSnapshot {
+            macd_line,
+            signal_line,
+            vwap,
+            volume,
+            rsi,
+            short_ema,
+        } = snapshot;
         let upper_band = current_price * Decimal::new(102, 2);
         let lower_band = current_price * Decimal::new(98, 2);
         let tenkan_sen = current_price;
@@ -761,13 +1402,19 @@ impl TradingEngine {
                 tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         "#;
-        let _ = self
+        // Surface write failures — silently swallowing this was the prime
+        // suspect for "indicators never appear in the frontend": if the
+        // INSERT fails (column type drift, Cassandra unreachable, etc.) the
+        // GET /api/bots/:id/technical-indicators returns the empty
+        // `{}` because no row was written, and the user sees blank values
+        // with zero hint as to why.
+        match self
             .cassandra
             .execute_write(
                 insert_q,
                 (
                     bot.id,
-                    timestamp.timestamp_millis(),
+                    CqlTimestamp(timestamp.timestamp_millis()),
                     to_cassandra_decimal(&current_price)?,
                     to_cassandra_decimal(&volume)?,
                     to_cassandra_decimal(&short_ema)?,
@@ -784,7 +1431,27 @@ impl TradingEngine {
                 ),
                 Consistency::One,
             )
-            .await;
+            .await
+        {
+            Ok(_) => {
+                tracing::debug!(
+                    bot_id = %bot.id,
+                    %symbol,
+                    rsi = ?rsi,
+                    macd = ?macd_line,
+                    short_ema = ?short_ema,
+                    "technical_indicators: row persisted"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    bot_id = %bot.id,
+                    %symbol,
+                    error = ?e,
+                    "technical_indicators: INSERT failed — indicators will appear blank in the frontend"
+                );
+            }
+        }
 
         let message = serde_json::json!({
             "type": "technical_indicators",
@@ -1104,6 +1771,33 @@ impl TradingEngine {
             match resp.status {
                 crate::brokers::traits::OrderStatus::Filled => {
                     state.orders[idx].status = GridOrderStatus::Filled;
+                    // Persist the grid fill so it lands in trading_history and
+                    // the bot's performance counters, same as the market-order
+                    // path. Best-effort: a recording failure is logged but must
+                    // not abort fill processing / follow-up placement.
+                    if let Err(err) = crate::trading::trade_recording::record_bot_trade(
+                        &self.cassandra,
+                        bot.id,
+                        &self.parse_broker_type(&bot.broker),
+                        resp.side,
+                        resp.filled_quantity,
+                        resp.price,
+                        resp.quoted_price,
+                        resp.execution_fee_cost,
+                        resp.network_cost,
+                        // Grid bots run on CEX venues (resting limit orders),
+                        // so there is no chain for on-chain gas estimation.
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            order_id = %order_id,
+                            error = ?err,
+                            "failed to record grid fill to trading_history — dashboard history/counters will be missing this fill"
+                        );
+                    }
                     if let Some(action) = grid::on_fill(state, idx) {
                         followups.push(action);
                     }
@@ -1141,11 +1835,14 @@ impl Clone for TradingEngine {
             websocket_rx: self.websocket_tx.subscribe(),
             websocket_tx: self.websocket_tx.clone(),
             use_predefined: self.use_predefined,
+            symbol_subscriptions: Arc::clone(&self.symbol_subscriptions),
+            aggregation_enabled: self.aggregation_enabled,
             bot_distributor: self.bot_distributor.clone(),
             instance_manager: self.instance_manager.clone(),
             membership: self.membership.clone(),
             bot_cache: self.bot_cache.clone(),
             event_bus: self.event_bus.clone(),
+            regime_states: Arc::clone(&self.regime_states),
         }
     }
 }

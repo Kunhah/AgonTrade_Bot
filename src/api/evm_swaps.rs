@@ -115,7 +115,14 @@ pub struct EvmExecuteSwapRequest {
     pub quote_id: String,
     pub chain: EvmChain,
     pub amount_in: String,
+    /// Deprecated, kept for back-compat. Prefer `broadcast_tx_hash` when the
+    /// user's wallet broadcasts the tx itself (the non-custodial path).
     pub signed_transaction: Option<String>,
+    /// Tx hash returned by the user's browser wallet after it signed and
+    /// broadcast via `eth_sendTransaction`. When present, the server skips
+    /// its own signer and just polls/records the tx for billing.
+    #[serde(default)]
+    pub broadcast_tx_hash: Option<String>,
     pub wallet_address: String,
 }
 
@@ -234,23 +241,125 @@ pub async fn get_swap_quote(
     }))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BuildApproveTxRequest {
+    pub chain: EvmChain,
+    pub token: String,
+    /// Decimal amount in base units, or "max" for `U256::MAX`. Defaults
+    /// to "max" so the user only has to approve once per token.
+    #[serde(default)]
+    pub amount: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct UnsignedTxResponse {
+    pub to: String,
+    pub data: String,
+    pub value: String,
+    pub gas_limit: String,
+    pub chain_id: u64,
+}
+
+pub async fn build_approve_transaction(
+    Json(request): Json<BuildApproveTxRequest>,
+) -> Result<Json<UnsignedTxResponse>, StatusCode> {
+    let chain_name = chain_to_registry_name(&request.chain);
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let amount = request.amount.unwrap_or_else(|| "max".to_string());
+    let unsigned = chain.build_approve_tx(&request.token, &amount).await.map_err(|e| {
+        tracing::warn!(chain = chain_name, error = %e, "build_approve_tx failed");
+        StatusCode::BAD_REQUEST
+    })?;
+
+    Ok(Json(UnsignedTxResponse {
+        to: unsigned.to,
+        data: unsigned.data,
+        value: unsigned.value,
+        gas_limit: unsigned.gas_limit,
+        chain_id: unsigned.chain_id,
+    }))
+}
+
+pub async fn get_token_allowance(
+    Path((chain, token, owner)): Path<(String, String, String)>,
+) -> Result<Json<Value>, StatusCode> {
+    let chain_enum: EvmChain = match chain.to_lowercase().as_str() {
+        "ethereum" | "eth" => EvmChain::Ethereum,
+        "bsc" | "bnb" => EvmChain::Bsc,
+        "polygon" | "matic" => EvmChain::Polygon,
+        "arbitrum" | "arb" => EvmChain::Arbitrum,
+        "optimism" | "op" => EvmChain::Optimism,
+        "base" => EvmChain::Base,
+        "avalanche" | "avax" => EvmChain::Avalanche,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let chain_name = chain_to_registry_name(&chain_enum);
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain_ref = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let allowance = chain_ref.allowance(&token, &owner).await.map_err(|e| {
+        tracing::warn!(chain = chain_name, error = %e, "allowance lookup failed");
+        StatusCode::BAD_GATEWAY
+    })?;
+
+    Ok(Json(json!({
+        "chain": chain_name,
+        "chain_id": chain_enum.chain_id(),
+        "token": token,
+        "owner": owner,
+        "allowance": allowance,
+    })))
+}
+
 pub async fn build_transaction(
     Json(request): Json<BuildTxRequest>,
 ) -> Result<Json<BuildTxResponse>, StatusCode> {
-    // build_transaction is a courtesy endpoint for clients that want to
-    // see the swap calldata before submitting. With Chain trait routing
-    // through SwapPerformance, the actual calldata is the Anchor-program-
-    // less ABI-encoded `BatchSwap(swaps[], feeBpsPerSwap[])` — which we
-    // no longer construct here directly because SwapContract owns the
-    // encoding. Surface enough for clients to understand the chain id +
-    // fee they'll be billed; the full calldata path is `execute_swap`.
+    let chain_name = chain_to_registry_name(&request.chain);
+    let (cached_chain, raw) = lookup_quote(&request.quote_id).ok_or(StatusCode::GONE)?;
+    if cached_chain != chain_name {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let unsigned = chain
+        .build_unsigned_tx(&ExecuteRequest {
+            from_token: String::new(),
+            to_token: String::new(),
+            amount_in: request.amount_in.clone(),
+            min_amount_out: "0".to_string(),
+            user_address: request.wallet_address.clone(),
+            fee_bps: USER_PERFORMANCE_FEE_BPS,
+            raw,
+        })
+        .await
+        .map_err(|e| {
+            tracing::warn!(chain = chain_name, error = %e, "EVM build_unsigned_tx failed");
+            StatusCode::BAD_GATEWAY
+        })?;
+
     Ok(Json(BuildTxResponse {
-        to: "see /api/evm/swap for execution".to_string(),
-        data: "0x".to_string(),
-        value: request.amount_in,
-        gas_limit: "200000".to_string(),
-        chain_id: request.chain.chain_id(),
+        to: unsigned.to,
+        data: unsigned.data,
+        value: unsigned.value,
+        gas_limit: unsigned.gas_limit,
+        chain_id: unsigned.chain_id,
         fee_bps: USER_PERFORMANCE_FEE_BPS,
+        // The protocol fee is taken on-chain from post-swap output, so we
+        // don't know the exact figure until the tx confirms. Surface 0
+        // here and let the receipt path report the realised fee.
         fee_amount: "0".to_string(),
     }))
 }
@@ -275,24 +384,38 @@ pub async fn execute_swap(
         .get(chain_name)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
-    let receipt = chain
-        .execute(&ExecuteRequest {
-            from_token: String::new(),
-            to_token: String::new(),
-            amount_in: request.amount_in.clone(),
-            min_amount_out: "0".to_string(),
-            user_address: request.wallet_address.clone(),
-            // Unauthenticated callers get the Starter rate as a default;
-            // authenticated trade flows resolve the user's tier and call
-            // ChainRegistry directly with the matched bps.
-            fee_bps: USER_PERFORMANCE_FEE_BPS,
-            raw,
-        })
-        .await
-        .map_err(|e| {
-            tracing::warn!(chain = chain_name, error = %e, "EVM execute failed");
-            StatusCode::BAD_GATEWAY
-        })?;
+    // Wallet-broadcast path: user signed and submitted in their own
+    // browser wallet; we just poll for the receipt and record for
+    // billing. No server-side signer involved.
+    let receipt = if let Some(tx_hash) = request.broadcast_tx_hash.as_deref() {
+        let _ = raw; // tracking doesn't need raw; only the hash
+        chain
+            .track_broadcast(tx_hash, &request.amount_in)
+            .await
+            .map_err(|e| {
+                tracing::warn!(chain = chain_name, error = %e, "EVM track_broadcast failed");
+                StatusCode::BAD_GATEWAY
+            })?
+    } else {
+        chain
+            .execute(&ExecuteRequest {
+                from_token: String::new(),
+                to_token: String::new(),
+                amount_in: request.amount_in.clone(),
+                min_amount_out: "0".to_string(),
+                user_address: request.wallet_address.clone(),
+                // Unauthenticated callers get the Starter rate as a default;
+                // authenticated trade flows resolve the user's tier and call
+                // ChainRegistry directly with the matched bps.
+                fee_bps: USER_PERFORMANCE_FEE_BPS,
+                raw,
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!(chain = chain_name, error = %e, "EVM execute failed");
+                StatusCode::BAD_GATEWAY
+            })?
+    };
 
     Ok(Json(EvmSwapResultResponse {
         tx_hash: receipt.tx_hash,
@@ -319,13 +442,34 @@ pub async fn get_transaction_status(
         "avalanche" | "avax" => EvmChain::Avalanche,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    let chain_name = chain_to_registry_name(&chain_enum);
+
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain_ref = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    // track_broadcast returns Pending until the tx is mined; this
+    // route is safe to poll from a browser (no billing side effects,
+    // no auth required). Errors looking up the receipt collapse to
+    // "pending" rather than a 4xx because the most common cause is
+    // "tx broadcast but not yet propagated to our RPC".
+    let receipt = chain_ref.track_broadcast(&tx_hash, "0").await;
+    let (status, gas_used) = match receipt {
+        Ok(r) => (
+            format!("{:?}", r.status).to_lowercase(),
+            r.gas_used,
+        ),
+        Err(_) => ("pending".to_string(), "0".to_string()),
+    };
 
     Ok(Json(json!({
         "tx_hash": tx_hash,
         "chain": chain_enum,
         "chain_id": chain_enum.chain_id(),
-        "status": "confirmed",
-        "confirmations": 12,
+        "status": status,
+        "gas_used": gas_used,
         "timestamp": chrono::Utc::now()
     })))
 }

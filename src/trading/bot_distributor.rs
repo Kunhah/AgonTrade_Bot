@@ -132,7 +132,11 @@ impl BotDistributor {
     pub async fn desired_bot_ids(&self) -> Result<HashSet<Uuid>> {
         let live = self.membership.live_instances().await?;
         if live.is_empty() {
-            debug!("No live instances visible (membership empty); owning nothing");
+            // Surfacing this at info: when no live instances are visible to a
+            // freshly-started engine, every bot reconcile is a no-op and the
+            // platform looks dead. The most common cause is the membership
+            // heartbeat not having landed yet.
+            info!("desired_bot_ids: no live instances visible (membership empty) — owning nothing");
             return Ok(HashSet::new());
         }
         let rows: Vec<ActiveBotIdRow> = self
@@ -140,6 +144,7 @@ impl BotDistributor {
             .execute_typed(ACTIVE_BOTS_QUERY, (), Consistency::One)
             .await
             .context("Failed to fetch active bot ids")?;
+        let active_count = rows.len();
 
         let me = self.membership.instance_id();
         let mut owned = HashSet::with_capacity(rows.len() / live.len().max(1) + 1);
@@ -148,6 +153,13 @@ impl BotDistributor {
                 owned.insert(row.id);
             }
         }
+        debug!(
+            instance = %me,
+            live = live.len(),
+            active = active_count,
+            owned = owned.len(),
+            "desired_bot_ids computed"
+        );
         Ok(owned)
     }
 
@@ -242,6 +254,7 @@ fn row_to_bot(row: TradingBotRow) -> Result<TradingBot> {
         {
             "percent_of_equity" => PositionSizingMode::PercentOfEquity,
             "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+            "vol_targeted" => PositionSizingMode::VolTargeted,
             _ => PositionSizingMode::FixedQuantity,
         },
         balance_allocation_pct: row.balance_allocation_pct.map(dec).transpose()?,

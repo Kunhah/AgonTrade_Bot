@@ -257,7 +257,8 @@ async fn main() -> Result<()> {
         .parse()
         .expect("Invalid gRPC address");
     let grpc_cors = build_grpc_cors();
-    let grpc_service = grpc::grpc_service(app_state, broadcast_tx.clone());
+    let grpc_service = grpc::grpc_service(app_state.clone(), broadcast_tx.clone());
+    let trading_grpc = grpc::trading_grpc_service(app_state);
     tokio::spawn(async move {
         info!("🧠 gRPC server listening on port {}", grpc_port);
         if let Err(err) = Server::builder()
@@ -265,6 +266,7 @@ async fn main() -> Result<()> {
             .layer(tonic_web::GrpcWebLayer::new())
             .layer(grpc_cors)
             .add_service(grpc_service)
+            .add_service(trading_grpc)
             .serve(grpc_addr)
             .await
         {
@@ -308,6 +310,21 @@ fn build_grpc_cors() -> CorsLayer {
         .filter(|origin| !origin.is_empty())
         .collect();
 
+    // gRPC-Web carries the call's status in trailers (`grpc-status`,
+    // `grpc-message`, `grpc-status-details-bin`) and may include a
+    // request-id header (`x-grpc-web`). Browsers will not let JS read
+    // those unless they're listed in `Access-Control-Expose-Headers`,
+    // and the WASM client surfaces the absence as an opaque failure.
+    let exposed = [
+        axum::http::header::HeaderName::from_static("grpc-status"),
+        axum::http::header::HeaderName::from_static("grpc-message"),
+        axum::http::header::HeaderName::from_static("grpc-status-details-bin"),
+        axum::http::header::HeaderName::from_static("grpc-encoding"),
+        axum::http::header::HeaderName::from_static("grpc-accept-encoding"),
+        axum::http::header::HeaderName::from_static("x-grpc-web"),
+        axum::http::header::HeaderName::from_static("x-user-agent"),
+    ];
+
     if origin_strs.iter().any(|origin| *origin == "*") {
         return CorsLayer::new()
             .allow_origin(Any)
@@ -318,6 +335,7 @@ fn build_grpc_cors() -> CorsLayer {
                 axum::http::header::HeaderName::from_static("x-user-agent"),
                 axum::http::header::HeaderName::from_static("grpc-timeout"),
             ])
+            .expose_headers(exposed)
             .allow_methods([Method::POST, Method::GET, Method::OPTIONS]);
     }
 
@@ -339,6 +357,7 @@ fn build_grpc_cors() -> CorsLayer {
                 axum::http::header::HeaderName::from_static("grpc-timeout"),
                 axum::http::header::HeaderName::from_static("cookie"),
             ])
+            .expose_headers(exposed)
             .allow_methods([Method::POST, Method::GET, Method::OPTIONS])
             .allow_credentials(true)
     }

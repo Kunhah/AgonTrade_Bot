@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
+use redis::AsyncConnectionConfig;
 use redis::Value as RedisValue;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -110,9 +111,13 @@ impl EventBus {
         count: usize,
         block_ms: usize,
     ) -> Result<Vec<StreamEvent>> {
+        // redis-rs sets a default 500 ms response timeout, but XREADGROUP BLOCK
+        // can legitimately wait up to `block_ms` on the server. Disable the
+        // client-side timeout on this connection so the server's BLOCK governs.
+        let config = AsyncConnectionConfig::new().set_response_timeout(None);
         let mut conn = self
             .client
-            .get_multiplexed_async_connection()
+            .get_multiplexed_async_connection_with_config(&config)
             .await
             .context("failed to connect to Valkey")?;
         let value = match self

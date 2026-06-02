@@ -4,6 +4,7 @@ pub mod bybit;
 pub mod coinbase;
 pub mod coinex;
 pub mod coinw;
+pub mod deribit;
 pub mod factory;
 pub mod fee_schedules;
 pub mod gmx_v2;
@@ -13,6 +14,7 @@ pub mod kucoin;
 pub mod mexc;
 pub mod okx;
 pub mod onchain;
+pub mod options;
 pub mod pancakeswap;
 pub mod sushiswap;
 pub mod symbols;
@@ -25,6 +27,7 @@ pub use bybit::BybitBroker as Bybit;
 pub use coinbase::CoinbaseBroker as CoinbasePro;
 pub use coinex::CoinExBroker as CoinEx;
 pub use coinw::CoinWBroker as CoinW;
+pub use deribit::{DeribitBroker, OptionOrderResult};
 pub use factory::BrokerFactory;
 pub use fee_schedules::{
     ExecutionCosts, FeeSchedule, baseline_schedule, combined_rate, default_chain_id,

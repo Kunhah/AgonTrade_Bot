@@ -6,9 +6,11 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::FromPrimitive;
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
+use std::collections::HashMap;
 use std::str::FromStr;
 
 use scylla::DeserializeRow;
@@ -25,6 +27,7 @@ use crate::{
         Claims, InternalAdminAccess, OrgRole, UserTier, require_internal_admin, require_org_role,
     },
     security::crypto::encrypt_api_key,
+    security::vault::VaultService,
     trading::ml,
     utils::validation::*,
 };
@@ -90,6 +93,19 @@ struct BotOwnerRow {
     only_best_signal: Option<bool>,
 }
 
+/// Owner + market-config row for the technical-indicators endpoint. Kept
+/// separate from `BotOwnerRow` (shared by many queries) so the extra columns
+/// needed by the compute-on-demand fallback don't force every other query to
+/// SELECT them. scylla's DeserializeRow matches SELECTed columns to fields.
+#[derive(Debug, DeserializeRow)]
+struct IndicatorOwnerRow {
+    user_id: Uuid,
+    symbol: String,
+    broker: Option<String>,
+    timeframe: Option<String>,
+    ema_short_period: Option<i32>,
+}
+
 #[derive(Debug, DeserializeRow)]
 struct BotInfoRow {
     user_id: Uuid,
@@ -141,11 +157,14 @@ struct TradingBotSummaryRow {
     symbol: String,
     is_active: bool,
     created_at: CqlTimestamp,
+    /// Vault credential UUID. Added via ALTER TABLE so it's `Option` — null for
+    /// legacy bots that pre-date the vault and stored encrypted keys inline.
+    credential_id: Option<Uuid>,
 }
 
 #[derive(Debug, DeserializeRow)]
 struct TechnicalIndicatorRow {
-    timestamp: i64,
+    timestamp: CqlTimestamp,
     price: CqlDecimal,
     volume: CqlDecimal,
     short_ema: Option<CqlDecimal>,
@@ -337,7 +356,7 @@ struct MlModelRow {
 struct MlFeedbackTradeRow {
     order_type: String,
     profit_loss: Option<String>,
-    timestamp: i64,
+    timestamp: CqlTimestamp,
 }
 
 async fn verify_bot_owner(
@@ -538,10 +557,17 @@ fn bot_state_from_summary_row(row: &TradingBotSummaryRow) -> BotState {
         heartbeat_at: None,
         lease_expires_at: None,
         last_signal_at: None,
+        credential_id: row.credential_id,
     }
 }
 
-fn trading_bot_summary_from_row(row: TradingBotSummaryRow) -> TradingBotSummary {
+fn trading_bot_summary_from_row(
+    row: TradingBotSummaryRow,
+    label_map: &HashMap<Uuid, String>,
+) -> TradingBotSummary {
+    let credential_label = row
+        .credential_id
+        .and_then(|id| label_map.get(&id).cloned());
     TradingBotSummary {
         id: row.id,
         user_id: row.user_id,
@@ -555,6 +581,92 @@ fn trading_bot_summary_from_row(row: TradingBotSummaryRow) -> TradingBotSummary 
         winning_trades: 0,
         win_rate: 0.0,
         created_at: ts_to_datetime(row.created_at.0),
+        credential_label,
+    }
+}
+
+/// Aggregate trade stats for one bot card, read from the same counter +
+/// metrics tables the single-bot detail endpoints use. Returns zeros on any
+/// lookup failure so a missing row never breaks the list.
+struct BotCardStats {
+    total_trades: i32,
+    winning_trades: i32,
+    win_rate: f64,
+    profit: Decimal,
+}
+
+async fn fetch_bot_card_stats(app_state: &AppState, bot_id: Uuid) -> BotCardStats {
+    let counters_q =
+        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
+    let counter_rows: Vec<CountersRow> = app_state
+        .cassandra
+        .execute_typed(counters_q, (bot_id,), Consistency::Quorum)
+        .await
+        .unwrap_or_default();
+    let (total_trades, winning_trades) = counter_rows
+        .first()
+        .map(|r| (r.total_trades, r.winning_trades))
+        .unwrap_or((0, 0));
+
+    let metrics_q =
+        "SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?";
+    let metric_rows: Vec<MetricsRow> = app_state
+        .cassandra
+        .execute_typed(metrics_q, (bot_id,), Consistency::Quorum)
+        .await
+        .unwrap_or_default();
+    let profit = metric_rows.first().map(|r| r.total_profit_loss).unwrap_or(0.0);
+
+    let win_rate = if total_trades > 0 {
+        (winning_trades as f64 / total_trades as f64) * 100.0
+    } else {
+        0.0
+    };
+    BotCardStats {
+        total_trades: total_trades as i32,
+        winning_trades: winning_trades as i32,
+        win_rate,
+        profit: Decimal::from_f64(profit).unwrap_or(Decimal::ZERO),
+    }
+}
+
+/// Fill in real `total_trades` / `winning_trades` / `win_rate` / `profit` for
+/// a page of bot summaries. Counters and metrics live in separate per-bot
+/// tables, so we fan out one lookup per bot and join — a page holds only a
+/// handful of bots, and this is what stops every list card from showing a
+/// permanent "0 trades / 0% win" (the values used to be hardcoded to zero).
+async fn enrich_summaries_with_stats(app_state: &AppState, summaries: &mut [TradingBotSummary]) {
+    let stats =
+        futures::future::join_all(summaries.iter().map(|s| fetch_bot_card_stats(app_state, s.id)))
+            .await;
+    for (summary, st) in summaries.iter_mut().zip(stats) {
+        summary.total_trades = st.total_trades;
+        summary.winning_trades = st.winning_trades;
+        summary.win_rate = st.win_rate;
+        summary.profit = st.profit;
+    }
+}
+
+/// Resolve credential_id → user-chosen label so each bot card can display
+/// "real binance" vs "test binance". Without this the user has no way to
+/// tell which saved API key a bot is bound to, leading to bots silently
+/// using the wrong (e.g. unfunded) account.
+///
+/// `user_id` is `None` for the admin "all bots, no user filter" branch —
+/// we can't scope a vault lookup to one user there, so labels stay blank.
+/// Errors are non-fatal: an empty map just means no labels on the cards.
+async fn build_credential_label_map(user_id: Option<Uuid>) -> HashMap<Uuid, String> {
+    let Some(uid) = user_id else { return HashMap::new(); };
+    let vault = VaultService::new();
+    match vault.list_credentials(uid, None).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(cid, _broker, label, _active)| (cid, label))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(user = %uid, error = ?e, "REST list_bots: vault label lookup failed; bot cards will show no credential label");
+            HashMap::new()
+        }
     }
 }
 
@@ -683,8 +795,152 @@ pub async fn train_ml_model(
     Ok(Json(serde_json::json!({
         "success": true,
         "bot_id": bot_id,
-        "model": snapshot
+        "model_type": snapshot.kind.map(|k| k.name()).unwrap_or("linear"),
+        "train_metrics": snapshot.train_metrics,
+        "feature_importance": snapshot.feature_importance,
+        "feature_keys": snapshot.feature_keys,
+        "prediction_threshold": snapshot.prediction_threshold,
     })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct MlBacktestRequest {
+    /// Fraction of the candle series used for training; the remainder is the
+    /// out-of-sample test slice. Default 0.7. Clamped server-side to [0.3, 0.9].
+    pub train_fraction: Option<f64>,
+    /// Override the bot's initial balance for the backtest. Default 10_000.
+    pub initial_balance: Option<f64>,
+    /// Override broker fee bps. None ⇒ 0 (already applied via slippage_bps).
+    pub broker_fee_bps: Option<f64>,
+    pub slippage_bps: Option<f64>,
+    pub gas_cost_quote: Option<f64>,
+    pub funding_bps_per_day: Option<f64>,
+}
+
+pub async fn run_ml_backtest(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(bot_id): Path<Uuid>,
+    JsonBody(payload): JsonBody<MlBacktestRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !ml_allowed_for_tier(&claims.tier) {
+        return Ok(Json(serde_json::json!({
+            "success": false,
+            "error": "ML bots are restricted to VIP, Fund, and Enterprise tiers"
+        })));
+    }
+
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_owner(&app_state, bot_id, user_id).await?;
+
+    let bot = load_bot_by_id(&app_state, bot_id).await?;
+    let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
+    let ml_config = match indicator_cfg.ml_config.clone() {
+        Some(cfg) if cfg.enabled => cfg,
+        _ => {
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "error": "ML config is not enabled for this bot"
+            })));
+        }
+    };
+
+    let timeframe = ml_config
+        .data_timeframe
+        .clone()
+        .unwrap_or_else(|| bot.timeframe.clone());
+    let data_dir = ml_config
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| "past_data".to_string());
+
+    // Convert MlCandleInput candles (loaded by ml.rs) into the strategy
+    // backtest's `Kline` shape — we only need OHLCV, time fields can be
+    // synthetic since the backtest engine only looks at price.
+    let candles = match ml::load_historical_candles(&data_dir, &timeframe, &bot.symbol) {
+        Ok(c) => c,
+        Err(e) => {
+            return Ok(Json(serde_json::json!({
+                "success": false,
+                "error": format!("Failed to load past data: {}", truncate_for_user(&e.to_string(), 200))
+            })));
+        }
+    };
+    let bar_ms: i64 = bar_duration_ms_for_timeframe(&timeframe);
+    let klines: Vec<crate::brokers::traits::Kline> = candles
+        .iter()
+        .enumerate()
+        .map(|(i, c)| crate::brokers::traits::Kline {
+            open_time: i as i64 * bar_ms,
+            open: ml::candle_open(c),
+            high: ml::candle_high(c),
+            low: ml::candle_low(c),
+            close: c.close(),
+            volume: ml::candle_volume(c),
+            close_time: (i as i64 + 1) * bar_ms - 1,
+        })
+        .collect();
+
+    let train_fraction = payload.train_fraction.unwrap_or(0.7);
+    let initial_balance = payload.initial_balance.unwrap_or(10_000.0);
+    let fee_bps = payload.broker_fee_bps.unwrap_or(0.0);
+    let slip_bps = payload.slippage_bps.unwrap_or(0.0);
+    // Combine taker fee + slippage into a single per-leg cost rate. The
+    // research backtest expects a fraction (0.0..=0.99); 1 bp = 0.0001.
+    let combined = ((fee_bps + slip_bps).max(0.0) / 10_000.0).min(0.99);
+    let costs = crate::brokers::fee_schedules::ExecutionCosts {
+        rate: combined,
+        gas_cost_quote: payload.gas_cost_quote.unwrap_or(0.0).max(0.0),
+        funding_bps_per_day: payload.funding_bps_per_day.unwrap_or(0.0).max(0.0),
+    };
+    let rules = crate::research::BacktestRules::default();
+
+    let bot_clone = bot.clone();
+    let indicator_cfg_clone = indicator_cfg.clone();
+    let ml_config_clone = ml_config.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        crate::research::train_and_backtest_ml_for_bot(
+            &bot_clone,
+            &indicator_cfg_clone,
+            &ml_config_clone,
+            &klines,
+            initial_balance,
+            costs,
+            rules,
+            train_fraction,
+        )
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    match report {
+        Ok(report) => Ok(Json(serde_json::json!({
+            "success": true,
+            "report": report,
+        }))),
+        Err(e) => Ok(Json(serde_json::json!({
+            "success": false,
+            "error": truncate_for_user(&e.to_string(), 400),
+        }))),
+    }
+}
+
+fn bar_duration_ms_for_timeframe(timeframe: &str) -> i64 {
+    let trimmed = timeframe.trim();
+    if trimmed.is_empty() {
+        return 60_000;
+    }
+    let (count, unit) = trimmed.split_at(trimmed.len().saturating_sub(1));
+    let value = count.parse::<i64>().unwrap_or(1).max(1);
+    match unit {
+        "s" => value * 1_000,
+        "m" => value * 60_000,
+        "h" => value * 3_600_000,
+        "d" => value * 86_400_000,
+        "w" => value * 7 * 86_400_000,
+        _ => 60_000,
+    }
 }
 
 pub async fn predict_ml(
@@ -805,7 +1061,12 @@ pub async fn get_ml_status(
     let mut threshold = None;
     let mut signal = None;
     let mut direction = None;
-    let mut sample_size = candles.as_ref().map(|items| items.len()).unwrap_or(0);
+    let sample_size = candles.as_ref().map(|items| items.len()).unwrap_or(0);
+    let mut model_type: Option<String> = None;
+    let mut train_metrics: Option<ml::TrainMetrics> = None;
+    let mut feature_importance: Option<Vec<ml::FeatureImportance>> = None;
+    let mut model_trained_now = false;
+    let mut feature_keys: Option<Vec<String>> = None;
 
     if let Some(candles) = candles.as_ref() {
         if !candles.is_empty() {
@@ -818,9 +1079,15 @@ pub async fn get_ml_status(
             candle_pattern = calculator.recognize_candle_pattern().map(str::to_string);
 
             if ml_config.enabled {
-                let model = if let Some(snapshot) = load_ml_model_snapshot(&app_state, bot_id).await? {
+                // Prefer the persisted snapshot — training is a several-second
+                // CPU job and the status endpoint is polled by the UI, so we
+                // can't afford to retrain on every call.
+                let model = if let Some(snapshot) =
+                    load_ml_model_snapshot(&app_state, bot_id).await?
+                {
                     Some(ml::MlModel::from_snapshot(snapshot))
                 } else {
+                    model_trained_now = true;
                     let bot_clone = bot.clone();
                     let indicator_cfg_clone = indicator_cfg.clone();
                     let ml_config_clone = ml_config.clone();
@@ -831,6 +1098,13 @@ pub async fn get_ml_status(
                     .ok()
                     .and_then(Result::ok)
                 };
+
+                if let Some(model) = model.as_ref() {
+                    model_type = Some(model.model_kind().name().to_string());
+                    train_metrics = model.train_metrics().cloned();
+                    feature_importance = model.feature_importance().map(|v| v.to_vec());
+                    feature_keys = Some(model.feature_keys().to_vec());
+                }
 
                 if let (Some(model), Some(current)) = (model, candles.last()) {
                     if let Some(next_prediction) =
@@ -872,7 +1146,7 @@ pub async fn get_ml_status(
             row.profit_loss
                 .as_deref()
                 .and_then(|value| f64::from_str(value).ok())
-                .map(|profit_loss| (profit_loss, row.timestamp))
+                .map(|profit_loss| (profit_loss, row.timestamp.0))
         })
         .collect();
 
@@ -931,6 +1205,7 @@ pub async fn get_ml_status(
         .map(|row| row.total_profit_loss)
         .unwrap_or(0.0);
 
+    let model_persisted = !model_trained_now && model_type.is_some();
     Ok(Json(json!({
         "success": true,
         "bot_id": bot_id,
@@ -941,6 +1216,11 @@ pub async fn get_ml_status(
         "threshold": threshold,
         "signal": signal,
         "direction": direction,
+        "model_type": model_type,
+        "model_persisted": model_persisted,
+        "feature_keys": feature_keys,
+        "train_metrics": train_metrics,
+        "feature_importance": feature_importance,
         "feedback_score": feedback_score,
         "feedback_label": feedback_label,
         "last_realized_profit_loss": last_realized_profit_loss,
@@ -1030,6 +1310,7 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> Result<PositionSizingMode, S
         "fixed_quantity" => Ok(PositionSizingMode::FixedQuantity),
         "percent_of_equity" => Ok(PositionSizingMode::PercentOfEquity),
         "risk_per_trade" => Ok(PositionSizingMode::RiskPerTrade),
+        "vol_targeted" => Ok(PositionSizingMode::VolTargeted),
         _ => Err(StatusCode::BAD_REQUEST),
     }
 }
@@ -1249,96 +1530,27 @@ pub async fn list_indicators() -> Result<Json<Vec<IndicatorDescriptor>>, StatusC
     Ok(Json(available_indicators()))
 }
 
-pub async fn get_latest_technical_indicators(
-    Extension(claims): Extension<Claims>,
-    Extension(app_state): Extension<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let claims_user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let owner_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
-    let owners: Vec<BotOwnerRow> = app_state
-        .cassandra
-        .execute_typed(owner_q, (id,), Consistency::Quorum)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let owner = owners.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-    if owner.user_id != claims_user_id {
-        return Err(StatusCode::FORBIDDEN);
-    }
-
-    let latest_q = r#"
-        SELECT timestamp, price, volume, short_ema, upper_band, lower_band,
-               macd, signal, rsi, vwap, tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
-        FROM technical_indicators
-        WHERE bot_id = ?
-        LIMIT 1
-    "#;
-    let rows: Vec<TechnicalIndicatorRow> = app_state
-        .cassandra
-        .execute_typed(latest_q, (id,), Consistency::One)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
-
-    let price = from_cassandra_decimal(row.price).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let volume =
-        from_cassandra_decimal(row.volume).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let short_ema = row
-        .short_ema
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let macd = row
-        .macd
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let rsi = row
-        .rsi
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let vwap = row
-        .vwap
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let signal_line = row
-        .signal
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let upper_band = row
-        .upper_band
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let lower_band = row
-        .lower_band
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let tenkan_sen = row
-        .tenkan_sen
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let kijun_sen = row
-        .kijun_sen
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let senkou_span_a = row
-        .senkou_span_a
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let senkou_span_b = row
-        .senkou_span_b
-        .map(from_cassandra_decimal)
-        .transpose()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
+/// Build the technical-indicators JSON payload (signal scoring + recommendation)
+/// from already-decoded values. Shared by the stored-row path and the
+/// compute-on-demand fallback so both return an identical shape.
+#[allow(clippy::too_many_arguments)]
+fn build_indicator_json(
+    bot_id: Uuid,
+    timestamp_ms: i64,
+    price: Decimal,
+    volume: Decimal,
+    short_ema: Option<Decimal>,
+    macd: Option<Decimal>,
+    signal_line: Option<Decimal>,
+    rsi: Option<Decimal>,
+    vwap: Option<Decimal>,
+    upper_band: Option<Decimal>,
+    lower_band: Option<Decimal>,
+    tenkan_sen: Option<Decimal>,
+    kijun_sen: Option<Decimal>,
+    senkou_span_a: Option<Decimal>,
+    senkou_span_b: Option<Decimal>,
+) -> serde_json::Value {
     let mut buy_signals = Decimal::ZERO;
     let mut sell_signals = Decimal::ZERO;
     if let Some(short_ema) = short_ema {
@@ -1399,9 +1611,9 @@ pub async fn get_latest_technical_indicators(
         "HOLD"
     };
 
-    Ok(Json(json!({
-        "bot_id": id,
-        "timestamp": row.timestamp,
+    json!({
+        "bot_id": bot_id,
+        "timestamp": timestamp_ms,
         "price": price,
         "volume": volume,
         "rsi": rsi,
@@ -1420,7 +1632,224 @@ pub async fn get_latest_technical_indicators(
             "senkou_span_a": senkou_span_a,
             "senkou_span_b": senkou_span_b,
         }
-    })))
+    })
+}
+
+/// Compute a fresh technical-indicator snapshot directly from recent market
+/// klines, used when the engine has not yet written a `technical_indicators`
+/// row for the bot (brand-new bot, paused bot, or a bot not currently scheduled
+/// on this engine instance). Returns `None` on any fetch/compute failure so the
+/// caller can fall back to an empty object instead of erroring the dashboard.
+async fn compute_live_indicators_fallback(
+    bot_id: Uuid,
+    symbol: &str,
+    broker: &str,
+    timeframe: &str,
+    ema_short_period: i32,
+) -> Option<serde_json::Value> {
+    // `Broker` is imported so `get_klines` (a trait method) resolves on the
+    // `Arc<dyn Broker>` returned by the factory.
+    use crate::brokers::{factory::BrokerConfig, Broker, BrokerFactory};
+    use crate::trading::indicators::TechnicalIndicatorCalculator;
+
+    let broker_type = crate::brokers::parse_broker_type(broker)
+        .unwrap_or(crate::brokers::BrokerType::BinanceSpot);
+    let interval = if timeframe.trim().is_empty() {
+        "1h"
+    } else {
+        timeframe
+    };
+
+    let broker_client = BrokerFactory::create_broker(BrokerConfig {
+        broker_type,
+        api_key: "public_data".to_string(),
+        secret_key: "public_data".to_string(),
+        passphrase: Some("public_data".to_string()),
+        is_testnet: false,
+        gmx_chain_id: None,
+        onchain: None,
+    })
+    .map_err(|e| {
+        tracing::warn!(bot_id = %bot_id, error = ?e, "technical_indicators: fallback broker create failed");
+    })
+    .ok()?;
+
+    let klines = broker_client
+        .get_klines(symbol, interval, Some(500))
+        .await
+        .map_err(|e| {
+            tracing::warn!(bot_id = %bot_id, symbol = %symbol, interval = %interval, error = ?e, "technical_indicators: fallback get_klines failed");
+        })
+        .ok()?;
+    if klines.is_empty() {
+        return None;
+    }
+
+    let mut calc = TechnicalIndicatorCalculator::default();
+    for k in &klines {
+        calc.add_price_data(k.open, k.close, k.volume, k.high, k.low);
+    }
+
+    let last = klines.last()?;
+    let price = last.close;
+    let volume = last.volume;
+    let ema_period = if ema_short_period > 0 {
+        ema_short_period as usize
+    } else {
+        9
+    };
+
+    let (macd, signal_line) = calc
+        .calculate_macd(12, 26, 9)
+        .map(|(m, s, _)| (Some(m), Some(s)))
+        .unwrap_or((None, None));
+    let rsi = calc.calculate_rsi(14);
+    let vwap = calc.calculate_vwap();
+    let short_ema = calc.calculate_ema(ema_period);
+    let (upper_band, lower_band) = calc
+        .calculate_bollinger_bands(20, 2.0)
+        .map(|(u, l, _)| (Some(u), Some(l)))
+        .unwrap_or((None, None));
+    let (tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b) = calc
+        .calculate_ichimoku_cloud(9, 26, 52)
+        .map(|c| {
+            (
+                Some(c.tenkan_sen),
+                Some(c.kijun_sen),
+                Some(c.senkou_span_a),
+                Some(c.senkou_span_b),
+            )
+        })
+        .unwrap_or((None, None, None, None));
+
+    let timestamp_ms = chrono::Utc::now().timestamp_millis();
+    Some(build_indicator_json(
+        bot_id,
+        timestamp_ms,
+        price,
+        volume,
+        short_ema,
+        macd,
+        signal_line,
+        rsi,
+        vwap,
+        upper_band,
+        lower_band,
+        tenkan_sen,
+        kijun_sen,
+        senkou_span_a,
+        senkou_span_b,
+    ))
+}
+
+pub async fn get_latest_technical_indicators(
+    Extension(claims): Extension<Claims>,
+    Extension(app_state): Extension<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let claims_user_id = Uuid::parse_str(&claims.sub).map_err(|e| {
+        tracing::warn!(sub = %claims.sub, error = %e, "technical_indicators: invalid claims.sub");
+        StatusCode::UNAUTHORIZED
+    })?;
+    let owner_q = "SELECT user_id, symbol, broker, timeframe, ema_short_period FROM trading_bots WHERE id = ?";
+    let owners: Vec<IndicatorOwnerRow> = app_state
+        .cassandra
+        .execute_typed(owner_q, (id,), Consistency::Quorum)
+        .await
+        .map_err(|e| {
+            tracing::error!(bot_id = %id, error = ?e, "technical_indicators: owner lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let owner = owners.into_iter().next().ok_or_else(|| {
+        tracing::info!(bot_id = %id, "technical_indicators: bot not found");
+        StatusCode::NOT_FOUND
+    })?;
+    if owner.user_id != claims_user_id {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    let latest_q = r#"
+        SELECT timestamp, price, volume, short_ema, upper_band, lower_band,
+               macd, signal, rsi, vwap, tenkan_sen, kijun_sen, senkou_span_a, senkou_span_b
+        FROM technical_indicators
+        WHERE bot_id = ?
+        LIMIT 1
+    "#;
+    let rows: Vec<TechnicalIndicatorRow> = app_state
+        .cassandra
+        .execute_typed(latest_q, (id,), Consistency::One)
+        .await
+        .map_err(|e| {
+            tracing::error!(bot_id = %id, error = ?e, "technical_indicators: cassandra query failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let row = match rows.into_iter().next() {
+        Some(r) => r,
+        None => {
+            // Engine never wrote a row yet — common for a brand-new bot before
+            // the first kline closes, a paused bot, or a bot not currently
+            // scheduled on this engine instance. Rather than show blank
+            // indicators (the old behavior returned an empty `{}`), compute a
+            // live snapshot directly from fresh market klines so the dashboard
+            // still has values. Falls back to `{}` only if that fetch fails.
+            tracing::info!(bot_id = %id, "technical_indicators: no stored row — computing live fallback");
+            let fallback = compute_live_indicators_fallback(
+                id,
+                &owner.symbol,
+                owner.broker.as_deref().unwrap_or("binance_spot"),
+                owner.timeframe.as_deref().unwrap_or("1h"),
+                owner.ema_short_period.unwrap_or(9),
+            )
+            .await;
+            return Ok(Json(fallback.unwrap_or_else(|| json!({}))));
+        }
+    };
+
+    let dec_required = |label: &'static str, v: CqlDecimal| -> Result<Decimal, StatusCode> {
+        from_cassandra_decimal(v).map_err(|e| {
+            tracing::error!(bot_id = %id, %label, error = ?e, "technical_indicators: decimal decode failed (required)");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })
+    };
+    let dec_optional =
+        |label: &'static str, v: Option<CqlDecimal>| -> Result<Option<Decimal>, StatusCode> {
+            v.map(from_cassandra_decimal).transpose().map_err(|e| {
+                tracing::error!(bot_id = %id, %label, error = ?e, "technical_indicators: decimal decode failed (optional)");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })
+        };
+
+    let price = dec_required("price", row.price)?;
+    let volume = dec_required("volume", row.volume)?;
+    let short_ema = dec_optional("short_ema", row.short_ema)?;
+    let macd = dec_optional("macd", row.macd)?;
+    let rsi = dec_optional("rsi", row.rsi)?;
+    let vwap = dec_optional("vwap", row.vwap)?;
+    let signal_line = dec_optional("signal", row.signal)?;
+    let upper_band = dec_optional("upper_band", row.upper_band)?;
+    let lower_band = dec_optional("lower_band", row.lower_band)?;
+    let tenkan_sen = dec_optional("tenkan_sen", row.tenkan_sen)?;
+    let kijun_sen = dec_optional("kijun_sen", row.kijun_sen)?;
+    let senkou_span_a = dec_optional("senkou_span_a", row.senkou_span_a)?;
+    let senkou_span_b = dec_optional("senkou_span_b", row.senkou_span_b)?;
+
+    Ok(Json(build_indicator_json(
+        id,
+        row.timestamp.0,
+        price,
+        volume,
+        short_ema,
+        macd,
+        signal_line,
+        rsi,
+        vwap,
+        upper_band,
+        lower_band,
+        tenkan_sen,
+        kijun_sen,
+        senkou_span_a,
+        senkou_span_b,
+    )))
 }
 
 pub async fn list_bots(
@@ -1450,29 +1879,38 @@ pub async fn list_bots(
 
         if let Ok(mut bots) = cached {
             bots.retain(|b| b.is_active);
-            let summaries = bots
+            let label_map = build_credential_label_map(effective_user_id).await;
+            let mut summaries: Vec<TradingBotSummary> = bots
                 .into_iter()
-                .map(|b| TradingBotSummary {
-                    id: b.bot_id,
-                    user_id: b.user_id,
-                    name: b.name,
-                    broker: b.broker,
-                    symbol: b.symbol,
-                    is_active: b.is_active,
-                    simulation_mode: false,
-                    profit: Decimal::ZERO,
-                    total_trades: 0,
-                    winning_trades: 0,
-                    win_rate: 0.0,
-                    created_at: b.created_at.map(ts_to_datetime).unwrap_or_else(Utc::now),
+                .map(|b| {
+                    let credential_label = b
+                        .credential_id
+                        .and_then(|id| label_map.get(&id).cloned());
+                    TradingBotSummary {
+                        id: b.bot_id,
+                        user_id: b.user_id,
+                        name: b.name,
+                        broker: b.broker,
+                        symbol: b.symbol,
+                        is_active: b.is_active,
+                        simulation_mode: false,
+                        profit: Decimal::ZERO,
+                        total_trades: 0,
+                        winning_trades: 0,
+                        win_rate: 0.0,
+                        created_at: b.created_at.map(ts_to_datetime).unwrap_or_else(Utc::now),
+                        credential_label,
+                    }
                 })
                 .collect();
+            enrich_summaries_with_stats(&app_state, &mut summaries).await;
             return Ok(Json(summaries));
         }
     }
 
     let mut query = String::from(
-        "SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE",
+        "SELECT id, user_id, name, broker, symbol, is_active, created_at, credential_id \
+         FROM trading_bots WHERE",
     );
     let mut clauses: Vec<String> = Vec::new();
 
@@ -1507,10 +1945,13 @@ pub async fn list_bots(
             })?;
         warm_cache_from_summary_rows(&app_state, &rows).await;
 
-        let summaries = rows
+        // No effective user — admin-style query across users — labels stay blank.
+        let label_map = build_credential_label_map(effective_user_id).await;
+        let mut summaries: Vec<TradingBotSummary> = rows
             .into_iter()
-            .map(trading_bot_summary_from_row)
+            .map(|r| trading_bot_summary_from_row(r, &label_map))
             .collect();
+        enrich_summaries_with_stats(&app_state, &mut summaries).await;
         return Ok(Json(summaries));
     } else {
         query.push_str(&clauses.join(""));
@@ -1528,11 +1969,13 @@ pub async fn list_bots(
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
-                Ok(Json(
-                    rows.into_iter()
-                        .map(trading_bot_summary_from_row)
-                        .collect(),
-                ))
+                let label_map = build_credential_label_map(Some(user_id)).await;
+                let mut summaries: Vec<TradingBotSummary> = rows
+                    .into_iter()
+                    .map(|r| trading_bot_summary_from_row(r, &label_map))
+                    .collect();
+                enrich_summaries_with_stats(&app_state, &mut summaries).await;
+                Ok(Json(summaries))
             }
             (Some(user_id), None) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
@@ -1544,11 +1987,13 @@ pub async fn list_bots(
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
-                Ok(Json(
-                    rows.into_iter()
-                        .map(trading_bot_summary_from_row)
-                        .collect(),
-                ))
+                let label_map = build_credential_label_map(Some(user_id)).await;
+                let mut summaries: Vec<TradingBotSummary> = rows
+                    .into_iter()
+                    .map(|r| trading_bot_summary_from_row(r, &label_map))
+                    .collect();
+                enrich_summaries_with_stats(&app_state, &mut summaries).await;
+                Ok(Json(summaries))
             }
             (None, Some(symbol)) => {
                 let symbol_for_log = symbol.clone();
@@ -1561,11 +2006,14 @@ pub async fn list_bots(
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
-                Ok(Json(
-                    rows.into_iter()
-                        .map(trading_bot_summary_from_row)
-                        .collect(),
-                ))
+                // Cross-user query — can't scope vault to one user, leave labels blank.
+                let label_map: HashMap<Uuid, String> = HashMap::new();
+                let mut summaries: Vec<TradingBotSummary> = rows
+                    .into_iter()
+                    .map(|r| trading_bot_summary_from_row(r, &label_map))
+                    .collect();
+                enrich_summaries_with_stats(&app_state, &mut summaries).await;
+                Ok(Json(summaries))
             }
             (None, None) => {
                 let rows: Vec<TradingBotSummaryRow> = app_state
@@ -1577,11 +2025,13 @@ pub async fn list_bots(
                         StatusCode::INTERNAL_SERVER_ERROR
                     })?;
                 warm_cache_from_summary_rows(&app_state, &rows).await;
-                Ok(Json(
-                    rows.into_iter()
-                        .map(trading_bot_summary_from_row)
-                        .collect(),
-                ))
+                let label_map: HashMap<Uuid, String> = HashMap::new();
+                let mut summaries: Vec<TradingBotSummary> = rows
+                    .into_iter()
+                    .map(|r| trading_bot_summary_from_row(r, &label_map))
+                    .collect();
+                enrich_summaries_with_stats(&app_state, &mut summaries).await;
+                Ok(Json(summaries))
             }
         }
     }
@@ -1783,8 +2233,18 @@ pub async fn create_bot(
     let bot_id = Uuid::new_v4();
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
-    let indicator_config_json = request
-        .indicator_config
+    // `regime_filter` arrives as a top-level field on the request but is
+    // persisted *inside* the `indicator_config` JSON blob (no schema
+    // change). Splice before serializing. We only materialize a JSON column
+    // when at least one of the two fields was supplied — sending nothing
+    // for both preserves the legacy "no indicator_config" persistence.
+    let mut indicator_cfg_for_persist = request.indicator_config.clone();
+    if let Some(rf) = request.regime_filter.clone() {
+        indicator_cfg_for_persist
+            .get_or_insert_with(Default::default)
+            .regime_filter = Some(rf);
+    }
+    let indicator_config_json = indicator_cfg_for_persist
         .as_ref()
         .and_then(|cfg| serde_json::to_string(cfg).ok());
 
@@ -1879,6 +2339,7 @@ pub async fn create_bot(
             PositionSizingMode::FixedQuantity => "fixed_quantity",
             PositionSizingMode::PercentOfEquity => "percent_of_equity",
             PositionSizingMode::RiskPerTrade => "risk_per_trade",
+            PositionSizingMode::VolTargeted => "vol_targeted",
         },
         balance_allocation_pct: balance_allocation_pct
             .as_ref()
@@ -2323,6 +2784,7 @@ pub async fn update_bot(
             PositionSizingMode::FixedQuantity => "fixed_quantity".to_string(),
             PositionSizingMode::PercentOfEquity => "percent_of_equity".to_string(),
             PositionSizingMode::RiskPerTrade => "risk_per_trade".to_string(),
+            PositionSizingMode::VolTargeted => "vol_targeted".to_string(),
         }),
         balance_allocation_pct: update
             .balance_allocation_pct
@@ -2342,10 +2804,19 @@ pub async fn update_bot(
         updated_at: CqlTimestamp(now_ms),
         user_id: owner_row.user_id,
         bot_id,
-        indicator_config: update
-            .indicator_config
-            .as_ref()
-            .and_then(|cfg| serde_json::to_string(cfg).ok()),
+        // Same splice as create_bot: top-level `regime_filter` is folded
+        // into `indicator_config.regime_filter` before serializing so the
+        // existing JSON column carries it. COALESCE-on-NULL semantics
+        // preserved — if neither field is provided, nothing is written.
+        indicator_config: {
+            let mut merged = update.indicator_config.clone();
+            if let Some(rf) = update.regime_filter.clone() {
+                merged
+                    .get_or_insert_with(Default::default)
+                    .regime_filter = Some(rf);
+            }
+            merged.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok())
+        },
         watchlist: watchlist_update,
         only_best_signal: update.only_best_signal,
     };

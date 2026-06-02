@@ -19,6 +19,16 @@ pub struct RiskLimits {
     pub allowed_margin_types: Option<Vec<String>>,
     pub kill_switch: Option<bool>,
     pub is_paused: Option<bool>,
+    /// Cap on the sum of open-position notional across every bot the user runs
+    /// on a single broker. Distinct from `max_notional_per_order` (which only
+    /// looks at the order in-flight) and `max_daily_notional` (a *traded* cap
+    /// — closing then re-opening doesn't decay it). Enforced live by polling
+    /// `broker.get_positions()` at order time.
+    pub max_aggregate_notional: Option<Decimal>,
+    /// Cap on the open-position notional for a single symbol on a single
+    /// broker — protects against three bots all loading up on the same
+    /// asset and silently breaching `max_aggregate_notional` symbol-by-symbol.
+    pub max_symbol_notional: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +48,8 @@ struct RiskLimitRow {
     pub allowed_margin_types: Option<Vec<String>>,
     pub kill_switch: Option<bool>,
     pub is_paused: Option<bool>,
+    pub max_aggregate_notional: Option<Decimal>,
+    pub max_symbol_notional: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -76,6 +88,26 @@ impl RiskService {
             Some(org_id) => self.load_org_limits(org_id, "org", org_id).await?,
             None => RiskLimits::default(),
         };
+
+        // Resolve the bot's desk (if any) and load desk-scoped limits.
+        // Desk limits sit between org-global and org-bot in precedence:
+        // tighter than the org default, looser than per-bot overrides.
+        let desk_id = match (org_id, bot_id) {
+            (Some(org_id), Some(bot_id)) => {
+                crate::desks::service::lookup_active_desk_for_bot(&self.pg_pool, org_id, bot_id)
+                    .await
+                    .unwrap_or(None)
+            }
+            _ => None,
+        };
+        let org_desk = match (org_id, desk_id) {
+            (Some(org_id), Some(desk_id)) => {
+                self.load_org_limits(org_id, crate::desks::DESK_RISK_SCOPE, desk_id)
+                    .await?
+            }
+            _ => RiskLimits::default(),
+        };
+
         let org_bot = match (org_id, bot_id) {
             (Some(org_id), Some(bot_id)) => self.load_org_limits(org_id, "bot", bot_id).await?,
             _ => RiskLimits::default(),
@@ -99,6 +131,7 @@ impl RiskService {
 
         let effective = merge_limits(&[
             &org_global,
+            &org_desk,
             &org_bot,
             &org_strategy,
             &user_limits,
@@ -288,6 +321,44 @@ impl RiskService {
             }
         }
 
+        // Desk-scoped daily caps. We arm the desk kill-switch (not a
+        // per-bot one) on breach so every bot under the desk halts at
+        // once.
+        if let (Some(org_id), Some(desk_id)) = (org_id, desk_id) {
+            if let Some(limit) = org_desk.max_daily_loss {
+                if let Some(loss) = self.current_org_desk_daily_pnl(org_id, desk_id).await? {
+                    if loss <= -limit {
+                        self.set_org_kill_switch(org_id, crate::desks::DESK_RISK_SCOPE, desk_id)
+                            .await
+                            .ok();
+                        return Ok(RiskDecision::Deny {
+                            reason: format!("Desk daily loss {} exceeds limit {}", loss, limit),
+                        });
+                    }
+                }
+            }
+            if let Some(max_daily_notional) = org_desk.max_daily_notional {
+                if let Some(notional_val) = notional {
+                    let current = self
+                        .current_org_desk_daily_notional(org_id, desk_id)
+                        .await?
+                        .unwrap_or(Decimal::ZERO);
+                    if current + notional_val > max_daily_notional {
+                        self.set_org_kill_switch(org_id, crate::desks::DESK_RISK_SCOPE, desk_id)
+                            .await
+                            .ok();
+                        return Ok(RiskDecision::Deny {
+                            reason: format!(
+                                "Desk daily notional {} exceeds limit {}",
+                                current + notional_val,
+                                max_daily_notional
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
         if let Some(strategy_id) = strategy_id {
             if let Some(limit) = strategy_limits.max_daily_loss {
                 if let Some(loss) = self
@@ -448,8 +519,8 @@ impl RiskService {
                 user_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                kill_switch, is_paused, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
             ON CONFLICT (user_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -461,6 +532,8 @@ impl RiskService {
                 allowed_margin_types = EXCLUDED.allowed_margin_types,
                 kill_switch = EXCLUDED.kill_switch,
                 is_paused = EXCLUDED.is_paused,
+                max_aggregate_notional = EXCLUDED.max_aggregate_notional,
+                max_symbol_notional = EXCLUDED.max_symbol_notional,
                 updated_at = NOW()
             "#,
         )
@@ -476,6 +549,8 @@ impl RiskService {
         .bind(limits.allowed_margin_types)
         .bind(limits.kill_switch)
         .bind(limits.is_paused)
+        .bind(limits.max_aggregate_notional)
+        .bind(limits.max_symbol_notional)
         .execute(&self.pg_pool)
         .await?;
 
@@ -495,8 +570,8 @@ impl RiskService {
                 org_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                kill_switch, is_paused, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
             ON CONFLICT (org_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -508,6 +583,8 @@ impl RiskService {
                 allowed_margin_types = EXCLUDED.allowed_margin_types,
                 kill_switch = EXCLUDED.kill_switch,
                 is_paused = EXCLUDED.is_paused,
+                max_aggregate_notional = EXCLUDED.max_aggregate_notional,
+                max_symbol_notional = EXCLUDED.max_symbol_notional,
                 updated_at = NOW()
             "#,
         )
@@ -523,6 +600,8 @@ impl RiskService {
         .bind(limits.allowed_margin_types)
         .bind(limits.kill_switch)
         .bind(limits.is_paused)
+        .bind(limits.max_aggregate_notional)
+        .bind(limits.max_symbol_notional)
         .execute(&self.pg_pool)
         .await?;
 
@@ -531,6 +610,69 @@ impl RiskService {
 
     pub async fn get_limits(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
         self.load_limits(user_id, scope_type, scope_id).await
+    }
+
+    /// Resolve the *merged* effective limits a bot is operating under, walking
+    /// the same hierarchy as `check_pre_trade` (org_global → org_desk → org_bot
+    /// → org_strategy → user → bot → strategy). Used by callers that need the
+    /// final merged value of one specific field (e.g. the aggregate-exposure
+    /// check pulls `max_aggregate_notional`) without re-running every per-trade
+    /// rule. Skips `kill_switch`/`is_paused` semantics — those still belong in
+    /// `check_pre_trade`.
+    pub async fn effective_limits_for_bot(
+        &self,
+        org_id: Option<Uuid>,
+        user_id: Uuid,
+        bot_id: Option<Uuid>,
+        strategy_id: Option<Uuid>,
+    ) -> Result<RiskLimits> {
+        let org_global = match org_id {
+            Some(org_id) => self.load_org_limits(org_id, "org", org_id).await?,
+            None => RiskLimits::default(),
+        };
+        let desk_id = match (org_id, bot_id) {
+            (Some(org_id), Some(bot_id)) => {
+                crate::desks::service::lookup_active_desk_for_bot(&self.pg_pool, org_id, bot_id)
+                    .await
+                    .unwrap_or(None)
+            }
+            _ => None,
+        };
+        let org_desk = match (org_id, desk_id) {
+            (Some(org_id), Some(desk_id)) => {
+                self.load_org_limits(org_id, crate::desks::DESK_RISK_SCOPE, desk_id)
+                    .await?
+            }
+            _ => RiskLimits::default(),
+        };
+        let org_bot = match (org_id, bot_id) {
+            (Some(org_id), Some(bot_id)) => self.load_org_limits(org_id, "bot", bot_id).await?,
+            _ => RiskLimits::default(),
+        };
+        let org_strategy = match (org_id, strategy_id) {
+            (Some(org_id), Some(strategy_id)) => {
+                self.load_org_limits(org_id, "strategy", strategy_id).await?
+            }
+            _ => RiskLimits::default(),
+        };
+        let user_limits = self.load_limits(user_id, "user", user_id).await?;
+        let bot_limits = match bot_id {
+            Some(bot_id) => self.load_limits(user_id, "bot", bot_id).await?,
+            None => RiskLimits::default(),
+        };
+        let strategy_limits = match strategy_id {
+            Some(strategy_id) => self.load_limits(user_id, "strategy", strategy_id).await?,
+            None => RiskLimits::default(),
+        };
+        Ok(merge_limits(&[
+            &org_global,
+            &org_desk,
+            &org_bot,
+            &org_strategy,
+            &user_limits,
+            &bot_limits,
+            &strategy_limits,
+        ]))
     }
 
     pub async fn get_org_limits(
@@ -547,7 +689,7 @@ impl RiskService {
             r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                   kill_switch, is_paused
+                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional
             FROM risk_limits
             WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -569,6 +711,8 @@ impl RiskService {
                 allowed_margin_types: r.allowed_margin_types,
                 kill_switch: r.kill_switch,
                 is_paused: r.is_paused,
+                max_aggregate_notional: r.max_aggregate_notional,
+                max_symbol_notional: r.max_symbol_notional,
             })
             .unwrap_or_default())
     }
@@ -578,7 +722,7 @@ impl RiskService {
             r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                   kill_switch, is_paused
+                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional
             FROM org_risk_limits
             WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -600,6 +744,8 @@ impl RiskService {
                 allowed_margin_types: r.allowed_margin_types,
                 kill_switch: r.kill_switch,
                 is_paused: r.is_paused,
+                max_aggregate_notional: r.max_aggregate_notional,
+                max_symbol_notional: r.max_symbol_notional,
             })
             .unwrap_or_default())
     }
@@ -690,6 +836,67 @@ impl RiskService {
         Ok(row.and_then(|r| r.notional_traded))
     }
 
+    /// Desk-aggregated daily PnL. We don't write a separate `('desk',
+    /// desk_id)` row in `org_risk_daily_metrics`; instead the daily
+    /// metrics that already get recorded per-bot are SUM'd across the
+    /// bots assigned to this desk.
+    ///
+    /// This keeps `record_daily_trade` unchanged and means rotating a
+    /// bot to a different desk re-attributes its forward PnL
+    /// automatically. Trade-off: aggregation per pre-trade check, but
+    /// the bot-count per desk is small and the query is indexed.
+    async fn current_org_desk_daily_pnl(
+        &self,
+        org_id: Uuid,
+        desk_id: Uuid,
+    ) -> Result<Option<Decimal>> {
+        let date = Utc::now().date_naive();
+        let row: Option<(Option<Decimal>,)> = sqlx::query_as(
+            r#"
+            SELECT SUM(m.realized_pnl)
+            FROM org_risk_daily_metrics m
+            JOIN bot_desk_assignments a ON a.bot_id = m.scope_id
+            WHERE m.org_id = $1
+              AND m.date = $2
+              AND m.scope_type = 'bot'
+              AND a.org_id = $1
+              AND a.desk_id = $3
+            "#,
+        )
+        .bind(org_id)
+        .bind(date)
+        .bind(desk_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+        Ok(row.and_then(|(s,)| s))
+    }
+
+    async fn current_org_desk_daily_notional(
+        &self,
+        org_id: Uuid,
+        desk_id: Uuid,
+    ) -> Result<Option<Decimal>> {
+        let date = Utc::now().date_naive();
+        let row: Option<(Option<Decimal>,)> = sqlx::query_as(
+            r#"
+            SELECT SUM(m.notional_traded)
+            FROM org_risk_daily_metrics m
+            JOIN bot_desk_assignments a ON a.bot_id = m.scope_id
+            WHERE m.org_id = $1
+              AND m.date = $2
+              AND m.scope_type = 'bot'
+              AND a.org_id = $1
+              AND a.desk_id = $3
+            "#,
+        )
+        .bind(org_id)
+        .bind(date)
+        .bind(desk_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+        Ok(row.and_then(|(s,)| s))
+    }
+
     async fn set_kill_switch(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
         sqlx::query(
             "UPDATE risk_limits SET kill_switch = true, updated_at = NOW() WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3",
@@ -736,6 +943,10 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
     let max_daily_notional = min_decimal(collect_decimals(limits, |l| l.max_daily_notional));
     let max_open_orders = min_i32(collect_i32(limits, |l| l.max_open_orders));
     let max_leverage = min_i32(collect_i32(limits, |l| l.max_leverage));
+    // Aggregate caps merge with `min` — the tightest scope wins, matching
+    // every other notional cap in this module.
+    let max_aggregate_notional = min_decimal(collect_decimals(limits, |l| l.max_aggregate_notional));
+    let max_symbol_notional = min_decimal(collect_decimals(limits, |l| l.max_symbol_notional));
 
     let kill_switch = limits.iter().any(|l| l.kill_switch.unwrap_or(false));
     let is_paused = limits.iter().any(|l| l.is_paused.unwrap_or(false));
@@ -751,6 +962,8 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
         allowed_margin_types,
         kill_switch: Some(kill_switch).filter(|v| *v),
         is_paused: Some(is_paused).filter(|v| *v),
+        max_aggregate_notional,
+        max_symbol_notional,
     }
 }
 
@@ -790,4 +1003,125 @@ fn intersect_lists(limits: &[&RiskLimits]) -> Option<Vec<String>> {
     let intersection = iter.fold(first, |acc, set| acc.intersection(&set).cloned().collect());
 
     Some(intersection.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dec(v: i64) -> Decimal {
+        Decimal::from(v)
+    }
+
+    fn empty() -> RiskLimits {
+        RiskLimits::default()
+    }
+
+    #[test]
+    fn merge_takes_the_minimum_of_each_scope() {
+        let org = RiskLimits {
+            max_position_size: Some(dec(100)),
+            max_notional_per_order: Some(dec(50_000)),
+            max_daily_notional: Some(dec(1_000_000)),
+            max_leverage: Some(10),
+            ..empty()
+        };
+        let desk = RiskLimits {
+            max_position_size: Some(dec(30)),
+            max_notional_per_order: Some(dec(20_000)),
+            max_leverage: Some(5),
+            ..empty()
+        };
+        let bot = RiskLimits {
+            max_position_size: Some(dec(20)),
+            ..empty()
+        };
+        let merged = merge_limits(&[&org, &desk, &bot]);
+        // Position: bot (20) is tighter than desk (30) and org (100)
+        assert_eq!(merged.max_position_size, Some(dec(20)));
+        // Notional: desk (20k) is tighter than org (50k); bot didn't set
+        assert_eq!(merged.max_notional_per_order, Some(dec(20_000)));
+        // Daily notional: only org set, so use it
+        assert_eq!(merged.max_daily_notional, Some(dec(1_000_000)));
+        // Leverage: desk (5x) tighter than org (10x)
+        assert_eq!(merged.max_leverage, Some(5));
+    }
+
+    #[test]
+    fn merge_desk_can_only_tighten_not_loosen() {
+        // A desk that tries to set a HIGHER cap than the org cannot
+        // loosen the effective limit, because merge_limits takes the
+        // minimum.
+        let org = RiskLimits {
+            max_position_size: Some(dec(10)),
+            ..empty()
+        };
+        let desk_overreach = RiskLimits {
+            max_position_size: Some(dec(1_000)),
+            ..empty()
+        };
+        let merged = merge_limits(&[&org, &desk_overreach]);
+        assert_eq!(merged.max_position_size, Some(dec(10)), "desk can't loosen org cap");
+    }
+
+    #[test]
+    fn merge_kill_switch_is_logical_or() {
+        let org = RiskLimits { kill_switch: Some(true), ..empty() };
+        let desk = RiskLimits { kill_switch: Some(false), ..empty() };
+        let bot = empty();
+        let merged = merge_limits(&[&org, &desk, &bot]);
+        assert_eq!(merged.kill_switch, Some(true), "org armed → effective armed");
+
+        let merged_all_off = merge_limits(&[&empty(), &empty()]);
+        assert_eq!(merged_all_off.kill_switch, None);
+    }
+
+    #[test]
+    fn merge_pause_is_logical_or() {
+        let org = empty();
+        let desk = RiskLimits { is_paused: Some(true), ..empty() };
+        let merged = merge_limits(&[&org, &desk]);
+        assert_eq!(merged.is_paused, Some(true));
+    }
+
+    #[test]
+    fn merge_allowed_margins_intersection_with_desk() {
+        let org = RiskLimits {
+            allowed_margin_types: Some(vec!["isolated".into(), "cross".into()]),
+            ..empty()
+        };
+        let desk = RiskLimits {
+            allowed_margin_types: Some(vec!["ISOLATED".into()]),
+            ..empty()
+        };
+        let merged = merge_limits(&[&org, &desk]);
+        let merged_set: std::collections::HashSet<String> =
+            merged.allowed_margin_types.unwrap().into_iter().collect();
+        let expected: std::collections::HashSet<String> = ["isolated".to_string()].into_iter().collect();
+        assert_eq!(merged_set, expected, "desk restricts to isolated; cross is no longer allowed");
+    }
+
+    #[test]
+    fn merge_with_no_limits_set_returns_default() {
+        let merged = merge_limits(&[&empty(), &empty(), &empty()]);
+        assert!(merged.max_position_size.is_none());
+        assert!(merged.max_daily_notional.is_none());
+        assert!(merged.kill_switch.is_none());
+        assert!(merged.is_paused.is_none());
+    }
+
+    #[test]
+    fn merge_order_does_not_matter_for_min() {
+        // merge_limits should produce the same result regardless of
+        // the slice order (precedence is by value, not by position).
+        let a = RiskLimits { max_position_size: Some(dec(5)), ..empty() };
+        let b = RiskLimits { max_position_size: Some(dec(10)), ..empty() };
+        let c = RiskLimits { max_position_size: Some(dec(20)), ..empty() };
+        let m1 = merge_limits(&[&a, &b, &c]);
+        let m2 = merge_limits(&[&c, &a, &b]);
+        let m3 = merge_limits(&[&b, &c, &a]);
+        assert_eq!(m1.max_position_size, Some(dec(5)));
+        assert_eq!(m2.max_position_size, Some(dec(5)));
+        assert_eq!(m3.max_position_size, Some(dec(5)));
+    }
 }

@@ -24,37 +24,91 @@ use crate::security::vault::VaultService;
 
 pub const PUBLIC_COPY_SOURCE_USER_ID: &str = "00000000-0000-0000-0000-00000000c0de";
 
+/// Catalog seed for a single public copy-trade source. Carries the full
+/// parameter set found by the post-bugfix GPU sweep (2026-05-28) —
+/// every knob the live engine reads is anchored here so the validated
+/// stats actually reproduce. Regenerate via the sweep + render scripts
+/// rather than hand-tuning.
 struct PublicCopySourceSeed {
     name: &'static str,
     symbol: &'static str,
     broker: &'static str,
     description: &'static str,
-    ema_short_period: i32,
-    ema_long_period: i32,
-    threshold_bp: i64,
-    quantity_millis: i64,
     /// One of "mean_reversion", "trend_follow", "adaptive".
     strategy_mode: &'static str,
-    /// Position-aware buy-pressure exponent (mirror of selling_exponent).
-    /// 0 = disabled. Values 0-8 are reasonable per the optimizer sweep.
-    buying_exponent_bp: i64,
-    /// ADX filter floor (soft-weight signals below this). 0 = disabled.
-    adx_filter_min: i64,
-    /// ADX filter ceiling (soft-weight signals above this). 0 = disabled.
-    adx_filter_max: i64,
-    /// ADX cutoff used by "adaptive" mode. 0 = use engine default (25).
-    regime_adx_threshold: i64,
-    /// Per-leg sensitivity (×100). 100 = 1.0, 150 = 1.5, etc.
-    sensitivity_buy_bp: i64,
-    sensitivity_sell_bp: i64,
-    /// Selling exponent (×100). Default Balanced is 300 (= 3.0).
-    selling_exponent_bp: i64,
-    /// Validated backtest stats from `scripts/validate_seeds.py` on the
-    /// 2-year 1h dataset with realistic fees + slippage. These are static
-    /// (not re-computed at request time) so the catalog page can render
-    /// without an extra backtest pass. Re-run validate_seeds.py and edit
-    /// these constants whenever the engine or recipes change.
+    /// Lot size in native asset units (e.g. 2.0 SOL, 0.0005 BTC).
+    quantity: f64,
+
+    // Indicator periods (bars).
+    ema_short_period: i32,
+    ema_long_period: i32,
+    bollinger_period: i32,
+    signal_period: i32,
+    tenkan_period: i32,
+    kijun_period: i32,
+    senkou_span_b_period: i32,
+
+    // Indicator weight exponents (signal stacking).
+    ema_exponent: f64,
+    bollinger_exponent: f64,
+    macd_exponent: f64,
+    rsi_exponent: f64,
+    vwap_exponent: f64,
+    ichimoku_exponent: f64,
+
+    // Strategy knobs.
+    threshold: f64,
+    sensitivity_buy: f64,
+    sensitivity_sell: f64,
+    buying_exponent: f64,
+    selling_exponent: f64,
+    /// ADX filter floor / ceiling (0.0 = disabled).
+    adx_filter_min: f64,
+    adx_filter_max: f64,
+    /// ADX cutoff used by "adaptive" mode.
+    regime_adx_threshold: f64,
+
     stats: BacktestStats,
+    regime_filter: Option<SeedRegimeFilter>,
+}
+
+/// Static catalog-side mirror of the runtime `RegimeFilterConfig`. We can't
+/// store the actual struct in a const because it isn't `Copy` (HashSet
+/// inside) — and this version is intentionally narrower (the catalog-side
+/// hysteresis/thresholds/booleans).
+///
+/// Per-regime IndicatorConfig overrides are exposed via four optional
+/// `&'static SeedRecipe` references. `Some(...)` means: when the bot
+/// classifies into that regime, swap its base indicator_config for one
+/// built from this recipe. `None` means: regime falls back to the seed's
+/// base recipe. This is the catalog-side surface of the "one bot, many
+/// strategies" feature.
+#[derive(Copy, Clone)]
+struct SeedRegimeFilter {
+    hysteresis_days: u32,
+    adx_trending_threshold_bp: i64,   // ×10 (220 → 22.0)
+    vol_high_threshold_bp: i64,        // ×100 (85 → 0.85)
+    classification_window_bars: u32,
+    trade_bull_trending: bool,
+    trade_bear_trending: bool,
+    trade_choppy_low_vol: bool,
+    trade_choppy_high_vol: bool,
+}
+
+impl SeedRegimeFilter {
+    fn to_runtime(self) -> crate::regime::RegimeFilterConfig {
+        crate::regime::RegimeFilterConfig {
+            enabled: true,
+            hysteresis_days: self.hysteresis_days,
+            adx_trending_threshold: (self.adx_trending_threshold_bp as f64) / 10.0,
+            vol_high_threshold: (self.vol_high_threshold_bp as f64) / 100.0,
+            classification_window_bars: self.classification_window_bars,
+            trade_bull_trending: self.trade_bull_trending,
+            trade_bear_trending: self.trade_bear_trending,
+            trade_choppy_low_vol: self.trade_choppy_low_vol,
+            trade_choppy_high_vol: self.trade_choppy_high_vol,
+        }
+    }
 }
 
 /// Persisted backtest + Monte Carlo summary for a single catalog seed.
@@ -100,331 +154,527 @@ struct BacktestStats {
     mc_max_drawdown_pct: f64,
     /// MC: Sharpe ratio across MC paths (forward-looking).
     mc_sharpe: f64,
+    // ── Walk-forward robustness (honest cross-segment validation) ─────────
+    /// 0-100 score combining consistency (% positive segments) and stability
+    /// (return spread). See saved_results/robustness_baseline/results.csv.
+    /// `0.0` = not measured. Frontend renders "—" when unmeasured.
+    wf_robustness_score: f64,
+    /// "FRAGILE" / "MARGINAL" / "ROBUST". Empty = not measured.
+    wf_verdict: &'static str,
+    /// Out of `wf_total_periods`, how many were profitable in walk-forward.
+    /// 0 / 0 = not measured.
+    wf_positive_periods: u8,
+    wf_total_periods: u8,
 }
 
-impl PublicCopySourceSeed {
-    /// Build a seed from an archetype `recipe` + per-seed backtest stats.
-    /// Stats are baked in at compile time from the latest
-    /// `scripts/validate_seeds.py` run on 2-year 1h data with realistic
-    /// fees + slippage.
-    const fn from_recipe(
-        name: &'static str,
-        symbol: &'static str,
-        broker: &'static str,
-        description: &'static str,
-        quantity_millis: i64,
-        recipe: SeedRecipe,
-        stats: BacktestStats,
-    ) -> Self {
-        Self {
-            name,
-            symbol,
-            broker,
-            description,
-            // 1h-timeframe scale: 24 bars = 1 day, 168 bars = 1 week.
-            ema_short_period: 24,
-            ema_long_period: 168,
-            threshold_bp: recipe.threshold_bp,
-            quantity_millis,
-            strategy_mode: recipe.strategy_mode,
-            buying_exponent_bp: recipe.buying_exponent_bp,
-            adx_filter_min: recipe.adx_filter_min,
-            adx_filter_max: recipe.adx_filter_max,
-            regime_adx_threshold: recipe.regime_adx_threshold,
-            sensitivity_buy_bp: recipe.sensitivity_buy_bp,
-            sensitivity_sell_bp: recipe.sensitivity_sell_bp,
-            selling_exponent_bp: recipe.selling_exponent_bp,
-            stats,
-        }
-    }
-}
-
-/// Subset of `PublicCopySourceSeed` that describes the strategy without
-/// the per-deployment metadata. Lets us declare one canonical recipe per
-/// archetype and reuse it across symbols. `..SOME_RECIPE` syntax works to
-/// override individual fields when a specific seed wants a tweak.
-#[derive(Copy, Clone)]
-struct SeedRecipe {
-    strategy_mode: &'static str,
-    threshold_bp: i64,
-    buying_exponent_bp: i64,
-    adx_filter_min: i64,
-    adx_filter_max: i64,
-    regime_adx_threshold: i64,
-    sensitivity_buy_bp: i64,
-    sensitivity_sell_bp: i64,
-    selling_exponent_bp: i64,
-}
-
-// Seed parameters come from the random-search optimizer's multi-round
-// sweep on 2024 BTC/ETH/DOGE 5m data with the fast incremental-indicator
-// engine. Per-asset winners as of the latest 200-trial refinement:
+// Catalog: honest, out-of-sample-validated copy-trade seeds.
 //
-//   BTC:  trend_follow,   thr 0.40, adx_min 20, buy_exp 7.62  →  +$6,863  (+3.43%)
-//   ETH:  adaptive,       thr 0.40, regime_adx 15, buy_exp 1.09 →  +$22,376 (+11.19%)
-//   DOGE: mean_reversion, thr 0.40, adx_min 15, buy_exp 7.45  →  +$39,270 (+19.64%)
+// Source: scripts/honest_seed_search.py — a per-symbol GPU sweep with a
+// TRUE holdout (most-recent 3 of 9 segments reserved from ranking) over the
+// full ~4.25y history, aggregated across 7 RNG-seed rounds
+// (scripts/aggregate_survivors.py), then each survivor re-validated on a
+// CONTINUOUS full-history backtest + Monte Carlo (scripts/render_honest_seeds.py).
 //
-// Each archetype is then re-applied to other symbols of similar behaviour
-// (broker-diversified BTC clones, alt-coin variants of the DOGE pyramid
-// strategy, etc.) to give users a fuller copy-trade catalog.
+// Acceptance gates (all must hold): continuous max drawdown <= 25%, positive
+// continuous return, forward MC profit-probability >= 50%, and POSITIVE ALPHA
+// vs buy-and-hold on the untouched holdout window. Of 7 catalog symbols, only
+// DOGE / SOL / DOT produced any qualifying config; ADA/BNB/BTC/ETH had none
+// (BTC/ETH could not beat buy-and-hold; ADA's drawdown exceeded 25% on the
+// continuous curve). See saved_results/honest_search_2026-05-29/.
 //
-// Threshold uses the normalised `|buy − sell| > total × threshold`
-// semantic, so threshold_bp maps to 100ths: threshold_bp=40 → 0.40.
-// Each seed reflects its asset's optimizer-found winner from the 2024 sweep.
-// The three archetypes:
-//   • Trend (BTC):    trend_follow, threshold 0.55, adx_filter_min=15
-//   • Adaptive (ETH): adaptive,     threshold 0.51, regime_adx_threshold=15
-//   • Reversion (DOGE): mean_reversion, threshold 0.40, buying_exp=8, adx_filter_min=10
-// Archetype constants — exposed so the `PUBLIC_COPY_SOURCE_SEEDS` array
-// stays readable. Each archetype represents the sweep-winning recipe for
-// one market regime; the per-symbol seeds below just vary the symbol /
-// broker / quantity.
-
-// All three archetypes are now `trend_follow` after the 1h-timeframe sweep
-// with the smoothed-blend engine + asymmetric exponent caps. The optimizer
-// converged on trend_follow for BTC, ETH, and DOGE — mean_reversion and
-// adaptive lost out on 2022-2024 directional data. ADX filters disabled
-// (the soft-weight defaults are no-op when min/max are None).
+// The descriptions below report the honest continuous-backtest numbers AND the
+// out-of-sample holdout evidence (segments positive, alpha vs buy-and-hold).
 //
-// All seeds use the new engine semantics:
-//   - 1h timeframe (conservative pace, naturally fewer trades)
-//   - threshold 0.50 (low floor for trend_follow signal stacking)
-//   - asymmetric sensitivity: buy 1.2 / sell 0.4 (let winners run, exit late)
-//   - exponents within the engine caps (buy ≤ 2.5, sell ≤ 5.0)
-//
-// Robustness: every winner survived ±10% perturbation on every numeric
-// param with profit still > 0 — verified by `optimize.py --robustness-radius`.
-
-/// BTC mean-reversion (1h, all-knobs sweep, ±10% robust).
-/// Backtest 2y: +88.20% net ($+176,398), max DD 20.22%, 748 trades.
-/// Worst ±10% perturbation: +$133,976 (~76% of peak).
-/// Mode flipped from trend_follow → mean_reversion + ADX≥20 soft filter.
-const TREND_FOLLOW_BTC: SeedRecipe = SeedRecipe {
-    strategy_mode: "mean_reversion",
-    threshold_bp: 50,
-    buying_exponent_bp: 164,
-    adx_filter_min: 20,
-    adx_filter_max: 0,
-    regime_adx_threshold: 27,
-    sensitivity_buy_bp: 120,
-    sensitivity_sell_bp: 40,
-    selling_exponent_bp: 150,
-};
-
-/// ETH trend-follow (1h, all-knobs sweep, ±10% robust).
-/// Backtest 2y: +73.33% net ($+146,666), max DD 19.32%, 1075 trades.
-/// Worst ±10% perturbation: +$111,819 (~76% of peak).
-/// Major improvement over previous champ: DD halved (42% → 19%) AND
-/// profit up 15% — adx_filter_min=15 soft weight tightened the entries.
-const ADAPTIVE_ETH: SeedRecipe = SeedRecipe {
-    strategy_mode: "trend_follow",
-    threshold_bp: 50,
-    buying_exponent_bp: 250,
-    adx_filter_min: 15,
-    adx_filter_max: 0,
-    regime_adx_threshold: 23,
-    sensitivity_buy_bp: 120,
-    sensitivity_sell_bp: 40,
-    selling_exponent_bp: 398,
-};
-
-/// DOGE adaptive (1h, all-knobs sweep, ±10% robust).
-/// Backtest 2y: +143.39% net ($+286,790), max DD 36.96%, 1059 trades.
-/// Worst ±10% perturbation: +$220,488 (~77% of peak).
-/// Adaptive is now safe via sigmoid blend — no more whipsaws. ADX
-/// window 10-30 (soft weights at both bounds) shapes the trend/mean
-/// transitions where DOGE actually has clean regime breaks.
-const MEAN_REV_DOGE: SeedRecipe = SeedRecipe {
-    strategy_mode: "adaptive",
-    threshold_bp: 50,
-    buying_exponent_bp: 88,
-    adx_filter_min: 10,
-    adx_filter_max: 30,
-    regime_adx_threshold: 23,
-    sensitivity_buy_bp: 120,
-    sensitivity_sell_bp: 40,
-    selling_exponent_bp: 196,
-};
-
-// Catalog policy: only seeds that pass `scripts/pick_archetype.py SYMBOL`
-// with a positive backtest go in. Each symbol is assigned the archetype
-// the meta-picker found best for *that* symbol — recipes don't transfer
-// blindly across symbols.
-//
-// First-pass extrapolation (one recipe per asset class) produced
-// catastrophic losers (AVAX -42%, XRP -44%, LINK -28%). After running
-// `pick_archetype.py` on all locally-available symbols, two surprises
-// emerged: SOL is actually a *trend* asset on 2024 5m bars (+30% with
-// BTC's recipe, only +1.4% with ETH's), and DOT also responds well to
-// BTC's recipe (+13%). Those went into the catalog; AVAX/LINK/XRP/LTC
-// stayed out — no archetype produced a positive backtest on them.
-//
-// To add a new seed, run `pick_archetype.py SYMBOL` to discover the
-// asset's best archetype, then add the seed below with the matching
-// recipe constant.
-// All 8 seeds re-validated on 2y 1h data with $10k initial + 6 bps fees +
-// 10 bps slippage. Monte Carlo simulations now run 1000 iterations × 720
-// daily steps to tighten the percentile bands. Quantities are sized so a
-// single lot is 1-3% of the $10k balance (engine pyramid can build ~30-100
-// lots before cash runs out).
-const PUBLIC_COPY_SOURCE_SEEDS: [PublicCopySourceSeed; 8] = [
-    // === BTC mean-reversion lineage (TREND_FOLLOW_BTC archetype). ===
-    PublicCopySourceSeed::from_recipe(
-        "Momentum Relay",
-        "BTCUSDT",
-        "binance_spot",
-        "BTC adaptive bot — unifying DOGE-style recipe (low exponents, ADX 10-30 window). 2y backtest: +71.1% (2.26%/mo) / 16.7% DD / Sharpe 1.46. Strategy-aware Monte Carlo 1000 paths × 1y: 91% profit probability. Best-DD preset.",
-        1,
-        MEAN_REV_DOGE,
-        BacktestStats {
-            return_pct: 71.10, monthly_return_pct: 2.263,
-            max_drawdown_pct: 16.71, sharpe: 1.458,
-            win_rate_pct: 29.85, trade_events: 670,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 90.90,
-            mc_p05: 9458.81, mc_median_ending: 12749.64, mc_avg_ending: 12968.62,
-            mc_p95: 17129.36, mc_std_dev: 2379.78,
-            mc_best: 23546.58, mc_worst: 7014.97,
-            mc_max_drawdown_pct: 37.42, mc_sharpe: 116.753,
+// Re-run: python3 scripts/honest_seed_search.py --seed N (several N);
+//         python3 scripts/aggregate_survivors.py <round dirs> --out agg.csv;
+//         python3 scripts/render_honest_seeds.py agg.csv --min-mc 50 --out-rs seeds.rs
+const PUBLIC_COPY_SOURCE_SEEDS: [PublicCopySourceSeed; 9] = [
+    PublicCopySourceSeed {
+        name: "AVAX Mean Reversion 1",
+        symbol: "AVAXUSDT",
+        broker: "binance_spot",
+        description: "Mean Reversion on AVAXUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +2.6%/seg, alpha vs buy-and-hold +20.0%. Full ~4.25y backtest: +21.41% / 6.8% max DD / Sharpe 0.75. MC 1y: 55.9% profit probability.",
+        strategy_mode: "mean_reversion",
+        quantity: 33.0,
+        ema_short_period: 37,
+        ema_long_period: 86,
+        bollinger_period: 17,
+        signal_period: 9,
+        tenkan_period: 12,
+        kijun_period: 21,
+        senkou_span_b_period: 40,
+        ema_exponent: 2.3832,
+        bollinger_exponent: 1.1217,
+        macd_exponent: 1.091,
+        rsi_exponent: 1.6236,
+        vwap_exponent: 2.3937,
+        ichimoku_exponent: 1.0628,
+        threshold: 0.5596,
+        sensitivity_buy: 0.5352,
+        sensitivity_sell: 1.6945,
+        buying_exponent: 1.8626,
+        selling_exponent: 4.2633,
+        adx_filter_min: 33.3925,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 37.9244,
+        stats: BacktestStats {
+            return_pct: 21.41,
+            monthly_return_pct: 0.38,
+            max_drawdown_pct: 6.80,
+            sharpe: 0.75,
+            win_rate_pct: 24.24,
+            trade_events: 198,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 55.9,
+            mc_p05: 7572.58,
+            mc_median_ending: 10270.70,
+            mc_avg_ending: 10450.39,
+            mc_p95: 14074.69,
+            mc_std_dev: 1995.94,
+            mc_best: 17844.76,
+            mc_worst: 5935.93,
+            mc_max_drawdown_pct: 47.87,
+            mc_sharpe: 21.12,
+            wf_robustness_score: 44.1,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-    PublicCopySourceSeed::from_recipe(
-        "Kraken Cross Signal",
-        "XBTUSD",
-        "kraken",
-        "Kraken BTC adaptive — same recipe as Momentum Relay on a different broker. 2y: +71.1% (2.26%/mo) / 16.7% DD. MC 1y: 90% profit probability.",
-        1,
-        MEAN_REV_DOGE,
-        BacktestStats {
-            return_pct: 71.10, monthly_return_pct: 2.263,
-            max_drawdown_pct: 16.71, sharpe: 1.458,
-            win_rate_pct: 29.85, trade_events: 670,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 90.20,
-            mc_p05: 9482.97, mc_median_ending: 12916.80, mc_avg_ending: 13052.00,
-            mc_p95: 17331.93, mc_std_dev: 2434.27,
-            mc_best: 21678.87, mc_worst: 6800.09,
-            mc_max_drawdown_pct: 35.43, mc_sharpe: 117.346,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "DOGE Trend Follow 1",
+        symbol: "DOGEUSDT",
+        broker: "binance_spot",
+        description: "Trend Follow on DOGEUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +23.5%/seg, alpha vs buy-and-hold +28.1%. Full ~4.25y backtest: +63.24% / 11.3% max DD / Sharpe 1.10. MC 1y: 68.9% profit probability.",
+        strategy_mode: "trend_follow",
+        quantity: 1000.0,
+        ema_short_period: 37,
+        ema_long_period: 111,
+        bollinger_period: 26,
+        signal_period: 39,
+        tenkan_period: 8,
+        kijun_period: 20,
+        senkou_span_b_period: 63,
+        ema_exponent: 1.159,
+        bollinger_exponent: 1.2138,
+        macd_exponent: 1.8331,
+        rsi_exponent: 1.6531,
+        vwap_exponent: 1.7847,
+        ichimoku_exponent: 1.1479,
+        threshold: 0.3379,
+        sensitivity_buy: 0.4043,
+        sensitivity_sell: 1.2177,
+        buying_exponent: 0.6331,
+        selling_exponent: 3.1354,
+        adx_filter_min: 0.0,
+        adx_filter_max: 52.9547,
+        regime_adx_threshold: 15.5148,
+        stats: BacktestStats {
+            return_pct: 63.24,
+            monthly_return_pct: 0.97,
+            max_drawdown_pct: 11.33,
+            sharpe: 1.10,
+            win_rate_pct: 25.67,
+            trade_events: 3600,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 68.9,
+            mc_p05: 8094.52,
+            mc_median_ending: 10997.96,
+            mc_avg_ending: 11144.18,
+            mc_p95: 14846.12,
+            mc_std_dev: 2102.61,
+            mc_best: 18935.20,
+            mc_worst: 6337.12,
+            mc_max_drawdown_pct: 42.91,
+            mc_sharpe: 50.93,
+            wf_robustness_score: 77.6,
+            wf_verdict: "ROBUST",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-    PublicCopySourceSeed::from_recipe(
-        "Polkadot Conviction",
-        "DOTUSDT",
-        "binance_spot",
-        "DOT mean-reversion bot. 2y backtest: +15.5% (0.60%/mo) / 68.8% DD / Sharpe 0.48. Strategy-aware MC 1y: 60% profit probability — lowest-edge preset in the catalog.",
-        30000,
-        TREND_FOLLOW_BTC,
-        BacktestStats {
-            return_pct: 15.52, monthly_return_pct: 0.603,
-            max_drawdown_pct: 68.76, sharpe: 0.478,
-            win_rate_pct: 31.12, trade_events: 466,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 60.30,
-            mc_p05: 7735.15, mc_median_ending: 10519.34, mc_avg_ending: 10707.57,
-            mc_p95: 14261.13, mc_std_dev: 2048.62,
-            mc_best: 21887.02, mc_worst: 5703.43,
-            mc_max_drawdown_pct: 46.49, mc_sharpe: 32.327,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "DOGE Adaptive 2",
+        symbol: "DOGEUSDT",
+        broker: "binance_spot",
+        description: "Adaptive on DOGEUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +21.6%/seg, alpha vs buy-and-hold +26.1%. Full ~4.25y backtest: +59.80% / 13.8% max DD / Sharpe 1.03. MC 1y: 72.2% profit probability.",
+        strategy_mode: "adaptive",
+        quantity: 1000.0,
+        ema_short_period: 29,
+        ema_long_period: 106,
+        bollinger_period: 50,
+        signal_period: 37,
+        tenkan_period: 14,
+        kijun_period: 30,
+        senkou_span_b_period: 44,
+        ema_exponent: 1.3252,
+        bollinger_exponent: 1.9667,
+        macd_exponent: 1.9067,
+        rsi_exponent: 1.4355,
+        vwap_exponent: 1.4004,
+        ichimoku_exponent: 1.9943,
+        threshold: 0.3082,
+        sensitivity_buy: 0.6295,
+        sensitivity_sell: 1.6226,
+        buying_exponent: 1.9434,
+        selling_exponent: 4.4795,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 14.3735,
+        stats: BacktestStats {
+            return_pct: 59.80,
+            monthly_return_pct: 0.92,
+            max_drawdown_pct: 13.75,
+            sharpe: 1.03,
+            win_rate_pct: 24.89,
+            trade_events: 4174,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 72.2,
+            mc_p05: 8386.17,
+            mc_median_ending: 11000.61,
+            mc_avg_ending: 11218.79,
+            mc_p95: 15087.51,
+            mc_std_dev: 2066.23,
+            mc_best: 21004.42,
+            mc_worst: 5698.32,
+            mc_max_drawdown_pct: 47.73,
+            mc_sharpe: 55.21,
+            wf_robustness_score: 74.5,
+            wf_verdict: "ROBUST",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-    PublicCopySourceSeed::from_recipe(
-        "Cardano Steady Trend",
-        "ADAUSDT",
-        "binance_spot",
-        "ADA mean-reversion bot. 2y backtest: +148.1% (3.86%/mo) / 64.4% DD / Sharpe 0.97. Strategy-aware MC 1y: 76% profit probability.",
-        500000,
-        TREND_FOLLOW_BTC,
-        BacktestStats {
-            return_pct: 148.10, monthly_return_pct: 3.859,
-            max_drawdown_pct: 64.38, sharpe: 0.970,
-            win_rate_pct: 32.79, trade_events: 552,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 75.50,
-            mc_p05: 6392.12, mc_median_ending: 14022.04, mc_avg_ending: 15378.52,
-            mc_p95: 29293.52, mc_std_dev: 7304.02,
-            mc_best: 51868.16, mc_worst: 2742.37,
-            mc_max_drawdown_pct: 74.31, mc_sharpe: 68.921,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "DOGE Mean Reversion 3",
+        symbol: "DOGEUSDT",
+        broker: "binance_spot",
+        description: "Mean Reversion on DOGEUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +27.0%/seg, alpha vs buy-and-hold +31.6%. Full ~4.25y backtest: +54.37% / 12.9% max DD / Sharpe 0.98. MC 1y: 65.7% profit probability.",
+        strategy_mode: "mean_reversion",
+        quantity: 1000.0,
+        ema_short_period: 38,
+        ema_long_period: 110,
+        bollinger_period: 19,
+        signal_period: 36,
+        tenkan_period: 8,
+        kijun_period: 25,
+        senkou_span_b_period: 77,
+        ema_exponent: 1.9266,
+        bollinger_exponent: 1.1186,
+        macd_exponent: 1.9985,
+        rsi_exponent: 1.0121,
+        vwap_exponent: 1.1705,
+        ichimoku_exponent: 1.0746,
+        threshold: 0.3159,
+        sensitivity_buy: 0.6995,
+        sensitivity_sell: 1.6646,
+        buying_exponent: 2.3361,
+        selling_exponent: 2.619,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 35.9946,
+        stats: BacktestStats {
+            return_pct: 54.37,
+            monthly_return_pct: 0.85,
+            max_drawdown_pct: 12.87,
+            sharpe: 0.98,
+            win_rate_pct: 26.56,
+            trade_events: 4130,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 65.7,
+            mc_p05: 7823.69,
+            mc_median_ending: 10736.74,
+            mc_avg_ending: 10947.19,
+            mc_p95: 14612.20,
+            mc_std_dev: 2078.42,
+            mc_best: 19985.59,
+            mc_worst: 6160.53,
+            mc_max_drawdown_pct: 43.53,
+            mc_sharpe: 42.65,
+            wf_robustness_score: 80.0,
+            wf_verdict: "ROBUST",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-
-    // === ETH trend-follow lineage (ADAPTIVE_ETH archetype). ===
-    PublicCopySourceSeed::from_recipe(
-        "Mean Reversion Desk",
-        "ETHUSDT",
-        "binance_spot",
-        "ETH trend-follow bot. 2y backtest: +135.2% (3.63%/mo) / 36.9% DD / Sharpe 1.19. Strategy-aware MC 1y: 86% profit probability.",
-        50,
-        ADAPTIVE_ETH,
-        BacktestStats {
-            return_pct: 135.20, monthly_return_pct: 3.628,
-            max_drawdown_pct: 36.87, sharpe: 1.185,
-            win_rate_pct: 37.32, trade_events: 828,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 86.00,
-            mc_p05: 8180.48, mc_median_ending: 14415.80, mc_avg_ending: 15356.99,
-            mc_p95: 25212.48, mc_std_dev: 5419.60,
-            mc_best: 45977.88, mc_worst: 4985.66,
-            mc_max_drawdown_pct: 63.26, mc_sharpe: 92.514,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "LINK Trend Follow 1",
+        symbol: "LINKUSDT",
+        broker: "binance_spot",
+        description: "Trend Follow on LINKUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +9.2%/seg, alpha vs buy-and-hold +4.0%. Full ~4.25y backtest: +94.28% / 23.7% max DD / Sharpe 0.80. MC 1y: 76.3% profit probability.",
+        strategy_mode: "trend_follow",
+        quantity: 34.0,
+        ema_short_period: 13,
+        ema_long_period: 128,
+        bollinger_period: 28,
+        signal_period: 36,
+        tenkan_period: 8,
+        kijun_period: 37,
+        senkou_span_b_period: 54,
+        ema_exponent: 2.2028,
+        bollinger_exponent: 1.0709,
+        macd_exponent: 1.1463,
+        rsi_exponent: 1.3565,
+        vwap_exponent: 1.1059,
+        ichimoku_exponent: 1.8694,
+        threshold: 0.6387,
+        sensitivity_buy: 0.69,
+        sensitivity_sell: 1.0316,
+        buying_exponent: 1.1691,
+        selling_exponent: 4.4896,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 23.8566,
+        stats: BacktestStats {
+            return_pct: 94.28,
+            monthly_return_pct: 1.31,
+            max_drawdown_pct: 23.71,
+            sharpe: 0.80,
+            win_rate_pct: 28.38,
+            trade_events: 800,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 76.3,
+            mc_p05: 8507.38,
+            mc_median_ending: 11519.92,
+            mc_avg_ending: 11736.95,
+            mc_p95: 15776.87,
+            mc_std_dev: 2280.65,
+            mc_best: 21135.85,
+            mc_worst: 6357.79,
+            mc_max_drawdown_pct: 41.30,
+            mc_sharpe: 71.28,
+            wf_robustness_score: 54.8,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-    PublicCopySourceSeed::from_recipe(
-        "Breakout Atlas",
-        "SOLUSDT",
-        "binance_spot",
-        "SOL adaptive bot — strongest absolute return + Sharpe in the preset catalog. 2y backtest: +430.9% (7.20%/mo) / 32.5% DD / Sharpe 1.76. Strategy-aware MC 1y: 94% profit probability.",
-        2000,
-        MEAN_REV_DOGE,
-        BacktestStats {
-            return_pct: 430.93, monthly_return_pct: 7.204,
-            max_drawdown_pct: 32.48, sharpe: 1.761,
-            win_rate_pct: 39.21, trade_events: 862,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 93.60,
-            mc_p05: 9500.24, mc_median_ending: 20109.45, mc_avg_ending: 22781.32,
-            mc_p95: 44014.38, mc_std_dev: 11098.02,
-            mc_best: 92101.16, mc_worst: 4381.72,
-            mc_max_drawdown_pct: 66.93, mc_sharpe: 107.791,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "LINK Mean Reversion 2",
+        symbol: "LINKUSDT",
+        broker: "binance_spot",
+        description: "Mean Reversion on LINKUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +5.4%/seg, alpha vs buy-and-hold +0.2%. Full ~4.25y backtest: +31.91% / 14.0% max DD / Sharpe 0.50. MC 1y: 58.5% profit probability.",
+        strategy_mode: "mean_reversion",
+        quantity: 34.0,
+        ema_short_period: 35,
+        ema_long_period: 184,
+        bollinger_period: 15,
+        signal_period: 25,
+        tenkan_period: 8,
+        kijun_period: 35,
+        senkou_span_b_period: 45,
+        ema_exponent: 2.4521,
+        bollinger_exponent: 1.8677,
+        macd_exponent: 1.5898,
+        rsi_exponent: 1.6514,
+        vwap_exponent: 1.7443,
+        ichimoku_exponent: 1.3688,
+        threshold: 0.4539,
+        sensitivity_buy: 0.8264,
+        sensitivity_sell: 1.6233,
+        buying_exponent: 2.0624,
+        selling_exponent: 4.4637,
+        adx_filter_min: 0.0,
+        adx_filter_max: 32.0937,
+        regime_adx_threshold: 23.7765,
+        stats: BacktestStats {
+            return_pct: 31.91,
+            monthly_return_pct: 0.54,
+            max_drawdown_pct: 13.96,
+            sharpe: 0.50,
+            win_rate_pct: 24.48,
+            trade_events: 1258,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 58.5,
+            mc_p05: 7756.11,
+            mc_median_ending: 10460.59,
+            mc_avg_ending: 10706.31,
+            mc_p95: 14647.00,
+            mc_std_dev: 2172.00,
+            mc_best: 20890.97,
+            mc_worst: 5631.04,
+            mc_max_drawdown_pct: 46.10,
+            mc_sharpe: 30.44,
+            wf_robustness_score: 48.7,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-
-    // === DOGE adaptive lineage (MEAN_REV_DOGE archetype). ===
-    PublicCopySourceSeed::from_recipe(
-        "Pyramid Alpha",
-        "DOGEUSDT",
-        "binance_spot",
-        "DOGE adaptive bot. 2y backtest: +372.5% (6.68%/mo) / 63.2% DD / Sharpe 1.35. Strategy-aware MC 1y: 84% profit probability.",
-        1000000,
-        MEAN_REV_DOGE,
-        BacktestStats {
-            return_pct: 372.51, monthly_return_pct: 6.684,
-            max_drawdown_pct: 63.17, sharpe: 1.349,
-            win_rate_pct: 40.67, trade_events: 659,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 83.50,
-            mc_p05: 7012.49, mc_median_ending: 18408.22, mc_avg_ending: 21547.09,
-            mc_p95: 47064.71, mc_std_dev: 13800.10,
-            mc_best: 157368.06, mc_worst: 2563.60,
-            mc_max_drawdown_pct: 82.02, mc_sharpe: 78.315,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "SOL Adaptive 1",
+        symbol: "SOLUSDT",
+        broker: "binance_spot",
+        description: "Adaptive on SOLUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +2.2%/seg, alpha vs buy-and-hold +10.8%. Full ~4.25y backtest: +30.66% / 6.0% max DD / Sharpe 1.12. MC 1y: 59.1% profit probability.",
+        strategy_mode: "adaptive",
+        quantity: 2.0,
+        ema_short_period: 9,
+        ema_long_period: 113,
+        bollinger_period: 18,
+        signal_period: 8,
+        tenkan_period: 13,
+        kijun_period: 35,
+        senkou_span_b_period: 44,
+        ema_exponent: 1.094,
+        bollinger_exponent: 1.7888,
+        macd_exponent: 1.0723,
+        rsi_exponent: 1.1764,
+        vwap_exponent: 1.0469,
+        ichimoku_exponent: 1.4296,
+        threshold: 0.6271,
+        sensitivity_buy: 0.5895,
+        sensitivity_sell: 0.8942,
+        buying_exponent: 2.3694,
+        selling_exponent: 1.7826,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 21.6931,
+        stats: BacktestStats {
+            return_pct: 30.66,
+            monthly_return_pct: 0.53,
+            max_drawdown_pct: 6.03,
+            sharpe: 1.12,
+            win_rate_pct: 33.83,
+            trade_events: 269,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 59.1,
+            mc_p05: 7567.12,
+            mc_median_ending: 10499.43,
+            mc_avg_ending: 10715.99,
+            mc_p95: 14529.93,
+            mc_std_dev: 2134.87,
+            mc_best: 19872.55,
+            mc_worst: 6107.76,
+            mc_max_drawdown_pct: 44.05,
+            mc_sharpe: 31.39,
+            wf_robustness_score: 43.5,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
-    PublicCopySourceSeed::from_recipe(
-        "Rapid Scalp Engine",
-        "BNBUSDT",
-        "binance_spot",
-        "BNB adaptive bot — DOGE recipe on BNB. 2y backtest: +148.9% (3.87%/mo) / 41.4% DD / Sharpe 1.17. Strategy-aware MC 1y: 82% profit probability.",
-        200,
-        MEAN_REV_DOGE,
-        BacktestStats {
-            return_pct: 148.93, monthly_return_pct: 3.873,
-            max_drawdown_pct: 41.38, sharpe: 1.167,
-            win_rate_pct: 30.62, trade_events: 627,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
-            mc_profit_probability: 82.30,
-            mc_p05: 7359.19, mc_median_ending: 14761.89, mc_avg_ending: 15812.55,
-            mc_p95: 28187.76, mc_std_dev: 6491.31,
-            mc_best: 44561.32, mc_worst: 4402.11,
-            mc_max_drawdown_pct: 65.79, mc_sharpe: 85.195,
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "SOL Adaptive 2",
+        symbol: "SOLUSDT",
+        broker: "binance_spot",
+        description: "Adaptive on SOLUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +0.8%/seg, alpha vs buy-and-hold +9.4%. Full ~4.25y backtest: +7.59% / 1.6% max DD / Sharpe 1.03. MC 1y: 51.2% profit probability.",
+        strategy_mode: "adaptive",
+        quantity: 2.0,
+        ema_short_period: 30,
+        ema_long_period: 168,
+        bollinger_period: 35,
+        signal_period: 7,
+        tenkan_period: 10,
+        kijun_period: 33,
+        senkou_span_b_period: 66,
+        ema_exponent: 1.6776,
+        bollinger_exponent: 1.808,
+        macd_exponent: 1.0371,
+        rsi_exponent: 1.3682,
+        vwap_exponent: 2.0392,
+        ichimoku_exponent: 1.8276,
+        threshold: 0.6651,
+        sensitivity_buy: 0.6846,
+        sensitivity_sell: 1.5093,
+        buying_exponent: 0.5743,
+        selling_exponent: 2.2566,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 33.3653,
+        stats: BacktestStats {
+            return_pct: 7.59,
+            monthly_return_pct: 0.14,
+            max_drawdown_pct: 1.60,
+            sharpe: 1.03,
+            win_rate_pct: 27.78,
+            trade_events: 72,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 51.2,
+            mc_p05: 7448.99,
+            mc_median_ending: 10053.33,
+            mc_avg_ending: 10226.01,
+            mc_p95: 13551.28,
+            mc_std_dev: 1874.86,
+            mc_best: 16435.79,
+            mc_worst: 5595.61,
+            mc_max_drawdown_pct: 49.85,
+            mc_sharpe: 11.28,
+            wf_robustness_score: 41.3,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
         },
-    ),
+        regime_filter: None,
+    },
+    PublicCopySourceSeed {
+        name: "SOL Mean Reversion 3",
+        symbol: "SOLUSDT",
+        broker: "binance_spot",
+        description: "Mean Reversion on SOLUSDT, selected by out-of-sample walk-forward — the optimizer never saw the last 3 segments (~17mo). Holdout: 2/3 segments positive, avg +0.7%/seg, alpha vs buy-and-hold +9.3%. Full ~4.25y backtest: +5.20% / 2.2% max DD / Sharpe 0.84. MC 1y: 48.4% profit probability.",
+        strategy_mode: "mean_reversion",
+        quantity: 2.0,
+        ema_short_period: 22,
+        ema_long_period: 180,
+        bollinger_period: 48,
+        signal_period: 12,
+        tenkan_period: 10,
+        kijun_period: 28,
+        senkou_span_b_period: 44,
+        ema_exponent: 1.5106,
+        bollinger_exponent: 1.2955,
+        macd_exponent: 1.0902,
+        rsi_exponent: 1.6771,
+        vwap_exponent: 2.0556,
+        ichimoku_exponent: 1.4008,
+        threshold: 0.4052,
+        sensitivity_buy: 0.473,
+        sensitivity_sell: 1.5641,
+        buying_exponent: 0.7908,
+        selling_exponent: 2.9888,
+        adx_filter_min: 0.0,
+        adx_filter_max: 0.0,
+        regime_adx_threshold: 20.6125,
+        stats: BacktestStats {
+            return_pct: 5.20,
+            monthly_return_pct: 0.10,
+            max_drawdown_pct: 2.22,
+            sharpe: 0.84,
+            win_rate_pct: 28.22,
+            trade_events: 287,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
+            mc_profit_probability: 48.4,
+            mc_p05: 7318.76,
+            mc_median_ending: 9920.45,
+            mc_avg_ending: 10089.93,
+            mc_p95: 13582.75,
+            mc_std_dev: 1929.61,
+            mc_best: 19457.16,
+            mc_worst: 5341.63,
+            mc_max_drawdown_pct: 51.33,
+            mc_sharpe: 4.36,
+            wf_robustness_score: 41.1,
+            wf_verdict: "MARGINAL",
+            wf_positive_periods: 2,
+            wf_total_periods: 3,
+        },
+        regime_filter: None,
+    },
 ];
 
 #[derive(DeserializeRow)]
@@ -746,19 +996,31 @@ pub async fn follow_public_copy_trading_source(
         symbol: source_seed.symbol,
         broker: source_seed.broker,
         description: Box::leak(description.into_boxed_str()),
+        strategy_mode: source_seed.strategy_mode,
+        quantity: source_seed.quantity,
         ema_short_period: source_seed.ema_short_period,
         ema_long_period: source_seed.ema_long_period,
-        threshold_bp: source_seed.threshold_bp,
-        quantity_millis: source_seed.quantity_millis,
-        strategy_mode: source_seed.strategy_mode,
-        buying_exponent_bp: source_seed.buying_exponent_bp,
+        bollinger_period: source_seed.bollinger_period,
+        signal_period: source_seed.signal_period,
+        tenkan_period: source_seed.tenkan_period,
+        kijun_period: source_seed.kijun_period,
+        senkou_span_b_period: source_seed.senkou_span_b_period,
+        ema_exponent: source_seed.ema_exponent,
+        bollinger_exponent: source_seed.bollinger_exponent,
+        macd_exponent: source_seed.macd_exponent,
+        rsi_exponent: source_seed.rsi_exponent,
+        vwap_exponent: source_seed.vwap_exponent,
+        ichimoku_exponent: source_seed.ichimoku_exponent,
+        threshold: source_seed.threshold,
+        sensitivity_buy: source_seed.sensitivity_buy,
+        sensitivity_sell: source_seed.sensitivity_sell,
+        buying_exponent: source_seed.buying_exponent,
+        selling_exponent: source_seed.selling_exponent,
         adx_filter_min: source_seed.adx_filter_min,
         adx_filter_max: source_seed.adx_filter_max,
         regime_adx_threshold: source_seed.regime_adx_threshold,
-        sensitivity_buy_bp: source_seed.sensitivity_buy_bp,
-        sensitivity_sell_bp: source_seed.sensitivity_sell_bp,
-        selling_exponent_bp: source_seed.selling_exponent_bp,
         stats: source_seed.stats,
+        regime_filter: source_seed.regime_filter,
     };
     let target_bot_id = match insert_seed_bot(&app_state, user_id, &per_source_seed).await {
         Ok(id) => {
@@ -1587,6 +1849,20 @@ pub async fn ensure_public_copy_source_bots(
                 mc_worst: seed.stats.mc_worst,
                 mc_max_drawdown_pct: seed.stats.mc_max_drawdown_pct,
                 mc_sharpe: seed.stats.mc_sharpe,
+                wf_robustness_score: seed.stats.wf_robustness_score,
+                wf_verdict: seed.stats.wf_verdict.to_string(),
+                wf_positive_periods: seed.stats.wf_positive_periods,
+                wf_total_periods: seed.stats.wf_total_periods,
+                regime_filter_enabled: seed.regime_filter.is_some(),
+                regime_hysteresis_days: seed.regime_filter.map(|r| r.hysteresis_days),
+                regime_adx_trending_threshold: seed.regime_filter
+                    .map(|r| (r.adx_trending_threshold_bp as f64) / 10.0),
+                regime_vol_high_threshold: seed.regime_filter
+                    .map(|r| (r.vol_high_threshold_bp as f64) / 100.0),
+                regime_trade_bull_trending: seed.regime_filter.map(|r| r.trade_bull_trending),
+                regime_trade_bear_trending: seed.regime_filter.map(|r| r.trade_bear_trending),
+                regime_trade_choppy_low_vol: seed.regime_filter.map(|r| r.trade_choppy_low_vol),
+                regime_trade_choppy_high_vol: seed.regime_filter.map(|r| r.trade_choppy_high_vol),
             });
         }
     }
@@ -1640,47 +1916,51 @@ async fn find_or_create_default_copy_bot(
         return Ok((existing.bot_id, false));
     }
 
-    // Default-bot template — uses the BTC trend-follow winner from the
-    // optimizer sweep so a fresh "Copy Trading Starter" inherits a working
-    // configuration out of the box.
+    // Default-bot template — mirrors the top catalog winner (Solana Adaptive
+    // Edge) so a fresh "Copy Trading Starter" inherits a validated config.
     static DEFAULT_STARTER_SEED: PublicCopySourceSeed = PublicCopySourceSeed {
         name: "Copy Trading Starter",
-        symbol: "BTCUSDT",
+        symbol: "SOLUSDT",
         broker: "binance_spot",
-        description: "Default starter bot — BTC adaptive (DOGE-style unifying recipe).",
-        ema_short_period: 24,
-        ema_long_period: 168,
-        threshold_bp: 50,
-        quantity_millis: 1,
+        description: "Default starter bot — SOL adaptive (top catalog winner, post-bugfix sweep).",
         strategy_mode: "adaptive",
-        buying_exponent_bp: 88,
-        adx_filter_min: 10,
-        adx_filter_max: 30,
-        regime_adx_threshold: 23,
-        sensitivity_buy_bp: 120,
-        sensitivity_sell_bp: 40,
-        selling_exponent_bp: 196,
-        // Mirrors Momentum Relay's $10k validated stats — strategy-aware MC, 1y horizon.
+        quantity: 2.0,
+        ema_short_period: 14,
+        ema_long_period: 168,
+        bollinger_period: 49,
+        signal_period: 35,
+        tenkan_period: 14,
+        kijun_period: 28,
+        senkou_span_b_period: 57,
+        ema_exponent: 1.3659,
+        bollinger_exponent: 1.8741,
+        macd_exponent: 1.6453,
+        rsi_exponent: 1.5466,
+        vwap_exponent: 2.2978,
+        ichimoku_exponent: 1.451,
+        threshold: 0.3031,
+        sensitivity_buy: 0.8389,
+        sensitivity_sell: 0.8428,
+        buying_exponent: 2.0315,
+        selling_exponent: 1.2922,
+        adx_filter_min: 5.7384,
+        adx_filter_max: 45.6595,
+        regime_adx_threshold: 26.5421,
         stats: BacktestStats {
-            return_pct: 71.10,
-            monthly_return_pct: 2.263,
-            max_drawdown_pct: 16.71,
-            sharpe: 1.458,
-            win_rate_pct: 29.85,
-            trade_events: 670,
-            mc_iterations: 1000,
-            mc_horizon_steps: 8760,
-            mc_profit_probability: 90.90,
-            mc_p05: 9458.81,
-            mc_median_ending: 12749.64,
-            mc_avg_ending: 12968.62,
-            mc_p95: 17129.36,
-            mc_std_dev: 2379.78,
-            mc_best: 23546.58,
-            mc_worst: 7014.97,
-            mc_max_drawdown_pct: 37.42,
-            mc_sharpe: 116.753,
+            return_pct: 31.25, monthly_return_pct: 1.1395,
+            max_drawdown_pct: 41.82, sharpe: 0.529,
+            win_rate_pct: 32.52, trade_events: 2165,
+            mc_iterations: 1000, mc_horizon_steps: 8760,
+            mc_profit_probability: 66.9,
+            mc_p05: 7240.32, mc_median_ending: 11338.22,
+            mc_avg_ending: 11596.48, mc_p95: 17066.65,
+            mc_std_dev: 3038.33,
+            mc_best: 24986.65, mc_worst: 4899.60,
+            mc_max_drawdown_pct: 56.35, mc_sharpe: 49.179,
+            wf_robustness_score: 0.0, wf_verdict: "",
+            wf_positive_periods: 0, wf_total_periods: 0,
         },
+        regime_filter: None,
     };
     let bot_id = insert_seed_bot(app_state, user_id, &DEFAULT_STARTER_SEED).await?;
 
@@ -1701,20 +1981,30 @@ async fn insert_seed_bot(
         "rsi_period": 14,
         "macd_fast": seed.ema_short_period,
         "macd_slow": seed.ema_long_period,
-        "macd_signal": (seed.ema_long_period / 5).max(9),
+        "macd_signal": seed.signal_period,
         "adx_period": 14,
         "bollinger_stddev": 2.0,
-        "buying_exponent": (seed.buying_exponent_bp as f64) / 100.0,
+        "buying_exponent": seed.buying_exponent,
         "strategy_mode": seed.strategy_mode,
     });
-    if seed.adx_filter_min > 0 {
-        ic["adx_filter_min"] = serde_json::json!(seed.adx_filter_min as f64);
+    if seed.adx_filter_min > 0.0 {
+        ic["adx_filter_min"] = serde_json::json!(seed.adx_filter_min);
     }
-    if seed.adx_filter_max > 0 {
-        ic["adx_filter_max"] = serde_json::json!(seed.adx_filter_max as f64);
+    if seed.adx_filter_max > 0.0 {
+        ic["adx_filter_max"] = serde_json::json!(seed.adx_filter_max);
     }
-    if seed.regime_adx_threshold > 0 {
-        ic["regime_adx_threshold"] = serde_json::json!(seed.regime_adx_threshold as f64);
+    if seed.regime_adx_threshold > 0.0 {
+        ic["regime_adx_threshold"] = serde_json::json!(seed.regime_adx_threshold);
+    }
+    // Catalog seeds that ship with a regime filter (e.g. "Confirmed Bull —
+    // ETH") fold it into the indicator_config JSON blob so the persisted
+    // bot row carries it through to backtest/MC/walk-forward via
+    // `build_runner_config_from_bot_object`. Without this splice the user's
+    // followed-source bot would silently disable the regime gating that the
+    // seed's advertised backtest numbers depend on.
+    if let Some(rf) = seed.regime_filter {
+        ic["regime_filter"] = serde_json::to_value(rf.to_runtime())
+            .unwrap_or(serde_json::Value::Null);
     }
     let indicator_config_json = serde_json::to_string(&ic).ok();
     let indicator_config: Option<&str> = indicator_config_json.as_deref();
@@ -1722,8 +2012,10 @@ async fn insert_seed_bot(
     let name = seed.name;
     let symbol = seed.symbol;
     let broker = seed.broker;
-    let ema_short_period = seed.ema_short_period;
-    let ema_long_period = seed.ema_long_period;
+    let f64_to_decimal = |v: f64| -> Result<scylla::value::CqlDecimal, StatusCode> {
+        let d = Decimal::from_f64_retain(v).ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        to_cassandra_decimal(&d).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    };
     let params = InsertTradingBotParams {
         id: bot_id,
         user_id,
@@ -1737,18 +2029,10 @@ async fn insert_seed_bot(
         only_best_signal: false,
         is_minimal: true,
         simulation_mode: true,
-        // Sensitivity + threshold + exponents per-seed (set by the optimizer
-        // sweep). Threshold uses the normalised gate (threshold_bp/100 →
-        // 0.51 etc). Signal-driven exits — SL/TP all zero because the
-        // points engine relies on flipping sides; fixed stops cut winners.
-        sensitivity_buy: to_cassandra_decimal(&Decimal::new(seed.sensitivity_buy_bp, 2))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        sensitivity_sell: to_cassandra_decimal(&Decimal::new(seed.sensitivity_sell_bp, 2))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        threshold: to_cassandra_decimal(&Decimal::new(seed.threshold_bp, 2))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        quantity: to_cassandra_decimal(&Decimal::new(seed.quantity_millis, 3))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_buy: f64_to_decimal(seed.sensitivity_buy)?,
+        sensitivity_sell: f64_to_decimal(seed.sensitivity_sell)?,
+        threshold: f64_to_decimal(seed.threshold)?,
+        quantity: f64_to_decimal(seed.quantity)?,
         position_sizing_mode: "fixed_quantity",
         balance_allocation_pct: None,
         risk_per_trade_pct: None,
@@ -1762,26 +2046,21 @@ async fn insert_seed_bot(
         take_profit_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ema_short_period,
-        ema_long_period,
-        // Other indicator periods scale with the EMA window to keep the
-        // strategy internally consistent. Anchor on ema_long: ~25% for the
-        // Bollinger window, ~20% for MACD signal, classical Ichimoku ratios
-        // for tenkan/kijun/senkou/chikou.
-        bollinger_period: (ema_long_period / 4).max(20),
-        signal_period: (ema_long_period / 5).max(9),
-        tenkan_period: (ema_long_period * 9 / 89).max(9),
-        kijun_period: (ema_long_period * 26 / 89).max(20),
-        senkou_span_b_period: (ema_long_period * 52 / 89).max(40),
-        chikou_span_period: (ema_long_period * 26 / 89).max(20),
-        ema_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        vwap_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        selling_exponent: to_cassandra_decimal(&Decimal::new(seed.selling_exponent_bp, 2))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ema_short_period: seed.ema_short_period,
+        ema_long_period: seed.ema_long_period,
+        bollinger_period: seed.bollinger_period,
+        signal_period: seed.signal_period,
+        tenkan_period: seed.tenkan_period,
+        kijun_period: seed.kijun_period,
+        senkou_span_b_period: seed.senkou_span_b_period,
+        chikou_span_period: seed.kijun_period,
+        ema_exponent: f64_to_decimal(seed.ema_exponent)?,
+        bollinger_exponent: f64_to_decimal(seed.bollinger_exponent)?,
+        macd_exponent: f64_to_decimal(seed.macd_exponent)?,
+        rsi_exponent: f64_to_decimal(seed.rsi_exponent)?,
+        vwap_exponent: f64_to_decimal(seed.vwap_exponent)?,
+        ichimoku_exponent: f64_to_decimal(seed.ichimoku_exponent)?,
+        selling_exponent: f64_to_decimal(seed.selling_exponent)?,
         api_key_encrypted: None,
         secret_key_encrypted: None,
         passphrase_encrypted: None,

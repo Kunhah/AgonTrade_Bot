@@ -28,13 +28,21 @@ ENV CARGO_INCREMENTAL=${CARGO_INCREMENTAL} \
     CARGO_PROFILE_RELEASE_DEBUG=0 \
     CARGO_PROFILE_RELEASE_STRIP=symbols
 
-# Install system dependencies
+# Install system dependencies.
+# libxmlsec1-dev + libclang-dev are required by the `samael` crate (SAML
+# 2.0 SSO): samael's build script shells out to xmlsec1-config for cflags
+# and uses bindgen (which needs libclang) to generate FFI bindings.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     pkg-config \
     protobuf-compiler \
     ca-certificates \
     binutils \
+    libxmlsec1-dev \
+    libxmlsec1-openssl \
+    libxml2-dev \
+    libclang-dev \
+    clang \
  && update-ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
@@ -96,6 +104,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     python3 \
     python3-requests \
+    libxmlsec1-openssl \
  && update-ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 

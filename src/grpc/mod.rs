@@ -11,14 +11,20 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use std::collections::HashMap;
+
 use crate::api::AppState;
 use crate::brokers::factory::BrokerFactory;
 use crate::brokers::traits::BrokerType;
 use crate::security::auth::{validate_access_token, Claims};
+use crate::security::vault::VaultService;
 
 pub mod epochalquant_bot {
     tonic::include_proto!("epochalquant.bot");
 }
+
+pub mod trading;
+pub use trading::trading_grpc_service;
 
 use epochalquant_bot::bot_service_server::{BotService, BotServiceServer};
 use epochalquant_bot::{
@@ -54,7 +60,7 @@ impl BotGrpcService {
         }
     }
 
-    fn extract_token(metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
+    pub(crate) fn extract_token(metadata: &tonic::metadata::MetadataMap) -> Result<String, Status> {
         if let Some(raw) = metadata.get("authorization").and_then(|value| value.to_str().ok()) {
             let token = raw.strip_prefix("Bearer ").unwrap_or(raw);
             if !token.is_empty() {
@@ -70,6 +76,26 @@ impl BotGrpcService {
             }
         }
 
+        // Surface auth-source diagnostic so we can tell whether the browser is
+        // omitting cookies (CORS / SameSite / cross-origin) or sending them with
+        // an unexpected name. Logs only the presence of headers, never values.
+        let has_auth = metadata.get("authorization").is_some();
+        let has_cookie = metadata.get("cookie").is_some();
+        let cookie_names: Vec<String> = metadata
+            .get("cookie")
+            .and_then(|v| v.to_str().ok())
+            .map(|c| {
+                c.split(';')
+                    .filter_map(|kv| kv.split_once('=').map(|(k, _)| k.trim().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        tracing::warn!(
+            has_authorization = has_auth,
+            has_cookie,
+            ?cookie_names,
+            "grpc extract_token: no usable token (authorization and access_token cookie both missing)"
+        );
         Err(Status::unauthenticated("authorization token missing"))
     }
 
@@ -95,7 +121,8 @@ impl BotGrpcService {
         payload: &ListBotsRequest,
     ) -> Result<Vec<BotSummary>, Status> {
         let mut query = String::from(
-            "SELECT id, user_id, name, broker, symbol, is_active, created_at FROM trading_bots WHERE user_id = ?",
+            "SELECT id, user_id, name, broker, symbol, is_active, created_at, credential_id \
+             FROM trading_bots WHERE user_id = ?",
         );
 
         let has_symbol = !payload.symbol.is_empty();
@@ -135,23 +162,98 @@ impl BotGrpcService {
             })?
         };
 
-        Ok(rows
+        // Resolve credential_id → user-chosen label so the frontend bot card can
+        // show "real binance" vs "test binance" — without this the user has no
+        // way to tell which saved API key the bot is bound to. Vault lookup
+        // failures are non-fatal: an empty map just means labels stay blank.
+        let label_map = load_credential_label_map(user_id).await;
+
+        let mut summaries: Vec<BotSummary> = rows
             .into_iter()
-            .map(|row| BotSummary {
-                id: row.id.to_string(),
-                user_id: row.user_id.to_string(),
-                name: row.name,
-                broker: row.broker,
-                symbol: row.symbol,
-                is_active: row.is_active,
-                simulation_mode: false,
-                profit: 0.0,
-                total_trades: 0,
-                winning_trades: 0,
-                win_rate: 0.0,
-                created_at: row.created_at.0,
+            .map(|row| {
+                let credential_id_str = row
+                    .credential_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_default();
+                let credential_label = row
+                    .credential_id
+                    .and_then(|id| label_map.get(&id).cloned())
+                    .unwrap_or_default();
+                BotSummary {
+                    id: row.id.to_string(),
+                    user_id: row.user_id.to_string(),
+                    name: row.name,
+                    broker: row.broker,
+                    symbol: row.symbol,
+                    is_active: row.is_active,
+                    simulation_mode: false,
+                    profit: 0.0,
+                    total_trades: 0,
+                    winning_trades: 0,
+                    win_rate: 0.0,
+                    created_at: row.created_at.0,
+                    credential_id: credential_id_str,
+                    credential_label,
+                }
             })
-            .collect())
+            .collect();
+
+        // Fill real trade stats from the counter + metrics tables. Without
+        // this the dashboard's gRPC bot list shows a permanent "0 trades".
+        self.enrich_bot_summaries(&mut summaries).await;
+        Ok(summaries)
+    }
+
+    /// Populate `total_trades` / `winning_trades` / `win_rate` / `profit` on a
+    /// page of gRPC bot summaries from `bot_performance_counters` +
+    /// `bot_performance_metrics`. One lookup per bot, joined; a page holds only
+    /// a handful of bots. Lookup failures leave the zeroed defaults in place.
+    async fn enrich_bot_summaries(&self, summaries: &mut [BotSummary]) {
+        #[derive(DeserializeRow)]
+        struct CountersRow {
+            total_trades: i64,
+            winning_trades: i64,
+        }
+        #[derive(DeserializeRow)]
+        struct MetricsRow {
+            total_profit_loss: f64,
+        }
+
+        for summary in summaries.iter_mut() {
+            let Ok(bot_id) = Uuid::parse_str(&summary.id) else { continue; };
+            let counters: Vec<CountersRow> = self
+                .app_state
+                .cassandra
+                .execute_typed(
+                    "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?",
+                    (bot_id,),
+                    Consistency::Quorum,
+                )
+                .await
+                .unwrap_or_default();
+            if let Some(c) = counters.first() {
+                summary.total_trades = c.total_trades as i32;
+                summary.winning_trades = c.winning_trades as i32;
+                summary.win_rate = if c.total_trades > 0 {
+                    (c.winning_trades as f64 / c.total_trades as f64) * 100.0
+                } else {
+                    0.0
+                };
+            }
+            let metrics: Vec<MetricsRow> = self
+                .app_state
+                .cassandra
+                .execute_typed(
+                    "SELECT total_profit_loss FROM bot_performance_metrics WHERE bot_id = ?",
+                    (bot_id,),
+                    Consistency::Quorum,
+                )
+                .await
+                .unwrap_or_default();
+            if let Some(m) = metrics.first() {
+                summary.profit = m.total_profit_loss;
+            }
+        }
     }
 
     fn compute_stats(bots: &[BotSummary]) -> DashboardStats {
@@ -204,6 +306,23 @@ struct TradingBotSummaryRow {
     // CQL type Native(Timestamp)" and the whole list query returns Err →
     // gRPC returns internal error → frontend shows an empty sidebar.
     created_at: CqlTimestamp,
+    // Added via ALTER TABLE — null for legacy bots that stored encrypted keys
+    // inline rather than referencing a credential_vault row.
+    credential_id: Option<Uuid>,
+}
+
+async fn load_credential_label_map(user_id: Uuid) -> HashMap<Uuid, String> {
+    let vault = VaultService::new();
+    match vault.list_credentials(user_id, None).await {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(cid, _broker, label, _active)| (cid, label))
+            .collect(),
+        Err(e) => {
+            tracing::warn!(user = %user_id, error = ?e, "grpc list_bots: vault label lookup failed; bot cards will show no credential label");
+            HashMap::new()
+        }
+    }
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -543,8 +662,10 @@ pub struct JwtAuthInterceptor;
 impl tonic::service::Interceptor for JwtAuthInterceptor {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
         let token = BotGrpcService::extract_token(req.metadata())?;
-        let claims = validate_access_token(&token)
-            .map_err(|e| Status::unauthenticated(format!("invalid token: {e}")))?;
+        let claims = validate_access_token(&token).map_err(|e| {
+            tracing::warn!(error = %e, "grpc JwtAuthInterceptor: token validation failed");
+            Status::unauthenticated(format!("invalid token: {e}"))
+        })?;
         // Stash the validated claims so downstream handlers can skip re-parsing. This does
         // not remove the per-handler user-existence check (that requires an async DB call
         // which synchronous interceptors cannot do).
@@ -569,6 +690,11 @@ pub fn grpc_service(
 fn build_brokers() -> Vec<BrokerInfo> {
     BrokerFactory::get_supported_brokers()
         .into_iter()
+        // Skip brokers we don't surface in the UI's broker picker. The
+        // `OnChain` variant is a meta-broker used only for swap routing
+        // and has no UI-level credentials; advertising it used to panic
+        // the gRPC handler via `unreachable!()` and drop the connection.
+        .filter(|bt| !matches!(bt, BrokerType::KrakenFutures | BrokerType::OnChain))
         .map(|broker_type| {
             let (name, slug, required_fields) = match &broker_type {
                 BrokerType::BinanceSpot => (

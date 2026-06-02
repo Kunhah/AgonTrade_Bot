@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::str::FromStr;
 use chrono::Duration as ChronoDuration;
+use scylla::value::CqlTimestamp;
 use serde::Deserialize;
 use sqlx::PgPool;
 use tokio::time::{sleep, Duration};
@@ -204,7 +205,7 @@ async fn publish_order_requested(
             "order.requested",
             Uuid::new_v4(),
             Some(user_id),
-            None,
+            envelope.org_id,
             Some(envelope.event_id),
             payload,
         )
@@ -236,7 +237,7 @@ async fn publish_order_executed(
             "order.executed",
             Uuid::new_v4(),
             Some(user_id),
-            None,
+            envelope.org_id,
             Some(envelope.event_id),
             payload,
         )
@@ -266,7 +267,7 @@ async fn publish_order_failed(
             "order.failed",
             Uuid::new_v4(),
             Some(user_id),
-            None,
+            envelope.org_id,
             Some(envelope.event_id),
             payload,
         )
@@ -355,9 +356,9 @@ async fn update_dca_after_success(
                 remaining_dec,
                 total_invested_dec,
                 average_dec,
-                next_execution.timestamp_millis(),
-                now,
-                now,
+                CqlTimestamp(next_execution.timestamp_millis()),
+                CqlTimestamp(now),
+                CqlTimestamp(now),
                 is_active,
                 Option::<String>::None,
                 user_id,
@@ -399,7 +400,7 @@ async fn update_dca_after_failure(
             (
                 strategy.failed_executions + 1,
                 Some(error),
-                chrono::Utc::now().timestamp_millis(),
+                CqlTimestamp(chrono::Utc::now().timestamp_millis()),
                 user_id,
                 request.source_id,
             ),
@@ -493,8 +494,8 @@ async fn update_copy_trading_after_success(
             (
                 config.total_trades_copied + 1,
                 config.successful_copies + 1,
-                now,
-                now,
+                CqlTimestamp(now),
+                CqlTimestamp(now),
                 user_id,
                 request.source_id,
             ),
@@ -532,7 +533,7 @@ async fn update_copy_trading_after_success(
                     executed_price.clone(),
                     executed_price,
                     profit_loss,
-                    now,
+                    CqlTimestamp(now),
                 ),
                 scylla::statement::Consistency::One,
             )
@@ -556,7 +557,7 @@ async fn update_copy_trading_after_failure(context: &WorkerContext, request: &Tr
         .execute_void(
             update_config,
             (
-                chrono::Utc::now().timestamp_millis(),
+                CqlTimestamp(chrono::Utc::now().timestamp_millis()),
                 user_id,
                 request.source_id,
             ),
@@ -582,7 +583,7 @@ async fn update_sniper_after_success(context: &WorkerContext, request: &TradeExe
         .cassandra
         .execute_void(
             update_config,
-            (now, now, user_id, request.source_id),
+            (CqlTimestamp(now), CqlTimestamp(now), user_id, request.source_id),
             scylla::statement::Consistency::One,
         )
         .await;
@@ -604,7 +605,7 @@ async fn update_sniper_after_failure(context: &WorkerContext, request: &TradeExe
         .execute_void(
             update_config,
             (
-                chrono::Utc::now().timestamp_millis(),
+                CqlTimestamp(chrono::Utc::now().timestamp_millis()),
                 user_id,
                 request.source_id,
             ),
@@ -629,7 +630,10 @@ async fn process_trade_queue(
     }
 
     for task in tasks {
-        let now = chrono::Utc::now().timestamp_millis();
+        // CqlTimestamp wrapper — every use of `now` below binds into a
+        // Cassandra `Timestamp` column. The driver no longer auto-converts
+        // i64 → Timestamp.
+        let now = CqlTimestamp(chrono::Utc::now().timestamp_millis());
         let update_status = "UPDATE trade_tasks SET status = ?, updated_at = ? WHERE task_id = ?";
         let _ = context.cassandra
             .execute_void(update_status, ("PROCESSING", now, task.task_id), scylla::statement::Consistency::One)

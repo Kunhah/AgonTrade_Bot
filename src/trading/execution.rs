@@ -104,8 +104,10 @@ async fn settle_ioc_or_market_order(
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::database::cassandra::CassandraClient;
 use crate::models::PositionSizingMode;
+use crate::models::trading_bot::IndicatorConfig;
+use crate::trading::vol_targeting;
 use crate::observability::OrderLifecycleService;
-use crate::risk::{RiskDecision, RiskService};
+use crate::risk::{check_aggregate_exposure, RiskDecision, RiskService};
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
 
@@ -133,6 +135,15 @@ struct BotExecRow {
     pub credential_id: Option<Uuid>,
     pub org_id: Option<Uuid>,
     pub chain: Option<String>,
+    /// Bot's kline interval, e.g. "1h". Required by VolTargeted sizing to pick
+    /// the right annualisation factor — see
+    /// [`crate::trading::vol_targeting::bars_per_year`]. Nullable because
+    /// legacy rows wrote it implicitly and the column accepts NULL.
+    pub timeframe: Option<String>,
+    /// Serialized [`crate::models::trading_bot::IndicatorConfig`]. Vol-target
+    /// parameters (`target_annualized_vol`, `vol_lookback_bars`) live inside
+    /// this JSON blob; left untouched by every other sizing mode.
+    pub indicator_config: Option<String>,
 }
 
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
@@ -206,6 +217,7 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> PositionSizingMode {
     match raw.unwrap_or("fixed_quantity") {
         "percent_of_equity" => PositionSizingMode::PercentOfEquity,
         "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+        "vol_targeted" => PositionSizingMode::VolTargeted,
         _ => PositionSizingMode::FixedQuantity,
     }
 }
@@ -301,6 +313,105 @@ fn stop_loss_pct(bot: &BotExecRow) -> Result<Decimal> {
     .ok_or_else(|| anyhow!("risk_per_trade sizing requires a positive stop loss percentage"))
 }
 
+/// Live vol-targeted sizing. Fetches the most recent `lookback + 1` klines
+/// at the bot's configured timeframe, computes annualised realised vol over
+/// those bars, and returns the base-unit quantity that makes the position's
+/// dollar exposure target the configured `target_annualized_vol`.
+///
+/// On insufficient history (new market, brief outage) or a degenerate vol
+/// estimate (zero variance), this falls back to a plain
+/// `target_annualized_vol × equity / price` so that the bot still emits a
+/// tradeable order — same fallback shape as the backtest path.
+///
+/// For spot sells we additionally cap the quantity at the user's free
+/// balance of the base asset; on perps we leverage-scale the notional.
+#[allow(clippy::too_many_arguments)]
+async fn vol_targeted_size(
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    broker_type: BrokerType,
+    side: OrderSide,
+    price: Decimal,
+    balances: &[AccountBalance],
+    quote_asset: Option<&str>,
+    base_asset: Option<&str>,
+    leverage: Decimal,
+) -> Result<Decimal> {
+    let cfg: Option<IndicatorConfig> = bot
+        .indicator_config
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let target = cfg
+        .as_ref()
+        .and_then(|c| c.target_annualized_vol)
+        .filter(|v| *v > Decimal::ZERO)
+        .and_then(|d| d.to_string().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| anyhow!(
+            "vol_targeted sizing requires indicator_config.target_annualized_vol > 0"
+        ))?;
+    let lookback = cfg
+        .as_ref()
+        .and_then(|c| c.vol_lookback_bars)
+        .filter(|n| *n >= 3)
+        .unwrap_or(vol_targeting::DEFAULT_LOOKBACK_BARS);
+    let timeframe = bot
+        .timeframe
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("vol_targeted sizing requires bot.timeframe"))?;
+    let bars_per_year = vol_targeting::bars_per_year(timeframe);
+
+    let equity_dec = choose_collateral_balance(balances, quote_asset)
+        .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+    let equity = equity_dec.to_string().parse::<f64>().unwrap_or(0.0);
+    let price_f = price.to_string().parse::<f64>().unwrap_or(0.0);
+    let lev_f = leverage.to_string().parse::<f64>().unwrap_or(1.0).max(1.0);
+
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker_type, &bot.symbol);
+    let limit = (lookback as u32).saturating_add(1);
+    let klines = broker
+        .get_klines(&venue_symbol, timeframe, Some(limit))
+        .await
+        .map_err(|e| anyhow!("vol_targeted: kline fetch failed for {}: {}", venue_symbol, e))?;
+
+    // Convert closes to f64. Skip rows whose Decimal → f64 round-trip fails.
+    let closes: Vec<f64> = klines
+        .iter()
+        .filter_map(|k| k.close.to_string().parse::<f64>().ok())
+        .collect();
+    let realized = vol_targeting::realized_annualized_vol(&closes, bars_per_year);
+
+    // Effective equity = collateral × leverage for perp / margin venues so the
+    // target vol applies to the *position notional*, not the wallet balance.
+    let effective_equity = equity * lev_f;
+
+    let qty_f = match realized {
+        Some(rv) => {
+            vol_targeting::vol_targeted_quantity(effective_equity, price_f, target, rv)?
+        }
+        None => (target * effective_equity) / price_f,
+    };
+
+    if !(qty_f.is_finite() && qty_f > 0.0) {
+        return Err(anyhow!("vol_targeted sizing produced non-positive quantity"));
+    }
+
+    let quantity = Decimal::from_f64_retain(qty_f)
+        .ok_or_else(|| anyhow!("vol_targeted: quantity {} could not be encoded", qty_f))?;
+
+    // Spot sells: never order more than the free base balance.
+    if is_spot_broker(broker_type) && matches!(side, OrderSide::Sell) {
+        if let Some(base_asset) = base_asset {
+            if let Some(base_balance) = balance_free_for_asset(balances, base_asset) {
+                return Ok(quantity.min(base_balance));
+            }
+        }
+    }
+    Ok(quantity)
+}
+
 async fn compute_bot_order_quantity(
     bot: &BotExecRow,
     broker: &Arc<dyn Broker>,
@@ -371,6 +482,9 @@ async fn compute_bot_order_quantity(
                 quantity
             }
         }
+        PositionSizingMode::VolTargeted => {
+            vol_targeted_size(bot, broker, broker_type, side, price, &balances, quote_asset.as_deref(), base_asset.as_deref(), leverage).await?
+        }
     };
 
     if computed <= Decimal::ZERO {
@@ -426,6 +540,44 @@ async fn place_market_order(
                 .await;
             return Err(anyhow!("Risk check failed: {}", reason));
         }
+    }
+
+    // Cross-bot aggregate exposure check. Lives outside `check_pre_trade`
+    // because it needs the broker to enumerate live positions — that's a
+    // live network call we only want to make once we know per-order caps
+    // already passed. No-op when both `max_aggregate_notional` and
+    // `max_symbol_notional` are NULL.
+    let effective_limits = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+    let agg = check_aggregate_exposure(
+        &broker,
+        &bot.symbol,
+        notional,
+        effective_limits.max_aggregate_notional,
+        effective_limits.max_symbol_notional,
+    )
+    .await?;
+    if let RiskDecision::Deny { reason } = agg.decision {
+        let lifecycle = OrderLifecycleService::new();
+        let _ = lifecycle
+            .record_event(
+                user_id,
+                bot.org_id,
+                "pre_trade_aggregate",
+                "rejected",
+                Some(&reason),
+                json!({
+                    "bot_id": bot_id.to_string(),
+                    "symbol": bot.symbol,
+                    "current_aggregate": agg.current_aggregate.to_string(),
+                    "current_symbol": agg.current_symbol.to_string(),
+                    "projected_aggregate": agg.projected_aggregate.to_string(),
+                    "projected_symbol": agg.projected_symbol.to_string(),
+                }),
+            )
+            .await;
+        return Err(anyhow!("Aggregate exposure check failed: {}", reason));
     }
 
     if bot.simulation_mode {
@@ -556,7 +708,50 @@ async fn place_market_order(
         )
         .await;
 
+    // Persist the fill so it shows up in the dashboard's trade history and
+    // counters. Best-effort: a recording failure must not fail the trade,
+    // which the broker has already executed.
+    record_filled_trade(cassandra, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
+
     Ok(response)
+}
+
+/// Shared best-effort bridge from a confirmed broker fill to the analytical
+/// store (`trading_history` + performance counters/metrics). Logs and swallows
+/// errors so persistence never fails an already-executed trade.
+async fn record_filled_trade(
+    cassandra: &CassandraClient,
+    bot_id: Uuid,
+    broker_type: BrokerType,
+    chain_hint: Option<&str>,
+    response: &OrderResponse,
+) {
+    let filled = if response.filled_quantity > Decimal::ZERO {
+        response.filled_quantity
+    } else {
+        response.quantity
+    };
+    if let Err(err) = crate::trading::trade_recording::record_bot_trade(
+        cassandra,
+        bot_id,
+        &broker_type,
+        response.side,
+        filled,
+        response.price,
+        response.quoted_price,
+        response.execution_fee_cost,
+        response.network_cost,
+        chain_hint,
+    )
+    .await
+    {
+        tracing::warn!(
+            bot_id = %bot_id,
+            order_id = %response.id,
+            error = ?err,
+            "failed to record bot trade to trading_history — dashboard history/counters will be missing this fill"
+        );
+    }
 }
 
 async fn load_bot_and_broker(
@@ -568,7 +763,8 @@ async fn load_bot_and_broker(
         SELECT user_id, bot_id, broker, symbol, simulation_mode, is_active, quantity,
                position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
-               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id, chain
+               api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id, chain,
+               timeframe, indicator_config
         FROM trading_bots WHERE user_id = ? AND bot_id = ?
     "#;
 
@@ -740,6 +936,43 @@ pub async fn place_limit_order_for_bot(
                 .await;
             return Err(anyhow!("Risk check failed: {}", reason));
         }
+    }
+
+    // Same cross-bot aggregate exposure gate as the market-order path. Grid
+    // bots are the canonical case where this matters: a runaway grid that
+    // ladders new buys on every tick could quietly accumulate exposure that
+    // no per-order cap catches.
+    let effective_limits = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+    let agg = check_aggregate_exposure(
+        &broker,
+        &bot.symbol,
+        notional,
+        effective_limits.max_aggregate_notional,
+        effective_limits.max_symbol_notional,
+    )
+    .await?;
+    if let RiskDecision::Deny { reason } = agg.decision {
+        let lifecycle = OrderLifecycleService::new();
+        let _ = lifecycle
+            .record_event(
+                user_id,
+                bot.org_id,
+                "pre_trade_aggregate",
+                "rejected",
+                Some(&reason),
+                json!({
+                    "bot_id": bot_id.to_string(),
+                    "symbol": bot.symbol,
+                    "current_aggregate": agg.current_aggregate.to_string(),
+                    "current_symbol": agg.current_symbol.to_string(),
+                    "projected_aggregate": agg.projected_aggregate.to_string(),
+                    "projected_symbol": agg.projected_symbol.to_string(),
+                }),
+            )
+            .await;
+        return Err(anyhow!("Aggregate exposure check failed: {}", reason));
     }
 
     if bot.simulation_mode {

@@ -115,6 +115,15 @@ pub struct SimulationResponse {
     pub student_t_df: Option<f64>,
     /// "stochastic" or "strategy_replay" — which engine produced this result.
     pub engine_mode: Option<String>,
+    /// Informational note shown to the user when the bot config has
+    /// `regime_filter.enabled = true`. MC by design simulates the raw
+    /// strategy on synthetic price paths and does NOT apply the regime
+    /// filter — the filter is a deployment-time decision based on the
+    /// actual market state, which MC has no opinion about. Live deployed
+    /// returns will differ (typically: less variance, lower frequency,
+    /// closer to break-even when the bot is in cash).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regime_filter_note: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
@@ -401,35 +410,47 @@ pub async fn create_simulation(
             );
         }
     }
+    // MC horizon cap. Raised from 2000 → 17520 so a 1y-forward projection on
+    // 1h candles (8760 steps) — what the catalog presets ship — can actually
+    // run. 17520 is exactly 2y at 1h and bounds compute (~10s on 1000 paths).
     let steps = full_runner_config
         .as_ref()
-        .map(|config| config.monte_carlo.horizon_steps.max(2).min(2000))
+        .map(|config| config.monte_carlo.horizon_steps.max(2).min(17520))
         .unwrap_or_else(|| {
             request
                 .parameters
                 .get("horizon_steps")
                 .and_then(Value::as_u64)
-                .map(|v| v.max(2).min(2000) as usize)
+                .map(|v| v.max(2).min(17520) as usize)
                 .unwrap_or(252)
         });
 
-    let mut mu = full_runner_config
+    // Track whether the caller supplied explicit mu/sigma (via the
+    // envelope's `monte_carlo.mu/sigma` or the request's parameters). If
+    // they did, the calibration blocks below MUST NOT overwrite them —
+    // the user (or the catalog presets) already shipped a validated value
+    // that's more reliable than re-deriving from short-window broker data.
+    let user_mu = full_runner_config
         .as_ref()
         .and_then(|config| config.monte_carlo.mu)
-        .or_else(|| request.parameters.get("mu").and_then(Value::as_f64))
-        .unwrap_or(0.0005);
-    let mut sigma = full_runner_config
+        .or_else(|| request.parameters.get("mu").and_then(Value::as_f64));
+    let user_sigma = full_runner_config
         .as_ref()
         .and_then(|config| config.monte_carlo.sigma)
         .or_else(|| request.parameters.get("sigma").and_then(Value::as_f64))
-        .unwrap_or(0.02)
-        .abs();
+        .map(|v| v.abs());
+    let mut mu = user_mu.unwrap_or(0.0005);
+    let mut sigma = user_sigma.unwrap_or(0.02);
 
     // Hoisted so that strategy_replay mode (below) can reuse the calibration
     // klines for the synthetic OHLC generator. Stays None for legacy
     // stochastic-only callers that don't go through the calibration block.
     let mut last_close_for_replay: Option<f64> = None;
     let mut mean_volume_for_replay: Option<rust_decimal::Decimal> = None;
+    // Set when strategy-aware calibration kicks in; signals that mu already
+    // reflects the strategy's fee-net returns, so the per-step trade-cost
+    // drag below must NOT be applied (would double-charge fees).
+    let mut strategy_aware_calibrated = false;
 
     if request
         .parameters
@@ -588,17 +609,93 @@ pub async fn create_simulation(
             .filter(|v| *v > 0.0)
             .collect();
 
-        // Calibrate from LOG returns rather than simple returns. Combined with
-        // the GBM step `balance *= exp(mu+sigma*z)` below, this is the textbook
-        // Geometric Brownian Motion calibration and removes the upward
-        // arithmetic-mean bias that the previous (mu, sigma) on simple returns
-        // introduced. Same time horizon → fairer expected outcome.
-        let log_returns = crate::research::compute_log_returns(&closes);
-        if log_returns.len() >= 10 {
-            let (hist_mu, hist_sigma) = mean_std(&log_returns);
-            mu = hist_mu;
-            sigma = hist_sigma.abs();
+        // Asset-price calibration from log returns. Skipped when the caller
+        // supplied explicit mu/sigma (the catalog presets bake validated 2y
+        // values into the envelope's `monte_carlo.mu/sigma` — those are
+        // strictly better than re-deriving from broker-fetched klines).
+        if user_mu.is_none() || user_sigma.is_none() {
+            let log_returns = crate::research::compute_log_returns(&closes);
+            if log_returns.len() >= 10 {
+                let (hist_mu, hist_sigma) = mean_std(&log_returns);
+                if user_mu.is_none() {
+                    mu = hist_mu;
+                }
+                if user_sigma.is_none() {
+                    sigma = hist_sigma.abs();
+                }
+            }
         }
+
+        // STRATEGY-AWARE OVERRIDE: when the caller supplied a full runner
+        // config AND didn't already supply explicit mu/sigma, replace the
+        // asset-price calibration with the strategy's realized log return
+        // per bar from a live backtest. Without this, MC simulates "buy and
+        // hold the underlying + pay fees" — which is near break-even on
+        // most crypto pairs and completely ignores the strategy's edge.
+        //
+        // Two safety gates:
+        //   - Skipped if the user supplied explicit mu/sigma (handled above).
+        //   - Skipped if the backtest covers <2000 bars (~3 months at 1h),
+        //     since a too-short window produces noisy mu_strat that can
+        //     even go negative on naturally chop-y data. Better to fall
+        //     through to the asset-price calibration than to amplify the
+        //     short-window noise across an 8760-step horizon.
+        let skip_strategy_override = user_mu.is_some() && user_sigma.is_some();
+        if !skip_strategy_override {
+        if let Some(cfg) = full_runner_config.as_ref() {
+            // Cheap re-run of the backtest on the klines we already loaded.
+            // Reuses build_trading_bot / run_strategy_backtest_on_klines so
+            // we don't double-load data.
+            if let Ok(bot) = crate::research::build_trading_bot(cfg) {
+                let costs = crate::research::resolve_costs_from_config(cfg);
+                if let Ok(bt) = crate::research::run_strategy_backtest_on_klines(
+                    &cfg.symbol,
+                    &cfg.timeframe,
+                    &klines,
+                    &bot,
+                    cfg.backtest.initial_balance,
+                    costs,
+                ) {
+                    let bars = bt.candles.max(1) as f64;
+                    // Skip override if window too small (noisy mu) or if the
+                    // backtest itself lost money (a short-window loss is more
+                    // about the data window than the strategy's edge). The
+                    // asset-price calibration above is more honest in that
+                    // case than amplifying a negative mu over 8760 steps.
+                    let too_short = bars < 2000.0;
+                    let strat_made_money = bt.final_balance > bt.initial_balance;
+                    if !too_short && bt.initial_balance > 0.0 && bt.final_balance > 0.0 && strat_made_money {
+                        let mu_strat = (bt.final_balance / bt.initial_balance).ln() / bars;
+                        let bars_per_year = bt.bars_per_year.max(1.0);
+                        let sigma_strat = match bt.sharpe_ratio {
+                            Some(s) if s.abs() > 0.05 => {
+                                let mu_per_year = mu_strat * bars_per_year;
+                                (mu_per_year / (s * bars_per_year.sqrt())).abs()
+                            }
+                            _ => 0.01, // ~1% per bar fallback for crypto
+                        };
+                        // Clamp to [0.002, 0.05] per bar so MC bands stay
+                        // interpretable.
+                        let sigma_clamped = sigma_strat.clamp(0.002, 0.05);
+                        tracing::info!(
+                            user = %user_id,
+                            symbol = %cfg.symbol,
+                            timeframe = %cfg.timeframe,
+                            asset_mu = mu,
+                            asset_sigma = sigma,
+                            strat_mu = mu_strat,
+                            strat_sigma = sigma_clamped,
+                            backtest_return_pct = bt.return_pct,
+                            "create_simulation: strategy-aware MC calibration overriding asset-price mu/sigma"
+                        );
+                        mu = mu_strat;
+                        sigma = sigma_clamped;
+                        strategy_aware_calibrated = true;
+                    }
+                }
+            }
+        }
+        }  // end if !skip_strategy_override
 
         // Hoist data needed by strategy_replay mode (used below).
         last_close_for_replay = closes.last().copied();
@@ -723,12 +820,20 @@ pub async fn create_simulation(
         funding_override,
     );
 
-    let trades_per_step = full_runner_config
-        .as_ref()
-        .map(|config| config.monte_carlo.trades_per_step)
-        .or_else(|| request.parameters.get("trades_per_step").and_then(Value::as_f64))
-        .unwrap_or(1.0)
-        .clamp(0.0, 100.0);
+    let trades_per_step = if strategy_aware_calibrated {
+        // mu_strat is already net of fees + slippage (the backtest used the
+        // full ExecutionCosts). Charging the MC engine's per-step trade
+        // cost would subtract them again. Zero it out so the only cost
+        // drag is the one already in mu.
+        0.0
+    } else {
+        full_runner_config
+            .as_ref()
+            .map(|config| config.monte_carlo.trades_per_step)
+            .or_else(|| request.parameters.get("trades_per_step").and_then(Value::as_f64))
+            .unwrap_or(1.0)
+            .clamp(0.0, 100.0)
+    };
 
     let timeframe_for_days = full_runner_config
         .as_ref()
@@ -797,6 +902,52 @@ pub async fn create_simulation(
         let bars_per_path = steps.max(60);
         let symbol = runner.symbol.as_str();
         let timeframe = runner.timeframe.as_str();
+
+        // Strategy-replay synthesises ASSET PRICE paths and then runs the
+        // bot against them. So `mu_log`/`sigma_log` here MUST describe the
+        // asset's natural drift + volatility (~0.02-1% per bar for crypto),
+        // not the strategy's equity-curve drift (which is much smaller).
+        // The catalog presets ship strategy-level mu/sigma in the envelope
+        // (those are the right inputs for stochastic mode), so for replay
+        // mode we always re-derive from the calibration klines we already
+        // loaded above. Without this override, baked strategy-mu produces
+        // a near-flat synthetic price → indicators never trigger → bot
+        // stays idle → "loss / tiny gain" no matter the bot config.
+        let (replay_mu, replay_sigma) = {
+            let symbol_arg = runner.symbol.clone();
+            let timeframe_arg = runner.timeframe.clone();
+            // Reload klines lazily: we already used them above in
+            // `compute_log_returns`, but those local bindings are out of
+            // scope here. Loading the CSV cache is cheap relative to
+            // running 100 strategy backtests below.
+            let mut asset_mu = 0.0002_f64; // crypto baseline ~0.02%/bar
+            let mut asset_sigma = 0.015_f64; // ~1.5%/bar
+            if let Ok(kl) = load_klines_from_runner_config(runner) {
+                let closes: Vec<f64> = kl
+                    .iter()
+                    .map(|k| k.close.to_f64().unwrap_or(0.0))
+                    .filter(|v| *v > 0.0)
+                    .collect();
+                let lr = crate::research::compute_log_returns(&closes);
+                if lr.len() >= 10 {
+                    let (m, s) = mean_std(&lr);
+                    asset_mu = m;
+                    asset_sigma = s.abs().max(0.0005);
+                }
+            }
+            tracing::info!(
+                user = %user_id,
+                symbol = %symbol_arg,
+                timeframe = %timeframe_arg,
+                strategy_mu = mu,
+                strategy_sigma = sigma,
+                asset_mu = asset_mu,
+                asset_sigma = asset_sigma,
+                "strategy_replay: synthesising paths from ASSET (not strategy) mu/sigma"
+            );
+            (asset_mu, asset_sigma)
+        };
+
         let paths = crate::research::run_strategy_replay_mc(
             symbol,
             timeframe,
@@ -805,8 +956,8 @@ pub async fn create_simulation(
             effective_iterations as usize,
             bars_per_path,
             start_price,
-            mu,
-            sigma,
+            replay_mu,
+            replay_sigma,
             student_t_df,
             mean_volume,
             costs,
@@ -854,6 +1005,8 @@ pub async fn create_simulation(
         win_rate,
         sharpe_ratio,
         &finals,
+        effective_iterations,
+        steps as u32,
     );
     analysis.var_95 = mc.var_95;
     analysis.var_99 = mc.var_99;
@@ -936,7 +1089,11 @@ pub async fn create_simulation(
     )
     .await;
 
-    Ok(Json(build_simulation_response(
+    let regime_filter_enabled = full_runner_config
+        .as_ref()
+        .map(|c| c.bot.regime_filter.enabled)
+        .unwrap_or(false);
+    let mut response = build_simulation_response(
         if preview_mode { None } else { Some(simulation_id) },
         request.bot_id,
         request.simulation_name,
@@ -950,8 +1107,22 @@ pub async fn create_simulation(
         request.parameters,
         analysis,
         datetime_from_ms(created_at),
-    ))
-    .into_response())
+    );
+    // If the underlying bot config has regime_filter enabled, MC bypasses
+    // it (by design — MC measures raw strategy edge, not what the deployed
+    // bot will actually trade). Surface a one-line note so the user
+    // understands the discrepancy between MC numbers and live behavior.
+    if regime_filter_enabled {
+        response.regime_filter_note = Some(
+            "This bot has regime filtering enabled. Monte Carlo simulates the raw \
+             strategy on synthetic price paths and does NOT apply the regime \
+             filter — actual deployed returns will differ (typically fewer trades, \
+             lower variance, and periods of holding cash). Use the Backtest result \
+             and Robustness Test for filter-aware numbers."
+                .to_string(),
+        );
+    }
+    Ok(Json(response).into_response())
 }
 
 fn runner_config_from_parameters(
@@ -1474,6 +1645,8 @@ fn build_simulation_response(
     created_at: DateTime<Utc>,
 ) -> SimulationResponse {
     let loss_rate = analysis.loss_rate.unwrap_or((1.0 - win_rate).clamp(0.0, 1.0));
+    // Fallback path doesn't know the MC horizon — assume the catalog default
+    // of 720 daily steps so the summary still reads coherently.
     let summary = analysis.summary.unwrap_or_else(|| {
         summarize_monte_carlo(
             final_balance_avg,
@@ -1481,6 +1654,8 @@ fn build_simulation_response(
             win_rate,
             loss_rate,
             max_drawdown,
+            iterations,
+            720,
         )
     });
 
@@ -1520,6 +1695,10 @@ fn build_simulation_response(
         fat_tails: analysis.fat_tails,
         student_t_df: analysis.student_t_df,
         engine_mode: analysis.engine_mode.clone(),
+        // Caller decides whether to fill this — the response builder doesn't
+        // know about the request's bot config. Endpoints that have the bot
+        // config in hand set this when regime_filter.enabled is true.
+        regime_filter_note: None,
     }
 }
 
@@ -1554,6 +1733,8 @@ fn monte_carlo_analysis_from_finals(
     win_rate: f64,
     _sharpe_ratio: Option<f64>,
     finals: &[f64],
+    iterations: u32,
+    horizon_steps: u32,
 ) -> MonteCarloAnalysis {
     let sorted = sorted_values(finals);
     let loss_rate = (1.0 - win_rate).clamp(0.0, 1.0);
@@ -1588,25 +1769,40 @@ fn monte_carlo_analysis_from_finals(
             win_rate,
             loss_rate,
             max_drawdown,
+            iterations,
+            horizon_steps,
         )),
     }
 }
 
+/// MC summary phrased the same way as `summarize_backtest`: lead with the
+/// monthly gain on a $10,000 reference investment, then quote the standard
+/// MC profit-probability + drawdown stats. `iterations` and `horizon_steps`
+/// (≈ daily) make the period explicit.
 fn summarize_monte_carlo(
     final_balance_avg: f64,
     initial_balance: f64,
     win_rate: f64,
     loss_rate: f64,
     max_drawdown: f64,
+    iterations: u32,
+    horizon_steps: u32,
 ) -> String {
-    let avg_delta = final_balance_avg - initial_balance;
-    let balance_phrase = if avg_delta >= 0.0 {
-        format!("Average simulation ended up ${avg_delta:.2}")
+    let months = (horizon_steps as f64 / 30.4).max(0.1);
+    let monthly_pct = if initial_balance > 0.0 && final_balance_avg > 0.0 {
+        ((final_balance_avg / initial_balance).powf(1.0 / months) - 1.0) * 100.0
     } else {
-        format!("Average simulation ended down ${:.2}", avg_delta.abs())
+        0.0
+    };
+    let monthly_usd_on_10k = 10_000.0_f64 * (monthly_pct / 100.0);
+    let phrase_dollar = if monthly_usd_on_10k >= 0.0 {
+        format!("would gain about ${monthly_usd_on_10k:+.2}/month on average")
+    } else {
+        format!("would lose about ${:.2}/month on average", monthly_usd_on_10k.abs())
     };
     format!(
-        "{balance_phrase}. Profit probability was {:.2}%, loss probability {:.2}%, and worst drawdown reached {:.2}%.",
+        "Across {iterations} forward simulations over a {months:.1}-month horizon, a $10,000 investment {phrase_dollar} ({monthly_pct:+.2}% monthly). \
+         Profit probability {:.1}%, loss probability {:.1}%, worst drawdown {:.1}%.",
         win_rate * 100.0,
         loss_rate * 100.0,
         max_drawdown * 100.0

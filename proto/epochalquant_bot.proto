@@ -13,6 +13,8 @@ service BotService {
   rpc Proxy(ProxyRequest) returns (ProxyResponse);
 }
 
+// See TradingService at the bottom of this file.
+
 message HealthRequest {}
 
 message HealthResponse {
@@ -43,6 +45,12 @@ message BotSummary {
   int32 winning_trades = 10;
   double win_rate = 11;
   int64 created_at = 12;
+  // UUID of the credential_vault row this bot is bound to.
+  // Empty for legacy bots that stored encrypted keys inline.
+  string credential_id = 13;
+  // User-chosen label for the credential (e.g. "real binance", "test binance").
+  // Empty when credential_id is unknown or the vault row was removed.
+  string credential_label = 14;
 }
 
 message BotActionRequest {
@@ -110,4 +118,52 @@ message ProxyResponse {
   uint32 status = 1;
   bytes body = 2;
   string content_type = 3;
+}
+
+// TradingService — typed surface for the hottest internal call path
+// (Telegram / Discord / Agent placing trades on behalf of users).
+// REST equivalents under /api/trading/* and /api/limit-orders/* remain
+// the public-facing contract; gRPC is purely intra-cluster.
+service TradingService {
+  rpc PlaceOrder(PlaceOrderRequest) returns (PlaceOrderResponse);
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+}
+
+// Decimal-valued fields are sent as strings to avoid f64 precision loss
+// (mirrors how the REST surface serializes rust_decimal::Decimal).
+message PlaceOrderRequest {
+  string bot_id = 1;
+  string order_type = 2;                 // "BUY" | "SELL"
+  string quantity = 3;                   // Decimal as string
+  string execution_type = 4;             // "MARKET" | "LIMIT" | "STOP" | "STOP_LIMIT"
+  optional string price = 5;             // Decimal; required for LIMIT/STOP_LIMIT
+  optional string stop_price = 6;        // Decimal; required for STOP/STOP_LIMIT
+  optional string exit_reason = 7;       // SELL only: stop_loss|take_profit|...
+  optional bool enable_mev_protection = 8;
+  optional bool enable_slippage_minimization = 9;
+  optional uint32 max_slippage_bps = 10;
+  optional uint32 execution_slices = 11;
+  optional uint32 mev_price_guard_bps = 12;
+  optional string contract_type = 13;    // "spot" | "linear_perpetual" | "linear_futures"
+  optional string margin_mode = 14;      // "isolated" | "cross"
+  optional uint32 leverage = 15;
+  optional string collateral = 16;       // Decimal; on-chain perps only
+}
+
+message PlaceOrderResponse {
+  bool success = 1;
+  string message = 2;
+  optional string trade_id = 3;          // UUID
+  optional string executed_price = 4;    // Decimal
+  optional string executed_quantity = 5; // Decimal
+}
+
+message CancelOrderRequest {
+  string order_id = 1;                   // UUID of the limit order to cancel
+}
+
+message CancelOrderResponse {
+  bool success = 1;
+  string message = 2;
+  optional string status = 3;
 }

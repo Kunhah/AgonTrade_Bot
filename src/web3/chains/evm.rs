@@ -23,6 +23,7 @@ use std::sync::Arc;
 use crate::web3::chain_config::ChainOnChainConfig;
 use crate::web3::chains::{
     Chain, ChainKind, ExecuteRequest, Quote, QuoteRequest, QuoteStep, Receipt, ReceiptStatus,
+    UnsignedTx,
 };
 use crate::web3::chains::signer::EvmSigner;
 use crate::web3::types::{Swap, SwapStep};
@@ -172,6 +173,141 @@ impl Chain for EvmChain {
     }
 
     async fn execute(&self, req: &ExecuteRequest) -> Result<Receipt> {
+        let swap = self.swap_from_raw(req)?;
+
+        let result = self
+            .swap_contract
+            .single_swap(swap, req.fee_bps)
+            .await
+            .with_context(|| format!("single_swap on {}", self.name))?;
+
+        Ok(Receipt {
+            tx_hash: result.transaction_hash,
+            amount_in: result.amount_in.to_string(),
+            amount_out: result.amount_out.to_string(),
+            gas_used: result.gas_used.to_string(),
+            // The on-chain fee is paid out of the contract's post-swap
+            // balance, not deducted from amount_out, so we don't have a
+            // reliable post-hoc figure here. Surface 0 and rely on the
+            // contract's PerformanceFeeSettled event for accounting.
+            fee_charged: "0".to_string(),
+            status: if result.success { ReceiptStatus::Confirmed } else { ReceiptStatus::Failed },
+        })
+    }
+
+    async fn balance(&self, token: &str, owner: &str) -> Result<String> {
+        let token_addr = self.resolve_token(token)?;
+        let owner_addr = Self::parse_address(owner)?;
+        let bal = self.swap_contract.get_token_balance(token_addr, owner_addr).await?;
+        Ok(bal.to_string())
+    }
+
+    async fn allowance(&self, token: &str, owner: &str) -> Result<String> {
+        let token_addr = self.resolve_token(token)?;
+        let owner_addr = Self::parse_address(owner)?;
+        let allowance = self
+            .swap_contract
+            .check_allowance(token_addr, owner_addr)
+            .await?;
+        Ok(allowance.to_string())
+    }
+
+    async fn build_unsigned_tx(&self, req: &ExecuteRequest) -> Result<UnsignedTx> {
+        let swap = self.swap_from_raw(req)?;
+        let user = swap.sender;
+        let (to, data, gas_limit) = self
+            .swap_contract
+            .encode_batch_swap_calldata(vec![swap], vec![req.fee_bps], user)
+            .await
+            .with_context(|| format!("encode_batch_swap_calldata on {}", self.name))?;
+
+        Ok(UnsignedTx {
+            to: format!("{to:?}"),
+            data: format!("0x{}", hex::encode(&data)),
+            value: "0".to_string(),
+            gas_limit: gas_limit.to_string(),
+            chain_id: self.chain_id,
+        })
+    }
+
+    async fn build_approve_tx(&self, token: &str, amount: &str) -> Result<UnsignedTx> {
+        use ethers::abi::{Token as AbiToken, encode};
+
+        let token_addr = self.resolve_token(token)?;
+        let spender = self.config.config.swap_contract_address;
+        let amount_u256 = if amount.trim().eq_ignore_ascii_case("max") {
+            U256::MAX
+        } else {
+            U256::from_dec_str(amount.trim())
+                .map_err(|e| anyhow!("invalid approve amount {amount}: {e}"))?
+        };
+
+        // ERC-20 approve(address,uint256) selector is the first 4 bytes
+        // of keccak256("approve(address,uint256)") — a fixed value, so
+        // we hard-code it rather than re-hashing on every request.
+        let selector: [u8; 4] = [0x09, 0x5e, 0xa7, 0xb3];
+        let encoded = encode(&[
+            AbiToken::Address(spender),
+            AbiToken::Uint(amount_u256),
+        ]);
+        let mut calldata = Vec::with_capacity(4 + encoded.len());
+        calldata.extend_from_slice(&selector);
+        calldata.extend_from_slice(&encoded);
+
+        Ok(UnsignedTx {
+            to: format!("{token_addr:?}"),
+            data: format!("0x{}", hex::encode(&calldata)),
+            value: "0".to_string(),
+            // ERC-20 approve is bounded in practice; 80k is the standard
+            // safe upper bound (USDT is the costliest at ~55k on mainnet).
+            gas_limit: "80000".to_string(),
+            chain_id: self.chain_id,
+        })
+    }
+
+    async fn track_broadcast(&self, tx_hash: &str, amount_in: &str) -> Result<Receipt> {
+        let trimmed = tx_hash.trim_start_matches("0x");
+        let hash_bytes = hex::decode(trimmed)
+            .with_context(|| format!("invalid tx hash hex {tx_hash}"))?;
+        if hash_bytes.len() != 32 {
+            return Err(anyhow!(
+                "tx hash must be 32 bytes, got {} on {}",
+                hash_bytes.len(),
+                self.name
+            ));
+        }
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&hash_bytes);
+        let h256 = ethers::types::H256(h);
+
+        // Wallet-broadcast trades land asynchronously; we surface the
+        // current observed status rather than blocking until confirmed.
+        // Callers that want the final receipt can re-poll later.
+        let (status, gas_used) = match self.swap_contract.wait_for_tx(h256).await {
+            Ok((true, gas)) => (ReceiptStatus::Confirmed, gas.to_string()),
+            Ok((false, gas)) => (ReceiptStatus::Failed, gas.to_string()),
+            Err(_) => (ReceiptStatus::Pending, "0".to_string()),
+        };
+
+        Ok(Receipt {
+            tx_hash: format!("0x{}", hex::encode(h)),
+            amount_in: amount_in.to_string(),
+            // Wallet-signed flow: we don't observe the post-swap balance
+            // delta here. Surface 0 and let the contract's
+            // PerformanceFeeSettled event drive accounting downstream.
+            amount_out: "0".to_string(),
+            gas_used,
+            fee_charged: "0".to_string(),
+            status,
+        })
+    }
+}
+
+impl EvmChain {
+    /// Reconstruct the `Swap` struct from a cached `Quote.raw` payload.
+    /// Shared by `execute` (server-signed) and `build_unsigned_tx`
+    /// (wallet-signed) so both paths agree on what's being routed.
+    fn swap_from_raw(&self, req: &ExecuteRequest) -> Result<Swap> {
         let raw = &req.raw;
         if raw.get("kind").and_then(|v| v.as_str()) != Some("evm") {
             return Err(anyhow!(
@@ -214,47 +350,11 @@ impl Chain for EvmChain {
             });
         }
 
-        let swap = Swap {
+        Ok(Swap {
             sender: user,
             swap_steps,
             amount: amount_in,
-        };
-
-        let result = self
-            .swap_contract
-            .single_swap(swap, req.fee_bps)
-            .await
-            .with_context(|| format!("single_swap on {}", self.name))?;
-
-        Ok(Receipt {
-            tx_hash: result.transaction_hash,
-            amount_in: result.amount_in.to_string(),
-            amount_out: result.amount_out.to_string(),
-            gas_used: result.gas_used.to_string(),
-            // The on-chain fee is paid out of the contract's post-swap
-            // balance, not deducted from amount_out, so we don't have a
-            // reliable post-hoc figure here. Surface 0 and rely on the
-            // contract's PerformanceFeeSettled event for accounting.
-            fee_charged: "0".to_string(),
-            status: if result.success { ReceiptStatus::Confirmed } else { ReceiptStatus::Failed },
         })
-    }
-
-    async fn balance(&self, token: &str, owner: &str) -> Result<String> {
-        let token_addr = self.resolve_token(token)?;
-        let owner_addr = Self::parse_address(owner)?;
-        let bal = self.swap_contract.get_token_balance(token_addr, owner_addr).await?;
-        Ok(bal.to_string())
-    }
-
-    async fn allowance(&self, token: &str, owner: &str) -> Result<String> {
-        let token_addr = self.resolve_token(token)?;
-        let owner_addr = Self::parse_address(owner)?;
-        let allowance = self
-            .swap_contract
-            .check_allowance(token_addr, owner_addr)
-            .await?;
-        Ok(allowance.to_string())
     }
 }
 

@@ -22,3 +22,7 @@ target-local/
 
 past_data/
 sdk-mocks/
+# Offline research outputs and Python caches (not part of the deployable bot)
+saved_results/
+**/__pycache__/
+*.pyc

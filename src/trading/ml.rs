@@ -1,27 +1,311 @@
+//! # ML model for next-bar return prediction
+//!
+//! This file implements, from scratch, a small machine-learning model whose
+//! single job is: given the technical-indicator values at the current bar,
+//! predict the percentage return of the next bar (or `horizon` bars ahead).
+//! The prediction is fed into the rule-based strategy as one more buy/sell
+//! signal — see [`crate::trading::strategies`] for how it's consumed.
+//!
+//! ## Big-picture roadmap of this file
+//!
+//! Reading top-to-bottom, the file goes through every stage of an ML pipeline:
+//!
+//! 1. **Type definitions** ([`ModelKind`], [`Activation`], [`Layer`], …) —
+//!    the building blocks of a neural network represented in plain Rust.
+//! 2. **The `MlModel` struct & inference** ([`MlModel::predict_return`],
+//!    [`MlModel::forward`]) — how a trained model turns a row of features
+//!    into a single number (the predicted return).
+//! 3. **The training entry point** ([`train_model_for_bot`]) — loads
+//!    historical candles, walks them in time order, and extracts a table of
+//!    (features, label) rows.
+//! 4. **The training pipeline** ([`train_model_from_dataset`]) — splits the
+//!    data chronologically, normalises features, runs walk-forward CV for
+//!    diagnostics, fits the final model with Adam, and computes feature
+//!    importance.
+//! 5. **Walk-forward cross-validation** ([`run_walk_forward_cv`]) —
+//!    chronological folds so the model is judged on data from later in time
+//!    than what it trained on.
+//! 6. **The training inner loop** ([`train_mlp_adam`]) — mini-batch SGD with
+//!    backpropagation and the Adam optimiser, with early stopping.
+//! 7. **Neural-net plumbing** ([`init_layers`], [`random_layer`],
+//!    [`forward_with_cache`], [`accumulate_gradients`], [`AdamState`]) — the
+//!    forward pass with cached activations, the backward pass (chain rule),
+//!    and the Adam weight update.
+//! 8. **Diagnostics** ([`validation_metrics`], [`permutation_importance`]) —
+//!    how we measure if the model actually generalises and which features it
+//!    leans on.
+//! 9. **Feature extraction** ([`extract_features`]) — turns the raw price
+//!    history into the 10-ish numerical features the network actually sees.
+//!
+//! ## Concepts referenced (and where they live in the code)
+//!
+//! - **Multi-Layer Perceptron (MLP)** — [`MlModel`] / [`Layer`] / [`MlModel::forward`]
+//! - **ReLU activation** — [`Activation::Relu`]
+//! - **Z-score normalisation** — [`compute_normalisation`] + [`MlModel::normalize`]
+//! - **Mean Squared Error loss** — [`mse_on_indices`]
+//! - **L2 regularisation** — [`ZeroLikeLayers::add_l2`]
+//! - **Backpropagation** — [`accumulate_gradients`]
+//! - **Adam optimiser** — [`AdamState::apply`]
+//! - **Mini-batch SGD** — the inner loop of [`train_mlp_adam`]
+//! - **He initialisation** — [`random_layer`]
+//! - **Early stopping** — the patience counter in [`train_mlp_adam`]
+//! - **Walk-forward cross-validation** — [`run_walk_forward_cv`]
+//! - **Permutation feature importance** — [`permutation_importance`]
+//!
+//! ## A note for ML beginners reading this file
+//!
+//! Everything here is hand-rolled in pure Rust — no PyTorch, no TensorFlow,
+//! no Candle. That makes it easier to follow line-by-line: every multiply,
+//! every gradient, every weight update is explicit. The trade-off is that the
+//! model is tiny (a few hundred weights). That's intentional for two reasons:
+//! the inputs are low-dimensional (≤18 indicators) and the training set is at
+//! most a few thousand bars per (symbol, timeframe). A bigger network would
+//! just memorise noise instead of learning anything that generalises.
+//!
+//! ## What's *not* here
+//!
+//! - The indicator math itself (EMA, RSI, MACD, …) lives in
+//!   [`crate::trading::indicators`] and is treated as a black box.
+//! - The CSV loader for historical candles lives in [`crate::research`].
+//! - Where the prediction is *consumed* (how it turns into BUY/SELL signals
+//!   that the bot acts on) lives in [`crate::trading::strategies`].
+
 use std::path::Path;
 use std::str::FromStr;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use rand::seq::SliceRandom;
-use rand::rng;
+use rand::{Rng, RngExt, rng};
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
 
 use crate::models::{IndicatorConfig, MlConfig, TradingBot};
 use crate::research::{HistoricalDataConfig, load_klines_from_csv};
 use crate::trading::indicators::TechnicalIndicatorCalculator;
 
+// -----------------------------------------------------------------------------
+// Types — the building blocks of the network
+// -----------------------------------------------------------------------------
+
+/// Which kind of model we're training/using.
+///
+/// - `Linear` — no hidden layers. The output is just `bias + Σ (weight × input)`.
+///   Fast, fully transparent, but can only learn linear relationships between
+///   features and the next-bar return.
+/// - `Mlp` — a Multi-Layer Perceptron with one or more hidden layers. With
+///   ReLU activations between layers, an MLP can learn *non-linear*
+///   relationships and feature *interactions* (e.g. "RSI is low AND ADX is
+///   high"). This is the default.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    Linear,
+    Mlp,
+}
+
+impl Default for ModelKind {
+    fn default() -> Self {
+        ModelKind::Mlp
+    }
+}
+
+impl ModelKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ModelKind::Linear => "linear",
+            ModelKind::Mlp => "mlp",
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linear" | "lin" | "linreg" => ModelKind::Linear,
+            _ => ModelKind::Mlp,
+        }
+    }
+}
+
+/// Activation function — applied to the output of each neuron *after* the
+/// `bias + Σ (weight × input)` step. This is the source of non-linearity in
+/// the network: without an activation function, stacking layers would just
+/// collapse algebraically into one big linear layer.
+///
+/// - **`Relu`** ("Rectified Linear Unit"): `max(0, x)`. The de-facto default
+///   for modern feed-forward nets. Cheap to compute, doesn't saturate for
+///   positive inputs, and its gradient is either 0 or 1 — which keeps
+///   training stable for deeper nets.
+/// - **`Tanh`**: classical S-shaped activation. Smoother than ReLU but
+///   saturates near ±1, which can slow learning.
+/// - **`Identity`**: no activation. Used on the *output* layer of a regression
+///   model (like this one) so the predicted return can be any real number,
+///   not just `≥ 0`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Activation {
+    Relu,
+    Tanh,
+    Identity,
+}
+
+impl Activation {
+    /// Apply the activation to the neuron's pre-activation value `x = bias + Σ w·x`.
+    fn apply(self, x: f64) -> f64 {
+        match self {
+            Activation::Relu => {
+                // ReLU: keep positives, clamp negatives to zero. This is the
+                // single line that makes the whole network non-linear.
+                if x > 0.0 { x } else { 0.0 }
+            }
+            Activation::Tanh => x.tanh(),
+            Activation::Identity => x,
+        }
+    }
+
+    /// The activation's derivative — needed during backprop. We accept the
+    /// *output* of the activation (`y`) rather than the input, because for
+    /// ReLU and tanh the derivative can be written in terms of the output and
+    /// it saves us caching the pre-activation `x`.
+    ///
+    /// Why we need the derivative: backprop uses the chain rule. To know how
+    /// a change in the neuron's pre-activation affects the loss, we multiply
+    /// by `dy/dx` — which is exactly this function.
+    fn derivative_from_output(self, y: f64) -> f64 {
+        match self {
+            Activation::Relu => {
+                // d(ReLU)/dx = 1 if the neuron "fired" (output > 0), else 0.
+                // Neurons that were clamped to 0 by ReLU contribute no gradient.
+                if y > 0.0 { 1.0 } else { 0.0 }
+            }
+            // d(tanh)/dx = 1 - tanh(x)² = 1 - y²  (handy identity).
+            Activation::Tanh => 1.0 - y * y,
+            // d(identity)/dx = 1 — the output layer passes gradient through unchanged.
+            Activation::Identity => 1.0,
+        }
+    }
+
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "tanh" => Activation::Tanh,
+            "linear" | "identity" | "id" => Activation::Identity,
+            _ => Activation::Relu,
+        }
+    }
+}
+
+/// A single dense ("fully-connected") layer of the network.
+///
+/// **Layout:** `weights[i][j]` is the connection strength from input neuron
+/// `j` into output neuron `i`. So for a layer with 10 inputs and 16 outputs,
+/// `weights` is a 16×10 matrix and `biases` has length 16.
+///
+/// **Why row-major** (one row per output neuron): the forward pass for output
+/// neuron `i` is `bias[i] + dot(weights[i], input)`. Having all of neuron
+/// `i`'s incoming weights stored contiguously makes that dot product
+/// cache-friendly.
+///
+/// **Serializable:** these layers ARE the trained model. When we save the
+/// model to Cassandra, we're literally just dumping these `f64`s as JSON.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Layer {
+    pub weights: Vec<Vec<f64>>,
+    pub biases: Vec<f64>,
+    pub activation: Activation,
+}
+
+/// One row of the walk-forward CV report — see [`run_walk_forward_cv`] for
+/// what the folds are. Persisted so the UI can render a table showing
+/// per-fold val loss / directional accuracy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldMetric {
+    pub fold: usize,
+    pub train_samples: usize,
+    pub val_samples: usize,
+    pub val_loss: f64,
+    pub val_mae: f64,
+    pub val_directional_accuracy: f64,
+}
+
+/// Aggregated training & validation diagnostics. Persisted in the snapshot so
+/// the UI can show whether the model is actually learning.
+///
+/// **How to read these:**
+/// - `final_val_loss` should be *lower* than `final_train_loss` would be on
+///   random data — if val loss is much higher, the model is overfitting.
+/// - `val_directional_accuracy` > 0.5 means the model predicts direction
+///   better than a coin flip on the holdout. For trading, this is the metric
+///   that matters most.
+/// - `val_r2` > 0 means the model is better than just predicting the mean
+///   return. Negative R² is a red flag.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrainMetrics {
+    pub model_type: String,
+    pub samples: usize,
+    pub train_samples: usize,
+    pub val_samples: usize,
+    pub feature_count: usize,
+    /// Final training loss after the last epoch (MSE, ex-regularisation).
+    pub final_train_loss: f64,
+    /// Final validation loss on the chronological holdout (MSE).
+    pub final_val_loss: f64,
+    /// Validation mean absolute error in label units (raw, not %).
+    pub val_mae: f64,
+    /// Validation R² coefficient. Negative means worse than predicting the
+    /// mean — usually a sign of overfit or too little data.
+    pub val_r2: f64,
+    /// Fraction of validation predictions whose sign matches the realised
+    /// next-bar return — the metric the trading signal cares about most.
+    pub val_directional_accuracy: f64,
+    pub walk_forward_folds: Vec<FoldMetric>,
+    pub epochs_run: usize,
+    pub trained_at_unix_ms: i64,
+}
+
+/// One feature's "importance score" — the rise in validation MSE we get when
+/// we destroy that feature by randomly shuffling its column. See
+/// [`permutation_importance`] for the algorithm.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureImportance {
+    pub feature: String,
+    pub importance: f64,
+}
+
+/// The trained model. Everything needed to turn a row of raw indicator values
+/// into a single predicted return is in here:
+///
+/// - `kind` / `layers` — the network itself (weights + biases + activations).
+/// - `feature_means` / `feature_stds` — the per-column statistics frozen at
+///   training time, used to z-score new inputs at inference time.
+/// - `feature_keys` — the names of the indicator columns the model was
+///   trained on, in order, so we know what each input slot represents.
+/// - `prediction_threshold` — magnitude below which the consuming strategy
+///   ignores the model's opinion (a "I'm not confident enough" gate).
+/// - `train_metrics` / `feature_importance` — optional diagnostics carried
+///   along so the UI can display them without re-training.
 #[derive(Debug, Clone)]
 pub struct MlModel {
-    weights: Vec<f64>,
-    bias: f64,
+    kind: ModelKind,
+    layers: Vec<Layer>,
     feature_means: Vec<f64>,
     feature_stds: Vec<f64>,
     feature_keys: Vec<String>,
     prediction_threshold: f64,
+    train_metrics: Option<TrainMetrics>,
+    feature_importance: Option<Vec<FeatureImportance>>,
 }
 
 impl MlModel {
+    /// **Inference entry point.** Given the live indicator calculator + the
+    /// current price, returns the model's predicted next-bar return as a
+    /// fraction (e.g. `0.0034` = +0.34%).
+    ///
+    /// Steps:
+    /// 1. Recompute the indicator values for the current bar (so train-time
+    ///    and inference-time features come from identical code).
+    /// 2. Length-check against the saved feature count — bails if the model
+    ///    was trained on a different set of features.
+    /// 3. Z-score normalise using the *saved* means/stds.
+    /// 4. Run the forward pass through every layer and return the output.
     pub fn predict_return(
         &self,
         calculator: &TechnicalIndicatorCalculator,
@@ -30,22 +314,21 @@ impl MlModel {
         indicator_cfg: &IndicatorConfig,
     ) -> Option<f64> {
         let mut calc = calculator.clone();
-        let features = extract_features(&mut calc, current_price, bot, indicator_cfg, &self.feature_keys)?;
+        let features =
+            extract_features(&mut calc, current_price, bot, indicator_cfg, &self.feature_keys)?;
         if features.len() != self.feature_means.len() {
             return None;
         }
-        let normalized: Vec<f64> = features
-            .iter()
-            .enumerate()
-            .map(|(idx, value)| (value - self.feature_means[idx]) / self.feature_stds[idx])
-            .collect();
-        Some(dot(&self.weights, &normalized) + self.bias)
+        let normalized = self.normalize(&features);
+        Some(self.forward(&normalized))
     }
 
     pub fn prediction_threshold(&self) -> f64 {
         self.prediction_threshold
     }
 
+    /// Convenience wrapper: turns the regression prediction into a discrete
+    /// `+1` (buy) / `0` (hold) / `-1` (sell) signal using the threshold.
     pub fn predict_signal(
         &self,
         calculator: &TechnicalIndicatorCalculator,
@@ -63,30 +346,138 @@ impl MlModel {
         }
     }
 
+    pub fn train_metrics(&self) -> Option<&TrainMetrics> {
+        self.train_metrics.as_ref()
+    }
+
+    pub fn feature_importance(&self) -> Option<&[FeatureImportance]> {
+        self.feature_importance.as_deref()
+    }
+
+    pub fn feature_keys(&self) -> &[String] {
+        &self.feature_keys
+    }
+
+    pub fn model_kind(&self) -> ModelKind {
+        self.kind
+    }
+
     pub fn to_snapshot(&self) -> MlModelSnapshot {
         MlModelSnapshot {
-            weights: self.weights.clone(),
-            bias: self.bias,
+            // Legacy linear-snapshot fields are kept so older readers don't
+            // hard-fail; they are populated from the final layer when the
+            // model is itself linear, otherwise left empty.
+            weights: legacy_weights_for(&self.kind, &self.layers),
+            bias: legacy_bias_for(&self.kind, &self.layers),
             feature_means: self.feature_means.clone(),
             feature_stds: self.feature_stds.clone(),
             feature_keys: self.feature_keys.clone(),
             prediction_threshold: self.prediction_threshold,
+            kind: Some(self.kind),
+            layers: Some(self.layers.clone()),
+            train_metrics: self.train_metrics.clone(),
+            feature_importance: self.feature_importance.clone(),
         }
     }
 
     pub fn from_snapshot(snapshot: MlModelSnapshot) -> Self {
+        // Prefer the layered representation when present; otherwise rebuild a
+        // single-layer Linear model from the legacy `weights` vector (so we
+        // still load models trained before the MLP rewrite).
+        let (kind, layers) = match (snapshot.kind, snapshot.layers.clone()) {
+            (Some(kind), Some(layers)) if !layers.is_empty() => (kind, layers),
+            _ => {
+                let layer = Layer {
+                    weights: vec![snapshot.weights.clone()],
+                    biases: vec![snapshot.bias],
+                    activation: Activation::Identity,
+                };
+                (ModelKind::Linear, vec![layer])
+            }
+        };
         Self {
-            weights: snapshot.weights,
-            bias: snapshot.bias,
+            kind,
+            layers,
             feature_means: snapshot.feature_means,
             feature_stds: snapshot.feature_stds,
             feature_keys: snapshot.feature_keys,
             prediction_threshold: snapshot.prediction_threshold,
+            train_metrics: snapshot.train_metrics,
+            feature_importance: snapshot.feature_importance,
         }
+    }
+
+    /// **Z-score normalisation** for one row of features.
+    ///
+    /// Why: different indicators live on wildly different scales (RSI is
+    /// 0..100, price is ~$60,000, MACD histogram is ~0.001). If we fed those
+    /// raw into a network, the big-valued features would dominate every dot
+    /// product and the model would never learn to use the small-valued ones.
+    ///
+    /// Formula per column: `(value - mean) / std`. After this every feature
+    /// has roughly mean 0 and std 1 across the training set, so the network
+    /// can treat them on equal footing.
+    ///
+    /// Crucially, `mean` and `std` here are the ones saved at *training*
+    /// time — using fresh statistics from new data would cause distribution
+    /// drift between train and inference.
+    fn normalize(&self, raw: &[f64]) -> Vec<f64> {
+        raw.iter()
+            .enumerate()
+            .map(|(idx, value)| {
+                let std = if self.feature_stds[idx] == 0.0 {
+                    1.0
+                } else {
+                    self.feature_stds[idx]
+                };
+                (value - self.feature_means[idx]) / std
+            })
+            .collect()
+    }
+
+    /// **The forward pass** — the heart of inference.
+    ///
+    /// Starting from the normalised input vector, we walk through every layer
+    /// in order. For each layer:
+    ///
+    ///   `output[i] = activation( bias[i] + Σⱼ weights[i][j] × input[j] )`
+    ///
+    /// The output of each layer becomes the input of the next. The final
+    /// layer is a single-neuron output with identity activation, so its raw
+    /// pre-activation value IS the predicted return.
+    ///
+    /// In matrix-math terms this is just `y = activation(W·x + b)` chained
+    /// `L` times. We do it with explicit loops here so it's easy to follow
+    /// what every multiplication is.
+    fn forward(&self, normalized: &[f64]) -> f64 {
+        let mut activations: Vec<f64> = normalized.to_vec();
+        for layer in &self.layers {
+            let mut next = Vec::with_capacity(layer.biases.len());
+            for (i, bias) in layer.biases.iter().enumerate() {
+                // Pre-activation value for output neuron `i`: dot product of
+                // its weight row with the previous layer's activations, plus
+                // its bias.
+                let z: f64 = layer.weights[i]
+                    .iter()
+                    .zip(activations.iter())
+                    .map(|(w, x)| w * x)
+                    .sum::<f64>()
+                    + bias;
+                // Apply the layer's activation function (ReLU for hidden
+                // layers, identity for the output layer of a regression model).
+                next.push(layer.activation.apply(z));
+            }
+            activations = next;
+        }
+        // Output layer has exactly one neuron — that's the scalar prediction.
+        activations.first().copied().unwrap_or(0.0)
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// A single OHLCV candle, in the form the training/inference code wants.
+/// Kept as a separate type from the broker `Kline` so this module doesn't
+/// drag in the entire broker abstraction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlCandleInput {
     #[serde(default)]
     open: Decimal,
@@ -100,9 +491,28 @@ impl MlCandleInput {
     pub fn close(&self) -> Decimal {
         self.close
     }
+    pub fn open(&self) -> Decimal { self.open }
+    pub fn high(&self) -> Decimal { self.high }
+    pub fn low(&self) -> Decimal { self.low }
+    pub fn volume(&self) -> Decimal { self.volume }
+    pub fn from_ohlcv(open: Decimal, high: Decimal, low: Decimal, close: Decimal, volume: Decimal) -> Self {
+        Self { open, high, low, close, volume }
+    }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub fn candle_open(c: &MlCandleInput) -> Decimal { c.open() }
+pub fn candle_high(c: &MlCandleInput) -> Decimal { c.high() }
+pub fn candle_low(c: &MlCandleInput) -> Decimal { c.low() }
+pub fn candle_volume(c: &MlCandleInput) -> Decimal { c.volume() }
+
+/// Persisted model state. The `weights`/`bias` fields are kept so any reader
+/// that hasn't been redeployed yet still sees a usable Linear model — when the
+/// new fields (`kind`, `layers`) are present they take precedence.
+///
+/// This is what gets JSON-serialized into Cassandra `trading_bots.ml_model`.
+/// At engine boot we read it back, deserialise into [`MlModel`], and wire it
+/// into the running strategy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MlModelSnapshot {
     pub weights: Vec<f64>,
     pub bias: f64,
@@ -110,8 +520,20 @@ pub struct MlModelSnapshot {
     pub feature_stds: Vec<f64>,
     pub feature_keys: Vec<String>,
     pub prediction_threshold: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ModelKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<Layer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub train_metrics: Option<TrainMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_importance: Option<Vec<FeatureImportance>>,
 }
 
+/// Indicator window/period parameters used during feature extraction. Sourced
+/// from the bot's `IndicatorConfig` with sane defaults — the model needs
+/// these to match what the live strategy uses, otherwise the features it was
+/// trained on wouldn't match the features it sees in production.
 #[derive(Debug, Clone)]
 struct MlIndicatorParams {
     bollinger_stddev: f64,
@@ -128,6 +550,28 @@ struct MlIndicatorParams {
     cmf_period: usize,
 }
 
+// -----------------------------------------------------------------------------
+// Public training entry point — orchestrates the whole pipeline
+// -----------------------------------------------------------------------------
+
+/// Train an [`MlModel`] for a single bot from its historical candles.
+///
+/// **What this does, end-to-end:**
+///
+/// 1. **Load candles** from `past_data/{symbol}/{timeframe}/*.csv` (the same
+///    files [`download_past_data.py`] populates from Binance).
+/// 2. **Walk the candles in time order**, computing technical-indicator
+///    values at each bar (this is exactly what the live strategy does — so
+///    train-time and inference-time features come from identical code).
+/// 3. For each bar, emit a `(features, label)` pair where `features` is the
+///    vector of indicator values at that bar and `label` is the realised
+///    percentage return `horizon` bars later.
+/// 4. Hand the resulting dataset off to [`train_model_from_dataset`] which
+///    does the actual fitting.
+///
+/// **Key choice:** samples are kept in chronological order — never shuffled.
+/// Shuffling would let the validation set "see" bars from earlier in time
+/// than the training set, which is leakage and would flatter the metrics.
 pub fn train_model_for_bot(
     bot: &TradingBot,
     indicator_cfg: &IndicatorConfig,
@@ -144,41 +588,57 @@ pub fn train_model_for_bot(
         .data_timeframe
         .as_deref()
         .unwrap_or(&bot.timeframe);
-    let data_dir = ml_config
-        .data_dir
-        .as_deref()
-        .unwrap_or("past_data");
-    let horizon = ml_config.horizon.unwrap_or(1);
+    let data_dir = ml_config.data_dir.as_deref().unwrap_or("past_data");
+    // `horizon` = how many bars ahead we're predicting. 1 = next bar.
+    let horizon = ml_config.horizon.unwrap_or(1).max(1);
     let min_samples = ml_config.min_samples.unwrap_or(200);
-    let epochs = ml_config.epochs.unwrap_or(200);
-    let learning_rate = ml_config.learning_rate.unwrap_or(0.01);
-    let batch_size = ml_config.batch_size.unwrap_or(64);
-    let l2_regularization = ml_config.l2_regularization.unwrap_or(0.0001);
-    let validation_split = ml_config.validation_split.unwrap_or(0.2);
-    let early_stop_patience = ml_config.early_stop_patience.unwrap_or(12);
+    // `label_clip` caps |label| at this magnitude so a single outlier
+    // (flash-crash bar) doesn't dominate the MSE training signal.
     let label_clip = ml_config.label_clip.unwrap_or(0.2);
-    let prediction_threshold = ml_config
-        .prediction_threshold
-        .and_then(|value| value.to_f64())
-        .unwrap_or(0.002);
 
     let candles = load_candles(data_dir, timeframe, &bot.symbol)?;
     if candles.len() <= horizon {
         return Err(anyhow!("Not enough past data to train ML model"));
     }
 
+    // Build the chronological feature/label tensor. Samples are ordered oldest
+    // → newest so walk-forward CV and the final train/val split can simply
+    // slice contiguous prefixes.
     let mut calculator = TechnicalIndicatorCalculator::default();
     let mut features: Vec<Vec<f64>> = Vec::new();
     let mut labels: Vec<f64> = Vec::new();
 
+    // The loop stops `horizon` bars before the end because each label needs a
+    // future bar to compute the realised return from.
     for idx in 0..candles.len() - horizon {
         let candle = &candles[idx];
-        calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
+        // Feed this bar into the running indicator calculator. The indicators
+        // are stateful (EMAs, RSI, etc. depend on history), so we have to
+        // walk forward in order.
+        calculator.add_price_data(
+            candle.open,
+            candle.close,
+            candle.volume,
+            candle.high,
+            candle.low,
+        );
 
+        // Look `horizon` bars into the future to compute the label.
         let future = &candles[idx + horizon];
         let label = future_return(candle.close, future.close, label_clip);
-        let sample = extract_features(&mut calculator, candle.close, bot, indicator_cfg, &feature_keys);
+        // Snapshot the indicators *as of this bar* — these are exactly what
+        // the live model would see at this point in time.
+        let sample = extract_features(
+            &mut calculator,
+            candle.close,
+            bot,
+            indicator_cfg,
+            &feature_keys,
+        );
 
+        // Both have to be valid for the row to count. Early bars often miss
+        // features (e.g. a 14-period RSI needs 14 bars of history) and get
+        // dropped here.
         if let (Some(label), Some(sample)) = (label, sample) {
             features.push(sample);
             labels.push(label);
@@ -193,27 +653,995 @@ pub fn train_model_for_bot(
         ));
     }
 
-    let (normalized, feature_means, feature_stds) = normalize_features(&features);
-    let (weights, bias) = train_linear_regression_adam(
-        &normalized,
+    train_model_from_dataset(features, labels, feature_keys, ml_config)
+}
+
+/// Walk a candle slice in time order and extract `(features, labels)` using
+/// the same feature pipeline `train_model_for_bot` uses internally. The split
+/// point for `(features, labels)` is `candles.len() - horizon` because each
+/// label needs a future bar `horizon` steps ahead.
+///
+/// Used by the train/test ML backtest path so the trainer and the historical
+/// replay agree bar-for-bar on what the model "saw".
+pub fn build_dataset_from_candles(
+    candles: &[MlCandleInput],
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    feature_keys: &[String],
+    horizon: usize,
+    label_clip: f64,
+) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let horizon = horizon.max(1);
+    if candles.len() <= horizon {
+        return (Vec::new(), Vec::new());
+    }
+    let mut calculator = TechnicalIndicatorCalculator::default();
+    let mut features: Vec<Vec<f64>> = Vec::new();
+    let mut labels: Vec<f64> = Vec::new();
+    for idx in 0..candles.len() - horizon {
+        let candle = &candles[idx];
+        calculator.add_price_data(
+            candle.open,
+            candle.close,
+            candle.volume,
+            candle.high,
+            candle.low,
+        );
+        let future = &candles[idx + horizon];
+        let label = future_return(candle.close, future.close, label_clip);
+        let sample = extract_features(
+            &mut calculator,
+            candle.close,
+            bot,
+            indicator_cfg,
+            feature_keys,
+        );
+        if let (Some(label), Some(sample)) = (label, sample) {
+            features.push(sample);
+            labels.push(label);
+        }
+    }
+    (features, labels)
+}
+
+/// Public hook so callers (the API, the backtest path) can compute the same
+/// effective feature key list `train_model_for_bot` would have used.
+pub fn resolve_feature_keys(ml_config: &MlConfig) -> Result<Vec<String>> {
+    let keys = effective_feature_keys(ml_config);
+    validate_feature_keys(&keys)?;
+    Ok(keys)
+}
+
+/// **The actual training pipeline.** Given a ready dataset, does:
+///
+/// 1. **Train/val split** — last 20% of samples held out as a chronological
+///    validation set (no shuffle).
+/// 2. **Normalisation** — compute per-column mean/std on the train portion
+///    only, then z-score the whole dataset using those values.
+/// 3. **Walk-forward CV** (diagnostic only) — chronological folds over the
+///    train portion to check generalisation across time.
+/// 4. **Final fit** — train one MLP on the full train portion with Adam +
+///    backprop + early stopping.
+/// 5. **Metrics & feature importance** — score on the holdout and compute
+///    permutation importance for each input feature.
+///
+/// Exposed publicly so the backtest path can reuse the exact same training
+/// pipeline as the production endpoint without going back to disk.
+pub fn train_model_from_dataset(
+    features: Vec<Vec<f64>>,
+    labels: Vec<f64>,
+    feature_keys: Vec<String>,
+    ml_config: &MlConfig,
+) -> Result<MlModel> {
+    // ----- Read hyperparameters from the bot config (with defaults) -----
+    // These are the knobs the user can turn. Defaults are chosen to be safe
+    // for a few-thousand-bar dataset of low-dim technical features.
+
+    // Magnitude below which the consuming strategy ignores the prediction.
+    let prediction_threshold = ml_config
+        .prediction_threshold
+        .and_then(|value| value.to_f64())
+        .unwrap_or(0.002);
+    // Linear or MLP.
+    let model_kind = ml_config
+        .model_type
+        .as_deref()
+        .map(ModelKind::parse)
+        .unwrap_or_default();
+    // ReLU / tanh / identity for hidden layers (output is always identity).
+    let activation = ml_config
+        .activation
+        .as_deref()
+        .map(Activation::parse)
+        .unwrap_or(Activation::Relu);
+    // Hidden-layer widths, e.g. [16, 8] = 16 neurons then 8 neurons.
+    let hidden_layers = ml_config
+        .hidden_layers
+        .clone()
+        .unwrap_or_else(default_hidden_layers);
+    // How many walk-forward folds to run. 0 = skip CV.
+    let walk_forward_folds = ml_config.walk_forward_folds.unwrap_or(0);
+    let want_importance = ml_config.feature_importance.unwrap_or(true);
+
+    // Fraction of the dataset held out for the final validation set.
+    let validation_split = ml_config.validation_split.unwrap_or(0.2).clamp(0.0, 0.5);
+    // Max passes through the training set. Adam usually plateaus way before this.
+    let epochs = ml_config.epochs.unwrap_or(200);
+    // Step size for the Adam optimiser. Bigger = faster but jumpier.
+    let learning_rate = ml_config.learning_rate.unwrap_or(0.005);
+    // Mini-batch size — how many samples are averaged per weight update.
+    let batch_size = ml_config.batch_size.unwrap_or(64);
+    // L2 weight decay strength — penalises large weights, reduces overfit.
+    let l2_regularization = ml_config.l2_regularization.unwrap_or(0.0001);
+    // Stop training if val loss hasn't improved for this many epochs.
+    let early_stop_patience = ml_config.early_stop_patience.unwrap_or(15);
+
+    // Network architecture = list of hidden-layer widths. Empty for Linear.
+    let architecture = match model_kind {
+        ModelKind::Linear => Vec::new(),
+        ModelKind::Mlp => hidden_layers,
+    };
+
+    // ----- Chronological train/val split -----
+    let total_samples = features.len();
+    let val_len = if total_samples > 20 {
+        ((total_samples as f64) * validation_split).round() as usize
+    } else {
+        0
+    };
+    let train_len = total_samples.saturating_sub(val_len).max(1);
+
+    // Normalise on the *training prefix only* so the validation set never
+    // contributes to the mean/std it's being scored against. This is the
+    // single most important defence against data leakage.
+    let (feature_means, feature_stds) = compute_normalisation(&features[..train_len]);
+    let normalised: Vec<Vec<f64>> = features
+        .iter()
+        .map(|row| {
+            row.iter()
+                .enumerate()
+                .map(|(idx, v)| (v - feature_means[idx]) / feature_stds[idx])
+                .collect()
+        })
+        .collect();
+
+    // Walk-forward CV over the training prefix. Pure diagnostic — we still
+    // refit on the full training prefix afterwards for the deployable model.
+    // The point is to see if the model is consistent across different time
+    // slices, or if it only works on one particular regime.
+    let walk_forward = if walk_forward_folds >= 2 {
+        Some(run_walk_forward_cv(
+            &normalised[..train_len],
+            &labels[..train_len],
+            &architecture,
+            activation,
+            walk_forward_folds,
+            epochs,
+            learning_rate,
+            l2_regularization,
+            batch_size,
+            early_stop_patience,
+        ))
+    } else {
+        None
+    };
+
+    // ----- Final fit -----
+    // Indices addressed by position in the chronological dataset.
+    let train_indices: Vec<usize> = (0..train_len).collect();
+    let val_indices: Vec<usize> = if val_len == 0 {
+        Vec::new()
+    } else {
+        (train_len..total_samples).collect()
+    };
+
+    // This is the actual training loop — see `train_mlp_adam` below.
+    let (layers, epochs_run) = train_mlp_adam(
+        &normalised,
         &labels,
+        &train_indices,
+        &val_indices,
+        &architecture,
+        activation,
         epochs,
         learning_rate,
         l2_regularization,
         batch_size,
-        validation_split,
         early_stop_patience,
     );
 
+    let kind = if architecture.is_empty() {
+        ModelKind::Linear
+    } else {
+        ModelKind::Mlp
+    };
+
+    // ----- Diagnostics on the final model -----
+    let train_loss = mse_on_indices(&normalised, &labels, &train_indices, &layers);
+    let (val_loss, val_mae, val_da, val_r2) = if val_indices.is_empty() {
+        (train_loss, 0.0, 0.0, 0.0)
+    } else {
+        validation_metrics(&normalised, &labels, &val_indices, &layers)
+    };
+
+    let walk_forward_folds_metrics = walk_forward.unwrap_or_default();
+
+    let trained_at_unix_ms = chrono::Utc::now().timestamp_millis();
+    let metrics = TrainMetrics {
+        model_type: kind.name().to_string(),
+        samples: total_samples,
+        train_samples: train_len,
+        val_samples: val_len,
+        feature_count: feature_keys.len(),
+        final_train_loss: train_loss,
+        final_val_loss: val_loss,
+        val_mae,
+        val_r2,
+        val_directional_accuracy: val_da,
+        walk_forward_folds: walk_forward_folds_metrics,
+        epochs_run,
+        trained_at_unix_ms,
+    };
+
+    // Permutation importance is O(features × val_samples) extra forward
+    // passes — gated behind a config flag because it can be expensive on
+    // large feature sets.
+    let importance = if want_importance && !val_indices.is_empty() {
+        Some(permutation_importance(
+            &normalised,
+            &labels,
+            &val_indices,
+            &layers,
+            &feature_keys,
+        ))
+    } else {
+        None
+    };
+
     Ok(MlModel {
-        weights,
-        bias,
+        kind,
+        layers,
         feature_means,
         feature_stds,
         feature_keys,
         prediction_threshold,
+        train_metrics: Some(metrics),
+        feature_importance: importance,
     })
 }
+
+// -----------------------------------------------------------------------------
+// Walk-forward CV (chronological folds, no leakage)
+// -----------------------------------------------------------------------------
+
+/// **Walk-forward cross-validation** with expanding training windows.
+///
+/// Layout for `folds = 4`, dataset of length `n`, fold size `f = n / 5`:
+///
+/// ```text
+///   Fold 1:  [train: 0..f  ]  [val: f..2f ]
+///   Fold 2:  [train: 0..2f ]  [val: 2f..3f]
+///   Fold 3:  [train: 0..3f ]  [val: 3f..4f]
+///   Fold 4:  [train: 0..4f ]  [val: 4f..n ]
+/// ```
+///
+/// Each fold trains a *fresh* model on its train slice and scores it on the
+/// val slice. The result is one [`FoldMetric`] per fold. Consistent metrics
+/// across folds = the model is learning a stable pattern. Degrading metrics
+/// in later folds = the model worked on one regime but not on what came
+/// after — a strong sign it won't help live trading either.
+///
+/// **Critical:** never random-shuffle financial time-series before splitting.
+/// Training on bars from May and validating on bars from January would let
+/// the model "cheat" by learning patterns that include knowledge of the
+/// future. Walk-forward keeps the chronology intact.
+#[allow(clippy::too_many_arguments)]
+fn run_walk_forward_cv(
+    features: &[Vec<f64>],
+    labels: &[f64],
+    architecture: &[usize],
+    activation: Activation,
+    folds: usize,
+    epochs: usize,
+    learning_rate: f64,
+    l2_regularization: f64,
+    batch_size: usize,
+    early_stop_patience: usize,
+) -> Vec<FoldMetric> {
+    let n = features.len();
+    if n < (folds + 1) * 5 {
+        // Too few samples for the requested fold count to produce a useful
+        // signal — bail out instead of returning misleading zero-sized folds.
+        return Vec::new();
+    }
+    let fold_size = n / (folds + 1);
+    let mut out = Vec::with_capacity(folds);
+    for fold in 0..folds {
+        // Expanding window: each fold trains on everything before its val
+        // slice. The 1st fold trains on `fold_size` samples and validates on
+        // the next `fold_size`, the 2nd trains on `2*fold_size`, etc.
+        let train_end = fold_size * (fold + 1);
+        let val_end = (train_end + fold_size).min(n);
+        if val_end <= train_end {
+            continue;
+        }
+        let train_indices: Vec<usize> = (0..train_end).collect();
+        let val_indices: Vec<usize> = (train_end..val_end).collect();
+        let (layers, _) = train_mlp_adam(
+            features,
+            labels,
+            &train_indices,
+            &val_indices,
+            architecture,
+            activation,
+            epochs,
+            learning_rate,
+            l2_regularization,
+            batch_size,
+            early_stop_patience,
+        );
+        let (val_loss, val_mae, val_da, _val_r2) =
+            validation_metrics(features, labels, &val_indices, &layers);
+        out.push(FoldMetric {
+            fold: fold + 1,
+            train_samples: train_end,
+            val_samples: val_indices.len(),
+            val_loss,
+            val_mae,
+            val_directional_accuracy: val_da,
+        });
+    }
+    out
+}
+
+// -----------------------------------------------------------------------------
+// Backprop + Adam — supports zero hidden layers (linear) and any depth MLP
+// -----------------------------------------------------------------------------
+
+/// **The training loop.** Mini-batch stochastic gradient descent with the
+/// Adam optimiser, backpropagation, and early stopping.
+///
+/// **Mini-batch SGD:** instead of computing the gradient on all training
+/// samples at once (expensive) or one at a time (noisy), we average gradients
+/// over a small *batch* of samples (default 64) and apply one update per
+/// batch. That's a sweet spot of speed + stability.
+///
+/// **One epoch** = one full pass through the training set, with samples
+/// shuffled into random batches. The default cap is 200 epochs but early
+/// stopping usually kicks in long before that.
+///
+/// **Early stopping:** after each epoch we measure loss on the validation set
+/// (or training set if no val set). If it doesn't improve for `patience`
+/// epochs in a row, we stop. We always remember the weights from whichever
+/// epoch had the best val loss (`best_layers`) and return those — not the
+/// last epoch's weights, which might already be overfit.
+#[allow(clippy::too_many_arguments)]
+fn train_mlp_adam(
+    features: &[Vec<f64>],
+    labels: &[f64],
+    train_indices: &[usize],
+    val_indices: &[usize],
+    architecture: &[usize],
+    activation: Activation,
+    epochs: usize,
+    learning_rate: f64,
+    l2_regularization: f64,
+    batch_size: usize,
+    early_stop_patience: usize,
+) -> (Vec<Layer>, usize) {
+    let feature_count = features.first().map(|f| f.len()).unwrap_or(0);
+    // Build the network: random weights, zero biases, one layer per hidden
+    // width + one output layer.
+    let mut layers = init_layers(feature_count, architecture, activation);
+    // Adam keeps running averages of past gradients per weight (see AdamState).
+    let mut adam = AdamState::new(&layers);
+
+    // Snapshot of the best-so-far weights — what we'll actually return.
+    let mut best_layers = layers.clone();
+    let mut best_loss = f64::INFINITY;
+    let mut without_improve = 0usize;
+    let mut order: Vec<usize> = train_indices.to_vec();
+    // `t` = step counter for Adam's bias-correction formula.
+    let mut t = 0usize;
+    let mut completed_epochs = 0usize;
+
+    for _epoch in 1..=epochs {
+        // Shuffle the order in which training samples are visited each epoch.
+        // This keeps the model from learning patterns tied to the iteration
+        // order rather than the data.
+        let mut rng = rng();
+        order.shuffle(&mut rng);
+
+        // Process the training set in mini-batches.
+        for batch in order.chunks(batch_size.max(1)) {
+            t += 1;
+            // `grads` accumulates per-weight ∂L/∂w over the batch. Same shape
+            // as `layers` but filled with zeros.
+            let mut grads = ZeroLikeLayers::new(&layers);
+            // Sum gradients from every sample in the batch (backprop happens
+            // inside accumulate_gradients).
+            for &idx in batch {
+                accumulate_gradients(&layers, &features[idx], labels[idx], &mut grads);
+            }
+            // Average over the batch — we want the mean gradient, not the sum.
+            let bn = batch.len().max(1) as f64;
+            grads.scale(1.0 / bn);
+            // Add the L2 weight-decay term. Mathematically it's the gradient
+            // of `λ * Σ w²` w.r.t. each weight, which is `2λw` (constant 2
+            // folded into `l2_regularization`).
+            grads.add_l2(&layers, l2_regularization);
+            // Apply one Adam update step — adjusts every weight in `layers`
+            // in-place using the running gradient statistics.
+            adam.apply(&mut layers, &grads, learning_rate, t);
+        }
+
+        // End-of-epoch evaluation: have we improved on the held-out set?
+        let loss = if val_indices.is_empty() {
+            mse_on_indices(features, labels, train_indices, &layers)
+        } else {
+            mse_on_indices(features, labels, val_indices, &layers)
+        };
+        completed_epochs = _epoch;
+        if loss + 1e-9 < best_loss {
+            // New best. Remember these weights and reset the patience counter.
+            best_loss = loss;
+            best_layers = layers.clone();
+            without_improve = 0;
+        } else {
+            without_improve += 1;
+            if without_improve >= early_stop_patience {
+                // The model has stopped improving on the holdout — further
+                // training would just overfit. Stop and return the best
+                // weights we've seen so far.
+                break;
+            }
+        }
+    }
+
+    (best_layers, completed_epochs)
+}
+
+/// Build the layer stack with random starting weights.
+///
+/// For an architecture `[16, 8]` with 10 input features, this produces:
+/// - Layer 0: 10 → 16, ReLU (hidden)
+/// - Layer 1: 16 → 8,  ReLU (hidden)
+/// - Layer 2: 8  → 1,  Identity (output / regression head)
+///
+/// The output layer is always 1 neuron with identity activation because we
+/// want a single real-valued prediction that can be positive or negative.
+fn init_layers(feature_count: usize, architecture: &[usize], activation: Activation) -> Vec<Layer> {
+    let mut layers = Vec::with_capacity(architecture.len() + 1);
+    let mut input_dim = feature_count;
+    let mut rng = rng();
+
+    for &hidden in architecture {
+        layers.push(random_layer(&mut rng, input_dim, hidden, activation));
+        input_dim = hidden;
+    }
+    // Output layer (regression head — identity activation).
+    layers.push(random_layer(&mut rng, input_dim, 1, Activation::Identity));
+    layers
+}
+
+/// Create one layer with sensibly-randomised starting weights.
+///
+/// **Why initialisation matters:** if every weight starts at 0, every neuron
+/// computes the same thing, gets the same gradient, and stays identical
+/// forever. We need random starting values to break that symmetry. But the
+/// *scale* of those randoms matters — too big and activations explode, too
+/// small and gradients vanish.
+///
+/// **He initialisation** (for ReLU): draw weights from `N(0, σ²)` with
+/// `σ = sqrt(2 / fan_in)`. The factor of 2 compensates for ReLU killing
+/// half the activations on average. Empirically keeps signals well-scaled
+/// through a ReLU network.
+///
+/// **Xavier / Glorot initialisation** (for tanh/identity): same idea but
+/// `σ = sqrt(1 / fan_in)`. No factor of 2 because these activations don't
+/// zero out half their inputs.
+fn random_layer<R: Rng>(rng: &mut R, in_dim: usize, out_dim: usize, activation: Activation) -> Layer {
+    // He initialisation for ReLU, Xavier for tanh/identity.
+    let scale = match activation {
+        Activation::Relu => (2.0_f64 / in_dim.max(1) as f64).sqrt(),
+        _ => (1.0_f64 / in_dim.max(1) as f64).sqrt(),
+    };
+    let mut weights = Vec::with_capacity(out_dim);
+    for _ in 0..out_dim {
+        let mut row = Vec::with_capacity(in_dim);
+        for _ in 0..in_dim {
+            // Draw from N(0, scale²) via the Box-Muller transform: turn two
+            // uniforms in [0,1) into one standard normal sample. The clamp
+            // on `u1` keeps us from taking log(0) when the RNG returns 0.
+            let u1: f64 = rng.random::<f64>().clamp(1e-12_f64, 1.0_f64);
+            let u2: f64 = rng.random::<f64>();
+            let z = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+            row.push(z * scale);
+        }
+        weights.push(row);
+    }
+    // Biases start at 0 — there's no symmetry issue with biases, and zero
+    // is a fine starting point for both ReLU and identity.
+    let biases = vec![0.0; out_dim];
+    Layer {
+        weights,
+        biases,
+        activation,
+    }
+}
+
+/// A scratch buffer of "same shape as the network's layers, all zeros". Used
+/// to accumulate per-weight gradients across a mini-batch before applying
+/// them.
+#[derive(Debug, Clone)]
+struct ZeroLikeLayers {
+    weights: Vec<Vec<Vec<f64>>>,
+    biases: Vec<Vec<f64>>,
+}
+
+impl ZeroLikeLayers {
+    fn new(layers: &[Layer]) -> Self {
+        let weights = layers
+            .iter()
+            .map(|l| l.weights.iter().map(|row| vec![0.0; row.len()]).collect())
+            .collect();
+        let biases = layers.iter().map(|l| vec![0.0; l.biases.len()]).collect();
+        Self { weights, biases }
+    }
+    /// Multiply every gradient by `k`. Used to divide by batch size after
+    /// summing per-sample gradients (turning sum → mean).
+    fn scale(&mut self, k: f64) {
+        for layer in &mut self.weights {
+            for row in layer {
+                for w in row {
+                    *w *= k;
+                }
+            }
+        }
+        for layer in &mut self.biases {
+            for b in layer {
+                *b *= k;
+            }
+        }
+    }
+    /// **L2 regularisation contribution to the gradient.**
+    ///
+    /// Adding `λ * Σ w²` to the loss makes the gradient w.r.t. each weight
+    /// include an extra `2λw` term. We fold the constant 2 into `l2`. The
+    /// effect is to pull weights toward zero each update — small weights are
+    /// kept small, large weights get pulled down. The model can still grow a
+    /// weight large if the data really demands it, but only if the
+    /// data-driven gradient outweighs the decay.
+    ///
+    /// Why this helps: overfitting often shows up as weights growing
+    /// arbitrarily large to memorise noisy training points. Bounding their
+    /// magnitude → simpler, more general model.
+    ///
+    /// Biases are NOT regularised — that's standard practice. Biases don't
+    /// contribute to model complexity in the same way weights do.
+    fn add_l2(&mut self, layers: &[Layer], l2: f64) {
+        if l2 == 0.0 {
+            return;
+        }
+        for (li, layer) in layers.iter().enumerate() {
+            for (i, row) in layer.weights.iter().enumerate() {
+                for (j, w) in row.iter().enumerate() {
+                    self.weights[li][i][j] += l2 * w;
+                }
+            }
+        }
+    }
+}
+
+/// **Adam optimiser state.** "Adam" = "Adaptive Moment Estimation".
+///
+/// For every weight in the network we keep two extra numbers across updates:
+/// - `m` ("first moment") — exponentially-weighted moving average of past
+///   gradients. Smooths out noise → momentum-like behaviour.
+/// - `v` ("second moment") — moving average of past *squared* gradients.
+///   Tracks how big the gradients have been recently.
+///
+/// The update is `w -= lr * m_hat / (sqrt(v_hat) + ε)`. Dividing by
+/// `sqrt(v_hat)` is the "adaptive" part: weights with large recent gradients
+/// get *smaller* effective steps (because we divide by something big),
+/// weights with small recent gradients get larger steps. Result: every weight
+/// makes consistent progress regardless of how noisy/quiet its raw gradient is.
+///
+/// Default hyperparameters `β₁=0.9, β₂=0.999, ε=1e-8` are the values from the
+/// original Adam paper and almost universally just work.
+struct AdamState {
+    m_w: Vec<Vec<Vec<f64>>>,
+    v_w: Vec<Vec<Vec<f64>>>,
+    m_b: Vec<Vec<f64>>,
+    v_b: Vec<Vec<f64>>,
+}
+
+impl AdamState {
+    fn new(layers: &[Layer]) -> Self {
+        let zero = ZeroLikeLayers::new(layers);
+        Self {
+            m_w: zero.weights.clone(),
+            v_w: zero.weights,
+            m_b: zero.biases.clone(),
+            v_b: zero.biases,
+        }
+    }
+
+    /// Apply one Adam update to every weight and bias.
+    ///
+    /// `t` is the global step counter (1, 2, 3, …). Adam includes a
+    /// bias-correction step because `m` and `v` start at zero and are biased
+    /// toward zero for the first few updates — dividing by `1 - β^t`
+    /// compensates.
+    fn apply(&mut self, layers: &mut [Layer], grads: &ZeroLikeLayers, lr: f64, t: usize) {
+        let beta1 = 0.9_f64;
+        let beta2 = 0.999_f64;
+        let eps = 1e-8_f64;
+        // Bias-correction denominators. After many steps these → 1 and the
+        // correction stops mattering.
+        let bc1 = 1.0 - beta1.powi(t as i32);
+        let bc2 = 1.0 - beta2.powi(t as i32);
+        for (li, layer) in layers.iter_mut().enumerate() {
+            for (i, row) in layer.weights.iter_mut().enumerate() {
+                for (j, w) in row.iter_mut().enumerate() {
+                    let g = grads.weights[li][i][j];
+                    // m = β₁ * m_prev + (1 - β₁) * g   ← momentum-like average
+                    let m = beta1 * self.m_w[li][i][j] + (1.0 - beta1) * g;
+                    // v = β₂ * v_prev + (1 - β₂) * g²  ← squared-gradient average
+                    let v = beta2 * self.v_w[li][i][j] + (1.0 - beta2) * g * g;
+                    self.m_w[li][i][j] = m;
+                    self.v_w[li][i][j] = v;
+                    // Weight update: subtract a step proportional to the
+                    // smoothed gradient, normalised by recent gradient size.
+                    *w -= lr * (m / bc1) / ((v / bc2).sqrt() + eps);
+                }
+            }
+            // Same update rule for the biases.
+            for (i, b) in layer.biases.iter_mut().enumerate() {
+                let g = grads.biases[li][i];
+                let m = beta1 * self.m_b[li][i] + (1.0 - beta1) * g;
+                let v = beta2 * self.v_b[li][i] + (1.0 - beta2) * g * g;
+                self.m_b[li][i] = m;
+                self.v_b[li][i] = v;
+                *b -= lr * (m / bc1) / ((v / bc2).sqrt() + eps);
+            }
+        }
+    }
+}
+
+/// Forward pass that ALSO stores per-layer activations, so the caller can
+/// backprop through them. Returns `(activations including input, scalar pred)`.
+///
+/// Plain inference doesn't need the intermediate activations — but
+/// backpropagation does, because the chain-rule expression for each layer's
+/// weight gradient is `delta[i] * previous_layer_activation[j]`. So during
+/// training we cache them.
+fn forward_with_cache(layers: &[Layer], input: &[f64]) -> (Vec<Vec<f64>>, f64) {
+    let mut activations = Vec::with_capacity(layers.len() + 1);
+    // activations[0] is the input itself — convenient when backprop reaches
+    // the first hidden layer and needs to multiply by the input values.
+    activations.push(input.to_vec());
+    for layer in layers {
+        let prev = activations.last().expect("non-empty");
+        let mut next = Vec::with_capacity(layer.biases.len());
+        for (i, bias) in layer.biases.iter().enumerate() {
+            let z: f64 = layer.weights[i]
+                .iter()
+                .zip(prev.iter())
+                .map(|(w, x)| w * x)
+                .sum::<f64>()
+                + bias;
+            next.push(layer.activation.apply(z));
+        }
+        activations.push(next);
+    }
+    let pred = activations
+        .last()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0.0);
+    (activations, pred)
+}
+
+/// **Backpropagation.** Given one training sample `(input, label)`, computes
+/// the partial derivative of the loss w.r.t. *every* weight and bias in the
+/// network — and adds those into the shared `grads` buffer.
+///
+/// **The chain rule, made concrete:**
+///
+/// Loss `L = (pred - label)²`. We want `∂L/∂w` for every weight `w`. Doing
+/// this by hand for every weight in even a tiny network would be insane.
+/// Backprop is just a clever bookkeeping trick that computes them all in one
+/// backward pass.
+///
+/// **The recipe (per layer, working from output → input):**
+///
+/// 1. Start with `delta = ∂L/∂y_pred = 2 * (pred - label)`. We absorb the
+///    constant 2 into the learning rate and use `(pred - label)` directly.
+/// 2. For each layer (going backwards):
+///    - Multiply `delta` by the activation's derivative. This converts
+///      "gradient w.r.t. the layer's *output*" into "gradient w.r.t. the
+///      layer's pre-activation `z`".
+///    - The weight gradient is `delta[i] * prev_activation[j]` — the
+///      contribution this weight made to the error is its inputs times how
+///      sensitive the output is to it. The bias gradient is just `delta[i]`.
+///    - Propagate `delta` to the previous layer using the transpose of this
+///      layer's weight matrix: `delta_prev[j] = Σᵢ W[i][j] * delta[i]`.
+fn accumulate_gradients(
+    layers: &[Layer],
+    input: &[f64],
+    label: f64,
+    grads: &mut ZeroLikeLayers,
+) {
+    let (activations, pred) = forward_with_cache(layers, input);
+    // dL/dy_pred for MSE = 2 * (pred - label); the constant 2 is folded into
+    // the learning rate so we use (pred - label) directly.
+    let mut delta: Vec<f64> = vec![pred - label];
+
+    for li in (0..layers.len()).rev() {
+        let layer = &layers[li];
+        let prev = &activations[li];     // input to this layer
+        let cur = &activations[li + 1];  // output of this layer
+
+        // Apply activation derivative element-wise *first* (output of this
+        // layer is `activation(z)` and we received delta w.r.t. that output).
+        // After this multiply, `delta[i]` = ∂L/∂z[i].
+        for (i, d) in delta.iter_mut().enumerate() {
+            *d *= layer.activation.derivative_from_output(cur[i]);
+        }
+
+        // Accumulate gradients for weights[i][j] = delta[i] * prev[j].
+        // Bias gradient is just delta[i] (a bias acts on a constant input 1).
+        for (i, row_grad) in grads.weights[li].iter_mut().enumerate() {
+            for (j, g) in row_grad.iter_mut().enumerate() {
+                *g += delta[i] * prev[j];
+            }
+            grads.biases[li][i] += delta[i];
+        }
+
+        // Propagate delta backwards to the previous layer:
+        //   delta_prev[j] = Σᵢ (W[i][j] * delta[i])
+        // This is the transposed weight matrix multiplied by the current
+        // delta — the chain rule at work.
+        if li > 0 {
+            let in_dim = prev.len();
+            let mut next_delta = vec![0.0; in_dim];
+            for (i, row) in layer.weights.iter().enumerate() {
+                let d = delta[i];
+                for (j, w) in row.iter().enumerate() {
+                    next_delta[j] += d * w;
+                }
+            }
+            delta = next_delta;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostics — how we measure if the model is any good
+// -----------------------------------------------------------------------------
+
+/// **Mean Squared Error** over a set of samples. This is the loss function
+/// the trainer is trying to minimise.
+///
+/// `MSE = (1/N) * Σ (pred - label)²`
+///
+/// Squaring (rather than absolute value) penalises big errors much more than
+/// small ones — being off by 0.1 contributes 0.01 to the sum; being off by
+/// 1.0 contributes 1.0. This makes MSE a good fit for regression problems
+/// where occasional large mistakes are worse than many small ones.
+fn mse_on_indices(features: &[Vec<f64>], labels: &[f64], indices: &[usize], layers: &[Layer]) -> f64 {
+    if indices.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for &idx in indices {
+        let (_, pred) = forward_with_cache(layers, &features[idx]);
+        let err = pred - labels[idx];
+        sum += err * err;
+    }
+    sum / indices.len() as f64
+}
+
+/// Compute the four headline validation metrics in one pass:
+///
+/// - **MSE** — same as `mse_on_indices`. Lower is better.
+/// - **MAE** — mean absolute error, in raw label units. More interpretable
+///   than MSE because it's in the same units as the prediction (e.g. an MAE
+///   of 0.003 means "on average the model is off by 0.3% in return units").
+/// - **Directional accuracy** — fraction of validation rows where the sign
+///   of the prediction matches the sign of the realised return. > 0.5 means
+///   better than coin-flip on direction. This is the metric the trading
+///   signal cares about most — magnitude doesn't matter if the bot is just
+///   going to threshold the sign anyway.
+/// - **R²** ("coefficient of determination") — measures how much of the
+///   variance in the label is explained by the model's predictions.
+///   - R² = 1.0 → perfect predictions.
+///   - R² = 0.0 → no better than always predicting the mean.
+///   - R² < 0  → *worse* than always predicting the mean. Bad sign.
+///   Computed as `1 - residual_sum_of_squares / total_sum_of_squares`.
+fn validation_metrics(
+    features: &[Vec<f64>],
+    labels: &[f64],
+    indices: &[usize],
+    layers: &[Layer],
+) -> (f64, f64, f64, f64) {
+    if indices.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let n = indices.len() as f64;
+    let mut mse = 0.0;
+    let mut mae = 0.0;
+    let mut directional = 0usize;
+    let mut sum_y = 0.0;
+    let mut sum_y_sq = 0.0;
+    let mut residual_sq = 0.0;
+
+    for &idx in indices {
+        let (_, pred) = forward_with_cache(layers, &features[idx]);
+        let y = labels[idx];
+        let err = pred - y;
+        mse += err * err;
+        mae += err.abs();
+        sum_y += y;
+        sum_y_sq += y * y;
+        residual_sq += err * err;
+        // Same-sign check for directional accuracy. (Predicting 0 exactly
+        // doesn't count for either direction — rare in practice.)
+        if (pred > 0.0 && y > 0.0) || (pred < 0.0 && y < 0.0) {
+            directional += 1;
+        }
+    }
+    let mean_y = sum_y / n;
+    // Total sum of squares = Σ (y - mean_y)² = Σ y² - n * mean_y².
+    let total_ss = sum_y_sq - n * mean_y * mean_y;
+    let r2 = if total_ss > 1e-12 {
+        1.0 - residual_sq / total_ss
+    } else {
+        0.0
+    };
+    (mse / n, mae / n, directional as f64 / n, r2)
+}
+
+/// **Permutation feature importance.**
+///
+/// Idea: how much does the model rely on each input feature? Measure by
+/// breaking it deliberately and seeing how much worse the predictions get.
+///
+/// For each feature in turn:
+/// 1. Take the validation-set column for that feature.
+/// 2. Randomly shuffle it — this destroys the link between that feature and
+///    the label, but keeps the column's *distribution* identical (so we're
+///    not just feeding the model out-of-range values).
+/// 3. Score MSE on the validation set with that column shuffled.
+/// 4. `importance = permuted_mse - baseline_mse`. The bigger this gap, the
+///    more the model depended on that feature for its predictions.
+///
+/// Result: a ranked list of features. The dashboard ML tab renders this as
+/// a bar chart so you can see at a glance which indicators the model
+/// actually found useful.
+///
+/// Permutation importance is **model-agnostic** — it works on any model, not
+/// just neural nets, and you don't have to peek at the model's weights to
+/// compute it. The cost is O(features × val_samples) extra forward passes.
+fn permutation_importance(
+    features: &[Vec<f64>],
+    labels: &[f64],
+    indices: &[usize],
+    layers: &[Layer],
+    feature_keys: &[String],
+) -> Vec<FeatureImportance> {
+    let baseline = mse_on_indices(features, labels, indices, layers);
+    let mut out = Vec::with_capacity(feature_keys.len());
+    let mut rng = rng();
+    for (j, name) in feature_keys.iter().enumerate() {
+        // Build a shuffled copy of column `j` over the validation indices, then
+        // score MSE with that column scrambled. Larger MSE rise = the feature
+        // mattered more.
+        let original: Vec<f64> = indices.iter().map(|&i| features[i][j]).collect();
+        let mut shuffled = original.clone();
+        shuffled.shuffle(&mut rng);
+        let mut sum = 0.0;
+        for (k, &idx) in indices.iter().enumerate() {
+            let mut row = features[idx].clone();
+            row[j] = shuffled[k];
+            let (_, pred) = forward_with_cache(layers, &row);
+            let err = pred - labels[idx];
+            sum += err * err;
+        }
+        let permuted = sum / indices.len() as f64;
+        // Clamp to ≥ 0: if shuffling actually *improved* the MSE, that
+        // feature was effectively noise and we'd rather report 0 than a
+        // misleading negative score.
+        let importance = (permuted - baseline).max(0.0);
+        out.push(FeatureImportance {
+            feature: name.clone(),
+            importance,
+        });
+    }
+    // Sort descending so the UI renders most-important first.
+    out.sort_by(|a, b| {
+        b.importance
+            .partial_cmp(&a.importance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// Legacy snapshot shim: when serialising a linear model, copy its single
+/// layer's weights into the flat `weights` field so older readers still get
+/// a usable model.
+fn legacy_weights_for(kind: &ModelKind, layers: &[Layer]) -> Vec<f64> {
+    match kind {
+        ModelKind::Linear => layers
+            .first()
+            .and_then(|l| l.weights.first())
+            .cloned()
+            .unwrap_or_default(),
+        ModelKind::Mlp => Vec::new(),
+    }
+}
+
+fn legacy_bias_for(kind: &ModelKind, layers: &[Layer]) -> f64 {
+    match kind {
+        ModelKind::Linear => layers
+            .first()
+            .and_then(|l| l.biases.first())
+            .copied()
+            .unwrap_or(0.0),
+        ModelKind::Mlp => 0.0,
+    }
+}
+
+/// Compute per-feature mean and standard deviation over a dataset. Used to
+/// build the normalisation parameters that get frozen into the trained model.
+///
+/// Mean is the obvious `Σ x / n`. Standard deviation is the *population* std
+/// — `sqrt(Σ (x - mean)² / n)` — not the sample std. Either is fine here;
+/// they only differ by a factor of `sqrt(n/(n-1))` which is ≈ 1 for our
+/// sample sizes.
+///
+/// The `if *std == 0.0 { 1.0 }` guard prevents divide-by-zero downstream
+/// when a feature is constant across the training set (which means it
+/// carries no information anyway).
+fn compute_normalisation(features: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
+    let feature_count = features.first().map(|f| f.len()).unwrap_or(0);
+    let mut means = vec![0.0; feature_count];
+    let mut stds = vec![0.0; feature_count];
+    let n = features.len().max(1) as f64;
+    // First pass: sums for the mean.
+    for sample in features {
+        for (idx, value) in sample.iter().enumerate() {
+            means[idx] += value;
+        }
+    }
+    for mean in &mut means {
+        *mean /= n;
+    }
+    // Second pass: sums of squared deviations for the variance.
+    for sample in features {
+        for (idx, value) in sample.iter().enumerate() {
+            let diff = value - means[idx];
+            stds[idx] += diff * diff;
+        }
+    }
+    for std in &mut stds {
+        *std = (*std / n).sqrt();
+        if *std == 0.0 {
+            *std = 1.0;
+        }
+    }
+    (means, stds)
+}
+
+fn default_hidden_layers() -> Vec<usize> {
+    // Deliberately small — these features are low-dimensional (≤18) and the
+    // training set is at most a few thousand bars; bigger nets just overfit.
+    vec![16, 8]
+}
+
+// -----------------------------------------------------------------------------
+// Public utilities reused by the API + backtest paths
+// -----------------------------------------------------------------------------
 
 fn effective_feature_keys(ml_config: &MlConfig) -> Vec<String> {
     if ml_config.feature_keys.is_empty() {
@@ -249,6 +1677,10 @@ fn supported_feature_keys() -> Vec<&'static str> {
     ml_supported_feature_keys()
 }
 
+/// The default 10 features used when no `feature_keys` is configured. Picked
+/// to give the model a spread of momentum (RSI, ROC, MOM), trend (EMAs,
+/// MACD, ADX), mean-reversion (Bollinger %, VWAP), and volatility (ATR)
+/// signals, without redundancy.
 pub fn ml_default_feature_keys() -> Vec<&'static str> {
     vec![
         "ema_short",
@@ -257,9 +1689,14 @@ pub fn ml_default_feature_keys() -> Vec<&'static str> {
         "macd_hist",
         "bollinger_pct",
         "vwap",
+        "atr",
+        "momentum",
+        "roc",
+        "adx",
     ]
 }
 
+/// The full set of features the user can pick from in `ml_config.feature_keys`.
 pub fn ml_supported_feature_keys() -> Vec<&'static str> {
     vec![
         "price",
@@ -303,7 +1740,13 @@ fn indicator_params(cfg: &IndicatorConfig) -> MlIndicatorParams {
 pub fn build_calculator_from_candles(candles: &[MlCandleInput]) -> TechnicalIndicatorCalculator {
     let mut calculator = TechnicalIndicatorCalculator::default();
     for candle in candles {
-        calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
+        calculator.add_price_data(
+            candle.open,
+            candle.close,
+            candle.volume,
+            candle.high,
+            candle.low,
+        );
     }
     calculator
 }
@@ -334,6 +1777,17 @@ pub fn predict_with_model(
     model.predict_return(&calc, current_candle.close, bot, indicator_cfg)
 }
 
+/// **Feature extraction.** Reads off the indicator values for the *current*
+/// bar from a `TechnicalIndicatorCalculator` and returns them as a `Vec<f64>`
+/// in the order specified by `feature_keys`.
+///
+/// This is the bridge between the indicator code (which produces `Decimal`s
+/// of varying meaning — RSI is 0..100, MACD histogram is a small number near
+/// 0, etc.) and the ML model (which just wants a flat vector of `f64`s).
+///
+/// Returns `None` if *any* requested feature can't be computed — e.g. asking
+/// for a 14-period RSI on a calculator with only 5 bars of history. The
+/// training loop drops those rows.
 fn extract_features(
     calculator: &mut TechnicalIndicatorCalculator,
     current_price: Decimal,
@@ -342,6 +1796,7 @@ fn extract_features(
     feature_keys: &[String],
 ) -> Option<Vec<f64>> {
     let params = indicator_params(indicator_cfg);
+    // MACD returns three values from one calculation — only compute it once.
     let macd_values = if feature_keys.iter().any(|key| key.starts_with("macd_")) {
         calculator.calculate_macd(params.macd_fast, params.macd_slow, params.macd_signal)
     } else {
@@ -361,8 +1816,10 @@ fn extract_features(
             "macd_signal" => macd_values.map(|(_, signal, _)| signal),
             "macd_hist" => macd_values.map(|(_, _, hist)| hist),
             "bollinger_pct" => {
-                let (upper, lower, _) =
-                    calculator.calculate_bollinger_bands(bot.bollinger_period as usize, params.bollinger_stddev)?;
+                // %B = (price - lower band) / (upper band - lower band) * 100.
+                // 0 = at lower band, 100 = at upper band, > 100 = above upper.
+                let (upper, lower, _) = calculator
+                    .calculate_bollinger_bands(bot.bollinger_period as usize, params.bollinger_stddev)?;
                 let range = upper - lower;
                 if range == Decimal::ZERO {
                     None
@@ -386,6 +1843,7 @@ fn extract_features(
 
         let value = value.and_then(|v| v.to_f64());
         let value = value?;
+        // Reject NaN / Inf — would corrupt the dataset and explode training.
         if value.is_finite() {
             features.push(value);
         } else {
@@ -413,6 +1871,13 @@ fn recent_return(calculator: &TechnicalIndicatorCalculator) -> Option<Decimal> {
     }
 }
 
+/// **The label.** Computes the realised percentage return between `current`
+/// and `future` prices, clipped to ±`label_clip`.
+///
+/// Why clip: a single flash-crash bar can produce a label of -90%, and the
+/// MSE loss (which squares errors) would let that one outlier dominate
+/// training. Capping at ±20% by default keeps training stable without
+/// hiding "this was a moderately big move" signal.
 fn future_return(current: Decimal, future: Decimal, label_clip: f64) -> Option<f64> {
     let current = current.to_f64()?;
     let future = future.to_f64()?;
@@ -428,196 +1893,6 @@ fn future_return(current: Decimal, future: Decimal, label_clip: f64) -> Option<f
         };
         Some(clipped)
     }
-}
-
-fn normalize_features(features: &[Vec<f64>]) -> (Vec<Vec<f64>>, Vec<f64>, Vec<f64>) {
-    let feature_count = features.first().map(|f| f.len()).unwrap_or(0);
-    let mut means = vec![0.0; feature_count];
-    let mut stds = vec![0.0; feature_count];
-
-    for sample in features {
-        for (idx, value) in sample.iter().enumerate() {
-            means[idx] += value;
-        }
-    }
-    let sample_count = features.len() as f64;
-    for mean in &mut means {
-        *mean /= sample_count;
-    }
-    for sample in features {
-        for (idx, value) in sample.iter().enumerate() {
-            let diff = value - means[idx];
-            stds[idx] += diff * diff;
-        }
-    }
-    for std in &mut stds {
-        *std = (*std / sample_count).sqrt();
-        if *std == 0.0 {
-            *std = 1.0;
-        }
-    }
-
-    let normalized = features
-        .iter()
-        .map(|sample| {
-            sample
-                .iter()
-                .enumerate()
-                .map(|(idx, value)| (value - means[idx]) / stds[idx])
-                .collect()
-        })
-        .collect();
-
-    (normalized, means, stds)
-}
-
-fn train_linear_regression_adam(
-    features: &[Vec<f64>],
-    labels: &[f64],
-    epochs: usize,
-    learning_rate: f64,
-    l2_regularization: f64,
-    batch_size: usize,
-    validation_split: f64,
-    early_stop_patience: usize,
-) -> (Vec<f64>, f64) {
-    let feature_count = features.first().map(|f| f.len()).unwrap_or(0);
-    let mut weights = vec![0.0; feature_count];
-    let mut bias = 0.0;
-
-    let total_samples = features.len();
-    let validation_split = validation_split.clamp(0.0, 0.5);
-    let val_len = if total_samples > 20 {
-        ((total_samples as f64) * validation_split).round() as usize
-    } else {
-        0
-    };
-    let train_len = total_samples.saturating_sub(val_len).max(1);
-    let mut train_indices: Vec<usize> = (0..train_len).collect();
-    let val_indices: Vec<usize> = if val_len == 0 {
-        Vec::new()
-    } else {
-        (train_len..total_samples).collect()
-    };
-
-    let mut m_w = vec![0.0; feature_count];
-    let mut v_w = vec![0.0; feature_count];
-    let mut m_b = 0.0;
-    let mut v_b = 0.0;
-    let beta1 = 0.9;
-    let beta2 = 0.999;
-    let eps = 1e-8;
-
-    let mut best_weights = weights.clone();
-    let mut best_bias = bias;
-    let mut best_loss = f64::INFINITY;
-    let mut epochs_without_improve = 0;
-
-    for epoch in 1..=epochs {
-        let mut rng = rng();
-        train_indices.shuffle(&mut rng);
-
-        for batch in train_indices.chunks(batch_size.max(1)) {
-            let mut grad_w = vec![0.0; feature_count];
-            let mut grad_b = 0.0;
-            for &idx in batch {
-                let sample = &features[idx];
-                let label = labels[idx];
-                let prediction = dot(&weights, sample) + bias;
-                let error = prediction - label;
-                for (j, value) in sample.iter().enumerate() {
-                    grad_w[j] += error * value;
-                }
-                grad_b += error;
-            }
-            let batch_len = batch.len().max(1) as f64;
-            for j in 0..feature_count {
-                grad_w[j] = (grad_w[j] / batch_len) + l2_regularization * weights[j];
-            }
-            grad_b /= batch_len;
-
-            let t = epoch as f64;
-            for j in 0..feature_count {
-                m_w[j] = beta1 * m_w[j] + (1.0 - beta1) * grad_w[j];
-                v_w[j] = beta2 * v_w[j] + (1.0 - beta2) * grad_w[j] * grad_w[j];
-                let m_hat = m_w[j] / (1.0 - beta1.powf(t));
-                let v_hat = v_w[j] / (1.0 - beta2.powf(t));
-                weights[j] -= learning_rate * m_hat / (v_hat.sqrt() + eps);
-            }
-            m_b = beta1 * m_b + (1.0 - beta1) * grad_b;
-            v_b = beta2 * v_b + (1.0 - beta2) * grad_b * grad_b;
-            let m_hat_b = m_b / (1.0 - beta1.powf(t));
-            let v_hat_b = v_b / (1.0 - beta2.powf(t));
-            bias -= learning_rate * m_hat_b / (v_hat_b.sqrt() + eps);
-        }
-
-        let val_loss = if val_indices.is_empty() {
-            mse_loss(features, labels, &weights, bias, l2_regularization)
-        } else {
-            mse_loss_subset(features, labels, &val_indices, &weights, bias, l2_regularization)
-        };
-
-        if val_loss + 1e-9 < best_loss {
-            best_loss = val_loss;
-            best_weights.clone_from(&weights);
-            best_bias = bias;
-            epochs_without_improve = 0;
-        } else {
-            epochs_without_improve += 1;
-            if epochs_without_improve >= early_stop_patience {
-                break;
-            }
-        }
-    }
-
-    (best_weights, best_bias)
-}
-
-fn dot(weights: &[f64], features: &[f64]) -> f64 {
-    weights
-        .iter()
-        .zip(features.iter())
-        .map(|(w, x)| w * x)
-        .sum()
-}
-
-fn mse_loss(
-    features: &[Vec<f64>],
-    labels: &[f64],
-    weights: &[f64],
-    bias: f64,
-    l2_regularization: f64,
-) -> f64 {
-    let mut loss = 0.0;
-    for (sample, label) in features.iter().zip(labels.iter()) {
-        let prediction = dot(weights, sample) + bias;
-        let error = prediction - label;
-        loss += error * error;
-    }
-    let data_len = features.len().max(1) as f64;
-    let l2 = weights.iter().map(|w| w * w).sum::<f64>() * l2_regularization;
-    loss / data_len + l2
-}
-
-fn mse_loss_subset(
-    features: &[Vec<f64>],
-    labels: &[f64],
-    indices: &[usize],
-    weights: &[f64],
-    bias: f64,
-    l2_regularization: f64,
-) -> f64 {
-    let mut loss = 0.0;
-    for &idx in indices {
-        let sample = &features[idx];
-        let label = labels[idx];
-        let prediction = dot(weights, sample) + bias;
-        let error = prediction - label;
-        loss += error * error;
-    }
-    let data_len = indices.len().max(1) as f64;
-    let l2 = weights.iter().map(|w| w * w).sum::<f64>() * l2_regularization;
-    loss / data_len + l2
 }
 
 fn load_candles(data_dir: &str, timeframe: &str, symbol: &str) -> Result<Vec<MlCandleInput>> {
@@ -673,4 +1948,11 @@ fn is_supported_multiple_of_five_minutes(timeframe: &str) -> bool {
         "h" | "d" | "w" => value > 0,
         _ => false,
     }
+}
+
+// Silence the unused-import warning when feature `db-postgres` triggers
+// alternate `FromStr` paths in this module's transitive deps.
+#[allow(dead_code)]
+fn _force_fromstr_used() -> Option<f64> {
+    f64::from_str("0").ok()
 }

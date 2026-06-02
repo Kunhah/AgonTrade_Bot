@@ -12,34 +12,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .compile_protos(&[proto_file], &[proto_root])?;
 
     #[cfg(feature = "gpu")]
-    build_gpu_kernel(&manifest_dir)?;
+    {
+        build_gpu_kernel(&manifest_dir, "monte_carlo.cu", "monte_carlo.ptx")?;
+        build_gpu_kernel(&manifest_dir, "walk_forward_backtest.cu", "walk_forward_backtest.ptx")?;
+    }
 
     Ok(())
 }
 
 #[cfg(feature = "gpu")]
-fn build_gpu_kernel(manifest_dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+fn build_gpu_kernel(
+    manifest_dir: &std::path::Path,
+    cu_filename: &str,
+    ptx_filename: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
 
     let out_dir = env::var("OUT_DIR")?;
-    let kernel_src = manifest_dir.join("kernels").join("monte_carlo.cu");
-    let kernel_ptx = PathBuf::from(&out_dir).join("monte_carlo.ptx");
+    let kernel_src = manifest_dir.join("kernels").join(cu_filename);
+    let kernel_ptx = PathBuf::from(&out_dir).join(ptx_filename);
 
     println!("cargo:rerun-if-changed={}", kernel_src.display());
 
     let nvcc = env::var("NVCC").unwrap_or_else(|_| "nvcc".to_string());
     let arch = env::var("CUDA_ARCH").unwrap_or_else(|_| "sm_70".to_string());
+    // CUDA toolkits lag the host compiler by ~12 months. On systems where
+    // `gcc` is too new for nvcc to parse, set `CUDA_HOST_CCBIN=gcc-15` (or
+    // wherever an older gcc lives). On Arch right now, gcc-15 works with
+    // CUDA 13.x; the unversioned `gcc` is gcc-16 which CUDA can't yet parse.
+    let host_ccbin = env::var("CUDA_HOST_CCBIN").ok();
+
+    let mut nvcc_args: Vec<String> = vec![
+        "-ptx".into(),
+        "-O3".into(),
+        "-arch".into(),
+        arch.clone(),
+    ];
+    if let Some(ccbin) = host_ccbin.as_deref() {
+        nvcc_args.push("-ccbin".into());
+        nvcc_args.push(ccbin.into());
+    }
+    nvcc_args.push("-o".into());
+    nvcc_args.push(kernel_ptx.to_string_lossy().into_owned());
+    nvcc_args.push(kernel_src.to_string_lossy().into_owned());
 
     let status = Command::new(&nvcc)
-        .args([
-            "-ptx",
-            "-O3",
-            "-arch",
-            &arch,
-            "-o",
-            kernel_ptx.to_str().ok_or("invalid OUT_DIR path")?,
-            kernel_src.to_str().ok_or("invalid kernel path")?,
-        ])
+        .args(&nvcc_args)
         .status()
         .map_err(|e| {
             format!(

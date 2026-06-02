@@ -223,6 +223,12 @@ pub struct TierLimits {
     pub ml_access: u32,
     pub ml_train: u32,
     pub ml_predict: u32,
+
+    /// Maximum number of distinct exchanges (`broker` values) the
+    /// tenant can have active credentials for at any one time. For
+    /// org-scoped credentials this is the *default* — an explicit
+    /// `organizations.max_exchanges` value overrides it.
+    pub max_exchanges: u32,
 }
 
 impl TierLimits {
@@ -251,6 +257,8 @@ impl TierLimits {
                 ml_access: 0,
                 ml_train: 0,
                 ml_predict: 0,
+
+                max_exchanges: 1,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 3,
@@ -274,6 +282,8 @@ impl TierLimits {
                 ml_access: 0,
                 ml_train: 0,
                 ml_predict: 0,
+
+                max_exchanges: 2,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 10,
@@ -297,6 +307,8 @@ impl TierLimits {
                 ml_access: 0,
                 ml_train: 0,
                 ml_predict: 0,
+
+                max_exchanges: 3,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 25,
@@ -320,6 +332,8 @@ impl TierLimits {
                 ml_access: 0,
                 ml_train: 0,
                 ml_predict: 0,
+
+                max_exchanges: 5,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 50,
@@ -343,6 +357,8 @@ impl TierLimits {
                 ml_access: 150,
                 ml_train: 15,
                 ml_predict: 400,
+
+                max_exchanges: 8,
             },
             UserTier::Fund => TierLimits {
                 create_bot: 100,
@@ -366,6 +382,8 @@ impl TierLimits {
                 ml_access: 500,
                 ml_train: 50,
                 ml_predict: 2000,
+
+                max_exchanges: 15,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
@@ -389,6 +407,8 @@ impl TierLimits {
                 ml_access: 999999,
                 ml_train: 999999,
                 ml_predict: 999999,
+
+                max_exchanges: 999999,  // org-level override is the real cap
             },
         }
     }
@@ -416,6 +436,7 @@ impl TierLimits {
             "ml_access" => self.ml_access,
             "ml_train" => self.ml_train,
             "ml_predict" => self.ml_predict,
+            "max_exchanges" => self.max_exchanges,
             _ => 0, // Unknown actions have no limit
         }
     }
@@ -452,6 +473,7 @@ impl TierLimits {
         if let Some(v) = parse_limit(get_value("ml_access")) { self.ml_access = v; }
         if let Some(v) = parse_limit(get_value("ml_train")) { self.ml_train = v; }
         if let Some(v) = parse_limit(get_value("ml_predict")) { self.ml_predict = v; }
+        if let Some(v) = parse_limit(get_value("max_exchanges")) { self.max_exchanges = v; }
     }
 }
 
@@ -842,7 +864,13 @@ fn read_jwt_audience() -> Result<String> {
     Ok(value)
 }
 
-/// JWT Authentication middleware - validates JWT in header and checks user exists
+/// JWT Authentication middleware - validates JWT in header and checks user exists.
+///
+/// Also accepts long-lived API keys (`Authorization: Bearer eq_live_*`)
+/// from the SDK clients — those are verified against `org_api_keys`
+/// rather than parsed as JWTs. On success the request runs as the
+/// key's issuer user, with the same RBAC + audit machinery the JWT
+/// path uses.
 pub async fn jwt_auth_middleware(
     State(auth_service): State<Arc<AuthService>>,
     headers: HeaderMap,
@@ -859,7 +887,78 @@ pub async fn jwt_auth_middleware(
             })).into_response());
         }
     };
-    
+
+    // API-key path — only when the bearer token has the eq_live_*
+    // shape, so the cost is a tiny string check on every other
+    // request.
+    if crate::api_keys::service::looks_like_api_key(&token) {
+        let svc = crate::api_keys::ApiKeyService::new(auth_service.pg_pool.clone());
+        let verified = match svc.verify(&token).await {
+            Ok(v) => v,
+            Err(err) => {
+                return Ok(Json(json!({
+                    "error": "Invalid API key",
+                    "message": err.to_string(),
+                })).into_response());
+            }
+        };
+        let user = match auth_service.get_user(&verified.user_id.to_string()).await {
+            Some(user) => user,
+            None => {
+                return Ok(Json(json!({
+                    "error": "API key issuer not found",
+                    "message": "The user who issued this key no longer exists"
+                })).into_response());
+            }
+        };
+        // Synthesize a Claims value so downstream middleware
+        // (admin_change_audit_middleware, rate limiters) sees an
+        // actor identity matching the JWT shape. The `jti` carries
+        // the API key_id so audit rows show which key was used.
+        let now = Utc::now();
+        let claims = Claims {
+            sub: verified.user_id.to_string(),
+            username: format!("api_key:{}", verified.key_id),
+            tier: user.tier.clone(),
+            token_use: TokenUse::Access,
+            iss: "epochalquant-api-key".to_string(),
+            aud: "epochalquant".to_string(),
+            exp: (now + Duration::hours(1)).timestamp(),
+            iat: now.timestamp(),
+            jti: verified.key_id.to_string(),
+        };
+        // Best-effort usage tracking; doesn't fail the request.
+        let ip = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.split(',').next())
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string())
+            });
+        let ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        tokio::spawn(async move {
+            svc.record_usage(
+                verified.key_id,
+                verified.org_id,
+                ip.as_deref(),
+                ua.as_deref(),
+                200,
+            )
+            .await;
+        });
+        request.extensions_mut().insert(claims);
+        request.extensions_mut().insert(user);
+        request.extensions_mut().insert(internal_admin);
+        return Ok(next.run(request).await);
+    }
+
     // Validate JWT token
     let claims = match validate_access_token(&token) {
         Ok(claims) => claims,
@@ -870,7 +969,7 @@ pub async fn jwt_auth_middleware(
             })).into_response());
         }
     };
-    
+
     // Get user from database
     let user = match auth_service.get_user(&claims.sub).await {
         Some(user) => user,
@@ -881,12 +980,12 @@ pub async fn jwt_auth_middleware(
             })).into_response());
         }
     };
-    
+
     // Add claims and user info to request extensions for use in handlers
     request.extensions_mut().insert(claims);
     request.extensions_mut().insert(user);
     request.extensions_mut().insert(internal_admin);
-    
+
     Ok(next.run(request).await)
 }
 

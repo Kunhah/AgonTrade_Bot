@@ -2,15 +2,18 @@ use axum::{
     Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::FromRow;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{InternalAdminAccess, OrgRole, UserInfo, require_org_role};
+use crate::security::user_cap::{self, UserCapError, UserCapStatus};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateOrgRequest {
@@ -140,11 +143,11 @@ pub async fn add_member(
     Extension(user): Extension<UserInfo>,
     Path(org_id): Path<Uuid>,
     JsonBody(request): JsonBody<AddMemberRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let actor_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+) -> Result<Json<serde_json::Value>, Response> {
+    let actor_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     require_org_role(&app_state.pg_pool, org_id, actor_id, OrgRole::Admin)
         .await
-        .map_err(|_| StatusCode::FORBIDDEN)?;
+        .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
 
     let user_id = if let Some(user_id) = request.user_id {
         user_id
@@ -153,11 +156,40 @@ pub async fn add_member(
             .bind(email)
             .fetch_optional(&app_state.pg_pool)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        row.ok_or(StatusCode::NOT_FOUND)?.0
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        row.ok_or(StatusCode::NOT_FOUND.into_response())?.0
     } else {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into_response());
     };
+
+    // Cap check before we touch org_memberships. Re-adding an existing
+    // active member is treated as a role change and skipped by the
+    // helper, so a PATCH-style call against an at-cap org still works.
+    match user_cap::check_can_add_user(&app_state.pg_pool, org_id, user_id).await {
+        Ok(()) => {}
+        Err(UserCapError::Exceeded { cap, in_use }) => {
+            warn!(
+                org = %org_id,
+                user = %user_id,
+                cap, in_use,
+                "add_member: user cap exceeded -> 409"
+            );
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "user_cap_exceeded",
+                    "message": "End-user / sub-account cap reached for this organization. Remove an inactive member or contact your account owner to raise the cap.",
+                    "cap": cap,
+                    "in_use": in_use,
+                })),
+            )
+                .into_response());
+        }
+        Err(UserCapError::Db(err)) => {
+            error!(org = %org_id, error = ?err, "add_member: cap check db error");
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
 
     sqlx::query(
         r#"
@@ -172,9 +204,68 @@ pub async fn add_member(
     .bind(request.role.as_str())
     .execute(&app_state.pg_pool)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
     Ok(Json(serde_json::json!({"success": true})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetUserCapRequest {
+    /// `null` clears the cap (no enforcement). `0+` sets a hard cap.
+    pub max_users: Option<i32>,
+}
+
+pub async fn get_org_user_cap(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(org_id): Path<Uuid>,
+) -> Result<Json<UserCapStatus>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let status = user_cap::status_for_org(&app_state.pg_pool, org_id)
+        .await
+        .map_err(|err| {
+            warn!(org = %org_id, error = ?err, "get_org_user_cap: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(status))
+}
+
+pub async fn set_org_user_cap(
+    State(app_state): State<AppState>,
+    Extension(admin): Extension<InternalAdminAccess>,
+    Path(org_id): Path<Uuid>,
+    JsonBody(request): JsonBody<SetUserCapRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !admin.0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(v) = request.max_users {
+        if v < 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let updated = user_cap::set_org_cap(&app_state.pg_pool, org_id, request.max_users)
+        .await
+        .map_err(|err| {
+            error!(org = %org_id, error = ?err, "set_org_user_cap: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !updated {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    info!(
+        org = %org_id,
+        new_cap = ?request.max_users,
+        "set_org_user_cap: updated"
+    );
+    Ok(Json(json!({
+        "org_id": org_id,
+        "max_users": request.max_users,
+        "updated": true,
+    })))
 }
 
 pub async fn update_member(

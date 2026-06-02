@@ -27,9 +27,98 @@ use crate::{
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
+/// Fetch up to `target_count` klines for Binance Spot or Futures via the
+/// public klines API, paginating with `endTime`. Binance enforces a 1000
+/// candles-per-request limit, so to reproduce the catalog's 2-year (17520
+/// 1h candles) backtests we have to chain ~18 requests stepping back in
+/// time.
+///
+/// Falls back gracefully — if a page returns empty or fewer than the
+/// requested limit, we stop and use whatever we got. The returned klines
+/// are sorted ascending by `open_time`.
+///
+/// Only Binance Spot + Futures are paginated this way for now since they
+/// cover the entire catalog. Other brokers fall through to the legacy
+/// single-page fetch (≤1000 candles) below.
+async fn fetch_binance_klines_paginated(
+    broker_type: BrokerType,
+    symbol: &str,
+    interval: &str,
+    target_count: usize,
+) -> Result<Vec<Kline>, String> {
+    use reqwest::Client;
+    let base_url = match broker_type {
+        BrokerType::BinanceSpot => "https://api.binance.com/api/v3/klines",
+        BrokerType::BinanceFutures => "https://fapi.binance.com/fapi/v1/klines",
+        _ => return Err(format!("Pagination unsupported for broker {:?}", broker_type)),
+    };
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+    let mut all_klines: Vec<Kline> = Vec::with_capacity(target_count);
+    let mut end_time_ms: Option<i64> = None;
+    let page_size = 1000usize;
+    let max_pages = 50; // hard cap so a runaway loop can't DoS us
+    for _ in 0..max_pages {
+        if all_klines.len() >= target_count {
+            break;
+        }
+        let want = (target_count - all_klines.len()).min(page_size);
+        let mut url = format!("{base_url}?symbol={symbol}&interval={interval}&limit={want}");
+        if let Some(et) = end_time_ms {
+            url.push_str(&format!("&endTime={et}"));
+        }
+        let resp = client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| format!("HTTP error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {} from {base_url}", resp.status()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("JSON decode error: {e}"))?;
+        let arr = match body.as_array() {
+            Some(a) if !a.is_empty() => a,
+            _ => break, // exhausted history
+        };
+        let mut page: Vec<Kline> = arr
+            .iter()
+            .filter_map(|kline| {
+                let k = kline.as_array()?;
+                Some(Kline {
+                    open_time: k.get(0)?.as_i64()?,
+                    open: k.get(1)?.as_str()?.parse().ok()?,
+                    high: k.get(2)?.as_str()?.parse().ok()?,
+                    low: k.get(3)?.as_str()?.parse().ok()?,
+                    close: k.get(4)?.as_str()?.parse().ok()?,
+                    volume: k.get(5)?.as_str()?.parse().ok()?,
+                    close_time: k.get(6)?.as_i64()?,
+                })
+            })
+            .collect();
+        if page.is_empty() {
+            break;
+        }
+        // The oldest candle in this page seeds the next request's endTime.
+        page.sort_by_key(|k| k.open_time);
+        end_time_ms = Some(page[0].open_time - 1);
+        all_klines.extend(page);
+        // Binance is rate-limited (public klines = ~1 weight, 6000/min limit).
+        // Sleep 60ms between pages → max 16 req/s, well under the budget.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    }
+    all_klines.sort_by_key(|k| k.open_time);
+    all_klines.dedup_by_key(|k| k.open_time);
+    Ok(all_klines)
+}
+
 /// Build an error response with a JSON body so the frontend / browser can show
 /// the user *why* the request failed instead of a bare status code.
-fn err_response(status: StatusCode, message: &str) -> Response {
+pub(crate) fn err_response(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({ "success": false, "error": message })),
@@ -37,7 +126,7 @@ fn err_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
-fn truncate_for_user(s: &str, max: usize) -> String {
+pub(crate) fn truncate_for_user(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
     } else {
@@ -92,6 +181,13 @@ pub struct BacktestResponse {
     pub liquidations: Option<u32>,
     /// Bars-per-year used to annualize Sharpe (informational).
     pub bars_per_year: Option<f64>,
+    /// Number of kline bars consumed by this backtest. Lets the frontend
+    /// show the user "how long a window did this actually cover" — at 1h
+    /// candles, 17520 ≈ 2 years.
+    pub candles: Option<u32>,
+    /// Echo of the timeframe the backtest ran on so the summary can compute
+    /// the window length without guessing from the result's date strings.
+    pub timeframe: Option<String>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -99,8 +195,8 @@ struct BacktestRow {
     backtest_id: Uuid,
     bot_id: Uuid,
     backtest_name: String,
-    start_date: i64,
-    end_date: i64,
+    start_date: CqlTimestamp,
+    end_date: CqlTimestamp,
     initial_balance: CqlDecimal,
     final_balance: CqlDecimal,
     total_trades: i32,
@@ -111,7 +207,7 @@ struct BacktestRow {
     max_drawdown: CqlDecimal,
     sharpe_ratio: Option<CqlDecimal>,
     parameters: Option<String>,
-    created_at: i64,
+    created_at: CqlTimestamp,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -164,6 +260,7 @@ struct SavedBotConfigRow {
     leverage: Option<i32>,
     margin_type: Option<String>,
     position_side: Option<String>,
+    indicator_config: Option<String>,
 }
 
 #[derive(scylla::SerializeRow)]
@@ -188,48 +285,59 @@ struct InsertBacktestParams<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BacktestResearchPolicy {
-    max_runs: u32,
-    max_parameter_search_depth: u32,
-    allow_walk_forward: bool,
+pub struct BacktestResearchPolicy {
+    pub max_runs: u32,
+    pub max_parameter_search_depth: u32,
+    pub allow_walk_forward: bool,
+    /// Max contiguous segments a walk-forward / robustness run may request.
+    /// Each segment is a full backtest, so this caps the compute a single
+    /// run can spend. `0` for tiers where walk-forward is disabled entirely.
+    pub max_walk_forward_segments: u32,
 }
 
-fn backtest_research_policy_for_tier(tier: &UserTier) -> BacktestResearchPolicy {
+pub fn backtest_research_policy_for_tier(tier: &UserTier) -> BacktestResearchPolicy {
     match tier {
         UserTier::Free => BacktestResearchPolicy {
             max_runs: 1,
             max_parameter_search_depth: 8,
             allow_walk_forward: false,
+            max_walk_forward_segments: 0,
         },
         UserTier::Basic => BacktestResearchPolicy {
             max_runs: 3,
             max_parameter_search_depth: 20,
             allow_walk_forward: false,
+            max_walk_forward_segments: 0,
         },
         UserTier::Pro => BacktestResearchPolicy {
             max_runs: 10,
             max_parameter_search_depth: 80,
             allow_walk_forward: true,
+            max_walk_forward_segments: 6,
         },
         UserTier::Advanced => BacktestResearchPolicy {
             max_runs: 25,
             max_parameter_search_depth: 200,
             allow_walk_forward: true,
+            max_walk_forward_segments: 8,
         },
         UserTier::VIP => BacktestResearchPolicy {
             max_runs: 50,
             max_parameter_search_depth: 500,
             allow_walk_forward: true,
+            max_walk_forward_segments: 10,
         },
         UserTier::Enterprise => BacktestResearchPolicy {
             max_runs: 500,
             max_parameter_search_depth: 5_000,
             allow_walk_forward: true,
+            max_walk_forward_segments: 12,
         },
         UserTier::Fund => BacktestResearchPolicy {
             max_runs: 1000,
             max_parameter_search_depth: 10_000,
             allow_walk_forward: true,
+            max_walk_forward_segments: 12,
         },
     }
 }
@@ -457,22 +565,63 @@ pub async fn create_backtest(
                         ),
                     )
                 })?;
-                let limit = config.max_candles.map(|v| v.min(1000) as u32).unwrap_or(1000);
-                broker
-                    .get_klines(&config.symbol, &config.timeframe, Some(limit))
+                let target = config.max_candles.unwrap_or(1000);
+                // For Binance Spot/Futures we paginate the public klines API
+                // so backtests can cover the same ≥2-year window the catalog
+                // stats are based on. Without this, the broker capped us at
+                // 1000 candles (~42 days at 1h) and any preset backtest came
+                // out with ~10× fewer trades and ~25× lower return than the
+                // catalog advertised.
+                let use_pagination = target > 1000
+                    && matches!(
+                        broker_type,
+                        BrokerType::BinanceSpot | BrokerType::BinanceFutures
+                    );
+                if use_pagination {
+                    fetch_binance_klines_paginated(
+                        broker_type,
+                        &config.symbol,
+                        &config.timeframe,
+                        target,
+                    )
                     .await
                     .map_err(|e| {
-                        tracing::error!(user = %user_id, symbol = %config.symbol, timeframe = %config.timeframe, error = ?e, "create_backtest: broker.get_klines fallback failed (502)");
+                        tracing::error!(
+                            user = %user_id,
+                            symbol = %config.symbol,
+                            timeframe = %config.timeframe,
+                            target_count = target,
+                            error = %e,
+                            "create_backtest: paginated klines fetch failed",
+                        );
                         err_response(
                             StatusCode::BAD_GATEWAY,
                             &format!(
-                                "No CSV cache and broker fetch failed for {}/{}: {}",
+                                "No CSV cache and paginated klines fetch failed for {}/{}: {}",
                                 config.symbol,
                                 config.timeframe,
-                                truncate_for_user(&format!("{e:#}"), 300)
+                                truncate_for_user(&e, 300)
                             ),
                         )
                     })?
+                } else {
+                    let limit = (target.min(1000)) as u32;
+                    broker
+                        .get_klines(&config.symbol, &config.timeframe, Some(limit))
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(user = %user_id, symbol = %config.symbol, timeframe = %config.timeframe, error = ?e, "create_backtest: broker.get_klines fallback failed (502)");
+                            err_response(
+                                StatusCode::BAD_GATEWAY,
+                                &format!(
+                                    "No CSV cache and broker fetch failed for {}/{}: {}",
+                                    config.symbol,
+                                    config.timeframe,
+                                    truncate_for_user(&format!("{e:#}"), 300)
+                                ),
+                            )
+                        })?
+                }
             }
         };
         if let Some(limit) = config.max_candles {
@@ -517,49 +666,71 @@ pub async fn create_backtest(
                 "Unsupported broker_type. Set parameters.broker_type or parameters.bot.broker to a supported broker.",
             )
         })?;
-        let limit = request
+        let target: usize = request
             .parameters
             .get("limit")
             .and_then(Value::as_u64)
             .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
-            .map(|v| v.min(1000) as u32)
+            .map(|v| v as usize)
             .unwrap_or(1000);
 
-        let broker = BrokerFactory::create_broker(BrokerConfig {
-            broker_type,
-            api_key: "public_data".to_string(),
-            secret_key: "public_data".to_string(),
-            passphrase: Some("public_data".to_string()),
-            is_testnet: false,
-            gmx_chain_id: None,
-            onchain: None,
-        })
-        .map_err(|e| {
-            tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_backtest: BrokerFactory::create_broker failed");
-            err_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!(
-                    "Failed to initialize broker for historical data: {}",
-                    truncate_for_user(&format!("{e:#}"), 300)
-                ),
-            )
-        })?;
+        // Paginate Binance fetches when the caller asks for more than 1000
+        // candles. Catalog presets ship `max_candles: 17520` (2y of 1h) so
+        // the backtest reproduces the cataloged stats.
+        let use_pagination = target > 1000
+            && matches!(broker_type, BrokerType::BinanceSpot | BrokerType::BinanceFutures);
 
-        let klines = broker
-            .get_klines(symbol, interval, Some(limit))
-            .await
+        let klines = if use_pagination {
+            fetch_binance_klines_paginated(broker_type, symbol, interval, target)
+                .await
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, symbol = %symbol, interval = %interval, target = target, error = %e, "create_backtest: paginated klines fetch failed");
+                    err_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!(
+                            "Failed to paginate historical klines for {}/{}: {}",
+                            symbol,
+                            interval,
+                            truncate_for_user(&e, 300)
+                        ),
+                    )
+                })?
+        } else {
+            let limit = (target.min(1000)) as u32;
+            let broker = BrokerFactory::create_broker(BrokerConfig {
+                broker_type,
+                api_key: "public_data".to_string(),
+                secret_key: "public_data".to_string(),
+                passphrase: Some("public_data".to_string()),
+                is_testnet: false,
+                gmx_chain_id: None,
+                onchain: None,
+            })
             .map_err(|e| {
-                tracing::error!(user = %user_id, symbol = %symbol, interval = %interval, limit = limit, error = ?e, "create_backtest: broker.get_klines failed (502)");
+                tracing::error!(user = %user_id, broker_type = ?broker_type, error = ?e, "create_backtest: BrokerFactory::create_broker failed");
                 err_response(
-                    StatusCode::BAD_GATEWAY,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     &format!(
-                        "Failed to fetch historical klines from {}: {}",
-                        symbol,
+                        "Failed to initialize broker for historical data: {}",
                         truncate_for_user(&format!("{e:#}"), 300)
                     ),
                 )
             })?;
-
+            broker
+                .get_klines(symbol, interval, Some(limit))
+                .await
+                .map_err(|e| {
+                    tracing::error!(user = %user_id, symbol = %symbol, interval = %interval, limit = limit, error = ?e, "create_backtest: broker.get_klines failed (502)");
+                    err_response(
+                        StatusCode::BAD_GATEWAY,
+                        &format!(
+                            "Failed to fetch historical klines from {}: {}",
+                            symbol,
+                            truncate_for_user(&format!("{e:#}"), 300)
+                        ),
+                    )
+                })?
+        };
         // No runner config = no CSV cache to compare against; the klines we
         // just got are the broker's most-recent N. Skip the date filter for
         // the same reason as the runner-config path above.
@@ -615,6 +786,8 @@ pub async fn create_backtest(
                 take_profit_hits: Some(report.take_profit_hits),
                 liquidations: Some(report.liquidations),
                 bars_per_year: Some(report.bars_per_year),
+                candles: Some(filtered.len() as u32),
+                timeframe: Some(config.timeframe.clone()),
             };
             (
                 report.initial_balance,
@@ -738,7 +911,34 @@ pub async fn create_backtest(
     .into_response())
 }
 
-fn runner_config_from_parameters(
+/// Resolve where to look for past_data CSVs at runtime, in priority order:
+///   1. `EPOCHALQUANT_PAST_DATA_DIR` env var (set this in prod Docker to
+///      point at the mounted volume — e.g. `/app/past_data`).
+///   2. `/app/past_data` — the conventional container path.
+///   3. The compile-time `<repo>/past_data` baked into the binary
+///      (matches `HistoricalRunnerConfig::default()`). Only useful in dev.
+/// The first existing path wins; if none exist we still return path #1/2/3
+/// in that order so the loader's "file not found" error is surfaced
+/// instead of silently falling back to the broker.
+fn resolve_runtime_data_dir() -> String {
+    if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    let candidates = [
+        "/app/past_data".to_string(),
+        HistoricalRunnerConfig::default().data_dir,
+    ];
+    for c in &candidates {
+        if std::path::Path::new(c).is_dir() {
+            return c.clone();
+        }
+    }
+    candidates[0].clone()
+}
+
+pub(crate) fn runner_config_from_parameters(
     parameters: &Value,
     default_symbol: &str,
     default_timeframe: &str,
@@ -755,6 +955,83 @@ fn runner_config_from_parameters(
     // Build the runner config FIELD-BY-FIELD with safe extractors so we don't
     // depend on serde's strict matching. This avoids the long history of
     // "deserialize failed silently" bugs on this path.
+    // Envelope-level fields (`data_dir`, `data_timeframe`, `max_candles`)
+    // are top-level siblings of `bot:` and need to be threaded onto the
+    // runner config after the bot-block builder runs. Without this the
+    // catalog presets' `data_timeframe: "5m"` was silently dropped and
+    // the API tried to read `past_data/<symbol>/1h/` (which doesn't
+    // exist) instead of `past_data/<symbol>/5m/` (which does).
+    let envelope_data_dir = parameters
+        .get("data_dir")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let envelope_data_tf = parameters
+        .get("data_timeframe")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let envelope_max_candles = parameters
+        .get("max_candles")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    // The envelope's `backtest` and `monte_carlo` blocks ride alongside
+    // `bot:` but were previously dropped on the floor by the bot-block
+    // builder — only `initial_balance` made it through. That's why the
+    // catalog presets' `monte_carlo: { mu, sigma, horizon_steps, iterations }`
+    // had no effect: the runner config kept `MonteCarloRunSettings::default()`
+    // (288 daily steps, asset-price calibration). Lift the whole block here.
+    let envelope_bt = parameters.get("backtest");
+    let envelope_mc = parameters.get("monte_carlo");
+    let apply_envelope = |mut cfg: HistoricalRunnerConfig| -> HistoricalRunnerConfig {
+        cfg.data_dir = envelope_data_dir.clone().unwrap_or_else(resolve_runtime_data_dir);
+        if let Some(tf) = envelope_data_tf.clone() {
+            cfg.data_timeframe = Some(tf);
+        }
+        if let Some(mc) = envelope_max_candles {
+            cfg.max_candles = Some(mc);
+        }
+        if let Some(bt) = envelope_bt {
+            if let Some(v) = bt.get("initial_balance").and_then(|v| v.as_f64()) {
+                cfg.backtest.initial_balance = v;
+            }
+            if let Some(v) = bt.get("broker_fee_bps").and_then(|v| v.as_f64()) {
+                cfg.backtest.broker_fee_bps = Some(v);
+            }
+            if let Some(v) = bt.get("slippage_bps").and_then(|v| v.as_f64()) {
+                cfg.backtest.slippage_bps = Some(v);
+            }
+        }
+        if let Some(mc) = envelope_mc {
+            if let Some(v) = mc.get("initial_balance").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.initial_balance = v;
+            }
+            if let Some(v) = mc.get("iterations").and_then(|v| v.as_u64()) {
+                cfg.monte_carlo.iterations = v as usize;
+            }
+            if let Some(v) = mc.get("horizon_steps").and_then(|v| v.as_u64()) {
+                cfg.monte_carlo.horizon_steps = v as usize;
+            }
+            if let Some(v) = mc.get("broker_fee_bps").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.broker_fee_bps = Some(v);
+            }
+            if let Some(v) = mc.get("slippage_bps").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.slippage_bps = Some(v);
+            }
+            if let Some(v) = mc.get("trades_per_step").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.trades_per_step = v;
+            }
+            if let Some(v) = mc.get("mu").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.mu = Some(v);
+            }
+            if let Some(v) = mc.get("sigma").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.sigma = Some(v);
+            }
+            if let Some(v) = mc.get("days_per_step").and_then(|v| v.as_f64()) {
+                cfg.monte_carlo.days_per_step = Some(v);
+            }
+        }
+        cfg
+    };
+
     if let Some(bot_obj) = parameters
         .get("bot")
         .and_then(|v| v.as_object())
@@ -772,12 +1049,12 @@ fn runner_config_from_parameters(
                 .or_else(|| bot_obj.get("timeframe").and_then(|v| v.as_str()))
                 .unwrap_or(default_timeframe)
                 .to_string();
-            return Some(build_runner_config_from_bot_object(
+            return Some(apply_envelope(build_runner_config_from_bot_object(
                 bot_obj,
                 symbol,
                 timeframe,
                 initial_for_form_path,
-            ));
+            )));
         }
     }
 
@@ -795,12 +1072,12 @@ fn runner_config_from_parameters(
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_timeframe)
                 .to_string();
-            return Some(build_runner_config_from_bot_object(
+            return Some(apply_envelope(build_runner_config_from_bot_object(
                 top,
                 symbol,
                 timeframe,
                 request_initial_balance,
-            ));
+            )));
         }
     }
 
@@ -868,7 +1145,7 @@ pub async fn runner_config_from_saved_bot(
         tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period, \
         ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent, \
         vwap_exponent, ichimoku_exponent, selling_exponent, \
-        timeframe, leverage, margin_type, position_side \
+        timeframe, leverage, margin_type, position_side, indicator_config \
         FROM trading_bots WHERE id = ?";
     let rows: Vec<SavedBotConfigRow> = cassandra
         .execute_typed(query, (bot_id,), Consistency::One)
@@ -975,6 +1252,15 @@ pub async fn runner_config_from_saved_bot(
     if let Some(v) = row.position_side {
         bot_obj.insert("position_side".to_string(), Value::String(v));
     }
+    // Carry the persisted indicator_config (tuned strategy_mode, buying_exponent,
+    // ADX filters, regime_filter) into the JSON map so the runner builder can
+    // parse it. Without this the catalog's tuned config is silently replaced
+    // with engine defaults and every catalog seed backtest is misleading.
+    if let Some(ic_str) = row.indicator_config {
+        if let Ok(ic_val) = serde_json::from_str::<Value>(&ic_str) {
+            bot_obj.insert("indicator_config".to_string(), ic_val);
+        }
+    }
     Ok(build_runner_config_from_bot_object(
         &bot_obj,
         symbol,
@@ -1073,15 +1359,47 @@ fn build_runner_config_from_bot_object(
         leverage: opt_i32("leverage"),
         margin_type: opt_str("margin_type"),
         position_side: opt_str("position_side"),
-        // For now keep the indicator-engine defaults. The form's
-        // `indicator_config` is an arbitrary JSON object that doesn't always
-        // map cleanly to `HistoricalIndicatorConfig`; honoring it correctly
-        // is a separate scoping decision.
-        indicator_config: defaults.indicator_config,
+        // Parse the bot's persisted indicator_config when present (catalog
+        // seeds, saved bots, form previews that emit a full ic blob). Missing
+        // fields fall back to defaults thanks to `#[serde(default)]` on
+        // HistoricalIndicatorConfig. Without this the tuned strategy_mode +
+        // buying_exponent + ADX filters from catalog seeds are silently
+        // discarded, and every backtest runs the default strategy on the
+        // symbol — which produced spurious losses on the catalog page.
+        indicator_config: bot
+            .get("indicator_config")
+            .and_then(|v| {
+                if v.is_object() {
+                    serde_json::from_value::<crate::research::HistoricalIndicatorConfig>(v.clone()).ok()
+                } else if let Some(s) = v.as_str() {
+                    serde_json::from_str::<crate::research::HistoricalIndicatorConfig>(s).ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(defaults.indicator_config),
+        // Two upstream sources:
+        //   - Form preview path: `bot_payload_from_form` emits `regime_filter`
+        //     at the top level of the bot object.
+        //   - Saved-bot path: the persisted row puts it under
+        //     `indicator_config.regime_filter` (see `insert_seed_bot` and the
+        //     create_bot/update_bot splice).
+        // Falls back to disabled defaults so legacy bots are zero-change.
+        regime_filter: bot
+            .get("regime_filter")
+            .or_else(|| {
+                bot.get("indicator_config")
+                    .and_then(|ic| ic.get("regime_filter"))
+            })
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(defaults.regime_filter),
     };
 
     HistoricalRunnerConfig {
-        data_dir: HistoricalRunnerConfig::default().data_dir,
+        // Runtime-resolved (env var → /app/past_data → compile-time path).
+        // The envelope-level `data_dir` from `runner_config_from_parameters`
+        // overrides this after-the-fact via `apply_envelope`.
+        data_dir: resolve_runtime_data_dir(),
         data_path: None,
         data_timeframe: None,
         symbol,
@@ -1139,11 +1457,18 @@ pub async fn list_bot_backtests(
             Consistency::One,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(%user_id, %bot_id, error = ?e, "list_bot_backtests: cassandra query failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        out.push(backtest_row_to_response(row)?);
+        let backtest_id = row.backtest_id;
+        out.push(backtest_row_to_response(row).map_err(|status| {
+            tracing::error!(%user_id, %bot_id, %backtest_id, ?status, "list_bot_backtests: backtest_row_to_response failed (likely numeric/decimal decode error)");
+            status
+        })?);
     }
     Ok(Json(out))
 }
@@ -1152,7 +1477,7 @@ fn parse_broker_type(value: &str) -> Option<BrokerType> {
     crate::brokers::parse_broker_type(value)
 }
 
-fn parse_iso_date_to_ms(value: &str) -> Option<i64> {
+pub(crate) fn parse_iso_date_to_ms(value: &str) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
         return Some(dt.with_timezone(&Utc).timestamp_millis());
     }
@@ -1202,8 +1527,8 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
         Some(row.backtest_id),
         Some(row.bot_id),
         row.backtest_name,
-        datetime_from_ms(row.start_date).to_rfc3339(),
-        datetime_from_ms(row.end_date).to_rfc3339(),
+        datetime_from_ms(row.start_date.0).to_rfc3339(),
+        datetime_from_ms(row.end_date.0).to_rfc3339(),
         cql_to_f64(row.initial_balance)?,
         cql_to_f64(row.final_balance)?,
         row.total_trades.max(0) as u32,
@@ -1214,7 +1539,7 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
         cql_to_f64(row.max_drawdown)?,
         row.sharpe_ratio.map(cql_to_f64).transpose()?,
         parameters,
-        datetime_from_ms(row.created_at),
+        datetime_from_ms(row.created_at.0),
         BacktestExtras::default(), // legacy persisted rows don't carry the realism extras
     ))
 }
@@ -1223,7 +1548,7 @@ fn backtest_row_to_response(row: BacktestRow) -> Result<BacktestResponse, Status
 /// Realism extras populated when we have a full BacktestReport (strategy
 /// path). The DB-row → response converter and the MA-crossover fallback path
 /// pass `None` so legacy behavior is preserved.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct BacktestExtras {
     slippage_paid: Option<f64>,
     funding_paid: Option<f64>,
@@ -1231,6 +1556,8 @@ struct BacktestExtras {
     take_profit_hits: Option<u32>,
     liquidations: Option<u32>,
     bars_per_year: Option<f64>,
+    candles: Option<u32>,
+    timeframe: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1277,7 +1604,15 @@ fn build_backtest_response(
         round_trips,
         max_drawdown,
         sharpe_ratio,
-        summary: summarize_backtest(profit_loss, return_pct, win_rate, max_drawdown),
+        summary: summarize_backtest(
+            initial_balance,
+            profit_loss,
+            return_pct,
+            win_rate,
+            max_drawdown,
+            extras.candles,
+            extras.timeframe.as_deref(),
+        ),
         parameters,
         created_at,
         slippage_paid: extras.slippage_paid,
@@ -1286,17 +1621,58 @@ fn build_backtest_response(
         take_profit_hits: extras.take_profit_hits,
         liquidations: extras.liquidations,
         bars_per_year: extras.bars_per_year,
+        candles: extras.candles,
+        timeframe: extras.timeframe,
     }
 }
 
-fn summarize_backtest(profit_loss: f64, return_pct: f64, win_rate: f64, max_drawdown: f64) -> String {
-    let profit_phrase = if profit_loss >= 0.0 {
-        format!("The strategy finished up ${profit_loss:.2}")
-    } else {
-        format!("The strategy finished down ${:.2}", profit_loss.abs())
+/// One-sentence summary that leads with the metric users actually want:
+/// the monthly gain (or loss) on a $10,000 reference investment. The
+/// total return and basic risk stats follow as parenthetical context.
+fn summarize_backtest(
+    initial_balance: f64,
+    profit_loss: f64,
+    return_pct: f64,
+    win_rate: f64,
+    max_drawdown: f64,
+    candles: Option<u32>,
+    timeframe: Option<&str>,
+) -> String {
+    // Estimate the backtest window in months from candle count × interval.
+    // Default to 24 months (= 17,520 1h candles, the catalog window) when
+    // metadata is missing so the message doesn't lie about coverage.
+    let interval_minutes: f64 = match timeframe.unwrap_or("1h") {
+        "1m" => 1.0,  "5m" => 5.0,  "15m" => 15.0, "30m" => 30.0,
+        "1h" => 60.0, "2h" => 120.0, "4h" => 240.0, "12h" => 720.0,
+        "1d" => 1440.0, "1w" => 10080.0,
+        _ => 60.0,
     };
+    let months = match candles {
+        Some(n) if interval_minutes > 0.0 && n > 0 => {
+            (n as f64 * interval_minutes / 60.0 / 24.0 / 30.4).max(0.1)
+        }
+        _ => 24.0,
+    };
+    let monthly_pct = if return_pct > -100.0 && months > 0.0 {
+        ((1.0 + return_pct / 100.0).powf(1.0 / months) - 1.0) * 100.0
+    } else {
+        0.0
+    };
+    // Compound the monthly rate onto a $10,000 reference investment so the
+    // user sees the absolute dollar figure they'd realise.
+    let monthly_usd_on_10k = 10_000.0_f64 * (monthly_pct / 100.0);
+    let phrase_dollar = if profit_loss >= 0.0 {
+        format!("would have gained about ${monthly_usd_on_10k:+.2}/month")
+    } else {
+        format!("would have lost about ${:.2}/month", monthly_usd_on_10k.abs())
+    };
+    // Echo the actual realised $ result against the actual initial balance
+    // so users see both the standardised \"per $10k\" projection and the
+    // raw P&L on whatever balance the simulation used.
     format!(
-        "{profit_phrase} ({return_pct:.2}%). Win rate was {:.2}% and worst drawdown reached {:.2}%.",
+        "On a $10,000 investment this strategy {phrase_dollar} ({monthly_pct:+.2}% monthly, {return_pct:+.2}% total over {months:.1} months). \
+         Realised P&L on the ${initial_balance:.0} simulated balance: ${profit_loss:+.2}. \
+         Win rate {:.1}%, worst drawdown {:.1}%.",
         win_rate * 100.0,
         max_drawdown * 100.0
     )
@@ -1315,6 +1691,7 @@ fn calculate_performance_fee_from_backtest_profit(profit_loss: f64, fee_bps: i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::research::run_ma_crossover_backtest;
     use rust_decimal::prelude::FromPrimitive;
 
     fn make_historical_like_klines() -> Vec<Kline> {
@@ -1468,5 +1845,44 @@ mod tests {
             0.0
         );
         assert_eq!(calculate_performance_fee_from_backtest_profit(50.0, 0), 0.0);
+    }
+
+    /// Regression: `build_runner_config_from_bot_object` must honor the
+    /// bot's persisted `indicator_config` (strategy_mode, buying_exponent,
+    /// ADX filters, regime_filter). Earlier the function always overwrote
+    /// it with engine defaults, so every catalog seed backtest ran the
+    /// default strategy instead of the tuned one — producing spurious
+    /// losses on the copy-trade catalog page. The bug also affected
+    /// Monte Carlo + walk-forward via the shared `runner_config_from_saved_bot`.
+    #[test]
+    fn build_runner_config_honors_persisted_indicator_config() {
+        let mut bot = serde_json::Map::new();
+        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot.insert("indicator_config".to_string(), serde_json::json!({
+            "strategy_mode": "mean_reversion",
+            "buying_exponent": 2.5,
+            "adx_filter_max": 25.0,
+            "regime_adx_threshold": 22.5,
+        }));
+        let cfg = build_runner_config_from_bot_object(
+            &bot, "SOLUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        assert_eq!(cfg.bot.indicator_config.strategy_mode.as_deref(), Some("mean_reversion"));
+        assert!((cfg.bot.indicator_config.buying_exponent - 2.5).abs() < 1e-9);
+        assert_eq!(cfg.bot.indicator_config.adx_filter_max, Some(25.0));
+        assert_eq!(cfg.bot.indicator_config.regime_adx_threshold, Some(22.5));
+
+        // Also accept the string-encoded form (what Cassandra returns).
+        let mut bot_str = serde_json::Map::new();
+        bot_str.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot_str.insert(
+            "indicator_config".to_string(),
+            Value::String(r#"{"strategy_mode":"trend_follow","buying_exponent":1.8}"#.to_string()),
+        );
+        let cfg2 = build_runner_config_from_bot_object(
+            &bot_str, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        assert_eq!(cfg2.bot.indicator_config.strategy_mode.as_deref(), Some("trend_follow"));
+        assert!((cfg2.bot.indicator_config.buying_exponent - 1.8).abs() < 1e-9);
     }
 }

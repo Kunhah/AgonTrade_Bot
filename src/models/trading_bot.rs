@@ -19,6 +19,14 @@ pub enum PositionSizingMode {
     FixedQuantity,
     PercentOfEquity,
     RiskPerTrade,
+    /// Inverse-volatility sizing: target a constant annualized vol contribution
+    /// per position. Required JSON config fields on
+    /// [`IndicatorConfig`]: `target_annualized_vol` (e.g. 0.20 for 20%) and
+    /// optionally `vol_lookback_bars` (default 30). Realized vol is estimated
+    /// from log returns of the bot's timeframe and annualized; quantity is
+    /// `(target_vol / realized_vol) * equity / price`. See
+    /// [`crate::trading::vol_targeting`] for the math + clamps.
+    VolTargeted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -139,6 +147,28 @@ pub struct IndicatorConfig {
     pub bot_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_config: Option<crate::trading::grid::GridConfig>,
+    /// Adaptive market-regime filter. Lives inside `IndicatorConfig` so it
+    /// rides on the `indicator_config` JSON column without a Cassandra schema
+    /// change. `None` (legacy default) → no regime gating; the runtime config
+    /// builder unwraps to `RegimeFilterConfig::default()` (which itself has
+    /// `enabled: false`), preserving legacy single-config behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
+
+    /// Vol-target sizing: the annualized vol the position should contribute
+    /// when `position_sizing_mode = "vol_targeted"`. Expressed as a decimal
+    /// (0.20 = 20% annualized). The realized annual vol of the symbol is
+    /// computed from log returns over `vol_lookback_bars` and the position is
+    /// scaled so that `weight * realized_vol == target_annualized_vol`. Lives
+    /// here so we can ship without a Cassandra schema change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_annualized_vol: Option<Decimal>,
+    /// Number of bars used to estimate realized vol for vol-targeted sizing.
+    /// Defaults to 30 when `None`. Bars are the bot's `timeframe` (1m, 5m,
+    /// 15m, 1h, 1d, …). The annualization factor is derived from that
+    /// timeframe — see [`crate::trading::vol_targeting::bars_per_year`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vol_lookback_bars: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,6 +189,23 @@ pub struct MlConfig {
     pub label_clip: Option<f64>,
     pub prediction_threshold: Option<Decimal>,
     pub signal_weight: Option<Decimal>,
+    /// "linear" | "mlp" (default). Picks the model architecture used by
+    /// `train_model_for_bot`.
+    pub model_type: Option<String>,
+    /// Hidden-layer widths for the MLP. `None` ⇒ `[16, 8]` (a deliberately
+    /// small net — these features are low-dim and bigger nets overfit).
+    pub hidden_layers: Option<Vec<usize>>,
+    /// Hidden-layer activation: "relu" (default), "tanh", or "linear".
+    pub activation: Option<String>,
+    /// Number of chronological walk-forward CV folds to run during training.
+    /// `None` or `< 2` skips CV. The deployable model is still refit on the
+    /// full training prefix; folds are diagnostic only.
+    pub walk_forward_folds: Option<usize>,
+    /// When true (default) the trainer computes permutation feature importance
+    /// on the held-out validation set and persists it in the snapshot. Set
+    /// false to skip — useful on very large feature sets where the extra
+    /// `O(features × val_samples)` forward passes are expensive.
+    pub feature_importance: Option<bool>,
 }
 
 impl Default for MlConfig {
@@ -179,6 +226,11 @@ impl Default for MlConfig {
             label_clip: None,
             prediction_threshold: None,
             signal_weight: None,
+            model_type: None,
+            hidden_layers: None,
+            activation: None,
+            walk_forward_folds: None,
+            feature_importance: None,
         }
     }
 }
@@ -340,6 +392,13 @@ pub struct CreateTradingBot {
     pub timeframe: Option<String>,
     pub indicator_config: Option<IndicatorConfig>,
 
+    /// Adaptive regime filter. Sent as a top-level JSON field by the
+    /// frontend; on insert we splice it into `indicator_config.regime_filter`
+    /// so it round-trips via the existing JSON column (no schema migration).
+    /// `None` = legacy behavior (no regime gating).
+    #[serde(default)]
+    pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
+
     // EVM chain (e.g. "ethereum", "polygon", "bsc") - required for `broker == "onchain"`.
     pub chain: Option<String>,
 }
@@ -365,6 +424,12 @@ pub struct UpdateTradingBot {
     pub leverage: Option<i32>,
     pub margin_type: Option<String>,
     pub indicator_config: Option<IndicatorConfig>,
+    /// Sent as a top-level JSON field; on update, spliced into
+    /// `indicator_config.regime_filter`. Same semantics as `indicator_config`:
+    /// supplying it overwrites the persisted regime block — partial updates
+    /// must include the full struct.
+    #[serde(default)]
+    pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
     pub watchlist: Option<Vec<String>>,
     pub only_best_signal: Option<bool>,
 }
@@ -383,6 +448,12 @@ pub struct TradingBotSummary {
     pub winning_trades: i32,
     pub win_rate: f64,
     pub created_at: DateTime<Utc>,
+    /// User-chosen label for the saved API credential this bot is bound to
+    /// (e.g. "real binance" vs "test binance"). `None` for legacy bots that
+    /// stored encrypted keys inline, or when the credential_vault row was
+    /// removed/inaccessible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_label: Option<String>,
 }
 
 impl From<TradingBot> for TradingBotSummary {
@@ -392,7 +463,7 @@ impl From<TradingBot> for TradingBotSummary {
         } else {
             0.0
         };
-        
+
         Self {
             id: bot.id,
             user_id: bot.user_id,
@@ -406,6 +477,7 @@ impl From<TradingBot> for TradingBotSummary {
             winning_trades: bot.winning_trades,
             win_rate,
             created_at: bot.created_at,
+            credential_label: None,
         }
     }
 }

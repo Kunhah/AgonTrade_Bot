@@ -2,15 +2,31 @@ use axum::{
     Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
+use crate::security::audit_retention::{self, RetentionConfigError, RetentionStatus};
 use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::exchange_cap::{
+    self, ExchangeCapError, ExchangeCapSource, ExchangeCapStatus,
+};
 use crate::security::vault::{VaultCredentials, VaultService};
+
+fn exchange_cap_response(cap: u32, in_use: u32, source: ExchangeCapSource) -> Response {
+    let body = json!({
+        "error": "exchange_cap_exceeded",
+        "message": "Connected-exchange cap reached for this scope. Revoke an unused credential or contact your account owner to raise the cap.",
+        "cap": cap,
+        "in_use": in_use,
+        "source": source,
+    });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
 
 #[derive(Debug, Deserialize)]
 pub struct CreateCredentialRequest {
@@ -52,7 +68,7 @@ pub async fn create_credential(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
     JsonBody(request): JsonBody<CreateCredentialRequest>,
-) -> Result<Json<CredentialResponse>, StatusCode> {
+) -> Result<Json<CredentialResponse>, Response> {
     // Sanitised entry log so we can see what reached the handler without
     // leaking the secret material itself.
     info!(
@@ -70,7 +86,7 @@ pub async fn create_credential(
         Ok(id) => id,
         Err(err) => {
             warn!(user = %user.id, error = %err, "create_credential: invalid user UUID -> 400");
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(StatusCode::BAD_REQUEST.into_response());
         }
     };
 
@@ -82,7 +98,49 @@ pub async fn create_credential(
                 error = %err,
                 "create_credential: org role check failed -> 403"
             );
-            return Err(StatusCode::FORBIDDEN);
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+    }
+
+    // Cap enforcement: block the create before we touch the vault if
+    // the scope is already at its connected-exchange limit.
+    let cap_check = if let Some(org_id) = request.org_id {
+        exchange_cap::check_org_can_add(
+            &app_state.pg_pool,
+            org_id,
+            user.tier.clone(),
+            &request.broker,
+        )
+        .await
+    } else {
+        exchange_cap::check_user_can_add(
+            &app_state.pg_pool,
+            user_id,
+            user.tier.clone(),
+            &request.broker,
+        )
+        .await
+    };
+    if let Err(err) = cap_check {
+        match err {
+            ExchangeCapError::Exceeded { cap, in_use, cap_source } => {
+                warn!(
+                    user = %user_id,
+                    org = ?request.org_id,
+                    broker = %request.broker,
+                    cap, in_use,
+                    "create_credential: exchange cap exceeded -> 409"
+                );
+                return Err(exchange_cap_response(cap, in_use, cap_source));
+            }
+            ExchangeCapError::Db(err) => {
+                error!(
+                    user = %user_id,
+                    error = ?err,
+                    "create_credential: cap check DB error -> 500"
+                );
+                return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
         }
     }
 
@@ -112,7 +170,7 @@ pub async fn create_credential(
                 error = ?err,
                 "create_credential: vault.store_credentials failed -> 500"
             );
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
     };
 
@@ -263,6 +321,183 @@ pub async fn reveal_credential(
         passphrase: secrets.passphrase,
         is_active,
     }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExchangeCapStatusResponse {
+    pub scope: &'static str,
+    pub cap: u32,
+    pub in_use: u32,
+    pub source: ExchangeCapSource,
+    pub active_brokers: Vec<String>,
+}
+
+impl From<(ExchangeCapStatus, &'static str)> for ExchangeCapStatusResponse {
+    fn from((s, scope): (ExchangeCapStatus, &'static str)) -> Self {
+        Self {
+            scope,
+            cap: s.cap,
+            in_use: s.in_use,
+            source: s.source,
+            active_brokers: s.active_brokers,
+        }
+    }
+}
+
+/// Read the current exchange-cap status for an org. Viewer role is
+/// enough — every org member should know how close they are to the
+/// limit so they can plan around it.
+pub async fn get_org_exchange_cap(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(org_id): Path<Uuid>,
+) -> Result<Json<ExchangeCapStatusResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let status = exchange_cap::status_for_org(&app_state.pg_pool, org_id, user.tier)
+        .await
+        .map_err(|err| {
+            warn!(org = %org_id, error = ?err, "get_org_exchange_cap: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json((status, "org").into()))
+}
+
+/// Read the cap status for the calling user's personal vault.
+pub async fn get_user_exchange_cap(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Result<Json<ExchangeCapStatusResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let status = exchange_cap::status_for_user(&app_state.pg_pool, user_id, user.tier)
+        .await
+        .map_err(|err| {
+            warn!(user = %user_id, error = ?err, "get_user_exchange_cap: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json((status, "user").into()))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetOrgExchangeCapRequest {
+    /// Set to `null` to clear the override and fall back to the tier
+    /// default. Non-negative integer to enforce a hard cap.
+    pub max_exchanges: Option<i32>,
+}
+
+/// Set the org-level exchange cap override. Gated by the internal
+/// admin secret header — this is a billing-side concern and not
+/// something org Admins should self-serve, since lowering the cap on
+/// an org you don't own is a denial-of-service vector.
+pub async fn set_org_exchange_cap(
+    State(app_state): State<AppState>,
+    Extension(admin): Extension<crate::security::auth::InternalAdminAccess>,
+    Path(org_id): Path<Uuid>,
+    JsonBody(request): JsonBody<SetOrgExchangeCapRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !admin.0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(v) = request.max_exchanges {
+        if v < 0 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let updated = exchange_cap::set_org_override(&app_state.pg_pool, org_id, request.max_exchanges)
+        .await
+        .map_err(|err| {
+            error!(org = %org_id, error = ?err, "set_org_exchange_cap: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    if !updated {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    info!(
+        org = %org_id,
+        new_cap = ?request.max_exchanges,
+        "set_org_exchange_cap: updated"
+    );
+    Ok(Json(json!({
+        "org_id": org_id,
+        "max_exchanges": request.max_exchanges,
+        "updated": true,
+    })))
+}
+
+// -- Audit retention -------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SetRetentionRequest {
+    /// Days to retain org-scoped audit data. NULL/None clears the
+    /// policy (records are kept forever). Minimum 7 days when set.
+    pub audit_retention_days: Option<i32>,
+}
+
+/// Org-scoped read of the current retention policy + how much data
+/// each audit table currently holds for the org. Viewer role suffices.
+pub async fn get_org_audit_retention(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(org_id): Path<Uuid>,
+) -> Result<Json<RetentionStatus>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Viewer)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let status = audit_retention::status_for_org(&app_state.pg_pool, org_id)
+        .await
+        .map_err(|err| {
+            warn!(org = %org_id, error = ?err, "get_org_audit_retention: db error");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok(Json(status))
+}
+
+/// Internal-admin: set or clear the retention policy. Same gating
+/// rationale as the exchange-cap endpoint — this has compliance
+/// implications and shouldn't be self-serve.
+pub async fn set_org_audit_retention(
+    State(app_state): State<AppState>,
+    Extension(admin): Extension<crate::security::auth::InternalAdminAccess>,
+    Path(org_id): Path<Uuid>,
+    JsonBody(request): JsonBody<SetRetentionRequest>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if !admin.0 {
+        return Err(StatusCode::FORBIDDEN.into_response());
+    }
+    let result =
+        audit_retention::set_org_retention(&app_state.pg_pool, org_id, request.audit_retention_days)
+            .await;
+    match result {
+        Ok(true) => {
+            info!(
+                org = %org_id,
+                retention_days = ?request.audit_retention_days,
+                "set_org_audit_retention: updated"
+            );
+            Ok(Json(json!({
+                "org_id": org_id,
+                "audit_retention_days": request.audit_retention_days,
+                "updated": true,
+            })))
+        }
+        Ok(false) => Err(StatusCode::NOT_FOUND.into_response()),
+        Err(RetentionConfigError::BelowMinimum { min, got }) => {
+            let body = json!({
+                "error": "retention_below_minimum",
+                "message": format!("audit_retention_days must be at least {min} days when set"),
+                "min": min,
+                "got": got,
+            });
+            Err((StatusCode::BAD_REQUEST, Json(body)).into_response())
+        }
+        Err(RetentionConfigError::Db(err)) => {
+            error!(org = %org_id, error = ?err, "set_org_audit_retention: db error");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
 }
 
 pub async fn revoke_credential(

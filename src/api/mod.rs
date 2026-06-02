@@ -15,6 +15,8 @@ pub mod free_tier;
 pub mod lead_scoring;
 pub mod limit_orders;
 pub mod monte_carlo;
+pub mod walk_forward;
+pub mod options;
 pub mod orgs;
 pub mod portfolio;
 pub mod product_api;
@@ -26,7 +28,13 @@ pub mod sniper;
 pub mod solana_swaps;
 pub mod trading;
 pub mod trading_bots;
+pub mod api_keys;
+pub mod branding;
+pub mod desks;
+pub mod saml;
+pub mod sla;
 pub mod users;
+pub mod webhooks;
 
 use crate::database::BotCacheValkey;
 use crate::security::auth::{
@@ -105,6 +113,42 @@ pub fn create_router(
             post(business::submit_business_request),
         )
         .route("/api/leads/events", post(lead_scoring::record_lead_event))
+        // Public branding lookup (white-label tenants — the dashboard
+        // fetches this at boot before any auth happens)
+        .route(
+            "/api/public/branding/{org_id}",
+            get(branding::get_public_branding),
+        )
+        // SP metadata XML — public so the customer's IdP team can fetch
+        // it without an EpochalQuant account.
+        .route(
+            "/api/orgs/{org_id}/sso/saml/metadata.xml",
+            get(saml::get_sp_metadata),
+        )
+        // SAML SSO login + ACS (Phase 2 — handshake).
+        //
+        // The login endpoint returns an auto-submitting HTML form that
+        // sends the AuthnRequest to the IdP. The ACS endpoint receives
+        // the IdP's signed SAMLResponse, verifies it, JIT-provisions
+        // the user, sets the session cookie, and redirects.
+        //
+        // Both are intentionally on the *public* router — the user
+        // isn't authenticated yet when they start the flow.
+        .route(
+            "/api/orgs/{org_id}/sso/saml/login",
+            get(saml::saml_login),
+        )
+        .route(
+            "/api/orgs/{org_id}/sso/saml/acs",
+            post(saml::saml_acs),
+        )
+        // SAML Single Logout Service — the IdP POSTs the LogoutResponse
+        // here. Unauthenticated (the access cookie is the thing we are
+        // about to invalidate).
+        .route(
+            "/api/orgs/{org_id}/sso/saml/sls",
+            post(saml::saml_sls),
+        )
         // Public market data (no auth required)
         .route(
             "/api/public/tokens",
@@ -143,7 +187,12 @@ pub fn create_router(
         .route("/api/evm/chains", get(evm_swaps::get_supported_chains))
         .route("/api/evm/quote", post(evm_swaps::get_swap_quote))
         .route("/api/evm/build-tx", post(evm_swaps::build_transaction))
+        .route("/api/evm/build-approve-tx", post(evm_swaps::build_approve_transaction))
         .route("/api/evm/swap", post(evm_swaps::execute_swap))
+        .route(
+            "/api/evm/allowance/{chain}/{token}/{owner}",
+            get(evm_swaps::get_token_allowance),
+        )
         .route(
             "/api/evm/status/{chain}/{tx_hash}",
             get(evm_swaps::get_transaction_status),
@@ -242,6 +291,13 @@ pub fn create_router(
                 create_rate_limit_middleware("ml_access"),
             )),
         )
+        .route(
+            "/api/bots/{id}/ml/backtest",
+            post(trading_bots::run_ml_backtest).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("ml_train"),
+            )),
+        )
         .route("/api/bots/{id}", get(trading_bots::get_bot))
         .route("/api/bots/{id}", put(trading_bots::update_bot))
         .route(
@@ -289,6 +345,17 @@ pub fn create_router(
             "/api/trading/history/{bot_id}",
             get(trading::get_trading_history),
         )
+        // Crypto-options endpoints (VRP signal, chain, intent, order routing)
+        .route("/api/options/vrp", get(options::get_vrp))
+        .route("/api/options/chain", get(options::get_chain))
+        .route("/api/options/intent", get(options::get_intent))
+        .route(
+            "/api/options/order",
+            post(options::place_order).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
         .route(
             "/api/trading/gmx/prepare",
             post(trading::gmx_prepare_order).route_layer(middleware::from_fn_with_state(
@@ -322,6 +389,91 @@ pub fn create_router(
             "/api/credentials/{id}",
             delete(credentials::revoke_credential),
         )
+        // Exchange-count cap status (read-only, viewer or higher)
+        .route(
+            "/api/credentials/limits/exchanges",
+            get(credentials::get_user_exchange_cap),
+        )
+        .route(
+            "/api/orgs/{org_id}/limits/exchanges",
+            get(credentials::get_org_exchange_cap),
+        )
+        // Internal-admin: set the org override (NULL clears it)
+        .route(
+            "/api/internal/orgs/{org_id}/limits/exchanges",
+            put(credentials::set_org_exchange_cap),
+        )
+        // Per-org audit-retention policy (viewer read; internal admin write)
+        .route(
+            "/api/orgs/{org_id}/limits/retention",
+            get(credentials::get_org_audit_retention),
+        )
+        .route(
+            "/api/internal/orgs/{org_id}/limits/retention",
+            put(credentials::set_org_audit_retention),
+        )
+        // Per-org end-user / sub-account count cap
+        .route(
+            "/api/orgs/{org_id}/limits/users",
+            get(orgs::get_org_user_cap),
+        )
+        .route(
+            "/api/internal/orgs/{org_id}/limits/users",
+            put(orgs::set_org_user_cap),
+        )
+        // Live engine SLA (any authenticated caller)
+        .route("/api/sla", get(sla::get_sla))
+        // Per-org branding (white-label theming)
+        .route(
+            "/api/orgs/{org_id}/branding",
+            get(branding::get_org_branding).put(branding::update_org_branding),
+        )
+        // Per-org API keys (SDK auth — long-lived bearer tokens)
+        .route(
+            "/api/orgs/{org_id}/api-keys",
+            post(api_keys::create_api_key).get(api_keys::list_api_keys),
+        )
+        .route(
+            "/api/orgs/{org_id}/api-keys/{key_id}",
+            delete(api_keys::revoke_api_key),
+        )
+        // SAML SSO IdP config (Phase 1 — config plumbing)
+        .route(
+            "/api/orgs/{org_id}/sso/saml",
+            get(saml::get_org_saml)
+                .put(saml::upsert_org_saml)
+                .patch(saml::patch_org_saml)
+                .delete(saml::delete_org_saml),
+        )
+        // SAML Single Logout (Phase 3) — authenticated. Returns an
+        // auto-submitting form that POSTs a LogoutRequest to the IdP's
+        // SLO endpoint. The matching SLS endpoint (where the IdP POSTs
+        // the LogoutResponse) is unauthenticated and lives on the
+        // public router.
+        .route(
+            "/api/orgs/{org_id}/sso/saml/logout",
+            get(saml::saml_logout),
+        )
+        // Trading desks (per-org sub-account buckets with their own
+        // risk policies and bot attribution)
+        .route(
+            "/api/orgs/{org_id}/desks",
+            post(desks::create_desk).get(desks::list_desks),
+        )
+        .route(
+            "/api/orgs/{org_id}/desks/{desk_id}",
+            get(desks::get_desk)
+                .patch(desks::update_desk)
+                .delete(desks::delete_desk),
+        )
+        .route(
+            "/api/orgs/{org_id}/desks/{desk_id}/bots",
+            get(desks::list_desk_bots).post(desks::assign_bot_to_desk),
+        )
+        .route(
+            "/api/orgs/{org_id}/desks/{desk_id}/bots/{bot_id}",
+            delete(desks::unassign_bot_from_desk),
+        )
         // Risk management endpoints
         .route("/api/risk/limits", post(risk::upsert_risk_limits))
         .route("/api/risk/limits", get(risk::get_risk_limits))
@@ -346,6 +498,33 @@ pub fn create_router(
         .route(
             "/api/orgs/{org_id}/members/{member_id}",
             delete(orgs::remove_member),
+        )
+        // Webhook subscriptions (org-scoped)
+        .route(
+            "/api/orgs/{org_id}/webhooks",
+            post(webhooks::create_webhook).get(webhooks::list_webhooks),
+        )
+        .route(
+            "/api/orgs/{org_id}/webhooks/{webhook_id}",
+            get(webhooks::get_webhook)
+                .patch(webhooks::update_webhook)
+                .delete(webhooks::delete_webhook),
+        )
+        .route(
+            "/api/orgs/{org_id}/webhooks/{webhook_id}/rotate-secret",
+            post(webhooks::rotate_webhook_secret),
+        )
+        .route(
+            "/api/orgs/{org_id}/webhooks/{webhook_id}/test",
+            post(webhooks::test_ping_webhook),
+        )
+        .route(
+            "/api/orgs/{org_id}/webhooks/{webhook_id}/deliveries",
+            get(webhooks::list_deliveries),
+        )
+        .route(
+            "/api/orgs/{org_id}/webhooks/deliveries/{delivery_id}/retry",
+            post(webhooks::requeue_delivery),
         )
         // Monte Carlo simulation endpoints with tier-based limits
         .route(
@@ -372,6 +551,15 @@ pub fn create_router(
         .route(
             "/api/backtests/bot/{bot_id}",
             get(backtest::list_bot_backtests),
+        )
+        // Walk-forward robustness analysis (rolling K-segment OOS test).
+        // Shares the backtests rate-limit bucket since each call is K backtests.
+        .route(
+            "/api/walk-forward",
+            post(walk_forward::create_walk_forward).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("backtests"),
+            )),
         )
         // Broker endpoints with market data limits
         .route("/api/brokers", get(broker_endpoints::get_supported_brokers))

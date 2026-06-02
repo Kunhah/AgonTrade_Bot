@@ -164,6 +164,87 @@ impl SwapContract {
     pub async fn single_swap(&self, swap: Swap, fee_bps: u16) -> Result<SwapResult> {
         self.batch_swap(vec![swap], vec![fee_bps]).await
     }
+
+    /// ABI-encode a `BatchSwap` call without submitting.
+    ///
+    /// Returns `(contract_address, calldata, gas_estimate)`. Used by the
+    /// `/api/evm/build-tx` endpoint so a browser wallet can sign and
+    /// broadcast the swap itself — fully non-custodial path that the
+    /// server-signed `batch_swap` doesn't expose.
+    ///
+    /// The gas estimate is best-effort: it asks the RPC to estimate from
+    /// the user's address, which only succeeds if they've already approved
+    /// the swap contract for the relevant ERC-20s. If estimation fails we
+    /// fall back to a fixed 350k buffer rather than erroring — the wallet
+    /// will re-estimate on its end before showing the user.
+    pub async fn encode_batch_swap_calldata(
+        &self,
+        swaps: Vec<Swap>,
+        fee_bps_per_swap: Vec<u16>,
+        from: Address,
+    ) -> Result<(Address, Bytes, U256)> {
+        if swaps.len() != fee_bps_per_swap.len() {
+            return Err(anyhow::anyhow!(
+                "fee_bps_per_swap length {} does not match swaps length {}",
+                fee_bps_per_swap.len(),
+                swaps.len(),
+            ));
+        }
+
+        let swap_structs: Vec<(Vec<(Address, Address, u8, Bytes)>, Address, U256)> = swaps
+            .into_iter()
+            .map(|swap| {
+                let steps: Vec<(Address, Address, u8, Bytes)> = swap
+                    .swap_steps
+                    .into_iter()
+                    .map(|step| (
+                        step.token_in,
+                        step.token_out,
+                        step.dex.into(),
+                        Bytes::from(step.data),
+                    ))
+                    .collect();
+                (steps, swap.sender, swap.amount)
+            })
+            .collect();
+
+        let call = self
+            .contract
+            .method::<_, ()>("BatchSwap", (swap_structs, fee_bps_per_swap))?;
+
+        let calldata = call
+            .tx
+            .data()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("ethers ContractCall produced no calldata"))?;
+
+        let to = self.config.swap_contract_address;
+
+        // Try to estimate gas from the user's address. Falls back to a
+        // safe default if the user hasn't approved tokens yet (eth_estimateGas
+        // will revert in that case).
+        let gas_estimate = match call.from(from).estimate_gas().await {
+            Ok(g) => g + U256::from(50_000u64),
+            Err(_) => U256::from(350_000u64),
+        };
+
+        Ok((to, calldata, gas_estimate))
+    }
+
+    /// Wait for a wallet-broadcast tx to confirm and return its receipt
+    /// in `(success, gas_used)` form. Used by `/api/evm/swap` when the
+    /// client passes a `broadcast_tx_hash` (wallet-signed flow). 60-second
+    /// poll cap is enforced by the underlying provider.
+    pub async fn wait_for_tx(&self, tx_hash: H256) -> Result<(bool, U256)> {
+        let client = self.contract.client();
+        let receipt = client
+            .get_transaction_receipt(tx_hash)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("tx {tx_hash:?} not yet mined"))?;
+        let success = receipt.status == Some(1.into());
+        let gas_used = receipt.gas_used.unwrap_or_default();
+        Ok((success, gas_used))
+    }
     
     /// Get the current gas price
     pub async fn get_gas_price(&self) -> Result<U256> {

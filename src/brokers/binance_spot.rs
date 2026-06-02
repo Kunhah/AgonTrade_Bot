@@ -656,19 +656,26 @@ impl Broker for BinanceSpotBroker {
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
-                                                if let Ok(kline) = parse_binance_kline(&json) {
-                                                let signal = WebSocketSignal {
-                                                    bot_id,
-                                                    symbol: symbol.clone(),
-                                                    timeframe: timeframe.clone(),
-                                                    kline,
-                                                    broker_type: BrokerType::BinanceSpot,
-                                                };
+                                                // Binance pushes a kline-update every ~2s during the bar's
+                                                // life; `k.x == true` marks the final tick when the bar closes.
+                                                // Only that tick should drive the strategy — otherwise a 1h bot
+                                                // sees ~1800 "klines" per hour and trades on each one.
+                                                let is_closed = json["k"]["x"].as_bool().unwrap_or(false);
+                                                if is_closed {
+                                                    if let Ok(kline) = parse_binance_kline(&json) {
+                                                        let signal = WebSocketSignal {
+                                                            bot_id,
+                                                            symbol: symbol.clone(),
+                                                            timeframe: timeframe.clone(),
+                                                            kline,
+                                                            broker_type: BrokerType::BinanceSpot,
+                                                        };
 
-                                                if signal_sender.send(signal).is_err() {
-                                                    println!("❌ Signal sender closed for bot {}", bot_id);
-                                                    return;
-                                                }
+                                                        if signal_sender.send(signal).is_err() {
+                                                            tracing::warn!(%bot_id, "binance_spot kline signal_sender closed");
+                                                            return;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }

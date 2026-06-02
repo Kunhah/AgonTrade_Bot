@@ -1,0 +1,348 @@
+//! Walk-forward / robustness research endpoint.
+//!
+//! Splits the bot's history into K contiguous segments, runs the *same*
+//! bot config on each, and reports per-segment stats plus an aggregate
+//! "robustness score" derived from consistency (% profitable segments)
+//! and stability (return spread). Answers "did the edge keep working
+//! across different chunks of time, or did one lucky window carry it?"
+//!
+//! This is anchored walk-forward (no parameter re-fitting). Honest about
+//! what it measures: it's a robustness probe, not a forecast.
+
+use axum::{
+    Json as JsonBody,
+    extract::{Extension, State},
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
+use scylla::{DeserializeRow, statement::Consistency};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    api::AppState,
+    api::backtest::{
+        backtest_research_policy_for_tier, err_response, parse_iso_date_to_ms,
+        runner_config_from_parameters, runner_config_from_saved_bot, truncate_for_user,
+    },
+    research::{
+        WalkForwardReport, WalkForwardSegmentResult, run_walk_forward_from_config,
+    },
+    security::auth::{InternalAdminAccess, UserInfo},
+};
+
+#[derive(Debug, Deserialize)]
+pub struct CreateWalkForwardRequest {
+    /// When omitted, runs in PREVIEW mode (no ownership check, no
+    /// persistence — just compute and return). Matches the backtest /
+    /// monte-carlo preview flow.
+    #[serde(default)]
+    pub bot_id: Option<Uuid>,
+    #[serde(default = "default_initial_balance")]
+    pub initial_balance: f64,
+    /// Number of contiguous segments to evaluate. Clamped to 3..=12, and
+    /// additionally capped per tier (see `max_walk_forward_segments` in the
+    /// backtest research policy). The default of 6 gives ~bi-monthly slices on
+    /// a 1-year history and ~quarterly on a 2-year one — long enough to trade
+    /// meaningfully, short enough to catch regime variation.
+    #[serde(default = "default_segments")]
+    pub n_segments: u32,
+    /// Same envelope shape used by /api/backtests — `{ symbol, timeframe,
+    /// bot: {...}, backtest: {...}, monte_carlo: {...}, ... }`.
+    #[serde(default)]
+    pub parameters: Value,
+    /// Optional date range (ISO YYYY-MM-DD). Currently informational only —
+    /// the underlying engine uses the configured `max_candles` window. We
+    /// validate it for symmetry with the backtest endpoint so the frontend
+    /// can ship the same payload shape.
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub end_date: Option<String>,
+}
+
+fn default_initial_balance() -> f64 {
+    10_000.0
+}
+
+fn default_segments() -> u32 {
+    6
+}
+
+#[derive(Debug, Serialize)]
+pub struct WalkForwardSegmentDto {
+    pub segment_index: u32,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub candles: u32,
+    pub initial_balance: f64,
+    pub final_balance: f64,
+    pub return_pct: f64,
+    pub max_drawdown: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub total_trades: u32,
+    pub win_rate: f64,
+}
+
+impl From<WalkForwardSegmentResult> for WalkForwardSegmentDto {
+    fn from(s: WalkForwardSegmentResult) -> Self {
+        Self {
+            segment_index: s.segment_index,
+            start_time_ms: s.start_time_ms,
+            end_time_ms: s.end_time_ms,
+            candles: s.candles,
+            initial_balance: s.initial_balance,
+            final_balance: s.final_balance,
+            return_pct: s.return_pct,
+            max_drawdown: s.max_drawdown,
+            sharpe_ratio: s.sharpe_ratio,
+            total_trades: s.total_trades,
+            win_rate: s.win_rate,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WalkForwardResponse {
+    pub bot_id: Option<Uuid>,
+    pub symbol: String,
+    pub timeframe: String,
+    pub n_segments: u32,
+    pub segments: Vec<WalkForwardSegmentDto>,
+    pub positive_periods: u32,
+    pub total_periods: u32,
+    pub positive_pct: f64,
+    pub mean_return_pct: f64,
+    pub std_return_pct: f64,
+    pub worst_return_pct: f64,
+    pub best_return_pct: f64,
+    pub mean_sharpe: f64,
+    pub worst_drawdown_pct: f64,
+    pub robustness_score: f64,
+    pub summary: String,
+}
+
+impl WalkForwardResponse {
+    fn from_report(bot_id: Option<Uuid>, report: WalkForwardReport) -> Self {
+        let summary = format!(
+            "{}/{} positive · avg {:+.2}% · worst {:+.2}% · best {:+.2}% · max DD {:.2}% · robustness {:.0}/100",
+            report.positive_periods,
+            report.total_periods,
+            report.mean_return_pct,
+            report.worst_return_pct,
+            report.best_return_pct,
+            report.worst_drawdown_pct,
+            report.robustness_score,
+        );
+        Self {
+            bot_id,
+            symbol: report.symbol,
+            timeframe: report.timeframe,
+            n_segments: report.n_segments,
+            segments: report.segments.into_iter().map(Into::into).collect(),
+            positive_periods: report.positive_periods,
+            total_periods: report.total_periods,
+            positive_pct: report.positive_pct,
+            mean_return_pct: report.mean_return_pct,
+            std_return_pct: report.std_return_pct,
+            worst_return_pct: report.worst_return_pct,
+            best_return_pct: report.best_return_pct,
+            mean_sharpe: report.mean_sharpe,
+            worst_drawdown_pct: report.worst_drawdown_pct,
+            robustness_score: report.robustness_score,
+            summary,
+        }
+    }
+}
+
+#[derive(DeserializeRow)]
+struct BotOwnerRow {
+    user_id: Uuid,
+}
+
+pub async fn create_walk_forward(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    JsonBody(request): JsonBody<CreateWalkForwardRequest>,
+) -> Result<Response, Response> {
+    let preview_mode = request.bot_id.is_none();
+
+    tracing::info!(
+        sub = %user.id,
+        tier = ?user.tier,
+        bot_id = ?request.bot_id,
+        preview = preview_mode,
+        requested_segments = request.n_segments,
+        initial_balance = request.initial_balance,
+        "create_walk_forward: handler entered"
+    );
+
+    if request.initial_balance <= 0.0 {
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "Initial balance must be greater than 0.",
+        ));
+    }
+
+    // Tier gate: walk-forward is heavier than a single backtest (K segments
+    // = K backtests), so its access and segment count come from the shared
+    // backtest research policy. Internal admins bypass the tier caps.
+    let policy = backtest_research_policy_for_tier(&user.tier);
+    if !policy.allow_walk_forward && !internal_admin.0 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "research_policy_violation",
+                "field": "walk_forward",
+                "tier": format!("{:?}", user.tier).to_lowercase(),
+                "message": "Walk-forward robustness analysis is available starting from Pro tier."
+            })),
+        )
+            .into_response());
+    }
+
+    // Per-tier cap on segments: each segment is a full backtest, so the
+    // number of segments is the main compute knob. Higher tiers may probe
+    // more slices. Admins are capped only by the global 3..=12 bound.
+    let n_segments = if internal_admin.0 {
+        request.n_segments.clamp(3, 12) as usize
+    } else {
+        if request.n_segments > policy.max_walk_forward_segments {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "research_policy_violation",
+                    "field": "n_segments",
+                    "tier": format!("{:?}", user.tier).to_lowercase(),
+                    "requested": request.n_segments,
+                    "limit": policy.max_walk_forward_segments,
+                    "message": format!(
+                        "Your tier allows up to {} walk-forward segments; you requested {}.",
+                        policy.max_walk_forward_segments, request.n_segments
+                    )
+                })),
+            )
+                .into_response());
+        }
+        request
+            .n_segments
+            .clamp(3, policy.max_walk_forward_segments.min(12)) as usize
+    };
+
+    let user_id = Uuid::parse_str(&user.id).map_err(|e| {
+        tracing::error!(sub = %user.id, error = ?e, "create_walk_forward: invalid user.id uuid");
+        err_response(StatusCode::BAD_REQUEST, "Invalid authentication token.")
+    })?;
+
+    if let Some(bot_id) = request.bot_id {
+        let owner_rows: Vec<BotOwnerRow> = app_state
+            .cassandra
+            .execute_typed(
+                "SELECT user_id FROM trading_bots WHERE id = ?",
+                (bot_id,),
+                Consistency::One,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot_id = %bot_id, error = ?e, "create_walk_forward: bot owner lookup failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to look up the bot in the database: {}",
+                        truncate_for_user(&format!("{e:#}"), 400)
+                    ),
+                )
+            })?;
+        let owner = owner_rows.into_iter().next().ok_or_else(|| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                "Bot not found. It may have been deleted.",
+            )
+        })?;
+        if owner.user_id != user_id && !internal_admin.0 {
+            return Err(err_response(
+                StatusCode::FORBIDDEN,
+                "You do not have access to this bot.",
+            ));
+        }
+    }
+
+    if let Some(start) = request.start_date.as_deref() {
+        if parse_iso_date_to_ms(start).is_none() {
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                "start_date is not a valid ISO date (expected YYYY-MM-DD).",
+            ));
+        }
+    }
+    if let Some(end) = request.end_date.as_deref() {
+        if parse_iso_date_to_ms(end).is_none() {
+            return Err(err_response(
+                StatusCode::BAD_REQUEST,
+                "end_date is not a valid ISO date (expected YYYY-MM-DD).",
+            ));
+        }
+    }
+
+    let symbol = request
+        .parameters
+        .get("symbol")
+        .and_then(Value::as_str)
+        .unwrap_or("BTCUSDT");
+    let interval = request
+        .parameters
+        .get("interval")
+        .and_then(Value::as_str)
+        .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
+        .unwrap_or("1h");
+
+    let mut runner_config = runner_config_from_parameters(
+        &request.parameters,
+        symbol,
+        interval,
+        request.initial_balance,
+    );
+    if runner_config.is_none() {
+        if let Some(bot_id) = request.bot_id {
+            runner_config = Some(
+                runner_config_from_saved_bot(
+                    &app_state.cassandra,
+                    bot_id,
+                    request.initial_balance,
+                )
+                .await?,
+            );
+        }
+    }
+    let runner_config = runner_config.ok_or_else(|| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            "Walk-forward requires either a saved bot_id or an inline bot envelope.",
+        )
+    })?;
+
+    let report = tokio::task::spawn_blocking(move || run_walk_forward_from_config(&runner_config, n_segments))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "create_walk_forward: blocking task panicked");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Walk-forward computation failed (internal panic).",
+            )
+        })?
+        .map_err(|e| {
+            tracing::warn!(error = %e, "create_walk_forward: compute failed");
+            err_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Walk-forward failed: {}",
+                    truncate_for_user(&format!("{e:#}"), 400)
+                ),
+            )
+        })?;
+
+    let response = WalkForwardResponse::from_report(request.bot_id, report);
+    Ok((StatusCode::OK, Json(response)).into_response())
+}

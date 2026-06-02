@@ -5,6 +5,10 @@ pub mod dca_scheduler;
 pub mod trade_executor;
 pub mod rebalance_scheduler;
 pub mod featured_leaders_recompute;
+pub mod webhook_dispatcher;
+pub mod audit_archiver;
+pub mod audit_retention_cleanup;
+pub mod engine_heartbeat;
 
 use std::sync::Arc;
 
@@ -74,6 +78,31 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let featured_leaders_context = context.clone();
     tokio::spawn(async move {
         featured_leaders_recompute::run_featured_leaders_recompute(featured_leaders_context).await;
+    });
+
+    // Spawn webhook dispatcher (independent of WorkerContext — uses its
+    // own Postgres pool + Valkey stream)
+    tokio::spawn(async move {
+        webhook_dispatcher::run_webhook_dispatcher().await;
+    });
+
+    // Spawn audit archiver — persists every event_bus envelope to
+    // Postgres event_audit_log for queryable long-term storage.
+    tokio::spawn(async move {
+        audit_archiver::run_audit_archiver().await;
+    });
+
+    // Spawn audit-retention cleanup (hourly; reads
+    // organizations.audit_retention_days and prunes old org-scoped
+    // audit rows in bounded batches)
+    tokio::spawn(async move {
+        audit_retention_cleanup::run_audit_retention_cleanup().await;
+    });
+
+    // Spawn engine heartbeat (writes a minute-bucketed row that
+    // powers /api/sla)
+    tokio::spawn(async move {
+        engine_heartbeat::run_engine_heartbeat().await;
     });
 
     tracing::info!("All background workers started");

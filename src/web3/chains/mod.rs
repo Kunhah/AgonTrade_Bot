@@ -103,6 +103,21 @@ pub struct Receipt {
     pub status: ReceiptStatus,
 }
 
+/// Wallet-ready unsigned transaction parameters. Returned by
+/// `Chain::build_unsigned_tx` for use cases where the user (not the
+/// server) signs and broadcasts via their own wallet. All values are
+/// strings in the shape EIP-1193 wallets expect: `to`/`data` as
+/// 0x-hex, `value`/`gas_limit` as decimal (no prefix) so the API layer
+/// can format them however the client needs.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct UnsignedTx {
+    pub to: String,
+    pub data: String,
+    pub value: String,
+    pub gas_limit: String,
+    pub chain_id: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReceiptStatus {
@@ -134,6 +149,35 @@ pub trait Chain: Send + Sync {
     /// Token allowance to the chain's swap router. Returns `u128::MAX` for
     /// chains without an allowance model (Solana).
     async fn allowance(&self, token: &str, owner: &str) -> Result<String>;
+
+    /// Encode the same swap that `execute` would run, but return the
+    /// wallet-ready unsigned tx params instead of submitting. Lets a
+    /// browser wallet sign and broadcast the trade itself (fully
+    /// non-custodial path). Solana doesn't expose this because the
+    /// Solana path already builds unsigned transactions through
+    /// `api/solana_user_actions.rs`; the default impl errors so the
+    /// API layer can return a meaningful 4xx.
+    async fn build_unsigned_tx(&self, _req: &ExecuteRequest) -> Result<UnsignedTx> {
+        Err(anyhow!("build_unsigned_tx not supported on this chain"))
+    }
+
+    /// Look up the on-chain status of a wallet-broadcast tx and return
+    /// a receipt. Used when the client signed + broadcast via its own
+    /// wallet (e.g. MetaMask via `eth_sendTransaction`) and just needs
+    /// the bot to record + confirm the trade. Default impl errors for
+    /// chains that don't have a meaningful "look up someone else's tx"
+    /// step.
+    async fn track_broadcast(&self, _tx_hash: &str, _amount_in: &str) -> Result<Receipt> {
+        Err(anyhow!("track_broadcast not supported on this chain"))
+    }
+
+    /// Build an ERC-20 `approve(spender, amount)` transaction the user's
+    /// wallet can sign. `spender` is the chain's swap router contract;
+    /// `amount` is a decimal string (use "max" for `U256::MAX`). Solana
+    /// has no allowance model — that path is gated to EVM only.
+    async fn build_approve_tx(&self, _token: &str, _amount: &str) -> Result<UnsignedTx> {
+        Err(anyhow!("build_approve_tx not supported on this chain"))
+    }
 }
 
 /// Registry of every active chain, built from environment variables.

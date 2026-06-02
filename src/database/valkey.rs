@@ -187,12 +187,20 @@ impl ValkeyClient {
     /// Cassandra and recompute ownership; the payload only carries the bot id.
     pub async fn publish_bot_changed(&self, bot_id: &Uuid) -> Result<()> {
         let mut conn = self.get_conn().await?;
-        let _: i64 = redis::cmd("PUBLISH")
+        let subscribers: i64 = redis::cmd("PUBLISH")
             .arg(BOT_CHANGES_CHANNEL)
             .arg(bot_id.to_string())
             .query_async(&mut *conn)
             .await
             .context("Failed publishing bot change event")?;
+        // Subscriber count = 0 means no trading-engine instance was listening.
+        // The bot will only be picked up on the next periodic reconcile.
+        info!(
+            bot_id = %bot_id,
+            channel = BOT_CHANGES_CHANNEL,
+            subscribers,
+            "published bot_changed notification"
+        );
         Ok(())
     }
 
@@ -232,6 +240,7 @@ async fn run_bot_changes_subscriber(
         .subscribe(BOT_CHANGES_CHANNEL)
         .await
         .context("Failed subscribing to bot_changes")?;
+    info!(channel = BOT_CHANGES_CHANNEL, "bot_changes subscriber ready");
     let mut stream = pubsub.on_message();
     while let Some(msg) = stream.next().await {
         let payload: String = match msg.get_payload() {
@@ -243,6 +252,7 @@ async fn run_bot_changes_subscriber(
         };
         match Uuid::parse_str(payload.trim()) {
             Ok(bot_id) => {
+                info!(bot_id = %bot_id, "bot_changes notification received");
                 if tx.send(bot_id).await.is_err() {
                     return Ok(());
                 }
@@ -266,6 +276,12 @@ pub struct BotState {
     pub heartbeat_at: Option<i64>,
     pub lease_expires_at: Option<i64>,
     pub last_signal_at: Option<i64>,
+    /// Vault credential UUID this bot is bound to. `#[serde(default)]` so
+    /// older cache entries (written before this field existed) still
+    /// deserialize as `None` instead of erroring out and bricking the
+    /// active-bot fast path.
+    #[serde(default)]
+    pub credential_id: Option<Uuid>,
 }
 
 impl BotState {
@@ -282,6 +298,12 @@ impl BotState {
             heartbeat_at: bot.heartbeat_at.map(|ts| ts.timestamp_millis()),
             lease_expires_at: bot.lease_expires_at.map(|ts| ts.timestamp_millis()),
             last_signal_at: bot.last_signal_at.map(|ts| ts.timestamp_millis()),
+            // TradingBot model doesn't currently surface credential_id (only
+            // CreateTradingBot does), so cache entries written from a
+            // freshly-updated TradingBot won't carry the label. The next REST
+            // list_bots refresh repopulates it via bot_state_from_summary_row
+            // → label gap is at most one refresh cycle wide.
+            credential_id: None,
         }
     }
 }

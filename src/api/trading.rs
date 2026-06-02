@@ -18,6 +18,8 @@ use uuid::Uuid;
 
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
+use scylla::value::{CqlDecimal, CqlTimestamp};
+use crate::database::cassandra_helpers::from_cassandra_decimal;
 
 use crate::api::billing_tiers::performance_fee_bps_for_tier;
 use crate::api::{AppState, lead_scoring};
@@ -66,16 +68,16 @@ struct MetricsRow {
 #[derive(Debug, DeserializeRow)]
 struct CassandraTradingHistoryRow {
     bot_id: Uuid,
-    timestamp: i64,
+    timestamp: CqlTimestamp,
     trade_id: Uuid,
     order_type: String,
-    quantity: String,
-    price: String,
-    total_amount: String,
-    profit_loss: Option<String>,
-    quoted_price: Option<String>,
-    execution_fee_cost: Option<String>,
-    network_cost: Option<String>,
+    quantity: CqlDecimal,
+    price: CqlDecimal,
+    total_amount: CqlDecimal,
+    profit_loss: Option<CqlDecimal>,
+    quoted_price: Option<CqlDecimal>,
+    execution_fee_cost: Option<CqlDecimal>,
+    network_cost: Option<CqlDecimal>,
 }
 
 // Per-broker baseline fee + slippage now lives in `crate::brokers::fee_schedules`.
@@ -133,16 +135,16 @@ struct ExecutionSummary {
 }
 
 #[derive(Debug, DeserializeRow)]
-struct HistoricalTradeCostRow {
+pub(crate) struct HistoricalTradeCostRow {
     order_type: String,
-    quantity: String,
-    total_amount: String,
-    execution_fee_cost: Option<String>,
-    network_cost: Option<String>,
+    quantity: CqlDecimal,
+    total_amount: CqlDecimal,
+    execution_fee_cost: Option<CqlDecimal>,
+    network_cost: Option<CqlDecimal>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CostBasisLot {
+pub(crate) struct CostBasisLot {
     remaining_quantity: Decimal,
     remaining_cost: Decimal,
 }
@@ -423,7 +425,7 @@ async fn settle_order_response(
     ))
 }
 
-fn fee_cost_for_trade(
+pub(crate) fn fee_cost_for_trade(
     broker_type: &BrokerType,
     total_amount: Decimal,
     explicit_fee_cost: Decimal,
@@ -439,7 +441,7 @@ fn fee_cost_for_trade(
 /// Estimate per-trade network (gas) cost in quote when the broker fill did
 /// not report one. Pulls from the centralised on-chain registry so the
 /// estimate matches what the backtest/MC would project for the same chain.
-fn network_cost_for_trade(
+pub(crate) fn network_cost_for_trade(
     broker_type: &BrokerType,
     explicit_network_cost: Decimal,
     chain_hint: Option<&str>,
@@ -464,11 +466,11 @@ fn trade_total_cost(total_amount: Decimal, fee_cost: Decimal, network_cost: Deci
     total_amount + fee_cost.max(Decimal::ZERO) + network_cost.max(Decimal::ZERO)
 }
 
-fn trade_net_proceeds(total_amount: Decimal, fee_cost: Decimal, network_cost: Decimal) -> Decimal {
+pub(crate) fn trade_net_proceeds(total_amount: Decimal, fee_cost: Decimal, network_cost: Decimal) -> Decimal {
     total_amount - fee_cost.max(Decimal::ZERO) - network_cost.max(Decimal::ZERO)
 }
 
-fn consume_cost_basis_lots(
+pub(crate) fn consume_cost_basis_lots(
     lots: &mut Vec<CostBasisLot>,
     quantity_to_close: Decimal,
 ) -> Result<Decimal, String> {
@@ -507,18 +509,26 @@ fn consume_cost_basis_lots(
     }
 }
 
-fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRow>) -> Result<Vec<CostBasisLot>, String> {
+pub(crate) fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRow>) -> Result<Vec<CostBasisLot>, String> {
     let mut ordered_rows = history_rows;
     ordered_rows.reverse();
 
     let mut lots = Vec::new();
     for row in ordered_rows {
-        let quantity = Decimal::from_str(&row.quantity)
+        let quantity = from_cassandra_decimal(row.quantity)
             .map_err(|_| "Invalid historical trade quantity while computing cost basis".to_string())?;
-        let total_amount = Decimal::from_str(&row.total_amount)
+        let total_amount = from_cassandra_decimal(row.total_amount)
             .map_err(|_| "Invalid historical trade total_amount while computing cost basis".to_string())?;
-        let execution_fee_cost = decimal_from_optional_string(row.execution_fee_cost.as_deref());
-        let network_cost = decimal_from_optional_string(row.network_cost.as_deref());
+        let execution_fee_cost = row
+            .execution_fee_cost
+            .map(from_cassandra_decimal)
+            .and_then(Result::ok)
+            .unwrap_or(Decimal::ZERO);
+        let network_cost = row
+            .network_cost
+            .map(from_cassandra_decimal)
+            .and_then(Result::ok)
+            .unwrap_or(Decimal::ZERO);
 
         if row.order_type.eq_ignore_ascii_case("BUY") {
             lots.push(CostBasisLot {
@@ -1481,7 +1491,7 @@ pub async fn buy_order(
             insert_trade_q,
             (
                 request.bot_id,
-                Utc::now().timestamp_millis(),
+                CqlTimestamp(Utc::now().timestamp_millis()),
                 trade_id,
                 "BUY",
                 to_cassandra_decimal(&executed_quantity)
@@ -2000,7 +2010,7 @@ pub async fn sell_order(
             insert_trade_q,
             (
                 request.bot_id,
-                Utc::now().timestamp_millis(),
+                CqlTimestamp(Utc::now().timestamp_millis()),
                 trade_id,
                 "SELL",
                 to_cassandra_decimal(&executed_quantity)
@@ -2203,6 +2213,10 @@ pub async fn get_trading_history(
     can_access_bot_read(&app_state, bot_id, requester_id, internal_admin).await?;
 
     let limit = params.limit.unwrap_or(100).min(1000);
+    // CQL LIMIT takes `int` (32-bit). The scylla driver's type-check
+    // rejects an i64 against Native(Int), so cast here. clamped to 1000
+    // above so the truncation is harmless.
+    let limit_i32: i32 = limit.try_into().unwrap_or(1000);
 
     let query = r#"
         SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
@@ -2211,9 +2225,12 @@ pub async fn get_trading_history(
     "#;
     let rows: Vec<CassandraTradingHistoryRow> = app_state
         .cassandra
-        .execute_typed(query, (bot_id, limit), Consistency::Quorum)
+        .execute_typed(query, (bot_id, limit_i32), Consistency::Quorum)
         .await
-        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| {
+            tracing::error!(%bot_id, limit, error = ?e, "get_trading_history: cassandra query failed");
+            AxumStatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     let history = rows
         .into_iter()
@@ -2221,26 +2238,26 @@ pub async fn get_trading_history(
             id: row.trade_id,
             bot_id: row.bot_id,
             order_type: row.order_type,
-            quantity: Decimal::from_str(&row.quantity).unwrap_or(Decimal::ZERO),
-            price: Decimal::from_str(&row.price).unwrap_or(Decimal::ZERO),
-            total_amount: Decimal::from_str(&row.total_amount).unwrap_or(Decimal::ZERO),
+            quantity: from_cassandra_decimal(row.quantity).unwrap_or(Decimal::ZERO),
+            price: from_cassandra_decimal(row.price).unwrap_or(Decimal::ZERO),
+            total_amount: from_cassandra_decimal(row.total_amount).unwrap_or(Decimal::ZERO),
             profit_loss: row
                 .profit_loss
-                .as_deref()
-                .and_then(|v| Decimal::from_str(v).ok()),
+                .map(from_cassandra_decimal)
+                .and_then(Result::ok),
             quoted_price: row
                 .quoted_price
-                .as_deref()
-                .and_then(|v| Decimal::from_str(v).ok()),
+                .map(from_cassandra_decimal)
+                .and_then(Result::ok),
             execution_fee_cost: row
                 .execution_fee_cost
-                .as_deref()
-                .and_then(|v| Decimal::from_str(v).ok()),
+                .map(from_cassandra_decimal)
+                .and_then(Result::ok),
             network_cost: row
                 .network_cost
-                .as_deref()
-                .and_then(|v| Decimal::from_str(v).ok()),
-            timestamp: DateTime::from_timestamp_millis(row.timestamp).unwrap_or_else(Utc::now),
+                .map(from_cassandra_decimal)
+                .and_then(Result::ok),
+            timestamp: DateTime::from_timestamp_millis(row.timestamp.0).unwrap_or_else(Utc::now),
         })
         .collect();
 

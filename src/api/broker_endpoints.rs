@@ -4,7 +4,7 @@ use crate::{
         traits::BrokerType,
         traits::*,
     },
-    models::user::User,
+    security::auth::UserInfo,
     security::validation::validate_password,
 };
 use axum::{
@@ -174,7 +174,7 @@ pub struct OnChainSymbolsQuery {
 /// Get available trading symbols for a broker
 pub async fn get_broker_symbols(
     Query(query): Query<GetSymbolsQuery>,
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     // Validate authentication
 
@@ -228,7 +228,7 @@ pub async fn get_broker_symbols(
 /// Returns every "BASE/QUOTE" combination derivable from the chain's configured token registry.
 pub async fn get_onchain_symbols(
     Query(query): Query<OnChainSymbolsQuery>,
-    Extension(_user): Extension<User>,
+    Extension(_user): Extension<UserInfo>,
 ) -> Result<Json<Vec<String>>, StatusCode> {
     let chain = query
         .chain
@@ -259,11 +259,10 @@ fn list_onchain_symbols(chain: &str) -> Result<Vec<String>, StatusCode> {
 /// Get current market data for a symbol
 pub async fn get_market_data(
     Query(query): Query<MarketDataQuery>,
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<MarketData>, StatusCode> {
-    // Validate authentication
+    let _ = user;
 
-    // Parse broker type
     let broker_type: BrokerType = match query.broker_type.as_str() {
         "binance_spot" => BrokerType::BinanceSpot,
         "binance_futures" => BrokerType::BinanceFutures,
@@ -278,7 +277,10 @@ pub async fn get_market_data(
         "pancakeswap" => BrokerType::PancakeSwap,
         "sushiswap" => BrokerType::SushiSwap,
         "gmx" | "gmx_v2" | "gmxv2" => BrokerType::GmxV2,
-        _ => return Err(StatusCode::BAD_REQUEST),
+        other => {
+            tracing::warn!(broker_type = %other, "get_market_data: unsupported broker_type");
+            return Err(StatusCode::BAD_REQUEST);
+        }
     };
 
     // Create broker config - for public data, we can use dummy credentials
@@ -292,21 +294,21 @@ pub async fn get_market_data(
         gmx_chain_id: None,
     };
 
-    let broker = match BrokerFactory::create_broker(config) {
-        Ok(broker) => broker,
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    let broker = BrokerFactory::create_broker(config).map_err(|e| {
+        tracing::error!(?broker_type, error = ?e, "get_market_data: BrokerFactory::create_broker failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     let symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &query.symbol);
-    match broker.get_market_data(&symbol).await {
-        Ok(data) => Ok(Json(data)),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    broker.get_market_data(&symbol).await.map(Json).map_err(|e| {
+        tracing::error!(?broker_type, %symbol, error = %e, "get_market_data: broker.get_market_data failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
 }
 
 /// Set leverage for a symbol (futures only)
 pub async fn set_leverage(
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
     Json(request): Json<SetLeverageRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     // Validate authentication
@@ -358,7 +360,7 @@ pub async fn set_leverage(
 /// Get current positions (futures only)
 pub async fn get_positions(
     Query(query): Query<GetPositionsQuery>,
-    Extension(user): Extension<User>,
+    Extension(user): Extension<UserInfo>,
 ) -> Result<Json<Vec<Position>>, StatusCode> {
     // Validate authentication
 

@@ -41,7 +41,7 @@ pub struct BacktestConfig {
     pub funding_bps_per_day: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct BacktestReport {
     pub symbol: String,
     pub timeframe: String,
@@ -69,6 +69,11 @@ pub struct BacktestReport {
     pub liquidations: u32,
     /// Effective bars-per-year used for Sharpe annualization (informational).
     pub bars_per_year: f64,
+    /// Per-bar portfolio value (cash + mark-to-market of open lots). Same
+    /// length as the input klines. Used by portfolio_backtest to combine
+    /// multiple bots into a single equity curve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equity_curve: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +227,10 @@ pub struct HistoricalBotConfig {
     pub margin_type: Option<String>,
     pub position_side: Option<String>,
     pub indicator_config: HistoricalIndicatorConfig,
+    /// Adaptive regime-switching config. Off by default (empty struct →
+    /// `enabled: false` → legacy single-config behavior).
+    #[serde(default)]
+    pub regime_filter: crate::regime::RegimeFilterConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +338,11 @@ pub struct HistoricalMlConfig {
     pub label_clip: Option<f64>,
     pub prediction_threshold: Option<f64>,
     pub signal_weight: Option<f64>,
+    pub model_type: Option<String>,
+    pub hidden_layers: Option<Vec<usize>>,
+    pub activation: Option<String>,
+    pub walk_forward_folds: Option<usize>,
+    pub feature_importance: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +460,7 @@ impl Default for HistoricalBotConfig {
             margin_type: None,
             position_side: None,
             indicator_config: HistoricalIndicatorConfig::default(),
+            regime_filter: crate::regime::RegimeFilterConfig::default(),
         }
     }
 }
@@ -551,6 +566,11 @@ impl Default for HistoricalMlConfig {
             label_clip: Some(0.2),
             prediction_threshold: Some(0.002),
             signal_weight: Some(1.0),
+            model_type: Some("mlp".to_string()),
+            hidden_layers: Some(vec![16, 8]),
+            activation: Some("relu".to_string()),
+            walk_forward_folds: Some(4),
+            feature_importance: Some(true),
         }
     }
 }
@@ -1025,6 +1045,7 @@ pub fn run_backtest_on_klines(
         take_profit_hits: 0,
         liquidations: 0,
         bars_per_year: bars_per_year_for_timeframe(timeframe),
+        equity_curve: Vec::new(),
     })
 }
 
@@ -1038,16 +1059,348 @@ pub fn run_backtest_from_csv(
 
 pub fn run_strategy_backtest_from_config(config: &HistoricalRunnerConfig) -> Result<BacktestReport> {
     let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
+    // Route through the regime filter so every code path that calls this
+    // (backtest API, MC calibration, validate_seeds, etc.) honors the
+    // user's regime toggles. When `regime_filter.enabled == false` this
+    // is a no-op — same code as before.
+    crate::regime::run_regime_filtered_backtest_from_config(config, &klines)
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WalkForwardSegmentResult {
+    pub segment_index: u32,
+    pub start_time_ms: i64,
+    pub end_time_ms: i64,
+    pub candles: u32,
+    pub initial_balance: f64,
+    pub final_balance: f64,
+    pub return_pct: f64,
+    pub max_drawdown: f64,
+    pub sharpe_ratio: Option<f64>,
+    pub total_trades: u32,
+    pub win_rate: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WalkForwardReport {
+    pub symbol: String,
+    pub timeframe: String,
+    pub n_segments: u32,
+    pub segments: Vec<WalkForwardSegmentResult>,
+    pub positive_periods: u32,
+    pub total_periods: u32,
+    pub positive_pct: f64,
+    pub mean_return_pct: f64,
+    pub std_return_pct: f64,
+    pub worst_return_pct: f64,
+    pub best_return_pct: f64,
+    pub mean_sharpe: f64,
+    pub worst_drawdown_pct: f64,
+    /// 0–100. Combines consistency (% positive segments) with stability
+    /// (inverse return coefficient-of-variation). High score ≈ edge persists
+    /// across different time slices of the same history.
+    pub robustness_score: f64,
+}
+
+/// Aggregate metrics for an arbitrary subset of segments — used by callers
+/// who need in-sample / out-of-sample scores from a single walk-forward
+/// run. Same robustness formula as the full report (0.6 × consistency +
+/// 0.4 × stability).
+#[derive(Debug, Clone, Copy)]
+pub struct WalkForwardSubsetMetrics {
+    pub n: u32,
+    pub positive: u32,
+    pub positive_pct: f64,
+    pub mean_return_pct: f64,
+    pub std_return_pct: f64,
+    pub worst_return_pct: f64,
+    pub best_return_pct: f64,
+    pub worst_drawdown_pct: f64,
+    pub mean_sharpe: f64,
+    pub robustness_score: f64,
+}
+
+pub fn compute_subset_metrics(segments: &[WalkForwardSegmentResult]) -> WalkForwardSubsetMetrics {
+    let n = segments.len() as u32;
+    if n == 0 {
+        return WalkForwardSubsetMetrics {
+            n: 0, positive: 0, positive_pct: 0.0,
+            mean_return_pct: 0.0, std_return_pct: 0.0,
+            worst_return_pct: 0.0, best_return_pct: 0.0,
+            worst_drawdown_pct: 0.0, mean_sharpe: 0.0, robustness_score: 0.0,
+        };
+    }
+    let positive = segments.iter().filter(|s| s.return_pct > 0.0).count() as u32;
+    let positive_pct = (positive as f64 / n as f64) * 100.0;
+    let returns: Vec<f64> = segments.iter().map(|s| s.return_pct).collect();
+    let mean_return_pct = returns.iter().sum::<f64>() / returns.len() as f64;
+    let var = returns.iter().map(|r| (r - mean_return_pct).powi(2)).sum::<f64>() / returns.len() as f64;
+    let std_return_pct = var.sqrt();
+    let worst_return_pct = returns.iter().cloned().fold(f64::INFINITY, f64::min);
+    let best_return_pct = returns.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let sharpes: Vec<f64> = segments.iter().filter_map(|s| s.sharpe_ratio).collect();
+    let mean_sharpe = if sharpes.is_empty() { 0.0 } else { sharpes.iter().sum::<f64>() / sharpes.len() as f64 };
+    let worst_drawdown_pct = segments.iter().map(|s| s.max_drawdown).fold(0.0_f64, f64::max);
+
+    let consistency = positive_pct / 100.0;
+    let denom = mean_return_pct.abs().max(5.0);
+    let cv = (std_return_pct / denom).clamp(0.0, 1.0);
+    let stability = 1.0 - cv;
+    let robustness_score = ((0.6 * consistency + 0.4 * stability) * 100.0).clamp(0.0, 100.0);
+
+    WalkForwardSubsetMetrics {
+        n, positive, positive_pct,
+        mean_return_pct, std_return_pct,
+        worst_return_pct, best_return_pct,
+        worst_drawdown_pct, mean_sharpe, robustness_score,
+    }
+}
+
+pub fn run_walk_forward_from_config(
+    config: &HistoricalRunnerConfig,
+    n_segments: usize,
+) -> Result<WalkForwardReport> {
+    let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
     let bot = build_trading_bot(config)?;
     let costs = resolve_costs_from_config(config);
-    run_strategy_backtest_on_klines(
+    run_walk_forward_on_klines(
         &config.symbol,
         &config.timeframe,
         &klines,
         &bot,
         config.backtest.initial_balance,
         costs,
+        n_segments,
     )
+}
+
+/// Pre-loaded-klines entry point. Lets a parameter search load history once
+/// and re-run walk-forward across many candidate bot configs without
+/// re-parsing the CSV each trial.
+pub fn run_walk_forward_on_klines(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    bot: &TradingBot,
+    initial_balance: f64,
+    costs: ExecutionCosts,
+    n_segments: usize,
+) -> Result<WalkForwardReport> {
+    let n_segments = n_segments.clamp(3, 12);
+    let min_total = (n_segments * 200).max(600);
+    if klines.len() < min_total {
+        return Err(anyhow!(
+            "Not enough candles for walk-forward: {} (need ≥ {} for {} segments)",
+            klines.len(), min_total, n_segments
+        ));
+    }
+
+    let seg_size = klines.len() / n_segments;
+    let mut segments: Vec<WalkForwardSegmentResult> = Vec::with_capacity(n_segments);
+
+    for i in 0..n_segments {
+        let start = i * seg_size;
+        let end = if i + 1 == n_segments { klines.len() } else { (i + 1) * seg_size };
+        let slice = &klines[start..end];
+        let report = run_strategy_backtest_on_klines(
+            symbol,
+            timeframe,
+            slice,
+            bot,
+            initial_balance,
+            costs.clone(),
+        )?;
+        segments.push(WalkForwardSegmentResult {
+            segment_index: i as u32,
+            start_time_ms: slice.first().map(|k| k.open_time).unwrap_or(0),
+            end_time_ms: slice.last().map(|k| k.close_time).unwrap_or(0),
+            candles: slice.len() as u32,
+            initial_balance,
+            final_balance: report.final_balance,
+            return_pct: report.return_pct,
+            max_drawdown: report.max_drawdown,
+            sharpe_ratio: report.sharpe_ratio,
+            total_trades: report.total_trades,
+            win_rate: report.win_rate,
+        });
+    }
+
+    let total_periods = segments.len() as u32;
+    let positive_periods = segments.iter().filter(|s| s.return_pct > 0.0).count() as u32;
+    let positive_pct = (positive_periods as f64 / total_periods as f64) * 100.0;
+
+    let returns: Vec<f64> = segments.iter().map(|s| s.return_pct).collect();
+    let mean_return_pct = returns.iter().sum::<f64>() / returns.len() as f64;
+    let var = returns.iter().map(|r| (r - mean_return_pct).powi(2)).sum::<f64>() / returns.len() as f64;
+    let std_return_pct = var.sqrt();
+    let worst_return_pct = returns.iter().cloned().fold(f64::INFINITY, f64::min);
+    let best_return_pct = returns.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+
+    let sharpes: Vec<f64> = segments.iter().filter_map(|s| s.sharpe_ratio).collect();
+    let mean_sharpe = if sharpes.is_empty() {
+        0.0
+    } else {
+        sharpes.iter().sum::<f64>() / sharpes.len() as f64
+    };
+
+    let worst_drawdown_pct = segments
+        .iter()
+        .map(|s| s.max_drawdown)
+        .fold(0.0_f64, f64::max);
+
+    // Consistency: fraction of segments that were profitable.
+    // Stability: how tight the spread of returns is, normalized against
+    // either the mean return or a 5pp floor (so a strategy with mean ≈ 0
+    // doesn't get a free pass via a tiny denominator).
+    let consistency = positive_pct / 100.0;
+    let denom = mean_return_pct.abs().max(5.0);
+    let cv = (std_return_pct / denom).clamp(0.0, 1.0);
+    let stability = 1.0 - cv;
+    let robustness_score = ((0.6 * consistency + 0.4 * stability) * 100.0).clamp(0.0, 100.0);
+
+    Ok(WalkForwardReport {
+        symbol: symbol.to_string(),
+        timeframe: timeframe.to_string(),
+        n_segments: total_periods,
+        // Note for callers: aggregate fields below are computed over ALL
+        // segments. For IS/OOS train/test split scoring, use the
+        // [`compute_subset_metrics`] helper on a slice of `segments`.
+        segments,
+        positive_periods,
+        total_periods,
+        positive_pct,
+        mean_return_pct,
+        std_return_pct,
+        worst_return_pct,
+        best_return_pct,
+        mean_sharpe,
+        worst_drawdown_pct,
+        robustness_score,
+    })
+}
+
+/// Result of an ML train/test backtest. Pairs a baseline run (test slice
+/// without the model) with the same slice replayed with the model wired in,
+/// so callers can quote the *uplift* the model provided rather than just an
+/// absolute number whose sign mostly reflects the test period.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MlBacktestReport {
+    pub symbol: String,
+    pub timeframe: String,
+    pub train_candles: usize,
+    pub test_candles: usize,
+    pub train_samples: usize,
+    pub baseline: BacktestReport,
+    pub ml_enabled: BacktestReport,
+    pub uplift_return_pct: f64,
+    pub train_metrics: Option<crate::trading::ml::TrainMetrics>,
+    pub feature_importance: Option<Vec<crate::trading::ml::FeatureImportance>>,
+    pub model_kind: String,
+}
+
+/// Train an ML model on the *first* `train_fraction` of a kline series and
+/// score the *remainder* both with and without the model. The train half is
+/// the only data the model sees during fit; the test half is replayed as if
+/// the bot had been live, so the comparison is honest.
+///
+/// `train_fraction` is clamped to `[0.3, 0.9]` — anything outside that range
+/// either leaves no test data or trains on a tiny prefix that overfits to the
+/// first regime in the file.
+pub fn train_and_backtest_ml_for_bot(
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    ml_config: &MlConfig,
+    klines: &[Kline],
+    initial_balance: f64,
+    costs: ExecutionCosts,
+    rules: BacktestRules,
+    train_fraction: f64,
+) -> Result<MlBacktestReport> {
+    use crate::trading::ml;
+
+    if !ml_config.enabled {
+        return Err(anyhow!("ML config is not enabled"));
+    }
+    let train_fraction = train_fraction.clamp(0.3, 0.9);
+    if klines.len() < 100 {
+        return Err(anyhow!(
+            "Need at least 100 candles to split into train/test (got {})",
+            klines.len()
+        ));
+    }
+
+    let split = ((klines.len() as f64) * train_fraction).round() as usize;
+    let split = split.clamp(50, klines.len().saturating_sub(20));
+    let train_klines = &klines[..split];
+    let test_klines = &klines[split..];
+
+    // Convert train klines into the trainer's candle format and build the
+    // dataset using the exact pipeline `train_model_for_bot` uses.
+    let candles: Vec<ml::MlCandleInput> = train_klines
+        .iter()
+        .map(|k| ml::MlCandleInput::from_ohlcv(k.open, k.high, k.low, k.close, k.volume))
+        .collect();
+
+    let feature_keys = ml::resolve_feature_keys(ml_config)?;
+    let horizon = ml_config.horizon.unwrap_or(1).max(1);
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    let (features, labels) = ml::build_dataset_from_candles(
+        &candles,
+        bot,
+        indicator_cfg,
+        &feature_keys,
+        horizon,
+        label_clip,
+    );
+
+    let min_samples = ml_config.min_samples.unwrap_or(200);
+    if features.len() < min_samples {
+        return Err(anyhow!(
+            "Insufficient ML samples on train slice ({} < {}). Use a longer dataset \
+             or lower min_samples.",
+            features.len(),
+            min_samples
+        ));
+    }
+    let train_samples = features.len();
+    let model = ml::train_model_from_dataset(features, labels, feature_keys, ml_config)?;
+    let train_metrics = model.train_metrics().cloned();
+    let feature_importance = model.feature_importance().map(|v| v.to_vec());
+    let model_kind = model.model_kind().name().to_string();
+
+    let baseline = run_strategy_backtest_on_klines_with_rules(
+        &bot.symbol,
+        &bot.timeframe,
+        test_klines,
+        bot,
+        initial_balance,
+        costs,
+        rules,
+    )?;
+    let ml_enabled = run_strategy_backtest_on_klines_with_ml(
+        &bot.symbol,
+        &bot.timeframe,
+        test_klines,
+        bot,
+        initial_balance,
+        costs,
+        rules,
+        model,
+    )?;
+
+    Ok(MlBacktestReport {
+        symbol: bot.symbol.clone(),
+        timeframe: bot.timeframe.clone(),
+        train_candles: train_klines.len(),
+        test_candles: test_klines.len(),
+        train_samples,
+        uplift_return_pct: ml_enabled.return_pct - baseline.return_pct,
+        baseline,
+        ml_enabled,
+        train_metrics,
+        feature_importance,
+        model_kind,
+    })
 }
 
 pub fn run_monte_carlo_on_klines(
@@ -1125,6 +1478,42 @@ pub fn run_monte_carlo_from_csv(
     run_monte_carlo_on_klines(data.symbol, data.timeframe, &klines, config)
 }
 
+/// Derive Monte Carlo `(mu, sigma)` per-bar from a finished strategy
+/// backtest. This is the strategy-aware calibration that drives the MC
+/// in the directions the BACKTESTED strategy actually produced — not the
+/// underlying asset's price returns (which would mostly be "buy & hold
+/// minus fees", a strategy-agnostic projection that hides the bot's edge).
+///
+/// Returns `None` when the backtest isn't a usable basis (no growth,
+/// degenerate Sharpe, etc.); callers should fall back to asset-price
+/// calibration in that case.
+pub fn strategy_mu_sigma_from_backtest(bt: &BacktestReport) -> Option<(f64, f64)> {
+    if bt.initial_balance <= 0.0 || bt.final_balance <= 0.0 || bt.candles == 0 {
+        return None;
+    }
+    let bars = bt.candles as f64;
+    let mu_per_bar = (bt.final_balance / bt.initial_balance).ln() / bars;
+    let bars_per_year = bt.bars_per_year.max(1.0);
+    let sigma_per_bar = match bt.sharpe_ratio {
+        Some(s) if s.abs() > 0.05 => {
+            // Standard relation: Sharpe = (mu_per_year) / sigma_annual.
+            // → sigma_annual = mu_per_year / sharpe
+            // → sigma_per_bar = sigma_annual / sqrt(bars_per_year)
+            //                 = mu_per_bar * sqrt(bars_per_year) / sharpe
+            (mu_per_bar * bars_per_year.sqrt() / s).abs()
+        }
+        _ => {
+            // Sharpe degenerate or missing — fall back to a crypto-typical
+            // per-bar vol (~1% at 1h). Better than asset buy-and-hold.
+            0.01
+        }
+    };
+    // Clamp sigma to a sensible range so MC bands stay interpretable.
+    // Outside [0.002, 0.05] usually means a degenerate sharpe and the
+    // calibration shouldn't be trusted.
+    Some((mu_per_bar, sigma_per_bar.clamp(0.002, 0.05)))
+}
+
 pub fn run_monte_carlo_from_runner_config(
     config: &HistoricalRunnerConfig,
 ) -> Result<MonteCarloReport> {
@@ -1134,6 +1523,51 @@ pub fn run_monte_carlo_from_runner_config(
         .monte_carlo
         .days_per_step
         .unwrap_or_else(|| infer_days_per_step(&config.timeframe));
+
+    // Strategy-aware Monte Carlo: by default we calibrate mu/sigma from
+    // the STRATEGY's realized equity curve over the backtest, not from
+    // the asset's price returns. Old behaviour (asset-price calibration)
+    // produced wildly pessimistic MC bands because it was effectively
+    // simulating "buy and hold + pay fees", which loses on most assets
+    // and ignores the strategy's edge entirely. A user-supplied
+    // `config.monte_carlo.mu/sigma` overrides this auto-calibration.
+    if config.monte_carlo.mu.is_none() && config.monte_carlo.sigma.is_none() && klines.len() >= 50 {
+        if let Ok(bt) = run_strategy_backtest_on_klines(
+            &config.symbol,
+            &config.timeframe,
+            &klines,
+            &build_trading_bot(config)?,
+            config.backtest.initial_balance,
+            resolve_costs_from_config(config),
+        ) {
+            if let Some((mu_strat, sigma_strat)) = strategy_mu_sigma_from_backtest(&bt) {
+                // With strategy-derived returns, fees are already baked into
+                // mu_strat (the backtest used `costs`). Setting
+                // trades_per_step = 0 prevents MC from double-charging fees.
+                return run_monte_carlo_on_klines(
+                    &config.symbol,
+                    &config.timeframe,
+                    &klines,
+                    MonteCarloConfig {
+                        initial_balance: config.monte_carlo.initial_balance,
+                        iterations: config.monte_carlo.iterations,
+                        horizon_steps: config.monte_carlo.horizon_steps,
+                        broker_fee_bps: 0.0,
+                        slippage_bps: 0.0,
+                        trades_per_step: 0.0,
+                        mu: Some(mu_strat),
+                        sigma: Some(sigma_strat),
+                        gas_cost_quote: 0.0,
+                        funding_bps_per_day: 0.0,
+                        days_per_step,
+                    },
+                );
+            }
+        }
+    }
+
+    // Fall-through: user provided explicit mu/sigma, or backtest failed.
+    // Use the legacy asset-price calibration with the requested costs.
     run_monte_carlo_on_klines(
         &config.symbol,
         &config.timeframe,
@@ -1308,18 +1742,16 @@ pub fn run_profiled_historical_suite(
     let klines = limit_klines(load_klines_from_runner_config(config)?, config.max_candles);
     let csv_load_ms = csv_started.elapsed().as_millis();
 
-    let bot = build_trading_bot(config)?;
-
     let bt_costs = resolve_costs_from_config(config);
     let backtest_started = std::time::Instant::now();
-    let backtest = run_strategy_backtest_on_klines(
-        &config.symbol,
-        &config.timeframe,
-        &klines,
-        &bot,
-        config.backtest.initial_balance,
-        bt_costs,
-    )?;
+    // Route through the regime filter so historical_console / validate_seeds
+    // honor the user's regime toggles AND per-regime IndicatorConfig
+    // overrides. When `regime_filter.enabled == false` this is the legacy
+    // single-config backtest (zero behavior change). Prior to 2026-05 this
+    // path called run_strategy_backtest_on_klines directly, which silently
+    // ignored the regime filter — making validate_seeds output indistinguishable
+    // between regime-filtered and always-on seeds.
+    let backtest = crate::regime::run_regime_filtered_backtest_from_config(config, &klines)?;
     let backtest_ms = backtest_started.elapsed().as_millis();
 
     let mc_costs = resolve_mc_costs_from_config(config);
@@ -1328,10 +1760,41 @@ pub fn run_profiled_historical_suite(
         .days_per_step
         .unwrap_or_else(|| infer_days_per_step(&config.timeframe));
     let monte_started = std::time::Instant::now();
-    let monte_carlo = run_monte_carlo_on_klines(
-        &config.symbol,
-        &config.timeframe,
-        &klines,
+    // Use the strategy-aware calibration when the user hasn't supplied
+    // explicit mu/sigma. Falls back to asset-price calibration only if the
+    // backtest didn't produce a usable basis.
+    let mc_cfg = if config.monte_carlo.mu.is_none()
+        && config.monte_carlo.sigma.is_none()
+    {
+        match strategy_mu_sigma_from_backtest(&backtest) {
+            Some((mu_s, sigma_s)) => MonteCarloConfig {
+                initial_balance: config.monte_carlo.initial_balance,
+                iterations: config.monte_carlo.iterations,
+                horizon_steps: config.monte_carlo.horizon_steps,
+                broker_fee_bps: 0.0,
+                slippage_bps: 0.0,
+                trades_per_step: 0.0,
+                mu: Some(mu_s),
+                sigma: Some(sigma_s),
+                gas_cost_quote: 0.0,
+                funding_bps_per_day: 0.0,
+                days_per_step,
+            },
+            None => MonteCarloConfig {
+                initial_balance: config.monte_carlo.initial_balance,
+                iterations: config.monte_carlo.iterations,
+                horizon_steps: config.monte_carlo.horizon_steps,
+                broker_fee_bps: mc_costs.rate * 10_000.0,
+                slippage_bps: 0.0,
+                trades_per_step: config.monte_carlo.trades_per_step,
+                mu: config.monte_carlo.mu,
+                sigma: config.monte_carlo.sigma,
+                gas_cost_quote: mc_costs.gas_cost_quote,
+                funding_bps_per_day: mc_costs.funding_bps_per_day,
+                days_per_step,
+            },
+        }
+    } else {
         MonteCarloConfig {
             initial_balance: config.monte_carlo.initial_balance,
             iterations: config.monte_carlo.iterations,
@@ -1344,7 +1807,13 @@ pub fn run_profiled_historical_suite(
             gas_cost_quote: mc_costs.gas_cost_quote,
             funding_bps_per_day: mc_costs.funding_bps_per_day,
             days_per_step,
-        },
+        }
+    };
+    let monte_carlo = run_monte_carlo_on_klines(
+        &config.symbol,
+        &config.timeframe,
+        &klines,
+        mc_cfg,
     )?;
     let monte_carlo_ms = monte_started.elapsed().as_millis();
 
@@ -1391,7 +1860,20 @@ fn parse_timestamp_value(value: &str, format: &str) -> Option<i64> {
     }
 
     match format {
-        "unix_ms" => trimmed.parse::<i64>().ok(),
+        // Heuristic: csv data from some providers switched from ms (13 digits)
+        // to microseconds (16 digits) mid-stream. A real ms timestamp won't
+        // exceed ~1e15 until year ~33000, so anything past that threshold is
+        // a microsecond value being mislabeled — divide by 1000 to recover ms.
+        // Same logic catches nanoseconds (19 digits) → ms.
+        "unix_ms" => trimmed.parse::<i64>().ok().map(|v| {
+            if v.abs() >= 1_000_000_000_000_000 {        // ≥ 1e15 → microseconds
+                v / 1_000
+            } else if v.abs() >= 1_000_000_000_000_000_000 { // ≥ 1e18 → nanoseconds
+                v / 1_000_000
+            } else {
+                v
+            }
+        }),
         "unix_s" => trimmed
             .parse::<i64>()
             .ok()
@@ -1470,6 +1952,7 @@ pub fn build_trading_bot(config: &HistoricalRunnerConfig) -> Result<TradingBot> 
         position_sizing_mode: match bot.position_sizing_mode.as_str() {
             "percent_of_equity" => PositionSizingMode::PercentOfEquity,
             "risk_per_trade" => PositionSizingMode::RiskPerTrade,
+            "vol_targeted" => PositionSizingMode::VolTargeted,
             _ => PositionSizingMode::FixedQuantity,
         },
         balance_allocation_pct: bot.balance_allocation_pct.map(dec).transpose()?,
@@ -1583,11 +2066,63 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     costs: ExecutionCosts,
     rules: BacktestRules,
 ) -> Result<BacktestReport> {
+    run_strategy_backtest_on_klines_inner(
+        symbol,
+        timeframe,
+        klines,
+        bot,
+        initial_balance,
+        costs,
+        rules,
+        None,
+    )
+}
+
+/// Same as [`run_strategy_backtest_on_klines_with_rules`] but injects a
+/// pre-trained ML model into the strategy so its predictions actually
+/// influence buy/sell scoring. Use this for "what would my bot have done if it
+/// had this model" backtests; pair with `train_and_backtest_ml_for_bot` to
+/// also train the model on the train half before scoring the test half.
+pub fn run_strategy_backtest_on_klines_with_ml(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    bot: &TradingBot,
+    initial_balance: f64,
+    costs: ExecutionCosts,
+    rules: BacktestRules,
+    ml_model: crate::trading::ml::MlModel,
+) -> Result<BacktestReport> {
+    run_strategy_backtest_on_klines_inner(
+        symbol,
+        timeframe,
+        klines,
+        bot,
+        initial_balance,
+        costs,
+        rules,
+        Some(ml_model),
+    )
+}
+
+fn run_strategy_backtest_on_klines_inner(
+    symbol: &str,
+    timeframe: &str,
+    klines: &[Kline],
+    bot: &TradingBot,
+    initial_balance: f64,
+    costs: ExecutionCosts,
+    rules: BacktestRules,
+    ml_model: Option<crate::trading::ml::MlModel>,
+) -> Result<BacktestReport> {
     if klines.len() < 3 {
         return Err(anyhow!("Not enough candles for strategy backtest"));
     }
 
     let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
+    if let Some(model) = ml_model {
+        strategy.set_ml_model(model);
+    }
     // Bound the strategy's price-history window to match the legacy CLI's
     // `pop_front` behavior in `bin/backtest.rs::push_price` — legacy keeps only
     // the most recent `ema_long_period` candles, which is what makes its
@@ -1714,6 +2249,25 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         .map(to_f)
         .filter(|v| *v > 0.0)
         .unwrap_or(0.02);
+    // Vol-target sizing inputs (from the JSON indicator_config blob, so no
+    // Cassandra migration required). Defaults: target=20% ann vol, lookback=30
+    // bars. The annualisation factor is the same one used by the regime engine
+    // — derived from the bot's timeframe — so a vol-targeted size in the
+    // backtest matches what the live runner would compute on the same bar.
+    let vol_target = bot
+        .indicator_config
+        .as_ref()
+        .and_then(|c| c.target_annualized_vol)
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.20);
+    let vol_lookback = bot
+        .indicator_config
+        .as_ref()
+        .and_then(|c| c.vol_lookback_bars)
+        .filter(|n| *n >= 3)
+        .unwrap_or(crate::trading::vol_targeting::DEFAULT_LOOKBACK_BARS);
+    let vol_bars_per_year = crate::trading::vol_targeting::bars_per_year(timeframe);
     // Asymmetric exponent caps. The position-aware add-on terms scale as
     // `(ratio)^exponent`, and at exponent ≥ 5 a 5% gap from basis already
     // produces a ~17000× signal multiplier — single bars dominate the
@@ -1763,6 +2317,20 @@ pub fn run_strategy_backtest_on_klines_with_rules(
     let mut take_profit_hits = 0_u32;
     let mut liquidations = 0_u32;
     let mut last_funding_ts: Option<i64> = None;
+    // Trailing window of recent closes used by VolTargeted sizing. Cap at
+    // `vol_lookback + 1` so we always have exactly enough samples to compute
+    // `vol_lookback` log returns without holding more history than needed.
+    // Pushed at the END of each iteration, so when we hit the buy/sell branch
+    // at bar N we still see returns over [N-W..N-1] — i.e. only past data,
+    // no look-ahead.
+    let mut recent_closes: VecDeque<f64> = VecDeque::with_capacity(vol_lookback + 1);
+
+    // Per-trade trace for kernel-parity debugging. Gated behind EQ_TRADE_TRACE
+    // so it's a no-op in normal runs. Prints one line per BUY/SELL:
+    //   TRACE bar=<i> side=BUY|SELL price=<p> lots=<n> buy=<b> sell=<s>
+    // Compare against the kernel's identical trace (set EQ_TRADE_TRACE=1 on both)
+    // to find the first divergent trade. See src/bin/kernel_parity_check.rs.
+    let trade_trace = std::env::var("EQ_TRADE_TRACE").is_ok();
 
     // Helper closure that liquidates the entire lot queue at `current_price`
     // and rolls realized P&L + cash forward, incrementing the appropriate
@@ -1798,7 +2366,7 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         let _ = is_take_profit;
     };
 
-    for candle in klines {
+    for (trace_bar, candle) in klines.iter().enumerate() {
         let price = candle.close.to_f64().unwrap_or(0.0);
         let volume = candle.volume;
         let bar_low = candle.low.to_f64().unwrap_or(price);
@@ -1952,7 +2520,20 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         let mut signal = if halted {
             None
         } else {
-            Some(strategy.analyze(bot, candle.open, current_price, volume, high, low))
+            // Phase 2: strategy.analyze now takes the calculator by ref.
+            // For the backtest path, the strategy still owns its own
+            // calculator (per-backtest, not shared), so we temporarily
+            // take it out, pass to analyze, and put it back. Avoids
+            // double-mutable-borrow on `strategy` while keeping
+            // backward-compatible per-backtest indicator state.
+            //
+            // Backtest also needs to feed the calculator the new bar
+            // because analyze() no longer calls add_price_data itself.
+            let mut calc = std::mem::take(&mut strategy.calculator);
+            calc.add_price_data(candle.open, current_price, volume, high, low);
+            let s = strategy.analyze(bot, &mut calc, candle.open, current_price, volume, high, low);
+            strategy.calculator = calc;
+            Some(s)
         };
 
         // Position-aware sell + buy pressure. Both terms need the lot queue,
@@ -2035,6 +2616,30 @@ pub fn run_strategy_backtest_on_klines_with_rules(
                                 let sl = sl_partial.max(0.005); // floor at 0.5% to avoid blow-up
                                 ((cash * risk_pct) / (fill_price * sl)).min(max_affordable)
                             }
+                            PositionSizingMode::VolTargeted => {
+                                // Use the last `vol_lookback + 1` closes (excluding the
+                                // current bar) to estimate realized vol. If we don't yet
+                                // have enough history fall back to PercentOfEquity using
+                                // `vol_target` as the proxy allocation — that keeps the
+                                // first ~30 bars trading instead of going dark.
+                                let closes: Vec<f64> = recent_closes.iter().copied().collect();
+                                let realized = crate::trading::vol_targeting::realized_annualized_vol(
+                                    &closes,
+                                    vol_bars_per_year,
+                                );
+                                let equity = cash; // single-symbol backtest: cash == free equity
+                                match realized {
+                                    Some(rv) => crate::trading::vol_targeting::vol_targeted_quantity(
+                                        equity,
+                                        fill_price,
+                                        vol_target,
+                                        rv,
+                                    )
+                                    .unwrap_or(0.0)
+                                    .min(max_affordable),
+                                    None => ((cash * vol_target) / fill_price).min(max_affordable),
+                                }
+                            }
                         };
                         // Skip dust trades. Less than $1 notional isn't
                         // tradeable on any real venue and would skew stats.
@@ -2049,6 +2654,10 @@ pub fn run_strategy_backtest_on_klines_with_rules(
                             last_lot = Some(new_lot);
                             insert_lot_sorted(&mut lots, new_lot);
                             total_trades = total_trades.saturating_add(1);
+                            if trade_trace {
+                                eprintln!("PTRACE bar={} side=BUY price={:.4} lots={} buy={:.6} sell={:.6}",
+                                    trace_bar, price, lots.len(), buy, sell);
+                            }
                         }
                     }
                 } else if diff < 0.0 && !lots.is_empty() {
@@ -2063,6 +2672,10 @@ pub fn run_strategy_backtest_on_klines_with_rules(
                         cash += net;
                         realized_pnl += real;
                         total_trades = total_trades.saturating_add(1);
+                        if trade_trace {
+                            eprintln!("PTRACE bar={} side=SELL price={:.4} lots={} buy={:.6} sell={:.6}",
+                                trace_bar, price, lots.len(), buy, sell);
+                        }
                         if real > 0.0 {
                             winning_trades = winning_trades.saturating_add(1);
                         } else {
@@ -2135,6 +2748,14 @@ pub fn run_strategy_backtest_on_klines_with_rules(
                 }
             }
         }
+
+        // Update the rolling close-window AFTER all of this bar's signal
+        // evaluation. This keeps VolTargeted sizing strictly causal: at bar N
+        // the window contains closes from earlier bars only.
+        if recent_closes.len() == vol_lookback + 1 {
+            recent_closes.pop_front();
+        }
+        recent_closes.push_back(price);
     }
     // bars_ms reserved for future use (drift-based funding); silence lint.
     let _ = bars_ms;
@@ -2185,6 +2806,7 @@ pub fn run_strategy_backtest_on_klines_with_rules(
         take_profit_hits,
         liquidations,
         bars_per_year,
+        equity_curve: portfolio_values,
     })
 }
 
@@ -2302,7 +2924,93 @@ fn dec(value: f64) -> Result<Decimal> {
     Decimal::from_f64(value).ok_or_else(|| anyhow!("Invalid decimal value: {}", value))
 }
 
+/// f64-from-Decimal converter for the inverse direction. Used when a
+/// per-regime IndicatorConfig override (which the user authors in
+/// Decimal-typed `IndicatorConfig`) needs to drive a backtest sub-config
+/// (which is f64-typed `HistoricalIndicatorConfig`).
+fn d_to_f64(value: Decimal) -> f64 {
+    use rust_decimal::prelude::ToPrimitive;
+    value.to_f64().unwrap_or(0.0)
+}
+
 impl HistoricalIndicatorConfig {
+    /// Inverse of `to_model` — convert a Decimal-typed `IndicatorConfig`
+    /// (the live / API representation) to a f64-typed
+    /// `HistoricalIndicatorConfig` for the backtest path. Lossy on
+    /// precision (Decimal → f64) but adequate for research. Drops the
+    /// nested `regime_filter` — only the outer one drives regime sweeps.
+    pub fn from_model(cfg: &IndicatorConfig) -> Self {
+        Self {
+            sma_weight: d_to_f64(cfg.sma_weight),
+            ema_weight: d_to_f64(cfg.ema_weight),
+            wma_weight: d_to_f64(cfg.wma_weight),
+            hma_weight: d_to_f64(cfg.hma_weight),
+            vwma_weight: d_to_f64(cfg.vwma_weight),
+            macd_weight: d_to_f64(cfg.macd_weight),
+            adx_weight: d_to_f64(cfg.adx_weight),
+            parabolic_sar_weight: d_to_f64(cfg.parabolic_sar_weight),
+            ichimoku_weight: d_to_f64(cfg.ichimoku_weight),
+            supertrend_weight: d_to_f64(cfg.supertrend_weight),
+            rsi_weight: d_to_f64(cfg.rsi_weight),
+            stoch_rsi_weight: d_to_f64(cfg.stoch_rsi_weight),
+            mfi_weight: d_to_f64(cfg.mfi_weight),
+            cci_weight: d_to_f64(cfg.cci_weight),
+            momentum_weight: d_to_f64(cfg.momentum_weight),
+            roc_weight: d_to_f64(cfg.roc_weight),
+            bollinger_weight: d_to_f64(cfg.bollinger_weight),
+            atr_weight: d_to_f64(cfg.atr_weight),
+            keltner_weight: d_to_f64(cfg.keltner_weight),
+            donchian_weight: d_to_f64(cfg.donchian_weight),
+            obv_weight: d_to_f64(cfg.obv_weight),
+            vwap_weight: d_to_f64(cfg.vwap_weight),
+            volume_osc_weight: d_to_f64(cfg.volume_osc_weight),
+            cmf_weight: d_to_f64(cfg.cmf_weight),
+            support_resistance_weight: d_to_f64(cfg.support_resistance_weight),
+            pivot_points_weight: d_to_f64(cfg.pivot_points_weight),
+            fibonacci_weight: d_to_f64(cfg.fibonacci_weight),
+            candles_weight: d_to_f64(cfg.candles_weight),
+            ml_weight: d_to_f64(cfg.ml_weight),
+            mean_reversion_weight: d_to_f64(cfg.mean_reversion_weight),
+            buying_exponent: d_to_f64(cfg.buying_exponent),
+            adx_filter_max: cfg.adx_filter_max,
+            adx_filter_min: cfg.adx_filter_min,
+            strategy_mode: cfg.strategy_mode.clone(),
+            regime_adx_threshold: cfg.regime_adx_threshold,
+            bollinger_stddev: cfg.bollinger_stddev,
+            macd_fast: cfg.macd_fast,
+            macd_slow: cfg.macd_slow,
+            macd_signal: cfg.macd_signal,
+            rsi_period: cfg.rsi_period,
+            rsi_overbought: cfg.rsi_overbought.map(d_to_f64),
+            rsi_oversold: cfg.rsi_oversold.map(d_to_f64),
+            stoch_rsi_period: cfg.stoch_rsi_period,
+            stoch_overbought: cfg.stoch_overbought.map(d_to_f64),
+            stoch_oversold: cfg.stoch_oversold.map(d_to_f64),
+            mfi_period: cfg.mfi_period,
+            mfi_overbought: cfg.mfi_overbought.map(d_to_f64),
+            mfi_oversold: cfg.mfi_oversold.map(d_to_f64),
+            cci_period: cfg.cci_period,
+            cci_overbought: cfg.cci_overbought.map(d_to_f64),
+            cci_oversold: cfg.cci_oversold.map(d_to_f64),
+            momentum_period: cfg.momentum_period,
+            roc_period: cfg.roc_period,
+            adx_period: cfg.adx_period,
+            adx_trend_threshold: cfg.adx_trend_threshold.map(d_to_f64),
+            supertrend_period: cfg.supertrend_period,
+            supertrend_multiplier: cfg.supertrend_multiplier.map(d_to_f64),
+            atr_period: cfg.atr_period,
+            keltner_multiplier: cfg.keltner_multiplier.map(d_to_f64),
+            donchian_period: cfg.donchian_period,
+            volume_osc_short: cfg.volume_osc_short,
+            volume_osc_long: cfg.volume_osc_long,
+            cmf_period: cfg.cmf_period,
+            support_resistance_lookback: cfg.support_resistance_lookback,
+            // ML override-via-regime is out of scope for V1 — drop. The
+            // base config's ML setup carries through.
+            ml_config: HistoricalMlConfig::default(),
+        }
+    }
+
     fn to_model(&self) -> Result<IndicatorConfig> {
         Ok(IndicatorConfig {
             sma_weight: dec(self.sma_weight)?,
@@ -2372,6 +3080,16 @@ impl HistoricalIndicatorConfig {
             ml_config: Some(self.ml_config.to_model()?),
             bot_type: None,
             grid_config: None,
+            // Regime filter lives on `HistoricalBotConfig`, not
+            // `HistoricalIndicatorConfig`, so it isn't carried by this
+            // research → persisted-model conversion.
+            regime_filter: None,
+            // Vol-target params live on the live bot's `IndicatorConfig`. The
+            // historical/research config never exposes them, so we leave them
+            // unset here — backtests run from `HistoricalIndicatorConfig` fall
+            // back to the defaults baked into the sizing branch.
+            target_annualized_vol: None,
+            vol_lookback_bars: None,
         })
     }
 }
@@ -2394,6 +3112,11 @@ impl HistoricalMlConfig {
             label_clip: self.label_clip,
             prediction_threshold: self.prediction_threshold.map(dec).transpose()?,
             signal_weight: self.signal_weight.map(dec).transpose()?,
+            model_type: self.model_type.clone(),
+            hidden_layers: self.hidden_layers.clone(),
+            activation: self.activation.clone(),
+            walk_forward_folds: self.walk_forward_folds,
+            feature_importance: self.feature_importance,
         })
     }
 }

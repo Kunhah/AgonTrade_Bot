@@ -907,6 +907,22 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Cross-bot aggregate exposure caps. Live-checked at order time by
+    // `RiskService::check_aggregate_exposure`; NULL means no cap (legacy
+    // behavior). ADD COLUMN IF NOT EXISTS keeps existing deployments happy.
+    sqlx::query("ALTER TABLE risk_limits ADD COLUMN IF NOT EXISTS max_aggregate_notional NUMERIC")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE risk_limits ADD COLUMN IF NOT EXISTS max_symbol_notional NUMERIC")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE org_risk_limits ADD COLUMN IF NOT EXISTS max_aggregate_notional NUMERIC")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE org_risk_limits ADD COLUMN IF NOT EXISTS max_symbol_notional NUMERIC")
+        .execute(pool)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS risk_daily_metrics (
@@ -940,6 +956,324 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+
+    // Org-scoped webhook subscriptions + the per-attempt delivery queue
+    // the dispatcher worker scans every ~2s. Without these the worker
+    // floods the log with `relation "webhook_deliveries" does not exist`.
+    // Mirror of migrations/20260515000005_add_org_webhooks.sql.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS org_webhooks (
+            webhook_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id UUID NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            signing_secret_encrypted TEXT NOT NULL,
+            event_types TEXT[] NOT NULL DEFAULT '{}',
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            max_attempts INT NOT NULL DEFAULT 7 CHECK (max_attempts BETWEEN 1 AND 12),
+            created_by UUID,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_success_at TIMESTAMPTZ,
+            last_failure_at TIMESTAMPTZ,
+            consecutive_failures INT NOT NULL DEFAULT 0
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_org_webhooks_org_active ON org_webhooks(org_id, is_active)")
+        .execute(pool)
+        .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS webhook_deliveries (
+            delivery_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            webhook_id UUID NOT NULL REFERENCES org_webhooks(webhook_id) ON DELETE CASCADE,
+            org_id UUID NOT NULL,
+            event_id UUID NOT NULL,
+            event_type TEXT NOT NULL,
+            payload JSONB NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            attempt_count INT NOT NULL DEFAULT 0,
+            next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_http_status INT,
+            last_response_body TEXT,
+            last_error TEXT,
+            duration_ms INT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            completed_at TIMESTAMPTZ
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due \
+         ON webhook_deliveries(next_attempt_at) WHERE status IN ('queued', 'failed')",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_webhook_recent \
+         ON webhook_deliveries(webhook_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_org_created \
+         ON webhook_deliveries(org_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_webhook_deliveries_webhook_event \
+         ON webhook_deliveries(webhook_id, event_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    // engine_heartbeats — system-wide per-minute liveness bucket powering
+    // /api/sla. Mirror of migrations/20260515000008_add_engine_heartbeats.sql.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS engine_heartbeats (
+            minute_bucket TIMESTAMPTZ PRIMARY KEY,
+            source TEXT NOT NULL,
+            recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_engine_heartbeats_recorded \
+         ON engine_heartbeats(recorded_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Organization extensions added by migrations 20260515000006 (max_exchanges),
+    // 20260515000007 (audit_retention), 20260515000009 (branding),
+    // 20260515000011 (max_users). Columns use ADD COLUMN IF NOT EXISTS
+    // (idempotent). Constraints are wrapped in a DO/EXCEPTION block so
+    // re-running the schema init on a DB that already has them is a no-op.
+    sqlx::query(
+        r#"
+        ALTER TABLE organizations
+            ADD COLUMN IF NOT EXISTS max_exchanges INTEGER,
+            ADD COLUMN IF NOT EXISTS audit_retention_days INTEGER,
+            ADD COLUMN IF NOT EXISTS max_users INTEGER,
+            ADD COLUMN IF NOT EXISTS brand_name TEXT,
+            ADD COLUMN IF NOT EXISTS accent_color TEXT,
+            ADD COLUMN IF NOT EXISTS secondary_color TEXT,
+            ADD COLUMN IF NOT EXISTS logo_url TEXT,
+            ADD COLUMN IF NOT EXISTS favicon_url TEXT,
+            ADD COLUMN IF NOT EXISTS theme_mode TEXT
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Named CHECK constraints — wrap each in a DO/EXCEPTION block so a
+    // second run on a DB that already has the constraint doesn't fail.
+    for stmt in [
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_max_exchanges_positive \
+         CHECK (max_exchanges IS NULL OR max_exchanges >= 0)",
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_audit_retention_min_7 \
+         CHECK (audit_retention_days IS NULL OR audit_retention_days >= 7)",
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_max_users_non_negative \
+         CHECK (max_users IS NULL OR max_users >= 0)",
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_accent_hex \
+         CHECK (accent_color IS NULL OR accent_color ~ '^#[0-9a-fA-F]{6}$')",
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_secondary_hex \
+         CHECK (secondary_color IS NULL OR secondary_color ~ '^#[0-9a-fA-F]{6}$')",
+        "ALTER TABLE organizations ADD CONSTRAINT organizations_theme_mode_enum \
+         CHECK (theme_mode IS NULL OR theme_mode IN ('dark', 'light', 'auto'))",
+    ] {
+        let wrapped = format!(
+            "DO $$ BEGIN {}; EXCEPTION WHEN duplicate_object THEN NULL; END $$;",
+            stmt
+        );
+        sqlx::query(&wrapped).execute(pool).await?;
+    }
+
+    // Desks + bot/desk assignments (migration 20260515000010).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS desks (
+            desk_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id UUID NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            description TEXT,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_by UUID,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT desks_name_not_blank CHECK (length(trim(name)) > 0)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_desks_org_active_name \
+         ON desks(org_id, lower(name)) WHERE is_active",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_desks_org_active \
+         ON desks(org_id) WHERE is_active",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS bot_desk_assignments (
+            bot_id UUID PRIMARY KEY,
+            desk_id UUID NOT NULL REFERENCES desks(desk_id) ON DELETE CASCADE,
+            org_id UUID NOT NULL,
+            assigned_by UUID,
+            assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_bot_desk_org_desk \
+         ON bot_desk_assignments(org_id, desk_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    // SAML IdP configs (migration 20260515000012).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS org_saml_idp_configs (
+            org_id UUID PRIMARY KEY REFERENCES organizations(org_id) ON DELETE CASCADE,
+            is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+            idp_entity_id TEXT NOT NULL,
+            idp_sso_url TEXT NOT NULL,
+            idp_slo_url TEXT,
+            idp_x509_certificate TEXT NOT NULL,
+            name_id_format TEXT NOT NULL DEFAULT
+                'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
+            attribute_mapping JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_by UUID,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT org_saml_idp_entity_not_blank
+                CHECK (length(trim(idp_entity_id)) > 0),
+            CONSTRAINT org_saml_idp_sso_url_not_blank
+                CHECK (length(trim(idp_sso_url)) > 0),
+            CONSTRAINT org_saml_idp_cert_not_blank
+                CHECK (length(trim(idp_x509_certificate)) > 0)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Org API keys + per-key usage (migration 20260515000013).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS org_api_keys (
+            key_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id UUID NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            prefix TEXT NOT NULL UNIQUE,
+            secret_hash TEXT NOT NULL,
+            label TEXT,
+            scopes TEXT[] NOT NULL DEFAULT '{}',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_used_at TIMESTAMPTZ,
+            expires_at TIMESTAMPTZ,
+            revoked_at TIMESTAMPTZ,
+            CONSTRAINT org_api_keys_prefix_len CHECK (length(prefix) = 12),
+            CONSTRAINT org_api_keys_expiry_after_creation CHECK (
+                expires_at IS NULL OR expires_at > created_at
+            )
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_org_api_keys_org_active \
+         ON org_api_keys(org_id) WHERE revoked_at IS NULL",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS org_api_key_usage (
+            usage_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            key_id UUID NOT NULL REFERENCES org_api_keys(key_id) ON DELETE CASCADE,
+            org_id UUID NOT NULL,
+            used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ip TEXT,
+            user_agent TEXT,
+            status INT
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_org_api_key_usage_key_recent \
+         ON org_api_key_usage(key_id, used_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Event-bus audit archive (migration 20260516000013).
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS event_audit_log (
+            event_id        UUID PRIMARY KEY,
+            event_type      TEXT NOT NULL,
+            occurred_at     TIMESTAMPTZ NOT NULL,
+            producer        TEXT NOT NULL,
+            user_id         UUID,
+            org_id          UUID,
+            correlation_id  UUID,
+            idempotency_key TEXT NOT NULL,
+            payload         JSONB NOT NULL,
+            stream_id       TEXT NOT NULL,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    for stmt in [
+        "CREATE INDEX IF NOT EXISTS idx_event_audit_log_occurred_at \
+         ON event_audit_log (occurred_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_event_audit_log_type_occurred \
+         ON event_audit_log (event_type, occurred_at DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_event_audit_log_user_occurred \
+         ON event_audit_log (user_id, occurred_at DESC) WHERE user_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_event_audit_log_org_occurred \
+         ON event_audit_log (org_id, occurred_at DESC) WHERE org_id IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_event_audit_log_correlation \
+         ON event_audit_log (correlation_id) WHERE correlation_id IS NOT NULL",
+    ] {
+        sqlx::query(stmt).execute(pool).await?;
+    }
+
+    // users.password_hash widened to TEXT (migration 20260310000004).
+    // Idempotent: a TEXT column re-typed to TEXT is a no-op.
+    sqlx::query("ALTER TABLE users ALTER COLUMN password_hash TYPE TEXT")
+        .execute(pool)
+        .await?;
 
     Ok(())
 }

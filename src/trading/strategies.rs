@@ -188,16 +188,31 @@ impl EnhancedTradingStrategy {
         self.ml_model = Some(model);
     }
 
+    /// Run the trading-decision logic against the kline that just closed.
+    ///
+    /// **Phase 2 change:** the calculator is now passed in by reference.
+    /// One calculator is shared across every bot subscribed to the same
+    /// `(broker, symbol, timeframe)` stream, so 20 bots on BTCUSDT/1m
+    /// hit the calculator's per-period cache after the first one computes
+    /// each indicator. The engine updates the shared calculator's price
+    /// buffers ONCE per kline arrival in `process_websocket_signal` —
+    /// `analyze()` no longer calls `add_price_data` itself.
+    ///
+    /// `calculator` still exists for callers that haven't migrated
+    /// to the shared model (notably the backtest path in `research.rs`),
+    /// but `analyze()` does not consult it. All indicator queries go
+    /// through the passed `calculator` reference.
     pub fn analyze(&mut self,
                    bot: &TradingBot,
-                   open: Decimal,
+                   calculator: &mut TechnicalIndicatorCalculator,
+                   _open: Decimal,
                    current_price: Decimal,
-                   volume: Decimal,
-                   high: Decimal,
-                   low: Decimal) -> TradingSignal {
-
-        // Add new price data
-        self.calculator.add_price_data(open, current_price, volume, high, low);
+                   _volume: Decimal,
+                   _high: Decimal,
+                   _low: Decimal) -> TradingSignal {
+        // Note: open/volume/high/low parameters retained for ABI stability
+        // with the backtest path, but no longer used here — the shared
+        // calculator already had add_price_data called by the engine.
         let indicator_cfg = bot.indicator_config.clone().unwrap_or_default();
 
         let mut signal = TradingSignal::new();
@@ -246,7 +261,7 @@ impl EnhancedTradingStrategy {
                 || indicator_cfg.adx_filter_max.is_some()
                 || indicator_cfg.adx_filter_min.is_some();
             let adx_now = if needs_adx {
-                self.calculator
+                calculator
                     .calculate_adx(self.params.adx_period)
                     .and_then(|d| d.to_f64())
             } else {
@@ -271,13 +286,19 @@ impl EnhancedTradingStrategy {
             // EMA. Mean-reversion direction = buy dips (long > short → buy).
             // Trend-follow direction = buy momentum (short > long → buy).
             // The blend lets adaptive transition smoothly between them.
-            let short_ema = self
-                .calculator
+            // BUGFIX 2026-05-28: previously these read `self.calculator` —
+            // but the backtest loop does `mem::take(&mut strategy.calculator)`
+            // before each analyze, leaving `self.calculator` empty. EMA + the
+            // Bollinger block below were silently returning None and skipped.
+            // The other indicators (MACD/RSI/VWAP/Ichimoku/Donchian/ADX)
+            // correctly use the `calculator` parameter. Standardising on the
+            // parameter — which the backtest and live engine populate — so the
+            // EMA and Bollinger signals actually fire as designed.
+            let short_ema = calculator
                 .calculate_ema_with_period(bot.ema_short_period as usize)
                 .and_then(|d| d.to_f64())
                 .unwrap_or(0.0);
-            let long_ema = self
-                .calculator
+            let long_ema = calculator
                 .calculate_ema_with_period(bot.ema_long_period as usize)
                 .and_then(|d| d.to_f64())
                 .unwrap_or(0.0);
@@ -290,9 +311,10 @@ impl EnhancedTradingStrategy {
 
             // Bollinger. Mean-reversion buys near the lower band; trend-follow
             // buys when price extends above the upper band (breakout).
-            if let Some((upper_band_d, lower_band_d, _)) = self
-                .calculator
-                .calculate_bollinger_bands(bot.bollinger_period as usize, 2.0)
+            // BUGFIX 2026-05-28: switched from `self.calculator` to the
+            // populated `calculator` parameter (see EMA bugfix comment above).
+            if let Some((upper_band_d, lower_band_d, _)) =
+                calculator.calculate_bollinger_bands(bot.bollinger_period as usize, 2.0)
             {
                 let upper_band = upper_band_d.to_f64().unwrap_or(0.0);
                 let lower_band = lower_band_d.to_f64().unwrap_or(0.0);
@@ -307,7 +329,7 @@ impl EnhancedTradingStrategy {
             }
 
             // MACD — trend confirmation: buy when macd > signal.
-            if let Some((macd_d, sig_d, _hist)) = self.calculator.calculate_macd(
+            if let Some((macd_d, sig_d, _hist)) = calculator.calculate_macd(
                 bot.ema_short_period as usize,
                 bot.ema_long_period as usize,
                 bot.signal_period as usize,
@@ -324,7 +346,7 @@ impl EnhancedTradingStrategy {
 
             // RSI — mean-reversion on extremes. Legacy uses the full
             // ema_long_period as the RSI window (longer than the textbook 14).
-            if let Some(rsi_d) = self.calculator.calculate_rsi(bot.ema_long_period as usize) {
+            if let Some(rsi_d) = calculator.calculate_rsi(bot.ema_long_period as usize) {
                 let rsi = rsi_d.to_f64().unwrap_or(50.0);
                 buy_pts += ((((30.0 - rsi) / 120.0) + 1.0).max(0.0) / 10.0).powf(rsi_exp)
                     * (1.0 + sb);
@@ -334,7 +356,7 @@ impl EnhancedTradingStrategy {
 
             // VWAP. Mean-reversion buys below VWAP; trend-follow buys
             // above VWAP (price extending its move).
-            if let Some(vwap_d) = self.calculator.calculate_vwap() {
+            if let Some(vwap_d) = calculator.calculate_vwap() {
                 let vwap = vwap_d.to_f64().unwrap_or(0.0);
                 if vwap > 0.0 {
                     let below = (vwap / cur).max(0.0).powf(vwap_exp);
@@ -345,7 +367,7 @@ impl EnhancedTradingStrategy {
             }
 
             // Ichimoku — trend: buy above the cloud top, sell below the cloud bottom.
-            if let Some(cloud) = self.calculator.calculate_ichimoku_cloud(
+            if let Some(cloud) = calculator.calculate_ichimoku_cloud(
                 bot.tenkan_period as usize,
                 bot.kijun_period as usize,
                 bot.senkou_span_b_period as usize,
@@ -365,7 +387,7 @@ impl EnhancedTradingStrategy {
             // on/off based on a hard ADX cutoff.
             if tf_w > 0.0 {
                 let donchian_n = self.params.donchian_period.max(20);
-                if let Some(bands) = self.calculator.calculate_donchian_channels(donchian_n) {
+                if let Some(bands) = calculator.calculate_donchian_channels(donchian_n) {
                     let upper = bands.upper.to_f64().unwrap_or(0.0);
                     let lower = bands.lower.to_f64().unwrap_or(0.0);
                     // ADX magnitude scaling for the boost — clamped to
@@ -415,7 +437,7 @@ impl EnhancedTradingStrategy {
         // historically over-fired on trending crypto stays off, matching the
         // legacy CLI which has no analogous always-on term.
         if indicator_cfg.mean_reversion_weight > Decimal::ZERO {
-            if let Some(mr_signal) = self.calculate_mean_reversion_strategy(current_price) {
+            if let Some(mr_signal) = self.calculate_mean_reversion_strategy(calculator, current_price) {
                 signal.buy_strength += mr_signal.0 * indicator_cfg.mean_reversion_weight;
                 signal.sell_strength += mr_signal.1 * indicator_cfg.mean_reversion_weight;
                 if mr_signal.0 > Decimal::ZERO {
@@ -429,7 +451,7 @@ impl EnhancedTradingStrategy {
 
         // Momentum Strategy (New)
         if indicator_cfg.momentum_weight > Decimal::ZERO {
-            if let Some(momentum_signal) = self.calculate_momentum_strategy(current_price) {
+            if let Some(momentum_signal) = self.calculate_momentum_strategy(calculator, current_price) {
                 signal.buy_strength += momentum_signal.0 * indicator_cfg.momentum_weight;
                 signal.sell_strength += momentum_signal.1 * indicator_cfg.momentum_weight;
                 if momentum_signal.0 > Decimal::ZERO {
@@ -443,7 +465,7 @@ impl EnhancedTradingStrategy {
 
         // Stochastic RSI
         if indicator_cfg.stoch_rsi_weight > Decimal::ZERO {
-            if let Some(stoch_signal) = self.calculate_stoch_rsi_strategy() {
+            if let Some(stoch_signal) = self.calculate_stoch_rsi_strategy(calculator) {
                 signal.buy_strength += stoch_signal.0 * indicator_cfg.stoch_rsi_weight;
                 signal.sell_strength += stoch_signal.1 * indicator_cfg.stoch_rsi_weight;
             }
@@ -451,7 +473,7 @@ impl EnhancedTradingStrategy {
 
         // MFI
         if indicator_cfg.mfi_weight > Decimal::ZERO {
-            if let Some(mfi_signal) = self.calculate_mfi_strategy() {
+            if let Some(mfi_signal) = self.calculate_mfi_strategy(calculator) {
                 signal.buy_strength += mfi_signal.0 * indicator_cfg.mfi_weight;
                 signal.sell_strength += mfi_signal.1 * indicator_cfg.mfi_weight;
             }
@@ -459,7 +481,7 @@ impl EnhancedTradingStrategy {
 
         // CCI
         if indicator_cfg.cci_weight > Decimal::ZERO {
-            if let Some(cci_signal) = self.calculate_cci_strategy() {
+            if let Some(cci_signal) = self.calculate_cci_strategy(calculator) {
                 signal.buy_strength += cci_signal.0 * indicator_cfg.cci_weight;
                 signal.sell_strength += cci_signal.1 * indicator_cfg.cci_weight;
             }
@@ -467,7 +489,7 @@ impl EnhancedTradingStrategy {
 
         // ADX trend filter
         if indicator_cfg.adx_weight > Decimal::ZERO {
-            if let Some(adx_signal) = self.calculate_adx_strategy() {
+            if let Some(adx_signal) = self.calculate_adx_strategy(calculator) {
                 signal.buy_strength += adx_signal.0 * indicator_cfg.adx_weight;
                 signal.sell_strength += adx_signal.1 * indicator_cfg.adx_weight;
             }
@@ -475,7 +497,7 @@ impl EnhancedTradingStrategy {
 
         // Supertrend
         if indicator_cfg.supertrend_weight > Decimal::ZERO {
-            if let Some(st_signal) = self.calculate_supertrend_strategy(current_price) {
+            if let Some(st_signal) = self.calculate_supertrend_strategy(calculator, current_price) {
                 signal.buy_strength += st_signal.0 * indicator_cfg.supertrend_weight;
                 signal.sell_strength += st_signal.1 * indicator_cfg.supertrend_weight;
             }
@@ -483,13 +505,13 @@ impl EnhancedTradingStrategy {
 
         // Breakout/volatility: Donchian + Keltner
         if indicator_cfg.donchian_weight > Decimal::ZERO {
-            if let Some(dc_signal) = self.calculate_donchian_strategy(current_price) {
+            if let Some(dc_signal) = self.calculate_donchian_strategy(calculator, current_price) {
                 signal.buy_strength += dc_signal.0 * indicator_cfg.donchian_weight;
                 signal.sell_strength += dc_signal.1 * indicator_cfg.donchian_weight;
             }
         }
         if indicator_cfg.keltner_weight > Decimal::ZERO {
-            if let Some(kc_signal) = self.calculate_keltner_strategy(current_price) {
+            if let Some(kc_signal) = self.calculate_keltner_strategy(calculator, current_price) {
                 signal.buy_strength += kc_signal.0 * indicator_cfg.keltner_weight;
                 signal.sell_strength += kc_signal.1 * indicator_cfg.keltner_weight;
             }
@@ -497,19 +519,19 @@ impl EnhancedTradingStrategy {
 
         // Volume-based
         if indicator_cfg.volume_osc_weight > Decimal::ZERO {
-            if let Some(vo_signal) = self.calculate_volume_osc_strategy() {
+            if let Some(vo_signal) = self.calculate_volume_osc_strategy(calculator) {
                 signal.buy_strength += vo_signal.0 * indicator_cfg.volume_osc_weight;
                 signal.sell_strength += vo_signal.1 * indicator_cfg.volume_osc_weight;
             }
         }
         if indicator_cfg.obv_weight > Decimal::ZERO {
-            if let Some(obv_signal) = self.calculate_obv_strategy() {
+            if let Some(obv_signal) = self.calculate_obv_strategy(calculator) {
                 signal.buy_strength += obv_signal.0 * indicator_cfg.obv_weight;
                 signal.sell_strength += obv_signal.1 * indicator_cfg.obv_weight;
             }
         }
         if indicator_cfg.cmf_weight > Decimal::ZERO {
-            if let Some(cmf_signal) = self.calculate_cmf_strategy() {
+            if let Some(cmf_signal) = self.calculate_cmf_strategy(calculator) {
                 signal.buy_strength += cmf_signal.0 * indicator_cfg.cmf_weight;
                 signal.sell_strength += cmf_signal.1 * indicator_cfg.cmf_weight;
             }
@@ -517,13 +539,13 @@ impl EnhancedTradingStrategy {
 
         // Market structure
         if indicator_cfg.support_resistance_weight > Decimal::ZERO {
-            if let Some(sr_signal) = self.calculate_support_resistance_strategy(current_price) {
+            if let Some(sr_signal) = self.calculate_support_resistance_strategy(calculator, current_price) {
                 signal.buy_strength += sr_signal.0 * indicator_cfg.support_resistance_weight;
                 signal.sell_strength += sr_signal.1 * indicator_cfg.support_resistance_weight;
             }
         }
         if indicator_cfg.pivot_points_weight > Decimal::ZERO {
-            if let Some(pivot_signal) = self.calculate_pivot_strategy(current_price) {
+            if let Some(pivot_signal) = self.calculate_pivot_strategy(calculator, current_price) {
                 signal.buy_strength += pivot_signal.0 * indicator_cfg.pivot_points_weight;
                 signal.sell_strength += pivot_signal.1 * indicator_cfg.pivot_points_weight;
             }
@@ -531,7 +553,7 @@ impl EnhancedTradingStrategy {
 
         // Candle patterns
         if indicator_cfg.candles_weight > Decimal::ZERO {
-            if let Some(pattern_signal) = self.calculate_candle_pattern_strategy(current_price) {
+            if let Some(pattern_signal) = self.calculate_candle_pattern_strategy(calculator, current_price) {
                 signal.buy_strength += pattern_signal.0 * indicator_cfg.candles_weight;
                 signal.sell_strength += pattern_signal.1 * indicator_cfg.candles_weight;
             }
@@ -541,7 +563,7 @@ impl EnhancedTradingStrategy {
             if ml_config.enabled {
                 if let Some(model) = &self.ml_model {
                     if let Some(prediction) =
-                        model.predict_return(&self.calculator, current_price, bot, &indicator_cfg)
+                        model.predict_return(&calculator, current_price, bot, &indicator_cfg)
                     {
                         let threshold = model.prediction_threshold();
                         let strength_f = (prediction.abs() * 100.0).min(10.0);
@@ -586,14 +608,14 @@ impl EnhancedTradingStrategy {
     // DOGE backtests. See git history for the original implementations.
 
     // Mean Reversion Strategy
-    fn calculate_mean_reversion_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        if self.calculator.prices.len() < self.params.roc_period {
+    fn calculate_mean_reversion_strategy(&self, calculator: &TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        if calculator.prices.len() < self.params.roc_period {
             return None;
         }
 
         let lookback = self.params.roc_period;
-        let start = self.calculator.prices.len() - lookback;
-        let mean_price = self.calculator.prices.range(start..).copied().sum::<Decimal>()
+        let start = calculator.prices.len() - lookback;
+        let mean_price = calculator.prices.range(start..).copied().sum::<Decimal>()
             / Decimal::from(lookback);
         if mean_price == Decimal::ZERO {
             return Some((Decimal::ZERO, Decimal::ZERO));
@@ -615,12 +637,12 @@ impl EnhancedTradingStrategy {
     }
 
     // Momentum Strategy
-    fn calculate_momentum_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        if self.calculator.prices.len() <= self.params.momentum_period {
+    fn calculate_momentum_strategy(&self, calculator: &TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        if calculator.prices.len() <= self.params.momentum_period {
             return None;
         }
 
-        let past = *self.calculator.prices.get(self.calculator.prices.len() - 1 - self.params.momentum_period)?;
+        let past = *calculator.prices.get(calculator.prices.len() - 1 - self.params.momentum_period)?;
         if past == Decimal::ZERO {
             return Some((Decimal::ZERO, Decimal::ZERO));
         }
@@ -638,8 +660,8 @@ impl EnhancedTradingStrategy {
         Some((buy_signal, sell_signal))
     }
 
-    fn calculate_stoch_rsi_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let stoch = self.calculator.calculate_stochastic_rsi(self.params.stoch_rsi_period)?;
+    fn calculate_stoch_rsi_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let stoch = calculator.calculate_stochastic_rsi(self.params.stoch_rsi_period)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if stoch < self.params.stoch_oversold {
@@ -650,8 +672,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_mfi_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let mfi = self.calculator.calculate_mfi(self.params.mfi_period)?;
+    fn calculate_mfi_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let mfi = calculator.calculate_mfi(self.params.mfi_period)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if mfi < self.params.mfi_oversold {
@@ -662,8 +684,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_cci_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let cci = self.calculator.calculate_cci(self.params.cci_period)?;
+    fn calculate_cci_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let cci = calculator.calculate_cci(self.params.cci_period)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if cci > self.params.cci_overbought {
@@ -674,12 +696,12 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_adx_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let adx = self.calculator.calculate_adx(self.params.adx_period)?;
+    fn calculate_adx_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let adx = calculator.calculate_adx(self.params.adx_period)?;
         if adx < self.params.adx_trend_threshold {
             return Some((Decimal::ZERO, Decimal::ZERO));
         }
-        let macd_hist = self.calculator.macd_history.back().copied().unwrap_or(Decimal::ZERO);
+        let macd_hist = calculator.macd_history.back().copied().unwrap_or(Decimal::ZERO);
         if macd_hist > Decimal::ZERO {
             Some((Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO), Decimal::ZERO))
         } else if macd_hist < Decimal::ZERO {
@@ -689,8 +711,8 @@ impl EnhancedTradingStrategy {
         }
     }
 
-    fn calculate_supertrend_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let (upper, lower) = self.calculator.calculate_supertrend(
+    fn calculate_supertrend_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let (upper, lower) = calculator.calculate_supertrend(
             self.params.supertrend_period,
             self.params.supertrend_multiplier,
         )?;
@@ -704,8 +726,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_donchian_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let Bands { upper, lower, .. } = self.calculator.calculate_donchian_channels(self.params.donchian_period)?;
+    fn calculate_donchian_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let Bands { upper, lower, .. } = calculator.calculate_donchian_channels(self.params.donchian_period)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if current_price >= upper {
@@ -717,8 +739,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_keltner_strategy(&mut self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let Bands { upper, lower, .. } = self.calculator.calculate_keltner_channels(
+    fn calculate_keltner_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let Bands { upper, lower, .. } = calculator.calculate_keltner_channels(
             self.params.atr_period,
             self.params.keltner_multiplier,
         )?;
@@ -733,8 +755,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_volume_osc_strategy(&self) -> Option<(Decimal, Decimal)> {
-        let osc = self.calculator.calculate_volume_oscillator(self.params.volume_osc_short, self.params.volume_osc_long)?;
+    fn calculate_volume_osc_strategy(&self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let osc = calculator.calculate_volume_oscillator(self.params.volume_osc_short, self.params.volume_osc_long)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if osc > Decimal::ZERO {
@@ -745,8 +767,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_obv_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let obv = self.calculator.calculate_obv()?;
+    fn calculate_obv_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let obv = calculator.calculate_obv()?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if let Some(prev) = self.last_obv {
@@ -760,8 +782,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_cmf_strategy(&mut self) -> Option<(Decimal, Decimal)> {
-        let cmf = self.calculator.calculate_chaikin_money_flow(self.params.cmf_period)?;
+    fn calculate_cmf_strategy(&mut self, calculator: &mut TechnicalIndicatorCalculator) -> Option<(Decimal, Decimal)> {
+        let cmf = calculator.calculate_chaikin_money_flow(self.params.cmf_period)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if cmf > Decimal::ZERO {
@@ -773,8 +795,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_support_resistance_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let (support, resistance) = self.calculator.detect_support_resistance(self.params.support_resistance_lookback)?;
+    fn calculate_support_resistance_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let (support, resistance) = calculator.detect_support_resistance(self.params.support_resistance_lookback)?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         let band = (resistance - support).max(Decimal::ONE);
@@ -787,8 +809,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_pivot_strategy(&self, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let PivotPoints { pivot, r1, r2, s1, s2, .. } = self.calculator.calculate_pivot_points()?;
+    fn calculate_pivot_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let PivotPoints { pivot, r1, r2, s1, s2, .. } = calculator.calculate_pivot_points()?;
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
         if current_price < s1 {
@@ -811,8 +833,8 @@ impl EnhancedTradingStrategy {
         Some((buy, sell))
     }
 
-    fn calculate_candle_pattern_strategy(&self, _current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let pattern = self.calculator.recognize_candle_pattern()?;
+    fn calculate_candle_pattern_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, _current_price: Decimal) -> Option<(Decimal, Decimal)> {
+        let pattern = calculator.recognize_candle_pattern()?;
         let base = Decimal::from_f64(0.6).unwrap_or(Decimal::ZERO);
 
         let (raw_buy, raw_sell, neutral) = match pattern {
@@ -834,16 +856,16 @@ impl EnhancedTradingStrategy {
         }
 
         let bullish_pattern = raw_buy > Decimal::ZERO;
-        let context = self.pattern_context_multiplier(bullish_pattern);
+        let context = self.pattern_context_multiplier(calculator, bullish_pattern);
         Some((raw_buy * context, raw_sell * context))
     }
 
     // Reversal patterns are most credible when they fire against the prevailing short-term trend
     // (counter-trend reversal at exhaustion) and on above-average volume. This multiplier scales
     // the raw pattern weight from ~0.3x (no context support) up to ~1.6x (strong support).
-    fn pattern_context_multiplier(&self, bullish_pattern: bool) -> Decimal {
-        let trend = self.calculator.trend_slope(20).unwrap_or(Decimal::ZERO);
-        let vol = self.calculator.volume_ratio(20).unwrap_or(Decimal::ONE);
+    fn pattern_context_multiplier(&self, calculator: &TechnicalIndicatorCalculator, bullish_pattern: bool) -> Decimal {
+        let trend = calculator.trend_slope(20).unwrap_or(Decimal::ZERO);
+        let vol = calculator.volume_ratio(20).unwrap_or(Decimal::ONE);
 
         // Trend factor: bullish reversal favored after a downtrend (negative trend), and vice versa.
         let trend_aligned = if bullish_pattern { -trend } else { trend };

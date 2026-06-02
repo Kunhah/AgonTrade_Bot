@@ -218,6 +218,7 @@ pub fn run_portfolio_backtest_on_klines(
         take_profit_hits: 0,
         liquidations: 0,
         bars_per_year,
+        equity_curve,
     })
 }
 
