@@ -57,6 +57,10 @@ pub struct CopyTradingConfigResponse {
     pub created_at: DateTime<Utc>,
 }
 
+fn default_tier() -> String {
+    "standard".to_string()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PublicCopyTradingSourceResponse {
     pub bot_id: Uuid,
@@ -64,6 +68,10 @@ pub struct PublicCopyTradingSourceResponse {
     pub symbol: String,
     pub broker: String,
     pub description: String,
+    /// Product tier: "standard" (always-on directional) or "defensive"
+    /// (regime-filtered, holds cash in non-bull regimes — capital-preservation).
+    #[serde(default = "default_tier")]
+    pub tier: String,
     pub is_active: bool,
     pub simulation_mode: bool,
     pub total_trades: i32,
