@@ -17,6 +17,8 @@ struct BotTradeRow {
     trade_id: Uuid,
     order_type: String,
     quantity: scylla::value::CqlDecimal,
+    // A FAILED leader attempt never filled — followers must not mirror it.
+    status: Option<String>,
 }
 
 #[derive(scylla::DeserializeRow)]
@@ -124,12 +126,18 @@ async fn enqueue_source_bot_trades(
     let trades: Vec<BotTradeRow> = context
         .cassandra
         .execute_typed(
-            "SELECT timestamp, trade_id, order_type, quantity FROM trading_history WHERE bot_id = ? LIMIT ?",
+            "SELECT timestamp, trade_id, order_type, quantity, status FROM trading_history WHERE bot_id = ? LIMIT ?",
             (source_bot_id, 25_i32),
             Consistency::One,
         )
         .await
         .unwrap_or_default();
+
+    // Drop FAILED leader attempts so followers only mirror real fills.
+    let trades: Vec<BotTradeRow> = trades
+        .into_iter()
+        .filter(|t| !crate::trading::trade_recording::is_failed_status(t.status.as_deref()))
+        .collect();
 
     if trades.is_empty() {
         return Ok(());

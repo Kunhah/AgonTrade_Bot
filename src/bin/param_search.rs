@@ -208,6 +208,8 @@ fn load_seeds_from_csv(path: &std::path::Path, top_k: usize) -> Result<Vec<Sampl
             macd_signal,
             rsi_period,
             bollinger_stddev,
+            // Seed CSV predates the rsi_mode column; default to legacy RSI.
+            rsi_mode: "legacy".to_string(),
         });
     }
     if seeds.is_empty() {

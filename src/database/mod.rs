@@ -975,6 +975,40 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    // Auto circuit-breaker limits (consecutive losing closes; intraday
+    // give-back fraction from peak realized PnL) + the correlation-adjusted
+    // exposure cap. NULL = disabled.
+    for tbl in ["risk_limits", "org_risk_limits"] {
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS max_consecutive_losses INTEGER"))
+            .execute(pool)
+            .await?;
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS max_daily_drawdown_pct NUMERIC"))
+            .execute(pool)
+            .await?;
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS max_correlation_adjusted_notional NUMERIC"))
+            .execute(pool)
+            .await?;
+    }
+
+    // Cross-symbol return correlations, refreshed periodically by a worker and
+    // read live by the correlation-adjusted exposure check. `symbol_a < symbol_b`
+    // (uppercased) is enforced by the writer so each pair is stored once.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS symbol_correlations (
+            symbol_a TEXT NOT NULL,
+            symbol_b TEXT NOT NULL,
+            correlation DOUBLE PRECISION NOT NULL,
+            sample_size INTEGER NOT NULL DEFAULT 0,
+            window_label TEXT NOT NULL DEFAULT '',
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (symbol_a, symbol_b)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS risk_daily_metrics (
@@ -1008,6 +1042,13 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+
+    // Intraday high-water mark of realized PnL, for the give-back breaker.
+    for tbl in ["risk_daily_metrics", "org_risk_daily_metrics"] {
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS peak_realized_pnl NUMERIC NOT NULL DEFAULT 0"))
+            .execute(pool)
+            .await?;
+    }
 
     // Org-scoped webhook subscriptions + the per-attempt delivery queue
     // the dispatcher worker scans every ~2s. Without these the worker
@@ -1202,6 +1243,143 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_bot_desk_org_desk \
          ON bot_desk_assignments(org_id, desk_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Fund tier → asset-manager product (migration 20260604000014).
+    // Mirror of migrations/20260604000014_add_fund_asset_manager.sql.
+    // The manager is the legal principal; platform never takes custody.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS funds (
+            fund_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            manager_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            org_id UUID REFERENCES organizations(org_id) ON DELETE SET NULL,
+            name TEXT NOT NULL,
+            description TEXT,
+            status TEXT NOT NULL DEFAULT 'active',
+            adviser_attestation BOOLEAN NOT NULL DEFAULT FALSE,
+            base_fee_bps INTEGER NOT NULL DEFAULT 0,
+            perf_fee_bps INTEGER NOT NULL DEFAULT 0,
+            hwm_mode TEXT NOT NULL DEFAULT 'per_client',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT funds_name_not_blank CHECK (length(trim(name)) > 0),
+            CONSTRAINT funds_status_valid CHECK (status IN ('active','paused','closed')),
+            CONSTRAINT funds_hwm_valid CHECK (hwm_mode IN ('per_client','none')),
+            CONSTRAINT funds_fees_nonneg CHECK (base_fee_bps >= 0 AND perf_fee_bps >= 0),
+            CONSTRAINT funds_perf_fee_sane CHECK (perf_fee_bps <= 5000)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_funds_manager_active \
+         ON funds(manager_user_id) WHERE status = 'active'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS managed_accounts (
+            managed_account_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            fund_id UUID NOT NULL REFERENCES funds(fund_id) ON DELETE CASCADE,
+            client_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            client_credential_id UUID,
+            alias TEXT,
+            allocation_target_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending_consent',
+            consent_granted_at TIMESTAMPTZ,
+            consent_scope JSONB,
+            revoked_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT managed_status_valid
+                CHECK (status IN ('pending_consent','active','paused','revoked')),
+            CONSTRAINT managed_alloc_nonneg CHECK (allocation_target_usd >= 0),
+            CONSTRAINT managed_active_requires_consent
+                CHECK (status <> 'active' OR consent_granted_at IS NOT NULL),
+            CONSTRAINT uq_managed_fund_client UNIQUE (fund_id, client_user_id)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_managed_fund_status \
+         ON managed_accounts(fund_id, status)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_managed_client \
+         ON managed_accounts(client_user_id)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fund_strategy_deployments (
+            deployment_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            fund_id UUID NOT NULL REFERENCES funds(fund_id) ON DELETE CASCADE,
+            strategy_kind TEXT NOT NULL,
+            shared_params JSONB NOT NULL DEFAULT '{}'::jsonb,
+            target_account_ids UUID[] NOT NULL DEFAULT '{}',
+            per_account_sizing TEXT NOT NULL DEFAULT 'by_aum',
+            status TEXT NOT NULL DEFAULT 'active',
+            created_by UUID,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT deploy_sizing_valid
+                CHECK (per_account_sizing IN ('equal','by_aum','by_risk')),
+            CONSTRAINT deploy_status_valid
+                CHECK (status IN ('active','paused','stopped')),
+            CONSTRAINT deploy_kind_not_blank CHECK (length(trim(strategy_kind)) > 0)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_deploy_fund_status \
+         ON fund_strategy_deployments(fund_id, status)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fund_accounting (
+            entry_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            fund_id UUID NOT NULL REFERENCES funds(fund_id) ON DELETE CASCADE,
+            managed_account_id UUID NOT NULL REFERENCES managed_accounts(managed_account_id) ON DELETE CASCADE,
+            period_start TIMESTAMPTZ NOT NULL,
+            period_end TIMESTAMPTZ NOT NULL,
+            start_equity_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            end_equity_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            pnl_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            hwm_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            cash_in_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            cash_out_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            mgmt_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            perf_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT acct_period_ordered CHECK (period_end >= period_start)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_acct_fund_period \
+         ON fund_accounting(fund_id, period_end)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_acct_account_period \
+         ON fund_accounting(managed_account_id, period_end)",
     )
     .execute(pool)
     .await?;

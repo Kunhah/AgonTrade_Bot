@@ -84,6 +84,7 @@ pub fn canonical_broker_symbol(broker: BrokerType, input: &str) -> String {
         BrokerType::BinanceSpot
         | BrokerType::BinanceFutures
         | BrokerType::Bybit
+        | BrokerType::Bitget
         | BrokerType::MEXC
         | BrokerType::CoinEx => format!("{base}{quote}"),
 

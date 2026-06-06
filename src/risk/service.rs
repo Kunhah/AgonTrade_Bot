@@ -29,6 +29,20 @@ pub struct RiskLimits {
     /// broker — protects against three bots all loading up on the same
     /// asset and silently breaching `max_aggregate_notional` symbol-by-symbol.
     pub max_symbol_notional: Option<Decimal>,
+    /// Auto circuit breaker: trip (and engage the kill switch) when a bot has
+    /// this many consecutive losing closes. Counted from `trading_history`
+    /// FILLED SELLs with realized PnL < 0. `None` disables it.
+    pub max_consecutive_losses: Option<i32>,
+    /// Auto circuit breaker: trip when the day's realized PnL gives back this
+    /// fraction (0..1) of its intraday peak — e.g. 0.5 trips after handing back
+    /// half the day's high-water profit. Complements the absolute
+    /// `max_daily_loss`. `None` disables it.
+    pub max_daily_drawdown_pct: Option<Decimal>,
+    /// Cap on the variance-based *effective* exposure `sqrt(wᵀΣw)` across all
+    /// open positions + the order in flight, using the cross-symbol correlation
+    /// matrix. Prices in concentration that per-symbol notional caps miss.
+    /// `None` disables it. See `risk::correlation`.
+    pub max_correlation_adjusted_notional: Option<Decimal>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,12 +64,22 @@ struct RiskLimitRow {
     pub is_paused: Option<bool>,
     pub max_aggregate_notional: Option<Decimal>,
     pub max_symbol_notional: Option<Decimal>,
+    pub max_consecutive_losses: Option<i32>,
+    pub max_daily_drawdown_pct: Option<Decimal>,
+    pub max_correlation_adjusted_notional: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, FromRow)]
 struct RiskDailyRow {
     pub realized_pnl: Option<Decimal>,
     pub notional_traded: Option<Decimal>,
+}
+
+/// Intraday realized-PnL high-water mark, for the give-back breaker.
+#[derive(Debug, Clone, FromRow)]
+struct RiskDailyPeakRow {
+    pub realized_pnl: Option<Decimal>,
+    pub peak_realized_pnl: Option<Decimal>,
 }
 
 pub struct RiskService {
@@ -211,6 +235,51 @@ impl RiskService {
                             max_daily_notional
                         ),
                     });
+                }
+            }
+        }
+
+        // ── Auto circuit breaker: consecutive losing closes (per bot). ──
+        // Reads trading_history (populated for engine bots too), so it works
+        // regardless of the daily-metrics path. Trips the kill switch at the
+        // most specific scope available.
+        if let Some(max_streak) = effective.max_consecutive_losses {
+            if max_streak > 0 {
+                if let Some(bid) = bot_id {
+                    let streak = self.recent_loss_streak(bid).await.unwrap_or(0);
+                    if streak >= max_streak {
+                        self.set_kill_switch(user_id, "bot", bid).await.ok();
+                        return Ok(RiskDecision::Deny {
+                            reason: format!(
+                                "Consecutive-loss breaker: {} losing trades in a row (limit {})",
+                                streak, max_streak
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // ── Auto circuit breaker: intraday give-back from peak realized PnL. ──
+        if let Some(max_dd) = effective.max_daily_drawdown_pct {
+            if max_dd > Decimal::ZERO {
+                let (scope_type, scope_id) = match bot_id {
+                    Some(bid) => ("bot", bid),
+                    None => ("user", user_id),
+                };
+                if let Some((realized, peak)) = self.current_daily_peak(user_id, scope_type, scope_id).await? {
+                    // Only meaningful once the day has been net-positive.
+                    if peak > Decimal::ZERO && realized < peak * (Decimal::ONE - max_dd) {
+                        self.set_kill_switch(user_id, scope_type, scope_id).await.ok();
+                        return Ok(RiskDecision::Deny {
+                            reason: format!(
+                                "Daily give-back breaker: realized {} fell below {}% of intraday peak {}",
+                                realized,
+                                ((Decimal::ONE - max_dd) * Decimal::from(100)),
+                                peak
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -463,12 +532,16 @@ impl RiskService {
 
         sqlx::query(
             r#"
-            INSERT INTO risk_daily_metrics (user_id, date, scope_type, scope_id, realized_pnl, notional_traded, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            INSERT INTO risk_daily_metrics (user_id, date, scope_type, scope_id, realized_pnl, notional_traded, peak_realized_pnl, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $5, NOW())
             ON CONFLICT (user_id, date, scope_type, scope_id)
             DO UPDATE SET
                 realized_pnl = risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl,
                 notional_traded = risk_daily_metrics.notional_traded + EXCLUDED.notional_traded,
+                peak_realized_pnl = GREATEST(
+                    COALESCE(risk_daily_metrics.peak_realized_pnl, risk_daily_metrics.realized_pnl),
+                    risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl
+                ),
                 updated_at = NOW()
             "#,
         )
@@ -484,12 +557,16 @@ impl RiskService {
         if let Some(org_id) = org_id {
             sqlx::query(
                 r#"
-                INSERT INTO org_risk_daily_metrics (org_id, date, scope_type, scope_id, realized_pnl, notional_traded, updated_at)
-                VALUES ($1, $2, $3, $4, $5, $6, NOW())
+                INSERT INTO org_risk_daily_metrics (org_id, date, scope_type, scope_id, realized_pnl, notional_traded, peak_realized_pnl, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $5, NOW())
                 ON CONFLICT (org_id, date, scope_type, scope_id)
                 DO UPDATE SET
                     realized_pnl = org_risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl,
                     notional_traded = org_risk_daily_metrics.notional_traded + EXCLUDED.notional_traded,
+                    peak_realized_pnl = GREATEST(
+                        COALESCE(org_risk_daily_metrics.peak_realized_pnl, org_risk_daily_metrics.realized_pnl),
+                        org_risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl
+                    ),
                     updated_at = NOW()
                 "#,
             )
@@ -506,6 +583,79 @@ impl RiskService {
         Ok(())
     }
 
+    /// Load the full cross-symbol correlation matrix from `symbol_correlations`.
+    /// The table is small (one row per actively-traded pair), so we read it whole
+    /// and let `CorrelationMatrix` apply the conservative ρ = 1.0 fallback for any
+    /// pair the worker hasn't computed yet.
+    pub async fn load_correlation_matrix(&self) -> Result<crate::risk::correlation::CorrelationMatrix> {
+        #[derive(FromRow)]
+        struct CorrRow {
+            symbol_a: String,
+            symbol_b: String,
+            correlation: f64,
+        }
+        let rows = sqlx::query_as::<_, CorrRow>(
+            "SELECT symbol_a, symbol_b, correlation FROM symbol_correlations",
+        )
+        .fetch_all(&self.pg_pool)
+        .await?;
+        let mut matrix = crate::risk::correlation::CorrelationMatrix::new();
+        for r in rows {
+            matrix.set(&r.symbol_a, &r.symbol_b, r.correlation);
+        }
+        Ok(matrix)
+    }
+
+    /// Upsert one pairwise correlation (stored order-independently, uppercased).
+    pub async fn upsert_correlation(
+        &self,
+        a: &str,
+        b: &str,
+        correlation: f64,
+        sample_size: i32,
+        window_label: &str,
+    ) -> Result<()> {
+        let (a, b) = (a.trim().to_ascii_uppercase(), b.trim().to_ascii_uppercase());
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        sqlx::query(
+            r#"
+            INSERT INTO symbol_correlations (symbol_a, symbol_b, correlation, sample_size, window_label, updated_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (symbol_a, symbol_b)
+            DO UPDATE SET correlation = EXCLUDED.correlation,
+                          sample_size = EXCLUDED.sample_size,
+                          window_label = EXCLUDED.window_label,
+                          updated_at = NOW()
+            "#,
+        )
+        .bind(lo)
+        .bind(hi)
+        .bind(correlation)
+        .bind(sample_size)
+        .bind(window_label)
+        .execute(&self.pg_pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Recompute the correlation matrix from per-symbol close series and persist
+    /// every computed pair. Returns how many pairs were written. Called by the
+    /// refresh worker; the closes come from the venue's recent klines.
+    pub async fn refresh_correlations(
+        &self,
+        closes_by_symbol: &std::collections::HashMap<String, Vec<f64>>,
+        window_label: &str,
+    ) -> Result<usize> {
+        let matrix = crate::risk::correlation::compute_correlation_matrix(closes_by_symbol);
+        let sample = closes_by_symbol.values().map(|c| c.len()).min().unwrap_or(0) as i32;
+        let mut written = 0;
+        for (a, b, rho) in matrix.entries() {
+            self.upsert_correlation(a, b, rho, sample, window_label).await?;
+            written += 1;
+        }
+        Ok(written)
+    }
+
     pub async fn upsert_limits(
         &self,
         user_id: Uuid,
@@ -519,8 +669,9 @@ impl RiskService {
                 user_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
+                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
             ON CONFLICT (user_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -534,6 +685,9 @@ impl RiskService {
                 is_paused = EXCLUDED.is_paused,
                 max_aggregate_notional = EXCLUDED.max_aggregate_notional,
                 max_symbol_notional = EXCLUDED.max_symbol_notional,
+                max_consecutive_losses = EXCLUDED.max_consecutive_losses,
+                max_daily_drawdown_pct = EXCLUDED.max_daily_drawdown_pct,
+                max_correlation_adjusted_notional = EXCLUDED.max_correlation_adjusted_notional,
                 updated_at = NOW()
             "#,
         )
@@ -551,6 +705,9 @@ impl RiskService {
         .bind(limits.is_paused)
         .bind(limits.max_aggregate_notional)
         .bind(limits.max_symbol_notional)
+        .bind(limits.max_consecutive_losses)
+        .bind(limits.max_daily_drawdown_pct)
+        .bind(limits.max_correlation_adjusted_notional)
         .execute(&self.pg_pool)
         .await?;
 
@@ -570,8 +727,9 @@ impl RiskService {
                 org_id, scope_type, scope_id,
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
+                kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
+                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
             ON CONFLICT (org_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -585,6 +743,9 @@ impl RiskService {
                 is_paused = EXCLUDED.is_paused,
                 max_aggregate_notional = EXCLUDED.max_aggregate_notional,
                 max_symbol_notional = EXCLUDED.max_symbol_notional,
+                max_consecutive_losses = EXCLUDED.max_consecutive_losses,
+                max_daily_drawdown_pct = EXCLUDED.max_daily_drawdown_pct,
+                max_correlation_adjusted_notional = EXCLUDED.max_correlation_adjusted_notional,
                 updated_at = NOW()
             "#,
         )
@@ -602,6 +763,9 @@ impl RiskService {
         .bind(limits.is_paused)
         .bind(limits.max_aggregate_notional)
         .bind(limits.max_symbol_notional)
+        .bind(limits.max_consecutive_losses)
+        .bind(limits.max_daily_drawdown_pct)
+        .bind(limits.max_correlation_adjusted_notional)
         .execute(&self.pg_pool)
         .await?;
 
@@ -689,7 +853,8 @@ impl RiskService {
             r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional
+                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
+                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional
             FROM risk_limits
             WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -713,6 +878,9 @@ impl RiskService {
                 is_paused: r.is_paused,
                 max_aggregate_notional: r.max_aggregate_notional,
                 max_symbol_notional: r.max_symbol_notional,
+                max_consecutive_losses: r.max_consecutive_losses,
+                max_daily_drawdown_pct: r.max_daily_drawdown_pct,
+                max_correlation_adjusted_notional: r.max_correlation_adjusted_notional,
             })
             .unwrap_or_default())
     }
@@ -722,7 +890,8 @@ impl RiskService {
             r#"
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
-                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional
+                   kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
+                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional
             FROM org_risk_limits
             WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -746,8 +915,78 @@ impl RiskService {
                 is_paused: r.is_paused,
                 max_aggregate_notional: r.max_aggregate_notional,
                 max_symbol_notional: r.max_symbol_notional,
+                max_consecutive_losses: r.max_consecutive_losses,
+                max_daily_drawdown_pct: r.max_daily_drawdown_pct,
+                max_correlation_adjusted_notional: r.max_correlation_adjusted_notional,
             })
             .unwrap_or_default())
+    }
+
+    /// Number of consecutive most-recent FILLED SELL closes with realized PnL
+    /// < 0 for a bot, read from `trading_history` (newest-first). Best-effort:
+    /// any read error yields 0 so a transient store hiccup never blocks a trade.
+    async fn recent_loss_streak(&self, bot_id: Uuid) -> Result<i32> {
+        use scylla::statement::Consistency;
+        use std::str::FromStr;
+        #[derive(scylla::DeserializeRow)]
+        struct Row {
+            order_type: String,
+            profit_loss: Option<String>,
+            timestamp: scylla::value::CqlTimestamp,
+            status: Option<String>,
+        }
+        let q = r#"SELECT order_type, profit_loss, timestamp, status FROM trading_history WHERE bot_id = ? LIMIT 200"#;
+        let mut rows: Vec<Row> = match self.cassandra.execute_typed(q, (bot_id,), Consistency::One).await {
+            Ok(r) => r,
+            Err(_) => return Ok(0),
+        };
+        // trading_history clusters newest-first, but sort defensively.
+        rows.sort_by(|a, b| b.timestamp.0.cmp(&a.timestamp.0));
+        let mut streak = 0;
+        for row in rows {
+            if crate::trading::trade_recording::is_failed_status(row.status.as_deref()) {
+                continue;
+            }
+            if !row.order_type.eq_ignore_ascii_case("SELL") {
+                continue;
+            }
+            let pnl = row.profit_loss.as_deref().and_then(|v| f64::from_str(v).ok()).unwrap_or(0.0);
+            if pnl < 0.0 {
+                streak += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(streak)
+    }
+
+    /// Today's (realized_pnl, peak_realized_pnl) for the give-back breaker.
+    async fn current_daily_peak(
+        &self,
+        user_id: Uuid,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> Result<Option<(Decimal, Decimal)>> {
+        let date = Utc::now().date_naive();
+        let row = sqlx::query_as::<_, RiskDailyPeakRow>(
+            r#"
+            SELECT realized_pnl, peak_realized_pnl
+            FROM risk_daily_metrics
+            WHERE user_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4
+            "#,
+        )
+        .bind(user_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+        Ok(row.map(|r| {
+            (
+                r.realized_pnl.unwrap_or(Decimal::ZERO),
+                r.peak_realized_pnl.unwrap_or(Decimal::ZERO),
+            )
+        }))
     }
 
     async fn current_daily_pnl(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<Option<Decimal>> {
@@ -947,6 +1186,11 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
     // every other notional cap in this module.
     let max_aggregate_notional = min_decimal(collect_decimals(limits, |l| l.max_aggregate_notional));
     let max_symbol_notional = min_decimal(collect_decimals(limits, |l| l.max_symbol_notional));
+    // Tightest scope wins: fewest allowed losses, smallest give-back tolerance.
+    let max_consecutive_losses = min_i32(collect_i32(limits, |l| l.max_consecutive_losses));
+    let max_daily_drawdown_pct = min_decimal(collect_decimals(limits, |l| l.max_daily_drawdown_pct));
+    let max_correlation_adjusted_notional =
+        min_decimal(collect_decimals(limits, |l| l.max_correlation_adjusted_notional));
 
     let kill_switch = limits.iter().any(|l| l.kill_switch.unwrap_or(false));
     let is_paused = limits.iter().any(|l| l.is_paused.unwrap_or(false));
@@ -964,6 +1208,9 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
         is_paused: Some(is_paused).filter(|v| *v),
         max_aggregate_notional,
         max_symbol_notional,
+        max_consecutive_losses,
+        max_daily_drawdown_pct,
+        max_correlation_adjusted_notional,
     }
 }
 
@@ -1062,6 +1309,23 @@ mod tests {
         };
         let merged = merge_limits(&[&org, &desk_overreach]);
         assert_eq!(merged.max_position_size, Some(dec(10)), "desk can't loosen org cap");
+    }
+
+    #[test]
+    fn merge_breaker_limits_take_tightest_scope() {
+        let org = RiskLimits {
+            max_consecutive_losses: Some(10),
+            max_daily_drawdown_pct: Some(Decimal::new(6, 1)), // 0.6
+            ..empty()
+        };
+        let bot = RiskLimits {
+            max_consecutive_losses: Some(3),                  // tighter
+            ..empty()
+        };
+        let merged = merge_limits(&[&org, &bot]);
+        assert_eq!(merged.max_consecutive_losses, Some(3), "fewest allowed losses wins");
+        // Only org set the give-back tolerance, so it carries through.
+        assert_eq!(merged.max_daily_drawdown_pct, Some(Decimal::new(6, 1)));
     }
 
     #[test]

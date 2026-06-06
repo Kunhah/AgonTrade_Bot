@@ -197,7 +197,7 @@ pub async fn create_walk_forward(
                 "error": "research_policy_violation",
                 "field": "walk_forward",
                 "tier": format!("{:?}", user.tier).to_lowercase(),
-                "message": "Walk-forward robustness analysis is available starting from Pro tier."
+                "message": "Walk-forward robustness analysis is temporarily unavailable for your account."
             })),
         )
             .into_response());

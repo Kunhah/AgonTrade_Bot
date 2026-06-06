@@ -78,6 +78,12 @@ fn main() -> Result<()> {
         senkou_span_b_period: 120,
         donchian_period: 20,
         adx_period: 14,
+        // Non-default multiplier so this parity run exercises the now-live
+        // bollinger_stddev knob (proves production == kernel with stddev != 2.0).
+        bollinger_stddev: 2.5,
+        // Exercise the opt-in Wilder RSI path (rsi_mode=1) so parity covers it.
+        rsi_period: 14,
+        rsi_mode: 1,
     };
 
     // ── Load klines, take the last `bars` ─────────────────────────────────
@@ -106,6 +112,7 @@ fn main() -> Result<()> {
         slippage_bps: 10.0,
         quantity_per_lot: quantity,
         max_lots_cap: 100_000, // effectively uncapped; production has no lot cap
+        allow_short: false,
     };
     let kern = run_segment(&opens, &highs, &lows, &closes, &volumes, 0, klines.len(), &cfg, &env);
 
@@ -168,7 +175,7 @@ fn diff_indicators(
         if cp_iter.peek().map_or(false, |&&cb| cb == bar) {
             cp_iter.next();
             // Stateless indicators (recompute from buffer) — safe at checkpoints.
-            let (p_bbu, p_bbl) = calc.calculate_bollinger_bands(cfg.bollinger_period as usize, 2.0)
+            let (p_bbu, p_bbl) = calc.calculate_bollinger_bands(cfg.bollinger_period as usize, cfg.bollinger_stddev)
                 .map(|(u, l, _)| (u.to_f64().unwrap_or(f64::NAN), l.to_f64().unwrap_or(f64::NAN))).unwrap_or((f64::NAN, f64::NAN));
             let p_vwap = calc.calculate_vwap().and_then(|d| d.to_f64()).unwrap_or(f64::NAN);
             let p_adx = calc.calculate_adx(cfg.adx_period as usize).and_then(|d| d.to_f64()).unwrap_or(f64::NAN);
@@ -229,6 +236,9 @@ fn build_production_runner(
     ic.candles_weight = 0.0; ic.ml_weight = 0.0; ic.mean_reversion_weight = 0.0;
     ic.strategy_mode = Some(mode.to_string());
     ic.buying_exponent = cfg.buying_exponent; // position-aware buy-pressure exponent
+    ic.bollinger_stddev = Some(cfg.bollinger_stddev);
+    ic.rsi_period = Some(cfg.rsi_period as usize);
+    ic.rsi_mode = if cfg.rsi_mode == 1 { Some("wilder".to_string()) } else { None };
     ic.regime_adx_threshold = Some(cfg.regime_adx_threshold);
     ic.adx_filter_min = if cfg.adx_filter_min > 0.0 { Some(cfg.adx_filter_min) } else { None };
     ic.adx_filter_max = if cfg.adx_filter_max > 0.0 { Some(cfg.adx_filter_max) } else { None };

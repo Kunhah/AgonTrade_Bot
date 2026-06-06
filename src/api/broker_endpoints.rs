@@ -143,6 +143,15 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                     "bybit".to_string(),
                     vec!["api_key".to_string(), "secret_key".to_string()],
                 ),
+                BrokerType::Bitget => (
+                    "Bitget (USDT-M perps)".to_string(),
+                    "bitget".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
                 BrokerType::GmxV2 => (
                     "GMX V2 (on-chain perps)".to_string(),
                     "gmx_v2".to_string(),

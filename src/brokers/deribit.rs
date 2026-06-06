@@ -72,6 +72,17 @@ impl DeribitBroker {
         broker
     }
 
+    /// Construct with explicit credentials and base URL — used when routing a
+    /// specific user's vault-stored keys to the selected venue (live/testnet).
+    pub fn with_credentials(client_id: String, client_secret: String, base_url: String) -> Self {
+        let mut broker = Self::with_base_url(base_url);
+        if !client_id.is_empty() && !client_secret.is_empty() {
+            broker.client_id = Some(client_id);
+            broker.client_secret = Some(client_secret);
+        }
+        broker
+    }
+
     /// `true` when live API credentials are configured (orders route to the
     /// real venue rather than being simulated).
     pub fn has_live_credentials(&self) -> bool {
@@ -184,6 +195,145 @@ impl DeribitBroker {
             .await
             .context("deribit chart_data parse failed")?;
         Ok(parsed.result.close)
+    }
+
+    /// Daily OHLC (open, high, low, close) for `underlying` over the last `days`
+    /// days, oldest first — for range-based realized-vol estimators (Parkinson,
+    /// Garman-Klass) that need the intrabar range.
+    pub async fn fetch_ohlc_history(
+        &self,
+        underlying: &str,
+        days: i64,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let instrument = Self::perp_instrument_name(underlying).ok_or_else(|| {
+            anyhow!("deribit: no perpetual mapping for underlying '{}'", underlying)
+        })?;
+        let end = Self::now_ms();
+        let start = end - days.max(1) * 86_400_000;
+        let url = format!("{}/public/get_tradingview_chart_data", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("instrument_name", instrument),
+                ("start_timestamp", &start.to_string()),
+                ("end_timestamp", &end.to_string()),
+                ("resolution", "1D"),
+            ])
+            .send()
+            .await
+            .context("deribit chart_data request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("deribit chart_data returned non-2xx: {}", resp.status()));
+        }
+        let parsed: JsonRpcResponse<RawChartData> = resp
+            .json()
+            .await
+            .context("deribit chart_data parse failed")?;
+        let r = parsed.result;
+        Ok((r.open, r.high, r.low, r.close))
+    }
+
+    /// DVOL daily closes over an explicit `[start_ms, end_ms]` window as
+    /// `(timestamp_ms, close_percent)` pairs. Deribit caps a single response at
+    /// ~1000 points, so paginate by walking `end_ms` backwards. Empty if no DVOL.
+    pub async fn fetch_dvol_range(
+        &self,
+        underlying: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<(i64, f64)>> {
+        if Self::dvol_index_name(underlying).is_none() {
+            return Ok(Vec::new());
+        }
+        let url = format!("{}/public/get_volatility_index_data", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("currency", underlying.to_ascii_uppercase().as_str()),
+                ("start_timestamp", &start_ms.to_string()),
+                ("end_timestamp", &end_ms.to_string()),
+                ("resolution", "1D"),
+            ])
+            .send()
+            .await
+            .context("deribit volatility_index_data(range) failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("deribit volatility_index_data(range) non-2xx: {}", resp.status()));
+        }
+        let parsed: JsonRpcResponse<RawVolIndex> = resp
+            .json()
+            .await
+            .context("deribit volatility_index_data(range) parse failed")?;
+        Ok(parsed
+            .result
+            .data
+            .into_iter()
+            .filter_map(|row| Some((*row.first()? as i64, *row.get(4)?)))
+            .collect())
+    }
+
+    /// Daily OHLC over an explicit `[start_ms, end_ms]` window as
+    /// `(timestamp_ms, open, high, low, close)` tuples (capped ~1000/req).
+    pub async fn fetch_ohlc_range(
+        &self,
+        underlying: &str,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<(i64, f64, f64, f64, f64)>> {
+        let instrument = Self::perp_instrument_name(underlying)
+            .ok_or_else(|| anyhow!("deribit: no perp mapping for '{}'", underlying))?;
+        let url = format!("{}/public/get_tradingview_chart_data", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[
+                ("instrument_name", instrument),
+                ("start_timestamp", &start_ms.to_string()),
+                ("end_timestamp", &end_ms.to_string()),
+                ("resolution", "1D"),
+            ])
+            .send()
+            .await
+            .context("deribit chart_data(range) failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("deribit chart_data(range) non-2xx: {}", resp.status()));
+        }
+        let parsed: JsonRpcResponse<RawChartData> = resp
+            .json()
+            .await
+            .context("deribit chart_data(range) parse failed")?;
+        let r = parsed.result;
+        let n = r.ticks.len().min(r.open.len()).min(r.high.len()).min(r.low.len()).min(r.close.len());
+        Ok((0..n)
+            .map(|i| (r.ticks[i] as i64, r.open[i], r.high[i], r.low[i], r.close[i]))
+            .collect())
+    }
+
+    /// Best bid / best ask for an instrument (from `/public/ticker`), for
+    /// pricing limit orders at the mid. Either side may be `None` if the book is
+    /// one-sided.
+    pub async fn fetch_best_bid_ask(
+        &self,
+        instrument_name: &str,
+    ) -> Result<(Option<f64>, Option<f64>)> {
+        let url = format!("{}/public/ticker", self.base_url);
+        let resp = self
+            .http
+            .get(&url)
+            .query(&[("instrument_name", instrument_name)])
+            .send()
+            .await
+            .context("deribit ticker(bbo) request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!("deribit ticker(bbo) non-2xx: {}", resp.status()));
+        }
+        let parsed: JsonRpcResponse<RawBbo> = resp
+            .json()
+            .await
+            .context("deribit ticker(bbo) parse failed")?;
+        Ok((parsed.result.best_bid_price, parsed.result.best_ask_price))
     }
 
     /// Authenticate via client-credentials and return a bearer access token.
@@ -355,7 +505,23 @@ struct RawVolIndex {
 }
 
 #[derive(Deserialize)]
+struct RawBbo {
+    #[serde(default)]
+    best_bid_price: Option<f64>,
+    #[serde(default)]
+    best_ask_price: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct RawChartData {
+    #[serde(default)]
+    ticks: Vec<f64>,
+    #[serde(default)]
+    open: Vec<f64>,
+    #[serde(default)]
+    high: Vec<f64>,
+    #[serde(default)]
+    low: Vec<f64>,
     #[serde(default)]
     close: Vec<f64>,
 }

@@ -35,6 +35,33 @@ use crate::brokers::traits::{BrokerType, OrderSide};
 use crate::database::cassandra::CassandraClient;
 use crate::database::cassandra_helpers::to_cassandra_decimal;
 
+/// What a recorded fill realized, so the caller can roll it into the daily
+/// risk metrics (`risk_daily_metrics`) that power the daily-loss / give-back
+/// circuit breakers. BUYs carry `realized_pnl = 0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TradeRecordOutcome {
+    pub realized_pnl: Decimal,
+    pub notional: Decimal,
+    pub is_sell: bool,
+    /// False when the fill was skipped (zero qty/price) and nothing was written.
+    pub recorded: bool,
+}
+
+/// `trading_history.status` values. A successful, confirmed fill is
+/// `FILLED`; a trade that was attempted but rejected/aborted before filling is
+/// `FAILED` (and carries an `error_message`). NULL (older rows) is treated as
+/// `FILLED` everywhere. Only `FAILED` rows are excluded from PnL / cost-basis /
+/// copy-trade mirroring — see [`is_failed_status`].
+pub const TRADE_STATUS_FILLED: &str = "FILLED";
+pub const TRADE_STATUS_FAILED: &str = "FAILED";
+
+/// True when a `trading_history.status` value marks a non-filled (failed)
+/// attempt. NULL / "FILLED" / anything else counts as a real fill so legacy
+/// rows and confirmed fills always flow through analytics unchanged.
+pub fn is_failed_status(status: Option<&str>) -> bool {
+    matches!(status, Some(s) if s.eq_ignore_ascii_case(TRADE_STATUS_FAILED))
+}
+
 /// `bot_performance_metrics` stores PnL columns as CQL `double` (see the
 /// CREATE TABLE in `database::cassandra`), so read/write them as `f64` — this
 /// matches the detail-endpoint reader in `api::trading_bots`.
@@ -53,7 +80,7 @@ async fn load_open_cost_basis_lots(
     bot_id: Uuid,
 ) -> Result<Vec<CostBasisLot>> {
     let query = r#"
-        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost
+        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost, status
         FROM trading_history
         WHERE bot_id = ? LIMIT ?
     "#;
@@ -81,10 +108,24 @@ pub async fn record_bot_trade(
     explicit_fee_cost: Option<Decimal>,
     explicit_network_cost: Option<Decimal>,
     chain_hint: Option<&str>,
-) -> Result<()> {
+) -> Result<TradeRecordOutcome> {
     if filled_quantity <= Decimal::ZERO || executed_price <= Decimal::ZERO {
-        return Ok(());
+        tracing::warn!(
+            %bot_id,
+            side = ?side,
+            %filled_quantity,
+            %executed_price,
+            "record_bot_trade: SKIPPED — filled_quantity or executed_price is zero/negative, no trading_history row will be written"
+        );
+        return Ok(TradeRecordOutcome::default());
     }
+    tracing::info!(
+        %bot_id,
+        side = ?side,
+        %filled_quantity,
+        %executed_price,
+        "record_bot_trade: writing fill to trading_history"
+    );
 
     let total_amount = filled_quantity * executed_price;
     let execution_fee_cost = fee_cost_for_trade(
@@ -119,8 +160,8 @@ pub async fn record_bot_trade(
     };
 
     let insert_q = r#"
-        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#;
     cassandra
         .execute_rows(
@@ -137,11 +178,22 @@ pub async fn record_bot_trade(
                 to_cassandra_decimal(&quoted_price.unwrap_or(executed_price))?,
                 to_cassandra_decimal(&execution_fee_cost)?,
                 to_cassandra_decimal(&network_cost)?,
+                TRADE_STATUS_FILLED,
             ),
             Consistency::Quorum,
         )
         .await
         .map_err(|e| anyhow!("insert trading_history: {e}"))?;
+
+    tracing::info!(
+        %bot_id,
+        order_type,
+        quantity = %filled_quantity,
+        price = %executed_price,
+        total_amount = %total_amount,
+        profit_loss = %profit_loss,
+        "record_bot_trade: trading_history INSERT succeeded ✅"
+    );
 
     if is_sell {
         let win = if profit_loss > Decimal::ZERO { 1_i64 } else { 0_i64 };
@@ -194,6 +246,112 @@ pub async fn record_bot_trade(
             .await
             .map_err(|e| anyhow!("update counters: {e}"))?;
     }
+
+    Ok(TradeRecordOutcome {
+        realized_pnl: profit_loss,
+        notional: total_amount,
+        is_sell,
+        recorded: true,
+    })
+}
+
+/// Best-effort: roll a confirmed fill's realized PnL + notional into the daily
+/// risk metrics (`risk_daily_metrics`) at both user and bot scope, so the
+/// daily-loss and give-back circuit breakers see autonomous engine trades (the
+/// engine path previously never called `record_daily_trade`, leaving those
+/// breakers blind to engine bots). Logs and swallows errors.
+pub async fn record_daily_metrics_best_effort(
+    cassandra: std::sync::Arc<CassandraClient>,
+    org_id: Option<Uuid>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    outcome: &TradeRecordOutcome,
+) {
+    if !outcome.recorded {
+        return;
+    }
+    let service = crate::risk::RiskService::new(cassandra);
+    for (scope_type, scope_id) in [("user", user_id), ("bot", bot_id)] {
+        if let Err(err) = service
+            .record_daily_trade(org_id, user_id, scope_type, scope_id, outcome.notional, outcome.realized_pnl)
+            .await
+        {
+            tracing::warn!(
+                %bot_id, scope_type, error = ?err,
+                "record_daily_metrics_best_effort: failed to update risk_daily_metrics — daily-loss/give-back breakers may undercount this fill"
+            );
+        }
+    }
+}
+
+/// Record a trade that was *attempted but did not fill* — e.g. the broker
+/// (Binance testnet, etc.) rejected the order, a risk gate denied it, or the
+/// order never settled. The user explicitly wants these visible in the
+/// dashboard history with the failure reason instead of silently vanishing.
+///
+/// Writes a `status = 'FAILED'` row into `trading_history` carrying the
+/// `error_message`, but deliberately does NOT touch `bot_performance_counters`
+/// / `bot_performance_metrics`: a failed attempt is not a real trade, so it
+/// must not move win-rate or PnL. Every analytical reader (cost basis, ML
+/// feedback, copy-trade mirroring) filters these rows out via
+/// [`is_failed_status`]; only the history/reports display surfaces them.
+///
+/// Best-effort like [`record_bot_trade`]: callers log and continue on error so
+/// a recording hiccup never masks the original trade failure.
+pub async fn record_failed_trade(
+    cassandra: &CassandraClient,
+    bot_id: Uuid,
+    side: OrderSide,
+    attempted_quantity: Decimal,
+    attempted_price: Decimal,
+    error_message: &str,
+) -> Result<()> {
+    let order_type = if matches!(side, OrderSide::Sell) {
+        "SELL"
+    } else {
+        "BUY"
+    };
+    // attempted_price may be ZERO when the failure happened before we priced
+    // the market (e.g. market-data fetch failed). total_amount follows it.
+    let total_amount = attempted_quantity.max(Decimal::ZERO) * attempted_price.max(Decimal::ZERO);
+    // Cassandra rejects an empty string less gracefully than a trimmed one;
+    // also cap the reason so a giant broker payload can't bloat the row.
+    let reason: String = error_message.chars().take(900).collect();
+
+    tracing::warn!(
+        %bot_id,
+        side = ?side,
+        %attempted_quantity,
+        %attempted_price,
+        reason = %reason,
+        "record_failed_trade: writing FAILED attempt to trading_history so it shows in dashboard history"
+    );
+
+    cassandra
+        .execute_rows(
+            r#"
+            INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status, error_message)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+            (
+                bot_id,
+                CqlTimestamp(Utc::now().timestamp_millis()),
+                Uuid::new_v4(),
+                order_type,
+                to_cassandra_decimal(&attempted_quantity)?,
+                to_cassandra_decimal(&attempted_price)?,
+                to_cassandra_decimal(&total_amount)?,
+                to_cassandra_decimal(&Decimal::ZERO)?,
+                to_cassandra_decimal(&attempted_price)?,
+                to_cassandra_decimal(&Decimal::ZERO)?,
+                to_cassandra_decimal(&Decimal::ZERO)?,
+                TRADE_STATUS_FAILED,
+                reason.as_str(),
+            ),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|e| anyhow!("insert failed trading_history: {e}"))?;
 
     Ok(())
 }

@@ -29,6 +29,16 @@ pub struct RiskLimitUpsertRequest {
     pub max_aggregate_notional: Option<rust_decimal::Decimal>,
     #[serde(default)]
     pub max_symbol_notional: Option<rust_decimal::Decimal>,
+    /// Auto circuit breaker: trip after this many consecutive losing closes.
+    #[serde(default)]
+    pub max_consecutive_losses: Option<i32>,
+    /// Auto circuit breaker: trip on this fractional give-back (0..1) from the
+    /// day's intraday peak realized PnL.
+    #[serde(default)]
+    pub max_daily_drawdown_pct: Option<rust_decimal::Decimal>,
+    /// Cap on variance-based effective exposure across correlated positions.
+    #[serde(default)]
+    pub max_correlation_adjusted_notional: Option<rust_decimal::Decimal>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +72,9 @@ pub async fn upsert_risk_limits(
         is_paused: request.is_paused,
         max_aggregate_notional: request.max_aggregate_notional,
         max_symbol_notional: request.max_symbol_notional,
+        max_consecutive_losses: request.max_consecutive_losses,
+        max_daily_drawdown_pct: request.max_daily_drawdown_pct,
+        max_correlation_adjusted_notional: request.max_correlation_adjusted_notional,
     };
 
     if let Some(org_id) = request.org_id {

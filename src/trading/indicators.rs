@@ -2,6 +2,110 @@ use rust_decimal::{Decimal, prelude::{FromPrimitive, ToPrimitive}};
 use std::str::FromStr;
 use std::collections::{HashMap, VecDeque};
 
+/// Wilder's ADX core. `n` consecutive bars accessed via the `high`/`low`/`close`
+/// closures (index 0 = oldest, n-1 = newest). Shared by
+/// `TechnicalIndicatorCalculator::calculate_adx` and the walk-forward kernel so
+/// the production signal and the CPU reference port use byte-identical f64
+/// math; `regime::compute_adx_wilder` and the CUDA kernel mirror this loop.
+/// Returns None until `n >= 2*period+1` (Wilder warm-up).
+pub(crate) fn adx_wilder_f64(
+    high: impl Fn(usize) -> f64,
+    low: impl Fn(usize) -> f64,
+    close: impl Fn(usize) -> f64,
+    n: usize,
+    period: usize,
+) -> Option<f64> {
+    if period == 0 || n < period * 2 + 1 {
+        return None;
+    }
+    let pf = period as f64;
+    let mut tr_smooth = 0.0f64;
+    let mut plus_dm_smooth = 0.0f64;
+    let mut minus_dm_smooth = 0.0f64;
+    let mut dx_values: Vec<f64> = Vec::with_capacity(n);
+    for i in 1..n {
+        let (high_i, low_i, prev_high, prev_low, prev_close) =
+            (high(i), low(i), high(i - 1), low(i - 1), close(i - 1));
+        let tr = (high_i - low_i)
+            .max((high_i - prev_close).abs())
+            .max((low_i - prev_close).abs());
+        let up_move = high_i - prev_high;
+        let down_move = prev_low - low_i;
+        let plus_dm = if up_move > down_move && up_move > 0.0 { up_move } else { 0.0 };
+        let minus_dm = if down_move > up_move && down_move > 0.0 { down_move } else { 0.0 };
+        if i <= period {
+            tr_smooth += tr;
+            plus_dm_smooth += plus_dm;
+            minus_dm_smooth += minus_dm;
+        } else {
+            tr_smooth = tr_smooth - (tr_smooth / pf) + tr;
+            plus_dm_smooth = plus_dm_smooth - (plus_dm_smooth / pf) + plus_dm;
+            minus_dm_smooth = minus_dm_smooth - (minus_dm_smooth / pf) + minus_dm;
+            if tr_smooth > 0.0 {
+                let plus_di = 100.0 * plus_dm_smooth / tr_smooth;
+                let minus_di = 100.0 * minus_dm_smooth / tr_smooth;
+                let di_sum = plus_di + minus_di;
+                let dx = if di_sum > 0.0 {
+                    100.0 * (plus_di - minus_di).abs() / di_sum
+                } else {
+                    0.0
+                };
+                dx_values.push(dx);
+            }
+        }
+    }
+    if dx_values.is_empty() {
+        return None;
+    }
+    let take_n = dx_values.len().min(period);
+    Some(dx_values.iter().rev().take(take_n).sum::<f64>() / take_n as f64)
+}
+
+/// Standard Wilder RSI of period `period` over `n` consecutive closes accessed
+/// via the `close` closure (index 0 = oldest). Seeds the first `period` changes
+/// with a simple average, then applies Wilder's recurrence forward to the last
+/// bar. Shared by `TechnicalIndicatorCalculator::calculate_rsi_wilder` and the
+/// walk-forward kernel so production and the CPU port use identical f64 math.
+/// Returns None until `n >= period+1`.
+///
+/// This is the OPT-IN alternative to the legacy full-buffer RSI
+/// (`calculate_rsi`), which discards its period and simple-averages the whole
+/// buffer — and which, with the production `max_history = ema_long.max(50)`
+/// buffer bound, never satisfies its own `buffer >= ema_long+1` gate for the
+/// searched ema_long range, so it effectively never fires. Wilder mode with a
+/// small `rsi_period` actually activates the indicator.
+pub(crate) fn rsi_wilder_f64(
+    close: impl Fn(usize) -> f64,
+    n: usize,
+    period: usize,
+) -> Option<f64> {
+    if period == 0 || n < period + 1 {
+        return None;
+    }
+    let pf = period as f64;
+    let mut avg_gain = 0.0f64;
+    let mut avg_loss = 0.0f64;
+    // Seed: simple average of the first `period` changes (i = 1..=period).
+    for i in 1..=period {
+        let ch = close(i) - close(i - 1);
+        if ch > 0.0 { avg_gain += ch; } else { avg_loss += -ch; }
+    }
+    avg_gain /= pf;
+    avg_loss /= pf;
+    // Wilder smoothing forward through the remaining bars.
+    for i in (period + 1)..n {
+        let ch = close(i) - close(i - 1);
+        let (g, l) = if ch > 0.0 { (ch, 0.0) } else { (0.0, -ch) };
+        avg_gain = (avg_gain * (pf - 1.0) + g) / pf;
+        avg_loss = (avg_loss * (pf - 1.0) + l) / pf;
+    }
+    if avg_loss == 0.0 {
+        return Some(100.0);
+    }
+    let rs = avg_gain / avg_loss;
+    Some(100.0 - 100.0 / (1.0 + rs))
+}
+
 #[derive(Debug, Clone)]
 pub struct Bands {
     pub upper: Decimal,
@@ -281,6 +385,19 @@ impl TechnicalIndicatorCalculator {
         }
 
         Some(rsi)
+    }
+
+    /// Standard Wilder RSI of length `period` over the bounded price buffer.
+    /// Opt-in alternative to the legacy full-buffer `calculate_rsi` (selected
+    /// via `indicator_config.rsi_mode = "wilder"`). Computed in f64 to stay
+    /// bit-parity with the walk-forward kernel; see `rsi_wilder_f64`.
+    pub fn calculate_rsi_wilder(&self, period: usize) -> Option<Decimal> {
+        let n = self.prices.len();
+        if period == 0 || n < period + 1 {
+            return None;
+        }
+        let rsi = rsi_wilder_f64(|i| self.prices[i].to_f64().unwrap_or(0.0), n, period)?;
+        Decimal::from_f64(rsi)
     }
 
     pub fn calculate_bollinger_bands(&self, period: usize, std_dev: f64) -> Option<(Decimal, Decimal, Decimal)> {
@@ -711,44 +828,33 @@ impl TechnicalIndicatorCalculator {
         Decimal::from_f64((range / std_dev).ln() / (window.len() as f64).ln())
     }
 
+    /// Wilder's ADX over the bounded price/high/low buffer.
+    ///
+    /// CHANGED 2026-06-04: was a single-window *instantaneous DX* (no Wilder
+    /// smoothing, no DX→ADX averaging) that returned a noisy estimator
+    /// mislabeled "ADX". It now uses the SAME Wilder smoothing as
+    /// `regime::compute_adx_wilder`, so the signal path's adaptive trend/
+    /// mean-reversion blend and the regime classifier finally agree on one
+    /// definition. Computed in f64 (not Decimal) to stay bit-parity with the
+    /// walk-forward kernel, which is also f64. Returns None until the buffer
+    /// holds at least `2*period+1` bars (Wilder's warm-up).
     pub fn calculate_adx(&self, period: usize) -> Option<Decimal> {
-        if self.highs.len() < period + 1 || self.lows.len() < period + 1 || self.prices.len() < period + 1 {
+        let n = self.highs.len();
+        if period == 0
+            || n < period * 2 + 1
+            || self.lows.len() < n
+            || self.prices.len() < n
+        {
             return None;
         }
-        let mut tr_list = Vec::new();
-        let mut plus_dm_list = Vec::new();
-        let mut minus_dm_list = Vec::new();
-
-        for i in 1..=period {
-            let h1 = self.highs.get(self.highs.len() - i)?;
-            let l1 = self.lows.get(self.lows.len() - i)?;
-            let h0 = self.highs.get(self.highs.len() - i - 1)?;
-            let l0 = self.lows.get(self.lows.len() - i - 1)?;
-            let c0 = self.prices.get(self.prices.len() - i - 1)?;
-
-            let tr = (*h1 - *l1)
-                .max((*h1 - *c0).abs())
-                .max((*l1 - *c0).abs());
-            tr_list.push(tr);
-
-            let up_move = *h1 - *h0;
-            let down_move = *l0 - *l1;
-            plus_dm_list.push(if up_move > down_move && up_move > Decimal::ZERO { up_move } else { Decimal::ZERO });
-            minus_dm_list.push(if down_move > up_move && down_move > Decimal::ZERO { down_move } else { Decimal::ZERO });
-        }
-
-        let atr = tr_list.iter().sum::<Decimal>() / Decimal::from(period);
-        if atr == Decimal::ZERO {
-            return None;
-        }
-        let plus_di = (plus_dm_list.iter().sum::<Decimal>() / atr) * Decimal::from(100);
-        let minus_di = (minus_dm_list.iter().sum::<Decimal>() / atr) * Decimal::from(100);
-        let di_diff = (plus_di - minus_di).abs();
-        let di_sum = plus_di + minus_di;
-        if di_sum == Decimal::ZERO {
-            return None;
-        }
-        Some((di_diff / di_sum) * Decimal::from(100))
+        let adx = adx_wilder_f64(
+            |i| self.highs[i].to_f64().unwrap_or(0.0),
+            |i| self.lows[i].to_f64().unwrap_or(0.0),
+            |i| self.prices[i].to_f64().unwrap_or(0.0),
+            n,
+            period,
+        )?;
+        Decimal::from_f64(adx)
     }
 
     pub fn calculate_parabolic_sar(&self, accel: f64, accel_max: f64) -> Option<Decimal> {

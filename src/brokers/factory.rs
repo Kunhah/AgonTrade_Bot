@@ -3,6 +3,7 @@ use crate::brokers::{
     binance_spot::BinanceSpotBroker,
     binance_futures::BinanceFuturesBroker,
     bybit::BybitBroker,
+    bitget::BitgetBroker,
     coinbase::CoinbaseBroker,
     onchain::OnChainConfig,
     kraken::KrakenBroker,
@@ -96,6 +97,11 @@ impl BrokerFactory {
                     Arc::new(BybitBroker::new(config.api_key, config.secret_key))
                 }
             },
+            BrokerType::Bitget => {
+                let passphrase = config.passphrase
+                    .ok_or("Passphrase required for Bitget")?;
+                Arc::new(BitgetBroker::new(config.api_key, config.secret_key, passphrase))
+            },
             BrokerType::GmxV2 => {
                 let chain_id = config.gmx_chain_id.unwrap_or(42161);
                 Arc::new(GmxV2Broker::new(chain_id))
@@ -138,6 +144,7 @@ impl BrokerFactory {
             BrokerType::MEXC,
             BrokerType::OKX,
             BrokerType::Bybit,
+            BrokerType::Bitget,
             BrokerType::OnChain,
             BrokerType::PancakeSwap,
             BrokerType::SushiSwap,
@@ -152,6 +159,7 @@ impl BrokerFactory {
             BrokerType::BinanceFutures
                 | BrokerType::KrakenFutures
                 | BrokerType::Bybit
+                | BrokerType::Bitget
                 | BrokerType::GmxV2
         )
     }
@@ -167,6 +175,7 @@ impl BrokerFactory {
             BrokerType::BinanceFutures => Some((1, 125)), // Min: 1x, Max: 125x
             BrokerType::KrakenFutures => Some((1, 50)),   // Min: 1x, Max: 50x
             BrokerType::Bybit => Some((1, 100)),          // Bybit perp linear: 1x – 100x
+            BrokerType::Bitget => Some((1, 125)),         // Bitget USDT-M perp: 1x – 125x
             BrokerType::GmxV2 => Some((1, 50)),           // GMX V2 caps vary per market; 50x is the practical ceiling
             _ => None, // Spot trading doesn't support leverage
         }
@@ -210,7 +219,7 @@ impl BrokerFactory {
                 
                 if matches!(
                     config.broker_type,
-                    BrokerType::Coinbase | BrokerType::KuCoin | BrokerType::OKX
+                    BrokerType::Coinbase | BrokerType::KuCoin | BrokerType::OKX | BrokerType::Bitget
                 ) {
                     if config.passphrase.is_none() || config.passphrase.as_ref().unwrap().is_empty() {
                         return Err("Passphrase is required for this broker".to_string());

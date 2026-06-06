@@ -1,5 +1,6 @@
 pub mod binance_futures;
 pub mod binance_spot;
+pub mod bitget;
 pub mod bybit;
 pub mod coinbase;
 pub mod coinex;
@@ -23,6 +24,7 @@ pub mod websocket_manager;
 
 pub use binance_futures::BinanceFuturesBroker as BinanceFutures;
 pub use binance_spot::BinanceSpotBroker as BinanceSpot;
+pub use bitget::BitgetBroker as Bitget;
 pub use bybit::BybitBroker as Bybit;
 pub use coinbase::CoinbaseBroker as CoinbasePro;
 pub use coinex::CoinExBroker as CoinEx;

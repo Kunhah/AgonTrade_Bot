@@ -154,7 +154,7 @@ async fn process_trade_execution_event(
     let side = parse_order_side(&request.side);
 
     publish_order_requested(event_bus, &envelope, user_id, &request).await;
-    match execute_market_order(context.cassandra.as_ref(), user_id, request.bot_id, side, quantity).await {
+    match execute_market_order(&context.cassandra, user_id, request.bot_id, side, quantity).await {
         Ok(execution) => {
             publish_order_executed(event_bus, &envelope, user_id, &request, &execution).await;
             match request.source_type.as_str() {

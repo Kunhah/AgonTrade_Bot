@@ -223,11 +223,46 @@ impl CassandraClient {
                 quoted_price decimal,
                 execution_fee_cost decimal,
                 network_cost decimal,
-                
+                status text,
+                error_message text,
+
                 PRIMARY KEY (bot_id, timestamp, trade_id)
             ) WITH CLUSTERING ORDER BY (timestamp DESC, trade_id ASC)
               AND comment = 'Time-series trading history for analytical queries'
               AND default_time_to_live = 7776000
+            "#,
+            // Options order log — append-only fills per user (time-series).
+            r#"
+            CREATE TABLE IF NOT EXISTS option_orders (
+                user_id text,
+                timestamp timestamp,
+                order_id text,
+                instrument_name text,
+                underlying text,
+                side text,
+                quantity decimal,
+                price decimal,
+                paper boolean,
+                strategy text,
+
+                PRIMARY KEY (user_id, timestamp, order_id)
+            ) WITH CLUSTERING ORDER BY (timestamp DESC, order_id ASC)
+              AND comment = 'Time-series options fills per user'
+            "#,
+            // Options net positions — average-cost accounting per user+instrument.
+            r#"
+            CREATE TABLE IF NOT EXISTS option_positions (
+                user_id text,
+                instrument_name text,
+                underlying text,
+                net_quantity decimal,
+                avg_entry_price decimal,
+                realized_pnl decimal,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, instrument_name)
+            ) WITH CLUSTERING ORDER BY (instrument_name ASC)
+              AND comment = 'Net options positions with realized PnL, average-cost basis'
             "#,
             r#"
             CREATE TABLE IF NOT EXISTS bot_performance_counters (
@@ -890,6 +925,88 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (leader_id ASC)
               AND comment = 'Featured leader strategy backtest + Monte Carlo metrics, recomputed periodically'
             "#,
+            // Real copy-trading: ranked cache of exchange lead traders
+            // (OKX / Bitget / etc), refreshed by the copy_leaderboard_ingestor
+            // worker. Partitioned by exchange so the leaders endpoint reads one
+            // partition and sorts in-app.
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_traders (
+                exchange text,
+                leader_uid text,
+                display_name text,
+                instrument_type text,
+                roi_pct double,
+                pnl_usd double,
+                win_rate_pct double,
+                aum_usd double,
+                followers int,
+                trade_days int,
+                max_drawdown_pct double,
+                symbols text,
+                profile_url text,
+                raw text,
+                rank int,
+                snapshot_at timestamp,
+                PRIMARY KEY (exchange, leader_uid)
+            ) WITH comment = 'Ranked cache of exchange lead traders for real copy trading'
+            "#,
+            // Latest open-position snapshot per followed leader, used by the
+            // mirror engine to diff against the previous snapshot and derive
+            // deltas. One row per (exchange, leader) + symbol.
+            r#"
+            CREATE TABLE IF NOT EXISTS lead_trader_positions (
+                exchange text,
+                leader_uid text,
+                symbol text,
+                pos_side text,
+                size decimal,
+                entry_price decimal,
+                mark_price decimal,
+                leverage int,
+                updated_at timestamp,
+                PRIMARY KEY ((exchange, leader_uid), symbol)
+            ) WITH comment = 'Latest open positions per followed lead trader (mirror-engine diff source)'
+            "#,
+            // A user's subscription to a real exchange lead trader. The mirror
+            // engine replays the leader's position deltas into the user's own
+            // account via their Vault credential, scaled + capped per these
+            // settings. Starts in simulation_mode by default.
+            r#"
+            CREATE TABLE IF NOT EXISTS copy_subscriptions (
+                user_id uuid,
+                sub_id uuid,
+                exchange text,
+                leader_uid text,
+                leader_name text,
+                follower_credential_id uuid,
+                follower_broker text,
+
+                -- Sizing + risk caps
+                copy_mode text,
+                allocation decimal,
+                max_notional_per_trade decimal,
+                max_open_positions int,
+                leverage_cap int,
+                include_symbols text,
+                exclude_symbols text,
+
+                simulation_mode boolean,
+                is_active boolean,
+
+                -- Statistics
+                total_mirrored int,
+                successful_mirrors int,
+                failed_mirrors int,
+                total_profit_loss decimal,
+                last_mirrored_at timestamp,
+                last_leader_event_at timestamp,
+
+                created_at timestamp,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, sub_id)
+            ) WITH comment = 'User subscriptions to real exchange lead traders (real copy trading)'
+            "#,
         ];
 
         for query in schema_queries {
@@ -958,6 +1075,13 @@ impl CassandraClient {
             ("quoted_price", "decimal"),
             ("execution_fee_cost", "decimal"),
             ("network_cost", "decimal"),
+            // status: 'FILLED' for confirmed fills, 'FAILED' for rejected/aborted
+            // attempts. error_message: the broker/risk rejection reason on a
+            // FAILED row so the dashboard can show *why* a trade didn't go through.
+            // Older rows predate these columns and read back as NULL → treated as
+            // a successful fill by every reader (see status filtering helpers).
+            ("status", "text"),
+            ("error_message", "text"),
         ] {
             let alter = format!("ALTER TABLE trading_history ADD {} {}", column_name, cql_type);
             if let Err(err) = self.session.query_unpaged(alter, &[]).await {

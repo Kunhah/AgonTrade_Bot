@@ -75,6 +75,109 @@ pub async fn fetch_funding_history(symbol: &str, limit: u32) -> Result<Vec<Fundi
     Ok(points)
 }
 
+/// Fetch every funding settlement for `symbol` in `[start_ms, end_ms]`,
+/// paginating forward over Binance's 1000-event page cap. Binance funding
+/// history reaches back to contract inception, so this covers multi-year
+/// backtest windows (one page ≈ 333 days of 8h funding). Pages are stitched by
+/// advancing `startTime` past the last event seen; the loop ends when a page is
+/// short, empty, or stops advancing. Returns ascending, de-duplicated points
+/// clipped to the requested range. This is the source the funding backfill
+/// tooling writes to CSV so the per-fold IC screen sees funding in every fold.
+pub async fn fetch_funding_range(
+    symbol: &str,
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<FundingPoint>> {
+    if end_ms < start_ms {
+        return Ok(Vec::new());
+    }
+    let client = build_client()?;
+    let mut out: Vec<FundingPoint> = Vec::new();
+    let mut cursor = start_ms;
+    // Page cap so a misbehaving endpoint can't loop forever. 60 pages ≈ 54 years
+    // of 8h funding — far beyond any real window.
+    for _ in 0..60 {
+        let resp = client
+            .get(FUNDING_URL)
+            .query(&[
+                ("symbol", symbol),
+                ("startTime", &cursor.to_string()),
+                ("endTime", &end_ms.to_string()),
+                ("limit", &MAX_LIMIT.to_string()),
+            ])
+            .send()
+            .await
+            .context("binance funding range request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "binance funding range returned non-2xx: {}",
+                resp.status()
+            ));
+        }
+        let raw: Vec<RawBinanceFunding> = resp
+            .json()
+            .await
+            .context("binance funding range response parse failed")?;
+        if raw.is_empty() {
+            break;
+        }
+        let page_len = raw.len();
+        let last_time = raw.iter().map(|r| r.funding_time).max().unwrap_or(cursor);
+        for row in raw {
+            if let Ok(rate) = row.funding_rate.parse::<f64>() {
+                out.push(FundingPoint { time_ms: row.funding_time, rate });
+            }
+        }
+        // Short page (reached the end) or no forward progress → stop.
+        if page_len < MAX_LIMIT as usize || last_time <= cursor {
+            break;
+        }
+        cursor = last_time + 1;
+    }
+    out.sort_by_key(|p| p.time_ms);
+    out.dedup_by_key(|p| p.time_ms);
+    out.retain(|p| p.time_ms >= start_ms && p.time_ms <= end_ms);
+    Ok(out)
+}
+
+/// Load full funding history from the on-disk CSV at
+/// `{data_dir}/{symbol}/funding/{symbol}-funding.csv`. The file is the
+/// `fundingTime_ms,fundingRate` two-column form written by the backfill tooling
+/// and spans the whole candle history (vs. the live endpoint's ~1000-event tail),
+/// which is what the per-fold IC screen needs to see funding in every fold.
+///
+/// A leading non-numeric header row is tolerated and skipped. Returns the points
+/// sorted ascending by time. Errors only on a genuinely unreadable file; an empty
+/// or header-only file yields an empty vec so callers can fall back to the live
+/// endpoint.
+pub fn load_funding_csv(data_dir: &str, symbol: &str) -> Result<Vec<FundingPoint>> {
+    use std::path::Path;
+    let path = Path::new(data_dir)
+        .join(symbol)
+        .join("funding")
+        .join(format!("{symbol}-funding.csv"));
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading funding csv {}", path.display()))?;
+    let mut points: Vec<FundingPoint> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let (Some(t), Some(r)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        // Header row (or any non-numeric line) is skipped silently.
+        let (Ok(time_ms), Ok(rate)) = (t.trim().parse::<i64>(), r.trim().parse::<f64>()) else {
+            continue;
+        };
+        points.push(FundingPoint { time_ms, rate });
+    }
+    points.sort_by_key(|p| p.time_ms);
+    Ok(points)
+}
+
 /// Total funding earned by being short the perp over `points` settlements,
 /// expressed as a fraction of notional. Positive means shorts profited
 /// (longs paid them). Each event contributes `rate * hedge_ratio`.

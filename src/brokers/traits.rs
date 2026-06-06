@@ -243,6 +243,7 @@ pub enum BrokerType {
     MEXC,
     OKX,
     Bybit,
+    Bitget,
     PancakeSwap,
     SushiSwap,
     OnChain,

@@ -107,7 +107,7 @@ use crate::models::PositionSizingMode;
 use crate::models::trading_bot::IndicatorConfig;
 use crate::trading::vol_targeting;
 use crate::observability::OrderLifecycleService;
-use crate::risk::{check_aggregate_exposure, RiskDecision, RiskService};
+use crate::risk::{check_aggregate_exposure, check_correlation_adjusted_exposure, RiskDecision, RiskService};
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
 
@@ -230,6 +230,28 @@ fn fixed_quantity(bot: &BotExecRow) -> Result<Decimal> {
     dec_opt(bot.quantity.clone())?
         .filter(|value| *value > Decimal::ZERO)
         .ok_or_else(|| anyhow!("Bot quantity is not configured"))
+}
+
+/// Optional hard cap (quote currency) on the equity base a dynamic sizer may
+/// use, read from `indicator_config.sizing_equity_cap_usd`. The Fund tier sets
+/// this to each client's `allocation_target_usd` so a bot sizes to the AUM the
+/// manager allocated, not the client's whole wallet. `None` → uncapped.
+fn sizing_equity_cap(bot: &BotExecRow) -> Option<Decimal> {
+    bot.indicator_config
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<IndicatorConfig>(s).ok())
+        .and_then(|c| c.sizing_equity_cap_usd)
+        .filter(|c| *c > Decimal::ZERO)
+}
+
+/// Clamp a wallet-collateral figure to the AUM cap, if any. We size against
+/// `min(actual_collateral, cap)`: never deploy more than allocated, but if the
+/// wallet holds less than the allocation, only what's actually there is usable.
+fn cap_collateral(collateral: Decimal, cap: Option<Decimal>) -> Decimal {
+    match cap {
+        Some(c) => collateral.min(c),
+        None => collateral,
+    }
 }
 
 fn is_spot_broker(broker_type: BrokerType) -> bool {
@@ -365,6 +387,8 @@ async fn vol_targeted_size(
 
     let equity_dec = choose_collateral_balance(balances, quote_asset)
         .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+    // AUM cap: size against the allocated capital, not the whole wallet.
+    let equity_dec = cap_collateral(equity_dec, sizing_equity_cap(bot));
     let equity = equity_dec.to_string().parse::<f64>().unwrap_or(0.0);
     let price_f = price.to_string().parse::<f64>().unwrap_or(0.0);
     let lev_f = leverage.to_string().parse::<f64>().unwrap_or(1.0).max(1.0);
@@ -430,6 +454,8 @@ async fn compute_bot_order_quantity(
         .map_err(|e| anyhow!("Failed to load balances for dynamic sizing: {}", e))?;
     let (base_asset, quote_asset) = split_symbol_assets(&bot.symbol);
     let leverage = Decimal::from(bot.leverage.unwrap_or(1).max(1));
+    // AUM cap (Fund tier): limit the collateral base to allocated capital.
+    let equity_cap = sizing_equity_cap(bot);
 
     let computed = match mode {
         PositionSizingMode::FixedQuantity => fixed_quantity(bot)?,
@@ -442,6 +468,7 @@ async fn compute_bot_order_quantity(
                     OrderSide::Buy => {
                         let quote_balance = choose_collateral_balance(&balances, quote_asset.as_deref())
                             .ok_or_else(|| anyhow!("No quote balance available for {}", bot.symbol))?;
+                        let quote_balance = cap_collateral(quote_balance, equity_cap);
                         (quote_balance * allocation_pct) / price
                     }
                     OrderSide::Sell => {
@@ -456,6 +483,7 @@ async fn compute_bot_order_quantity(
             } else {
                 let collateral = choose_collateral_balance(&balances, quote_asset.as_deref())
                     .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+                let collateral = cap_collateral(collateral, equity_cap);
                 (collateral * allocation_pct * leverage) / price
             }
         }
@@ -465,6 +493,7 @@ async fn compute_bot_order_quantity(
                 .ok_or_else(|| anyhow!("risk_per_trade_pct is required for risk_per_trade sizing"))?;
             let account_equity = choose_collateral_balance(&balances, quote_asset.as_deref())
                 .ok_or_else(|| anyhow!("No collateral balance available for {}", bot.symbol))?;
+            let account_equity = cap_collateral(account_equity, equity_cap);
             let stop_loss_pct = stop_loss_pct(bot)?;
             let risk_amount = account_equity * risk_pct;
             let quantity = risk_amount / (price * stop_loss_pct);
@@ -494,8 +523,52 @@ async fn compute_bot_order_quantity(
     Ok(computed)
 }
 
+/// Thin wrapper over [`place_market_order_inner`] that persists a FAILED
+/// `trading_history` row (with the rejection reason) whenever the attempt
+/// errors — risk denial, broker rejection (the common Binance-testnet case),
+/// settle timeout, or market-data fetch failure. Every market-order caller
+/// (engine signals and copy-trade followers via `execute_market_order` /
+/// `execute_market_order_for_bot`) funnels through here, so this is the single
+/// chokepoint that guarantees a failed trade shows up in the dashboard history
+/// instead of vanishing. Best-effort recording: a logging failure never masks
+/// the original error, which is always returned to the caller unchanged.
 async fn place_market_order(
-    cassandra: &CassandraClient,
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    bot: BotExecRow,
+    broker: Arc<dyn Broker>,
+    side: OrderSide,
+    quantity: Decimal,
+) -> Result<OrderResponse> {
+    let result =
+        place_market_order_inner(cassandra, user_id, bot_id, bot, broker, side, quantity).await;
+    if let Err(ref err) = result {
+        // attempted_price is unknown at this layer (the failure may have
+        // happened before/after pricing), so record 0 — the error_message is
+        // the actionable field. profit_loss/fees are 0 on a non-fill.
+        if let Err(rec_err) = crate::trading::trade_recording::record_failed_trade(
+            cassandra,
+            bot_id,
+            side,
+            quantity,
+            Decimal::ZERO,
+            &err.to_string(),
+        )
+        .await
+        {
+            tracing::warn!(
+                %bot_id,
+                error = ?rec_err,
+                "place_market_order: failed to record FAILED trade to trading_history — dashboard will be missing this rejection"
+            );
+        }
+    }
+    result
+}
+
+async fn place_market_order_inner(
+    cassandra: &Arc<CassandraClient>,
     user_id: Uuid,
     bot_id: Uuid,
     bot: BotExecRow,
@@ -505,13 +578,27 @@ async fn place_market_order(
 ) -> Result<OrderResponse> {
     let venue_symbol =
         crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    tracing::info!(
+        %bot_id,
+        %user_id,
+        side = ?side,
+        quantity = %quantity,
+        symbol = %bot.symbol,
+        %venue_symbol,
+        simulation_mode = bot.simulation_mode,
+        broker = ?broker.get_type(),
+        "place_market_order: entry — about to fetch market data + run risk checks"
+    );
     let market_data = broker
         .get_market_data(&venue_symbol)
         .await
-        .map_err(|e| anyhow!(e.to_string()))?;
+        .map_err(|e| {
+            tracing::warn!(%bot_id, %venue_symbol, error = %e, "place_market_order: get_market_data failed — trade aborted, nothing recorded");
+            anyhow!(e.to_string())
+        })?;
 
     let notional = quantity * market_data.price;
-    let risk_service = RiskService::new(Arc::new(cassandra.clone()));
+    let risk_service = RiskService::new(cassandra.clone());
     match risk_service
         .check_pre_trade(
             bot.org_id,
@@ -527,6 +614,7 @@ async fn place_market_order(
     {
         RiskDecision::Allow => {}
         RiskDecision::Deny { reason } => {
+            tracing::warn!(%bot_id, %reason, "pre-trade risk check DENIED — no trade executed, no trading_history row written");
             let lifecycle = OrderLifecycleService::new();
             let _ = lifecycle
                 .record_event(
@@ -580,6 +668,36 @@ async fn place_market_order(
         return Err(anyhow!("Aggregate exposure check failed: {}", reason));
     }
 
+    // Correlation-adjusted exposure (Item 5D): prices in concentration the raw
+    // per-symbol caps miss. Only loads the matrix + polls positions when the cap
+    // is configured.
+    if effective_limits.max_correlation_adjusted_notional.is_some() {
+        let corr = risk_service.load_correlation_matrix().await.unwrap_or_default();
+        let corr_decision = check_correlation_adjusted_exposure(
+            &broker,
+            &bot.symbol,
+            notional,
+            side,
+            &corr,
+            effective_limits.max_correlation_adjusted_notional,
+        )
+        .await?;
+        if let RiskDecision::Deny { reason } = corr_decision {
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    user_id,
+                    bot.org_id,
+                    "pre_trade_correlation",
+                    "rejected",
+                    Some(&reason),
+                    json!({ "bot_id": bot_id.to_string(), "symbol": bot.symbol }),
+                )
+                .await;
+            return Err(anyhow!("Correlation-adjusted exposure check failed: {}", reason));
+        }
+    }
+
     if bot.simulation_mode {
         let lifecycle = OrderLifecycleService::new();
         let _ = lifecycle
@@ -592,9 +710,9 @@ async fn place_market_order(
                 serde_json::json!({ "bot_id": bot_id.to_string() }),
             )
             .await;
-        return Ok(OrderResponse {
-            id: "simulation".to_string(),
-            symbol: bot.symbol,
+        let response = OrderResponse {
+            id: format!("simulation-{}", uuid::Uuid::new_v4()),
+            symbol: bot.symbol.clone(),
             side,
             quantity,
             filled_quantity: quantity,
@@ -604,7 +722,21 @@ async fn place_market_order(
             network_cost: None,
             status: crate::brokers::traits::OrderStatus::Filled,
             created_at: chrono::Utc::now(),
-        });
+        };
+        // Previously the simulation branch returned here WITHOUT recording the
+        // fill, so an autonomous paper-trading bot would trade on every signal
+        // yet `trading_history` stayed empty forever — the dashboard showed no
+        // history on any timeframe. The manual buy_order/sell_order REST path
+        // records sim fills, so engine sim bots must too for parity.
+        tracing::info!(
+            %bot_id,
+            side = ?side,
+            quantity = %quantity,
+            price = %market_data.price,
+            "place_market_order: SIMULATION fill — recording to trading_history"
+        );
+        record_filled_trade(cassandra, user_id, bot.org_id, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
+        return Ok(response);
     }
 
     let contract_type = if bot.leverage.unwrap_or(0) > 1 {
@@ -711,16 +843,30 @@ async fn place_market_order(
     // Persist the fill so it shows up in the dashboard's trade history and
     // counters. Best-effort: a recording failure must not fail the trade,
     // which the broker has already executed.
-    record_filled_trade(cassandra, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
+    tracing::info!(
+        %bot_id,
+        order_id = %response.id,
+        side = ?response.side,
+        filled_quantity = %response.filled_quantity,
+        price = %response.price,
+        status = ?response.status,
+        "place_market_order: LIVE fill confirmed — recording to trading_history"
+    );
+    record_filled_trade(cassandra, user_id, bot.org_id, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
 
     Ok(response)
 }
 
 /// Shared best-effort bridge from a confirmed broker fill to the analytical
-/// store (`trading_history` + performance counters/metrics). Logs and swallows
-/// errors so persistence never fails an already-executed trade.
+/// store (`trading_history` + performance counters/metrics) AND the daily risk
+/// metrics (`risk_daily_metrics`). Logs and swallows errors so persistence
+/// never fails an already-executed trade. Recording realized PnL here is what
+/// keeps the daily-loss / give-back circuit breakers honest for market-order
+/// engine bots (the grid path records separately in engine.rs).
 async fn record_filled_trade(
-    cassandra: &CassandraClient,
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    org_id: Option<Uuid>,
     bot_id: Uuid,
     broker_type: BrokerType,
     chain_hint: Option<&str>,
@@ -731,7 +877,7 @@ async fn record_filled_trade(
     } else {
         response.quantity
     };
-    if let Err(err) = crate::trading::trade_recording::record_bot_trade(
+    match crate::trading::trade_recording::record_bot_trade(
         cassandra,
         bot_id,
         &broker_type,
@@ -745,12 +891,26 @@ async fn record_filled_trade(
     )
     .await
     {
-        tracing::warn!(
-            bot_id = %bot_id,
-            order_id = %response.id,
-            error = ?err,
-            "failed to record bot trade to trading_history — dashboard history/counters will be missing this fill"
-        );
+        Ok(outcome) => {
+            // Roll realized PnL into risk_daily_metrics so the daily-loss /
+            // give-back circuit breakers see market-order engine fills too.
+            crate::trading::trade_recording::record_daily_metrics_best_effort(
+                cassandra.clone(),
+                org_id,
+                user_id,
+                bot_id,
+                &outcome,
+            )
+            .await;
+        }
+        Err(err) => {
+            tracing::warn!(
+                bot_id = %bot_id,
+                order_id = %response.id,
+                error = ?err,
+                "failed to record bot trade to trading_history — dashboard history/counters will be missing this fill"
+            );
+        }
     }
 }
 
@@ -867,7 +1027,7 @@ async fn lookup_user_wallet(
 }
 
 pub async fn execute_market_order(
-    cassandra: &CassandraClient,
+    cassandra: &Arc<CassandraClient>,
     user_id: Uuid,
     bot_id: Uuid,
     side: OrderSide,
@@ -878,7 +1038,7 @@ pub async fn execute_market_order(
 }
 
 pub async fn execute_market_order_for_bot(
-    cassandra: &CassandraClient,
+    cassandra: &Arc<CassandraClient>,
     user_id: Uuid,
     bot_id: Uuid,
     side: OrderSide,
@@ -890,6 +1050,23 @@ pub async fn execute_market_order_for_bot(
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
     let quantity = compute_bot_order_quantity(&bot, &broker, broker_type, side, market_data.price).await?;
+    tracing::info!(
+        %bot_id,
+        %user_id,
+        side = ?side,
+        symbol = %bot.symbol,
+        market_price = %market_data.price,
+        computed_quantity = %quantity,
+        "execute_market_order_for_bot: computed order quantity — handing off to place_market_order"
+    );
+    if quantity <= Decimal::ZERO {
+        tracing::warn!(
+            %bot_id,
+            side = ?side,
+            computed_quantity = %quantity,
+            "execute_market_order_for_bot: computed quantity is zero/negative — order will not produce a fill and nothing will be recorded (check position sizing / balance allocation)"
+        );
+    }
     place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
 }
 
@@ -923,6 +1100,7 @@ pub async fn place_limit_order_for_bot(
     {
         RiskDecision::Allow => {}
         RiskDecision::Deny { reason } => {
+            tracing::warn!(%bot_id, %reason, "pre-trade risk check DENIED — no trade executed, no trading_history row written");
             let lifecycle = OrderLifecycleService::new();
             let _ = lifecycle
                 .record_event(
@@ -976,6 +1154,13 @@ pub async fn place_limit_order_for_bot(
     }
 
     if bot.simulation_mode {
+        tracing::info!(
+            %bot_id,
+            side = ?side,
+            %price,
+            %quantity,
+            "place_limit_order_for_bot: SIMULATION resting order (grid) — recorded as a fill only when poll_and_record_fills detects it; a simulated limit order that never fills produces no trading_history row"
+        );
         return Ok(OrderResponse {
             id: format!("sim-grid-{}", uuid::Uuid::new_v4()),
             symbol: bot.symbol,
@@ -1066,4 +1251,33 @@ pub async fn cancel_order_for_bot(
         .cancel_order(&venue_symbol, order_id)
         .await
         .map_err(|e| anyhow!(e.to_string()))
+}
+
+#[cfg(test)]
+mod sizing_cap_tests {
+    use super::cap_collateral;
+    use rust_decimal::Decimal;
+
+    #[test]
+    fn no_cap_passes_collateral_through() {
+        let wallet = Decimal::new(100_000, 0);
+        assert_eq!(cap_collateral(wallet, None), wallet);
+    }
+
+    #[test]
+    fn cap_below_wallet_limits_to_allocation() {
+        // Client wallet holds 100k but only 20k was allocated → size against 20k.
+        let wallet = Decimal::new(100_000, 0);
+        let alloc = Decimal::new(20_000, 0);
+        assert_eq!(cap_collateral(wallet, Some(alloc)), alloc);
+    }
+
+    #[test]
+    fn cap_above_wallet_uses_actual_balance() {
+        // Allocation exceeds what's actually in the wallet → can't trade money
+        // that isn't there; use the real balance.
+        let wallet = Decimal::new(5_000, 0);
+        let alloc = Decimal::new(20_000, 0);
+        assert_eq!(cap_collateral(wallet, Some(alloc)), wallet);
+    }
 }

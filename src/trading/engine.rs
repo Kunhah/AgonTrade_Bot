@@ -1214,9 +1214,21 @@ impl TradingEngine {
                 .map(|strategy| strategy.should_execute_trade(&trading_signal, &bot))
                 .unwrap_or(false);
 
-            if strategy_says_execute
-                && self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await
-            {
+            let symbol_gate_ok = strategy_says_execute
+                && self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await;
+
+            tracing::info!(
+                %bot_id,
+                symbol = %signal.symbol,
+                recommendation = %trading_signal.recommendation,
+                confidence = %trading_signal.confidence,
+                strategy_says_execute,
+                symbol_gate_ok,
+                will_trade = symbol_gate_ok,
+                "process_signal_for_bot: trade decision — will_trade=true means execute_trade is invoked; false means the signal was generated but suppressed (recommendation HOLD, confidence too low, or only_best_signal gate)"
+            );
+
+            if symbol_gate_ok {
                 self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
             }
         }
@@ -1287,13 +1299,36 @@ impl TradingEngine {
             "SELL" => crate::brokers::traits::OrderSide::Sell,
             _ => return Ok(()),
         };
-        crate::trading::execute_market_order_for_bot(
+        match crate::trading::execute_market_order_for_bot(
             &self.cassandra,
             bot.user_id,
             bot.id,
             order_side,
         )
-        .await?;
+        .await
+        {
+            Ok(resp) => {
+                tracing::info!(
+                    bot_id = %bot.id,
+                    side,
+                    order_id = %resp.id,
+                    filled_quantity = %resp.filled_quantity,
+                    status = ?resp.status,
+                    "execute_trade: order completed — see record_bot_trade log for trading_history write"
+                );
+            }
+            Err(err) => {
+                // Don't abort the signal loop on a single failed trade; log it
+                // loudly so the operator can see WHY no history row appeared
+                // (risk denial, broker rejection, market-data failure, etc.).
+                tracing::error!(
+                    bot_id = %bot.id,
+                    side,
+                    error = ?err,
+                    "execute_trade: order FAILED — no trading_history row written for this signal"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1775,7 +1810,7 @@ impl TradingEngine {
                     // the bot's performance counters, same as the market-order
                     // path. Best-effort: a recording failure is logged but must
                     // not abort fill processing / follow-up placement.
-                    if let Err(err) = crate::trading::trade_recording::record_bot_trade(
+                    match crate::trading::trade_recording::record_bot_trade(
                         &self.cassandra,
                         bot.id,
                         &self.parse_broker_type(&bot.broker),
@@ -1791,12 +1826,28 @@ impl TradingEngine {
                     )
                     .await
                     {
-                        tracing::warn!(
-                            bot_id = %bot.id,
-                            order_id = %order_id,
-                            error = ?err,
-                            "failed to record grid fill to trading_history — dashboard history/counters will be missing this fill"
-                        );
+                        Ok(outcome) => {
+                            // Roll realized PnL into risk_daily_metrics so the
+                            // daily-loss / give-back circuit breakers see this
+                            // engine fill (the engine path previously never
+                            // called record_daily_trade, leaving them blind).
+                            crate::trading::trade_recording::record_daily_metrics_best_effort(
+                                self.cassandra.clone(),
+                                bot.org_id,
+                                bot.user_id,
+                                bot.id,
+                                &outcome,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                bot_id = %bot.id,
+                                order_id = %order_id,
+                                error = ?err,
+                                "failed to record grid fill to trading_history — dashboard history/counters will be missing this fill"
+                            );
+                        }
                     }
                     if let Some(action) = grid::on_fill(state, idx) {
                         followups.push(action);

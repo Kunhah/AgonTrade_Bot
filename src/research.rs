@@ -19,6 +19,8 @@ use crate::brokers::traits::{BrokerType, ContractType};
 use crate::models::{IndicatorConfig, MlConfig, PositionSizingMode, TradingBot};
 use crate::trading::strategies::{EnhancedTradingStrategy, IndicatorParams};
 
+pub mod ic;
+
 #[derive(Debug, Clone)]
 pub struct HistoricalDataConfig<'a> {
     pub data_dir: &'a str,
@@ -293,6 +295,9 @@ pub struct HistoricalIndicatorConfig {
     pub macd_slow: Option<usize>,
     pub macd_signal: Option<usize>,
     pub rsi_period: Option<usize>,
+    /// Core RSI mode: "wilder" → Wilder RSI of length rsi_period; else legacy
+    /// full-buffer RSI. Default None = legacy.
+    pub rsi_mode: Option<String>,
     pub rsi_overbought: Option<f64>,
     pub rsi_oversold: Option<f64>,
     pub stoch_rsi_period: Option<usize>,
@@ -512,6 +517,7 @@ impl Default for HistoricalIndicatorConfig {
             macd_slow: Some(26),
             macd_signal: Some(9),
             rsi_period: Some(14),
+            rsi_mode: None,
             rsi_overbought: Some(70.0),
             rsi_oversold: Some(30.0),
             stoch_rsi_period: Some(14),
@@ -2818,6 +2824,11 @@ fn bot_indicator_params(bot: &TradingBot) -> IndicatorParams {
         macd_slow: cfg.macd_slow.unwrap_or(26),
         macd_signal: cfg.macd_signal.unwrap_or(9),
         rsi_period: cfg.rsi_period.unwrap_or(14),
+        rsi_use_wilder: cfg
+            .rsi_mode
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("wilder"))
+            .unwrap_or(false),
         rsi_overbought: cfg.rsi_overbought.unwrap_or(Decimal::from(70)),
         rsi_oversold: cfg.rsi_oversold.unwrap_or(Decimal::from(30)),
         stoch_rsi_period: cfg.stoch_rsi_period.unwrap_or(14),
@@ -2981,6 +2992,7 @@ impl HistoricalIndicatorConfig {
             macd_slow: cfg.macd_slow,
             macd_signal: cfg.macd_signal,
             rsi_period: cfg.rsi_period,
+            rsi_mode: cfg.rsi_mode.clone(),
             rsi_overbought: cfg.rsi_overbought.map(d_to_f64),
             rsi_oversold: cfg.rsi_oversold.map(d_to_f64),
             stoch_rsi_period: cfg.stoch_rsi_period,
@@ -3053,6 +3065,7 @@ impl HistoricalIndicatorConfig {
             macd_slow: self.macd_slow,
             macd_signal: self.macd_signal,
             rsi_period: self.rsi_period,
+            rsi_mode: self.rsi_mode.clone(),
             rsi_overbought: self.rsi_overbought.map(dec).transpose()?,
             rsi_oversold: self.rsi_oversold.map(dec).transpose()?,
             stoch_rsi_period: self.stoch_rsi_period,
@@ -3090,6 +3103,9 @@ impl HistoricalIndicatorConfig {
             // back to the defaults baked into the sizing branch.
             target_annualized_vol: None,
             vol_lookback_bars: None,
+            // AUM equity cap is a live Fund-tier deployment concern, not a
+            // research/backtest one; backtests size against the simulated equity.
+            sizing_equity_cap_usd: None,
         })
     }
 }

@@ -327,6 +327,17 @@ impl MlModel {
         self.prediction_threshold
     }
 
+    /// Predict directly from a pre-extracted raw feature row (same column order
+    /// as `feature_keys`). Bypasses the indicator calculator — useful for batch
+    /// evaluation over a dataset built with [`build_dataset_from_candles`].
+    /// Returns `None` if the row width doesn't match the trained feature count.
+    pub fn predict_from_raw_features(&self, raw: &[f64]) -> Option<f64> {
+        if raw.len() != self.feature_means.len() {
+            return None;
+        }
+        Some(self.forward(&self.normalize(raw)))
+    }
+
     /// Convenience wrapper: turns the regression prediction into a discrete
     /// `+1` (buy) / `0` (hold) / `-1` (sell) signal using the threshold.
     pub fn predict_signal(
@@ -671,13 +682,38 @@ pub fn build_dataset_from_candles(
     horizon: usize,
     label_clip: f64,
 ) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let (features, labels, _idx) =
+        build_dataset_from_candles_indexed(candles, bot, indicator_cfg, feature_keys, horizon, label_clip);
+    (features, labels)
+}
+
+/// Same dataset construction as [`build_dataset_from_candles`], but also returns,
+/// for every retained sample, the index of the *candle it was computed at*
+/// (the bar whose close is the feature anchor and the start of the forward
+/// return window).
+///
+/// Warmup rows (where indicators aren't ready) and rows with an unusable label
+/// are dropped, so the sample count is smaller than the candle count and the
+/// mapping back to the source bar isn't otherwise recoverable. Callers that need
+/// to join *external* time-series (funding rate, open interest, …) onto the
+/// feature rows by timestamp need this index to know which bar each row belongs
+/// to. Returned indices are strictly increasing and in `0..candles.len()`.
+pub fn build_dataset_from_candles_indexed(
+    candles: &[MlCandleInput],
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    feature_keys: &[String],
+    horizon: usize,
+    label_clip: f64,
+) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
     let horizon = horizon.max(1);
     if candles.len() <= horizon {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let mut calculator = TechnicalIndicatorCalculator::default();
     let mut features: Vec<Vec<f64>> = Vec::new();
     let mut labels: Vec<f64> = Vec::new();
+    let mut kept_idx: Vec<usize> = Vec::new();
     for idx in 0..candles.len() - horizon {
         let candle = &candles[idx];
         calculator.add_price_data(
@@ -699,9 +735,10 @@ pub fn build_dataset_from_candles(
         if let (Some(label), Some(sample)) = (label, sample) {
             features.push(sample);
             labels.push(label);
+            kept_idx.push(idx);
         }
     }
-    (features, labels)
+    (features, labels, kept_idx)
 }
 
 /// Public hook so callers (the API, the backtest path) can compute the same
@@ -805,6 +842,18 @@ pub fn train_model_from_dataset(
         })
         .collect();
 
+    // Standardise the LABEL the same way (mean/std from the training prefix
+    // only). Without this, small-magnitude targets (returns ~1e-3, realized vol
+    // ~8e-4) force the output weights to be tiny, and the L2 penalty then drives
+    // them to zero — the network collapses to predicting the mean (R²≈0, every
+    // permutation importance 0). Training in standardised label space keeps the
+    // required weights O(1) so L2 leaves them alone. We fold the inverse
+    // transform back into the output layer after fitting (see below), so the
+    // deployed model still emits raw-scale predictions and nothing downstream
+    // (predict_return, snapshots) needs to change.
+    let (label_mean, label_std) = compute_label_normalisation(&labels[..train_len]);
+    let norm_labels: Vec<f64> = labels.iter().map(|y| (y - label_mean) / label_std).collect();
+
     // Walk-forward CV over the training prefix. Pure diagnostic — we still
     // refit on the full training prefix afterwards for the deployable model.
     // The point is to see if the model is consistent across different time
@@ -812,7 +861,7 @@ pub fn train_model_from_dataset(
     let walk_forward = if walk_forward_folds >= 2 {
         Some(run_walk_forward_cv(
             &normalised[..train_len],
-            &labels[..train_len],
+            &norm_labels[..train_len],
             &architecture,
             activation,
             walk_forward_folds,
@@ -836,9 +885,9 @@ pub fn train_model_from_dataset(
     };
 
     // This is the actual training loop — see `train_mlp_adam` below.
-    let (layers, epochs_run) = train_mlp_adam(
+    let (mut layers, epochs_run) = train_mlp_adam(
         &normalised,
-        &labels,
+        &norm_labels,
         &train_indices,
         &val_indices,
         &architecture,
@@ -857,12 +906,20 @@ pub fn train_model_from_dataset(
     };
 
     // ----- Diagnostics on the final model -----
-    let train_loss = mse_on_indices(&normalised, &labels, &train_indices, &layers);
-    let (val_loss, val_mae, val_da, val_r2) = if val_indices.is_empty() {
-        (train_loss, 0.0, 0.0, 0.0)
+    // Computed in standardised-label space (the space the layers currently
+    // predict in). val_r2 and directional accuracy are invariant to the linear
+    // label transform; loss/MAE are converted back to raw return units below so
+    // TrainMetrics keeps its historical meaning.
+    let train_loss_norm = mse_on_indices(&normalised, &norm_labels, &train_indices, &layers);
+    let (val_loss_norm, val_mae_norm, val_da, val_r2) = if val_indices.is_empty() {
+        (train_loss_norm, 0.0, 0.0, 0.0)
     } else {
-        validation_metrics(&normalised, &labels, &val_indices, &layers)
+        validation_metrics(&normalised, &norm_labels, &val_indices, &layers)
     };
+    // MSE scales by σ², MAE by σ when we undo the label standardisation.
+    let train_loss = train_loss_norm * label_std * label_std;
+    let val_loss = val_loss_norm * label_std * label_std;
+    let val_mae = val_mae_norm * label_std;
 
     let walk_forward_folds_metrics = walk_forward.unwrap_or_default();
 
@@ -889,7 +946,7 @@ pub fn train_model_from_dataset(
     let importance = if want_importance && !val_indices.is_empty() {
         Some(permutation_importance(
             &normalised,
-            &labels,
+            &norm_labels,
             &val_indices,
             &layers,
             &feature_keys,
@@ -897,6 +954,22 @@ pub fn train_model_from_dataset(
     } else {
         None
     };
+
+    // Fold the inverse label standardisation into the output layer so the model
+    // emits RAW-scale predictions. The output neuron is identity-activated, so
+    // `raw = σ·(w·h + b) + μ = (σ·w)·h + (σ·b + μ)` is exact: scale its weights
+    // by σ and shift its bias. Do this AFTER all diagnostics (which run in
+    // standardised space) so they aren't corrupted.
+    if let Some(output) = layers.last_mut() {
+        for row in &mut output.weights {
+            for w in row.iter_mut() {
+                *w *= label_std;
+            }
+        }
+        for b in &mut output.biases {
+            *b = *b * label_std + label_mean;
+        }
+    }
 
     Ok(MlModel {
         kind,
@@ -1603,6 +1676,16 @@ fn legacy_bias_for(kind: &ModelKind, layers: &[Layer]) -> f64 {
 /// The `if *std == 0.0 { 1.0 }` guard prevents divide-by-zero downstream
 /// when a feature is constant across the training set (which means it
 /// carries no information anyway).
+/// Mean and std of the label/target over the training prefix. Std is floored at
+/// 1.0 when the labels are constant (or near it) so we never divide by ~0.
+fn compute_label_normalisation(labels: &[f64]) -> (f64, f64) {
+    let n = labels.len().max(1) as f64;
+    let mean = labels.iter().sum::<f64>() / n;
+    let var = labels.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / n;
+    let std = var.sqrt();
+    (mean, if std == 0.0 { 1.0 } else { std })
+}
+
 fn compute_normalisation(features: &[Vec<f64>]) -> (Vec<f64>, Vec<f64>) {
     let feature_count = features.first().map(|f| f.len()).unwrap_or(0);
     let mut means = vec![0.0; feature_count];

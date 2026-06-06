@@ -296,46 +296,52 @@ pub struct BacktestResearchPolicy {
 }
 
 pub fn backtest_research_policy_for_tier(tier: &UserTier) -> BacktestResearchPolicy {
+    // Product stance (2026-06): rigorous out-of-sample validation is the core
+    // value, not a premium upsell. Multi-segment walk-forward is therefore
+    // available on EVERY tier — including Free — so every user can see whether
+    // a strategy actually survives unseen data before risking money. Paid tiers
+    // buy CAPACITY (more runs, deeper sweeps, more segments), not access to the
+    // honest test itself. Free gets a genuine taste (5-segment walk-forward).
     match tier {
         UserTier::Free => BacktestResearchPolicy {
-            max_runs: 1,
-            max_parameter_search_depth: 8,
-            allow_walk_forward: false,
-            max_walk_forward_segments: 0,
+            max_runs: 5,
+            max_parameter_search_depth: 25,
+            allow_walk_forward: true,
+            max_walk_forward_segments: 5,
         },
         UserTier::Basic => BacktestResearchPolicy {
-            max_runs: 3,
-            max_parameter_search_depth: 20,
-            allow_walk_forward: false,
-            max_walk_forward_segments: 0,
-        },
-        UserTier::Pro => BacktestResearchPolicy {
-            max_runs: 10,
-            max_parameter_search_depth: 80,
+            max_runs: 15,
+            max_parameter_search_depth: 60,
             allow_walk_forward: true,
             max_walk_forward_segments: 6,
         },
-        UserTier::Advanced => BacktestResearchPolicy {
-            max_runs: 25,
+        UserTier::Pro => BacktestResearchPolicy {
+            max_runs: 40,
             max_parameter_search_depth: 200,
             allow_walk_forward: true,
             max_walk_forward_segments: 8,
         },
-        UserTier::VIP => BacktestResearchPolicy {
-            max_runs: 50,
-            max_parameter_search_depth: 500,
+        UserTier::Advanced => BacktestResearchPolicy {
+            max_runs: 100,
+            max_parameter_search_depth: 600,
             allow_walk_forward: true,
             max_walk_forward_segments: 10,
         },
+        UserTier::VIP => BacktestResearchPolicy {
+            max_runs: 250,
+            max_parameter_search_depth: 1_500,
+            allow_walk_forward: true,
+            max_walk_forward_segments: 12,
+        },
         UserTier::Enterprise => BacktestResearchPolicy {
-            max_runs: 500,
-            max_parameter_search_depth: 5_000,
+            max_runs: 1_000,
+            max_parameter_search_depth: 10_000,
             allow_walk_forward: true,
             max_walk_forward_segments: 12,
         },
         UserTier::Fund => BacktestResearchPolicy {
-            max_runs: 1000,
-            max_parameter_search_depth: 10_000,
+            max_runs: 2_000,
+            max_parameter_search_depth: 20_000,
             allow_walk_forward: true,
             max_walk_forward_segments: 12,
         },
@@ -466,7 +472,7 @@ pub async fn create_backtest(
                 "tier": format!("{:?}", user.tier).to_lowercase(),
                 "requested": true,
                 "allowed": false,
-                "message": "Walk-forward analysis is available starting from Pro tier."
+                "message": "Walk-forward analysis is temporarily unavailable for your account."
             })),
         )
             .into_response());

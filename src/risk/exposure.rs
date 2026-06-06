@@ -28,8 +28,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use rust_decimal::Decimal;
 
-use crate::brokers::traits::Broker;
+use crate::brokers::traits::{Broker, OrderSide};
+use crate::risk::correlation::{effective_exposure, CorrelationMatrix};
 use crate::risk::RiskDecision;
+use rust_decimal::prelude::ToPrimitive;
 
 /// Result of an aggregate exposure check. Carries both numbers and a decision so
 /// callers can log breach context (current, projected, cap) without re-querying.
@@ -138,4 +140,58 @@ pub async fn check_aggregate_exposure(
         projected_symbol,
         decision: RiskDecision::Allow,
     })
+}
+
+/// Correlation-adjusted exposure cap (Item 5D). Polls all open positions, adds
+/// the order about to be placed, and compares the variance-based *effective*
+/// exposure `sqrt(wᵀΣw)` (signed notionals × correlation matrix) against `cap`.
+///
+/// This catches concentration the per-symbol caps miss: two correlated longs
+/// count almost as one big position, while a correlated hedge nets down. The
+/// matrix comes from the `symbol_correlations` table (missing pairs default to
+/// ρ = 1.0, the conservative choice). Returns `Allow` when `cap` is `None`
+/// without polling the broker.
+pub async fn check_correlation_adjusted_exposure(
+    broker: &Arc<dyn Broker>,
+    symbol: &str,
+    additional_notional: Decimal,
+    side: OrderSide,
+    corr: &CorrelationMatrix,
+    cap: Option<Decimal>,
+) -> Result<RiskDecision> {
+    let Some(cap) = cap else {
+        return Ok(RiskDecision::Allow);
+    };
+
+    let positions = broker
+        .get_positions()
+        .await
+        .map_err(|e| anyhow::anyhow!("correlation exposure: get_positions failed: {}", e))?;
+
+    // Signed notional per symbol: long +, short −.
+    let mut signed: Vec<(String, f64)> = Vec::with_capacity(positions.len() + 1);
+    for pos in &positions {
+        let mark = if pos.mark_price > Decimal::ZERO { pos.mark_price } else { pos.entry_price };
+        let notional = (mark * pos.size).to_f64().unwrap_or(0.0); // keeps sign of size
+        if notional != 0.0 {
+            signed.push((pos.symbol.trim().to_ascii_uppercase(), notional));
+        }
+    }
+    // The order in flight (buy adds long exposure, sell adds short / closes long).
+    let add = additional_notional.to_f64().unwrap_or(0.0).abs();
+    let signed_add = if matches!(side, OrderSide::Sell) { -add } else { add };
+    signed.push((symbol.trim().to_ascii_uppercase(), signed_add));
+
+    let effective = effective_exposure(&signed, corr);
+    let cap_f = cap.to_f64().unwrap_or(f64::INFINITY);
+    if effective > cap_f {
+        return Ok(RiskDecision::Deny {
+            reason: format!(
+                "Correlation-adjusted exposure {:.2} would exceed cap {} (raw per-symbol caps passed; \
+                 correlated positions concentrate risk)",
+                effective, cap
+            ),
+        });
+    }
+    Ok(RiskDecision::Allow)
 }

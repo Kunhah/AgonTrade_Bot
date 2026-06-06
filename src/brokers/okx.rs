@@ -297,9 +297,20 @@ impl Broker for OkxBroker {
     async fn place_order(&self, order: OrderRequest) -> BrokerResult<OrderResponse> {
         let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let request_path = "/api/v5/trade/order";
+        // OKX routes spot and derivatives through the same endpoint; the trade
+        // mode distinguishes them. Spot uses "cash"; SWAP/FUTURES margined
+        // contracts require a margin mode ("cross" or "isolated").
+        let td_mode = if order.contract_type.is_derivative() {
+            match order.margin_mode {
+                Some(crate::brokers::traits::MarginMode::Isolated) => "isolated",
+                _ => "cross",
+            }
+        } else {
+            "cash"
+        };
         let body = json!({
             "instId": order.symbol,
-            "tdMode": "cash",
+            "tdMode": td_mode,
             "side": match order.side { OrderSide::Buy => "buy", OrderSide::Sell => "sell" },
             "ordType": match order.order_type { OrderType::Market => "market", _ => "limit" },
             "sz": order.quantity.to_string(),

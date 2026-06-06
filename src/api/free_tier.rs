@@ -706,7 +706,12 @@ async fn provision_starter_bot(state: &AppState, user_id: Uuid) -> Result<(), St
         watchlist: Some(vec![symbol.to_string()]),
         only_best_signal: false,
         is_minimal: true,
-        simulation_mode: true,
+        // Live by default (no silent paper-trading). The starter bot ships
+        // without broker keys, so until the user connects a credential its
+        // trades will record as FAILED ("no credentials") in history — which
+        // is the intended, visible signal that a key is required. The user can
+        // toggle simulation on from the bot details page.
+        simulation_mode: false,
         sensitivity_buy: to_cassandra_decimal(&Decimal::ONE)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         sensitivity_sell: to_cassandra_decimal(&Decimal::ONE)

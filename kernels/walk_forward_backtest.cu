@@ -8,17 +8,19 @@
 //
 // IMPORTANT — production behaviour faithfully replicated:
 //   * 7 always-on indicators: EMA short/long, Bollinger, MACD (signal-line
-//     EMA over signal_period), RSI (over the bounded buffer, period arg
-//     ignored), VWAP (cum_pv/cum_v over the bounded buffer), Ichimoku cloud,
-//     Donchian breakout boost (tf-weighted, ADX-scaled).
+//     EMA over signal_period), RSI (legacy full-buffer with period ignored, OR
+//     opt-in Wilder RSI of length rsi_period when rsi_mode==1), VWAP
+//     (cum_pv/cum_v over the bounded buffer), Ichimoku cloud, Donchian
+//     breakout boost (tf-weighted, ADX-scaled).
 //   * Per-indicator exponents from the BOT: ema/bb/macd/rsi/vwap/ichimoku.
 //   * `max_history = ema_long_period.max(50)` bounds the RSI/VWAP/Ichimoku
 //     window. With ema_long ≥ 50, RSI's gate `buffer_len ≥ ema_long+1` is
 //     unsatisfiable → RSI is dead. We replicate that exactly.
 //   * Ichimoku's `needed = senkou_b.max(kijun).max(tenkan) + kijun` must be
 //     ≤ buffer_len; otherwise off.
-//   * ADX is the simple single-window DX from indicators.rs::calculate_adx
-//     (NOT Wilder's smoothed version).
+//   * ADX is Wilder's smoothed ADX over the max_history-bounded window
+//     (indicators.rs::calculate_adx / adx_wilder_f64; unified 2026-06-04 so
+//     the signal path and regime classifier share one definition).
 //   * Threshold gate is `|buy − sell| > (buy + sell) · threshold`.
 //   * Position-aware pressure (when ≥ 2 lots, sensitivity NOT applied):
 //       sell += (price / upper_half_avg)^selling_exp
@@ -63,6 +65,9 @@ struct SampledConfig {
     unsigned int senkou_span_b_period;
     unsigned int donchian_period;
     unsigned int adx_period;
+    double bollinger_stddev;        // configurable BB multiplier (was hardcoded 2.0)
+    unsigned int rsi_period;        // RSI length for Wilder mode
+    unsigned int rsi_mode;          // 0 = legacy full-buffer RSI, 1 = Wilder RSI
 };
 
 struct SegmentResult {
@@ -79,33 +84,63 @@ struct Lot { double price; double amount; };
 
 // ── Indicator helpers ─────────────────────────────────────────────────────
 
-// EXACT mirror of production indicators.rs::calculate_adx (NOT Wilder's).
-__device__ double compute_adx_production(
+// Wilder's ADX over the window [win_start, end_idx] — EXACT mirror of
+// indicators.rs::adx_wilder_f64 (shared by production calculate_adx and the
+// Rust kernel) and regime::compute_adx_wilder.
+// CHANGED 2026-06-04: was a noisy single-window DX (no smoothing); now Wilder
+// smoothed. The window mirrors production's max_history-bounded buffer.
+// Returns NaN if the window holds < 2*period+1 bars. DX values are appended
+// chronologically, then the final ADX is the mean of the last `period` of them.
+__device__ double compute_adx_wilder(
     const double* __restrict__ highs, const double* __restrict__ lows,
-    const double* __restrict__ closes, int end_idx, unsigned int period
+    const double* __restrict__ closes, int win_start, int end_idx, unsigned int period
 ) {
-    if (period == 0 || end_idx < (int)period) return CUDART_NAN;
-    double tr_sum = 0.0, plus_sum = 0.0, minus_sum = 0.0;
-    for (unsigned int i = 1; i <= period; ++i) {
-        const double h1 = highs[end_idx - i + 1];
-        const double l1 = lows[end_idx - i + 1];
-        const double h0 = highs[end_idx - i];
-        const double l0 = lows[end_idx - i];
-        const double c0 = closes[end_idx - i];
-        const double tr = fmax(h1 - l1, fmax(fabs(h1 - c0), fabs(l1 - c0)));
-        tr_sum += tr;
-        const double up = h1 - h0;
-        const double dn = l0 - l1;
-        plus_sum += (up > dn && up > 0.0) ? up : 0.0;
-        minus_sum += (dn > up && dn > 0.0) ? dn : 0.0;
+    if (period == 0 || end_idx < win_start) return CUDART_NAN;
+    const int n = end_idx - win_start + 1;
+    if (n < (int)period * 2 + 1) return CUDART_NAN;
+    const double pf = (double)period;
+    double tr_smooth = 0.0, plus_dm_smooth = 0.0, minus_dm_smooth = 0.0;
+    // Ring buffer of the most-recent `cap` DX values. The final ADX is the
+    // mean of the last min(total_dx, period) values (production take_n).
+    const int cap = (period <= 64u) ? (int)period : 64;
+    double dx_ring[64];           // adx_period is always 14; 64 is a safe cap.
+    int dx_count = 0;             // total DX values produced
+    int ring_head = 0;            // next write slot (overwrites oldest when full)
+    for (int i = 1; i < n; ++i) {
+        const double high_i = highs[win_start + i];
+        const double low_i = lows[win_start + i];
+        const double prev_high = highs[win_start + i - 1];
+        const double prev_low = lows[win_start + i - 1];
+        const double prev_close = closes[win_start + i - 1];
+        const double tr = fmax(high_i - low_i, fmax(fabs(high_i - prev_close), fabs(low_i - prev_close)));
+        const double up_move = high_i - prev_high;
+        const double down_move = prev_low - low_i;
+        const double plus_dm = (up_move > down_move && up_move > 0.0) ? up_move : 0.0;
+        const double minus_dm = (down_move > up_move && down_move > 0.0) ? down_move : 0.0;
+        if ((unsigned int)i <= period) {
+            tr_smooth += tr;
+            plus_dm_smooth += plus_dm;
+            minus_dm_smooth += minus_dm;
+        } else {
+            tr_smooth = tr_smooth - (tr_smooth / pf) + tr;
+            plus_dm_smooth = plus_dm_smooth - (plus_dm_smooth / pf) + plus_dm;
+            minus_dm_smooth = minus_dm_smooth - (minus_dm_smooth / pf) + minus_dm;
+            if (tr_smooth > 0.0) {
+                const double plus_di = 100.0 * plus_dm_smooth / tr_smooth;
+                const double minus_di = 100.0 * minus_dm_smooth / tr_smooth;
+                const double di_sum = plus_di + minus_di;
+                const double dx = (di_sum > 0.0) ? 100.0 * fabs(plus_di - minus_di) / di_sum : 0.0;
+                dx_ring[ring_head] = dx;
+                ring_head = (ring_head + 1) % cap;
+                ++dx_count;
+            }
+        }
     }
-    const double atr = tr_sum / (double)period;
-    if (atr == 0.0) return CUDART_NAN;
-    const double plus_di = plus_sum / atr * 100.0;
-    const double minus_di = minus_sum / atr * 100.0;
-    const double di_sum = plus_di + minus_di;
-    if (di_sum == 0.0) return CUDART_NAN;
-    return fabs(plus_di - minus_di) / di_sum * 100.0;
+    if (dx_count == 0) return CUDART_NAN;
+    const int take_n = (dx_count < cap) ? dx_count : cap;
+    double s = 0.0;
+    for (int k = 0; k < take_n; ++k) s += dx_ring[k];
+    return s / (double)take_n;
 }
 
 // RSI over a window [win_start, end_idx]: gains/losses over consecutive close
@@ -129,6 +164,36 @@ __device__ double compute_rsi_window(
     return 100.0 - 100.0 / (1.0 + rs);
 }
 
+// Wilder RSI of length `period` over [win_start, end_idx] — EXACT mirror of
+// indicators.rs::rsi_wilder_f64 (shared by production calculate_rsi_wilder and
+// the Rust kernel). Seeds the first `period` changes with a simple average,
+// then applies Wilder's recurrence forward. NaN if the window < period+1 bars.
+__device__ double compute_rsi_wilder(
+    const double* __restrict__ closes, int win_start, int end_idx, unsigned int period
+) {
+    if (period == 0 || end_idx < win_start) return CUDART_NAN;
+    const int n = end_idx - win_start + 1;
+    if (n < (int)period + 1) return CUDART_NAN;
+    const double pf = (double)period;
+    double avg_gain = 0.0, avg_loss = 0.0;
+    for (unsigned int i = 1; i <= period; ++i) {
+        const double ch = closes[win_start + i] - closes[win_start + i - 1];
+        if (ch > 0.0) avg_gain += ch; else avg_loss += -ch;
+    }
+    avg_gain /= pf;
+    avg_loss /= pf;
+    for (int i = (int)period + 1; i < n; ++i) {
+        const double ch = closes[win_start + i] - closes[win_start + i - 1];
+        const double g = (ch > 0.0) ? ch : 0.0;
+        const double l = (ch > 0.0) ? 0.0 : -ch;
+        avg_gain = (avg_gain * (pf - 1.0) + g) / pf;
+        avg_loss = (avg_loss * (pf - 1.0) + l) / pf;
+    }
+    if (avg_loss == 0.0) return 100.0;
+    const double rs = avg_gain / avg_loss;
+    return 100.0 - 100.0 / (1.0 + rs);
+}
+
 // VWAP = Σ(close·vol)/Σ(vol) over [win_start, end_idx]. Production uses
 // close·volume (not typical price).
 __device__ double compute_vwap_window(
@@ -146,7 +211,7 @@ __device__ double compute_vwap_window(
 
 __device__ void compute_bollinger(
     const double* __restrict__ closes, int end_idx, unsigned int period,
-    double* out_upper, double* out_lower
+    double std_dev, double* out_upper, double* out_lower
 ) {
     if (period == 0 || end_idx + 1 < (int)period) {
         *out_upper = *out_lower = CUDART_NAN;
@@ -162,8 +227,8 @@ __device__ void compute_bollinger(
         var += d * d;
     }
     const double sd = sqrt(var / (double)period);
-    *out_upper = mean + sd * 2.0;
-    *out_lower = mean - sd * 2.0;
+    *out_upper = mean + sd * std_dev;
+    *out_lower = mean - sd * std_dev;
 }
 
 __device__ double highest_high(const double* highs, int end_idx, unsigned int period, int offset) {
@@ -339,7 +404,7 @@ extern "C" __global__ void walk_forward_backtest(
         double adx_val = CUDART_NAN;
         bool has_adx = false;
         if (needs_adx) {
-            adx_val = compute_adx_production(highs, lows, closes, bar, cfg.adx_period);
+            adx_val = compute_adx_wilder(highs, lows, closes, win_start, bar, cfg.adx_period);
             has_adx = !isnan(adx_val);
         }
         double mode_blend;
@@ -361,7 +426,7 @@ extern "C" __global__ void walk_forward_backtest(
             // Bollinger.
             if (buffer_len >= (int)cfg.bollinger_period) {
                 double bb_upper, bb_lower;
-                compute_bollinger(closes, bar, cfg.bollinger_period, &bb_upper, &bb_lower);
+                compute_bollinger(closes, bar, cfg.bollinger_period, cfg.bollinger_stddev, &bb_upper, &bb_lower);
                 if (!isnan(bb_upper) && bb_upper > 0.0 && bb_lower > 0.0) {
                     const double be = cfg.bollinger_exponent;
                     const double buy_dip = pow(fmax(bb_lower / cur, 0.0), be);
@@ -379,14 +444,21 @@ extern "C" __global__ void walk_forward_backtest(
             if (fabs(macd_line) > 0.0) {
                 sell_pts += pow(fmax(macd_signal / macd_line, 0.0), cfg.macd_exponent) * (1.0 + ss);
             }
-            // RSI — fires only if buffer_len >= ema_long+1.
-            if (buffer_len >= (int)cfg.ema_long_period + 1) {
-                const double rsi = compute_rsi_window(closes, win_start, bar);
-                if (!isnan(rsi)) {
-                    const double re = cfg.rsi_exponent;
-                    buy_pts += pow(fmax((30.0 - rsi) / 120.0 + 1.0, 0.0) / 10.0, re) * (1.0 + sb);
-                    sell_pts += pow(fmax((rsi - 70.0) / 120.0 + 1.0, 0.0) / 10.0, re) * (1.0 + ss);
-                }
+            // RSI. Legacy (rsi_mode==0): full-buffer RSI gated on ema_long+1
+            // (never fires for the searched ema_long range). Wilder
+            // (rsi_mode==1): Wilder RSI of length rsi_period, gated on
+            // rsi_period+1.
+            double rsi = CUDART_NAN;
+            if (cfg.rsi_mode == 1u) {
+                if (buffer_len >= (int)cfg.rsi_period + 1)
+                    rsi = compute_rsi_wilder(closes, win_start, bar, cfg.rsi_period);
+            } else if (buffer_len >= (int)cfg.ema_long_period + 1) {
+                rsi = compute_rsi_window(closes, win_start, bar);
+            }
+            if (!isnan(rsi)) {
+                const double re = cfg.rsi_exponent;
+                buy_pts += pow(fmax((30.0 - rsi) / 120.0 + 1.0, 0.0) / 10.0, re) * (1.0 + sb);
+                sell_pts += pow(fmax((rsi - 70.0) / 120.0 + 1.0, 0.0) / 10.0, re) * (1.0 + ss);
             }
             // VWAP.
             const double vwap = compute_vwap_window(closes, volumes, win_start, bar);

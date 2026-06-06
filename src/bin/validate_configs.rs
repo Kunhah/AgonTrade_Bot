@@ -160,6 +160,9 @@ fn load_joint_csv_configs(path: &std::path::Path, top_k: usize) -> Result<Vec<Sa
             rsi_exponent, vwap_exponent, ichimoku_exponent,
             ema_short_period, ema_long_period, bollinger_period,
             macd_fast, macd_slow, macd_signal, rsi_period, bollinger_stddev,
+            // Joint CSV predates the rsi_mode column; default to legacy RSI
+            // (rsi_mode==0 equivalent) to preserve prior behavior.
+            rsi_mode: "legacy".to_string(),
         });
     }
     if out.is_empty() {

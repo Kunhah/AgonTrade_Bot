@@ -1,0 +1,2587 @@
+//! Standalone harness to answer one question: *does the ML model actually
+//! help?* For each requested symbol it trains the model on the first 70% of
+//! the loaded candles and replays the held-out 30% twice — once with the
+//! strategy alone (baseline) and once with the trained model wired in. It then
+//! prints the train-time diagnostics (R², directional accuracy), the two
+//! backtests side by side, and buy-and-hold over the same test slice so the
+//! numbers have context.
+//!
+//! Usage:
+//!   cargo run --release --bin ml_test --target-dir target-local -- \
+//!       [SYMBOL ...] [--candles N] [--train-frac F] [--timeframe TF]
+//!
+//! Defaults: ETHUSDT BTCUSDT SOLUSDT DOGEUSDT ADAUSDT, 20000 candles, 0.7 split.
+
+use std::env;
+
+use anyhow::{Context, Result};
+use epochalquant::models::trading_bot::MlConfig;
+use epochalquant::research::{
+    BacktestRules, HistoricalRunnerConfig, MlBacktestReport, build_trading_bot,
+    load_klines_from_runner_config, resolve_costs_from_config, train_and_backtest_ml_for_bot,
+};
+
+const INITIAL_BALANCE: f64 = 10_000.0;
+
+fn main() -> Result<()> {
+    let mut symbols: Vec<String> = Vec::new();
+    let mut max_candles: usize = 20_000;
+    let mut train_frac: f64 = 0.7;
+    let mut timeframe: String = "5m".to_string();
+    // Overrides that let us actually exercise the model. With the shipped
+    // config (ml_weight=0, threshold=0.2%) the ML can never influence a trade,
+    // so these knobs force it to participate for a genuine "can it help?" test.
+    let mut ml_weight: Option<f64> = None;
+    let mut threshold: Option<f64> = None;
+    let mut horizon: Option<usize> = None;
+    let mut epochs: Option<usize> = None;
+    // Study mode: instead of the backtest comparison, train the SAME network on
+    // several prediction targets (direction / volatility / variance) and report
+    // which ones it can actually learn. Answers "can the ML extract any useful
+    // signal at all?" independent of how it's wired into trading.
+    let mut study = false;
+    // Vol-sizing mode: train a forward-volatility forecaster, then compare
+    // position-sizing overlays (constant vs trailing-realized-vol vs ML
+    // forecast-vol) on the held-out slice. Shows whether the forecast improves
+    // risk-adjusted returns — the concrete "ML helps the trade" payoff.
+    let mut volsize = false;
+    // Rolling multi-fold walk-forward validation of the vol forecaster. Trains
+    // on a sliding window, tests on the next unseen chunk, repeated across the
+    // whole history so every regime (bear/chop/bull) is a held-out test. The
+    // gate before any real use; also compares against the free trailing-vol
+    // baseline to see if the ML is worth it at all.
+    let mut wf = false;
+    // IC mode: before training anything, score every candidate feature by its
+    // walk-forward Information Coefficient (rank correlation with the forward
+    // return). Answers "which variables contain ANY predictive information?" —
+    // the gate that belongs before model selection. Includes funding-rate
+    // features (level / z-score / cumulative) alongside the price indicators so
+    // we can see whether derivatives data carries signal the indicators don't.
+    let mut ic = false;
+    // Funding-model mode: the follow-up to --ic. Once the IC screen flags
+    // funding_z as a stable, non-price signal on the majors, this trains a small
+    // ridge regression combining funding_z with the price-reversion features at a
+    // multi-day horizon, walk-forward, and asks two questions the IC screen
+    // can't: does COMBINING the independent axes beat the best single feature
+    // out-of-sample, and does fading crowded funding actually make money net of
+    // costs? Defaults to horizon=288 (24h at 5m) where funding's edge lives.
+    let mut fmodel = false;
+    // Funding holding-time sweep: the follow-up to --fmodel. Sweeps the deployable
+    // "fade funding" rule across holding horizons (12h..7d) × conviction gates at
+    // realistic maker/taker fees, to answer "does holding longer let the edge
+    // clear real costs?".
+    let mut fsweep = false;
+    // Funding-fade POOL: treat all given symbols as one book. Pools their gated
+    // fade-funding trades (time-aligned WF folds) at a single holding horizon
+    // into one significance test, and reports the equal-weight portfolio's own
+    // per-fold returns. The "pool the majors" lever — more trades tighten the
+    // t-stat; combining BTC (long-hold edge) with ETH (short-hold edge)
+    // diversifies regime exposure. Honest caveat: BTC/ETH 24h returns are highly
+    // correlated, so pooling mainly buys significance, not full diversification.
+    let mut fpool = false;
+    // Funding-fade EQUITY curve: take the deployable config (equal-weight
+    // BTC+ETH, conviction-gated fade-funding, fixed hold) and compound it into an
+    // actual equity curve net of taker fees, so we can read total return / CAGR /
+    // max drawdown vs buy-and-hold. Answers "how much can it profit?" rather than
+    // just per-trade significance. 1x notional (no leverage), cash earns 0.
+    let mut fequity = false;
+    // Funding-fade per-year trade autopsy: dump every trade in a chosen calendar
+    // year (default 2025, the year the book LOST) for the deployable config, with
+    // win rate, per-asset / per-month P&L, a conviction-vs-outcome correlation
+    // (did extreme-funding trades lose more = signal inverted?), and the worst
+    // trades. Answers "why did 2025 fail?".
+    let mut fdiag = false;
+    let mut diag_year: i32 = 2025;
+
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--candles" => {
+                max_candles = args
+                    .next()
+                    .context("--candles needs a value")?
+                    .parse()
+                    .context("--candles must be an integer")?;
+            }
+            "--train-frac" => {
+                train_frac = args
+                    .next()
+                    .context("--train-frac needs a value")?
+                    .parse()
+                    .context("--train-frac must be a float")?;
+            }
+            "--timeframe" => {
+                timeframe = args.next().context("--timeframe needs a value")?;
+            }
+            "--ml-weight" => {
+                ml_weight = Some(
+                    args.next()
+                        .context("--ml-weight needs a value")?
+                        .parse()
+                        .context("--ml-weight must be a float")?,
+                );
+            }
+            "--threshold" => {
+                threshold = Some(
+                    args.next()
+                        .context("--threshold needs a value")?
+                        .parse()
+                        .context("--threshold must be a float")?,
+                );
+            }
+            "--horizon" => {
+                horizon = Some(
+                    args.next()
+                        .context("--horizon needs a value")?
+                        .parse()
+                        .context("--horizon must be an integer")?,
+                );
+            }
+            "--epochs" => {
+                epochs = Some(
+                    args.next()
+                        .context("--epochs needs a value")?
+                        .parse()
+                        .context("--epochs must be an integer")?,
+                );
+            }
+            "--study" => study = true,
+            "--volsize" => volsize = true,
+            "--wf" => wf = true,
+            "--ic" => ic = true,
+            "--fmodel" => fmodel = true,
+            "--fsweep" => fsweep = true,
+            "--fpool" => fpool = true,
+            "--fequity" => fequity = true,
+            "--fdiag" => fdiag = true,
+            "--year" => {
+                diag_year = args
+                    .next()
+                    .context("--year needs a value")?
+                    .parse()
+                    .context("--year must be an integer")?;
+            }
+            other => symbols.push(other.to_string()),
+        }
+    }
+    let overrides = Overrides {
+        ml_weight,
+        threshold,
+        horizon,
+        epochs,
+    };
+
+    if symbols.is_empty() {
+        symbols = ["ETHUSDT", "BTCUSDT", "SOLUSDT", "DOGEUSDT", "ADAUSDT"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    }
+
+    let base_config_path = format!(
+        "{}/config/historical_test_config.full.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let base_config = HistoricalRunnerConfig::from_path(&base_config_path)
+        .with_context(|| format!("loading base config from {base_config_path}"))?;
+
+    println!(
+        "ML evaluation — timeframe={timeframe}, candles<={max_candles}, train_fraction={train_frac:.2}, \
+         initial_balance=${INITIAL_BALANCE:.0}"
+    );
+    println!(
+        "overrides: ml_weight={:?} threshold={:?} horizon={:?} epochs={:?}",
+        overrides.ml_weight, overrides.threshold, overrides.horizon, overrides.epochs
+    );
+    println!(
+        "Model trains on the first {:.0}% of candles only; all numbers below are on the held-out tail.\n",
+        train_frac * 100.0
+    );
+
+    // --fpool runs once over ALL symbols as a single book, before the per-symbol loop.
+    if fpool {
+        let configs: Vec<HistoricalRunnerConfig> = symbols
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_fpool(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("POOL SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if fequity {
+        let configs: Vec<HistoricalRunnerConfig> = symbols
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_fequity(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("EQUITY SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if fdiag {
+        let configs: Vec<HistoricalRunnerConfig> = symbols
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_fdiag(&configs, &overrides, diag_year) {
+            Ok(()) => {}
+            Err(err) => println!("DIAG SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    let mut summary: Vec<(String, f64, f64, f64)> = Vec::new();
+
+    for symbol in &symbols {
+        let mut config = base_config.clone();
+        config.symbol = symbol.clone();
+        config.timeframe = timeframe.clone();
+        // On-disk data is 5m; the loader resamples up to the requested
+        // timeframe. Without this, a 1h request would look for nonexistent 1h
+        // files instead of aggregating the 5m candles.
+        config.data_timeframe = Some("5m".to_string());
+        config.max_candles = Some(max_candles);
+
+        if study {
+            match run_target_study(&config, train_frac, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if volsize {
+            match run_volsize(&config, train_frac, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if wf {
+            match run_walk_forward(&config, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if ic {
+            match run_ic(&config, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if fmodel {
+            match run_fmodel(&config, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if fsweep {
+            match run_fsweep(&config, &overrides) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        match evaluate_symbol(&config, train_frac, &overrides) {
+            Ok((report, buy_hold_pct)) => {
+                print_report(&report, buy_hold_pct);
+                summary.push((
+                    symbol.clone(),
+                    report.baseline.return_pct,
+                    report.ml_enabled.return_pct,
+                    buy_hold_pct,
+                ));
+            }
+            Err(err) => {
+                println!("=== {symbol} ===");
+                println!("  SKIPPED: {err:#}\n");
+            }
+        }
+    }
+
+    print_summary(&summary);
+    Ok(())
+}
+
+struct Overrides {
+    ml_weight: Option<f64>,
+    threshold: Option<f64>,
+    horizon: Option<usize>,
+    epochs: Option<usize>,
+}
+
+/// Train the SAME network on three different targets off ONE feature matrix and
+/// report which the model can actually learn. `direction` is the signed return
+/// (what production predicts); `volatility`/`variance` test whether the model
+/// can forecast the *size* of the next move — the genuinely predictable part of
+/// markets (volatility clustering).
+fn run_target_study(
+    config: &HistoricalRunnerConfig,
+    _train_frac: f64,
+    overrides: &Overrides,
+) -> Result<()> {
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    // Rich feature set that INCLUDES volatility / order-flow features (atr,
+    // return, volume, volume_osc) — the natural predictors of next-move size.
+    let feature_keys: Vec<String> = [
+        "ema_short",
+        "ema_long",
+        "rsi",
+        "macd_hist",
+        "bollinger_pct",
+        "vwap",
+        "atr",
+        "momentum",
+        "roc",
+        "adx",
+        "return",
+        "volume",
+        "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let mut ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    ml_config.enabled = true;
+    ml_config.feature_keys = feature_keys.clone();
+    ml_config.walk_forward_folds = Some(0); // single chronological holdout is enough here
+    ml_config.feature_importance = Some(true);
+    if let Some(e) = overrides.epochs {
+        ml_config.epochs = Some(e);
+    }
+
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|k| ml::MlCandleInput::from_ohlcv(k.open, k.high, k.low, k.close, k.volume))
+        .collect();
+
+    // Build with horizon=1 so `ret` is the per-bar return series. We derive all
+    // study targets (direction + forward realized vol over K bars) from it,
+    // keeping features and labels aligned at the same bar.
+    let (features, ret) =
+        ml::build_dataset_from_candles(&candles, &bot, &indicator_cfg, &feature_keys, 1, label_clip);
+    let n = features.len();
+    let min_samples = ml_config.min_samples.unwrap_or(200);
+    if n < min_samples {
+        return Err(anyhow::anyhow!("insufficient samples ({n} < {min_samples})"));
+    }
+
+    println!(
+        "=== {} {} === ({n} samples, {} features)",
+        config.symbol,
+        config.timeframe,
+        feature_keys.len()
+    );
+
+    // Each task pairs a label vector with the matching feature rows. Pointwise
+    // targets use all rows; forward-window targets drop the last W rows (no
+    // future data to compute the label).
+    struct Task {
+        name: String,
+        features: Vec<Vec<f64>>,
+        labels: Vec<f64>,
+        is_direction: bool,
+        model_type: String,
+    }
+    let mut tasks: Vec<Task> = Vec::new();
+
+    tasks.push(Task {
+        name: "direction (signed 1-bar ret) [mlp]".to_string(),
+        features: features.clone(),
+        labels: ret.clone(),
+        is_direction: true,
+        model_type: "mlp".to_string(),
+    });
+    // Forward realized volatility = RMS of the next W per-bar returns. Labels
+    // are RAW (~8e-4 magnitude) — the trainer now standardises the target
+    // internally, so this exercises the production path directly.
+    for w in [12usize, 48usize] {
+        if n <= w + min_samples {
+            continue;
+        }
+        let valid = n - w;
+        let f_trim = features[..valid].to_vec();
+        let raw: Vec<f64> = (0..valid)
+            .map(|i| {
+                let s: f64 = (1..=w).map(|j| ret[i + j] * ret[i + j]).sum();
+                (s / w as f64).sqrt()
+            })
+            .collect();
+        tasks.push(Task {
+            name: format!("fwd vol ({w}-bar, raw) [linear]"),
+            features: f_trim.clone(),
+            labels: raw.clone(),
+            is_direction: false,
+            model_type: "linear".to_string(),
+        });
+        tasks.push(Task {
+            name: format!("fwd vol ({w}-bar, raw) [mlp]"),
+            features: f_trim,
+            labels: raw,
+            is_direction: false,
+            model_type: "mlp".to_string(),
+        });
+    }
+
+    for task in tasks {
+        let mut task_cfg = ml_config.clone();
+        task_cfg.model_type = Some(task.model_type.clone());
+        // Model-free diagnostic: does ANY single feature linearly track the
+        // target? If max|r| is high but the trained R² is ~0, the trainer is
+        // failing to use a signal that's plainly there.
+        let corr = pearson_top(&task.features, &task.labels, &feature_keys, 3);
+        let lin_r2 = best_single_feature_r2(&task.features, &task.labels);
+
+        let model = ml::train_model_from_dataset(
+            task.features,
+            task.labels,
+            feature_keys.clone(),
+            &task_cfg,
+        )?;
+        if let Some(m) = model.train_metrics() {
+            let dir = if task.is_direction {
+                format!("  dir_acc={:.1}%", m.val_directional_accuracy * 100.0)
+            } else {
+                String::new()
+            };
+            // R² > 0 means the model beats "predict the mean" on unseen data.
+            let verdict = if m.val_r2 > 0.10 {
+                "  <-- STRONGLY LEARNABLE"
+            } else if m.val_r2 > 0.03 {
+                "  <-- LEARNABLE"
+            } else if m.val_r2 > 0.01 {
+                "  <-- weak structure"
+            } else {
+                ""
+            };
+            println!(
+                "  {:<28} val_R²={:+.4}  val_MAE={:.6}{dir}{verdict}",
+                task.name, m.val_r2, m.val_mae,
+            );
+        }
+        // best_single_feature_r2 is the R² a 1-feature linear fit would get — a
+        // floor on what's learnable. If it's well above the model's val_R², the
+        // network left signal on the table.
+        println!(
+            "    raw signal: best_linear_R²={lin_r2:+.4}  |corr| top: {corr}"
+        );
+        let _ = &model; // model kept only for train_metrics above
+    }
+    println!();
+    Ok(())
+}
+
+/// Train a forward-volatility forecaster on the train slice, then compare three
+/// position-sizing overlays on the held-out slice:
+///   - constant (always 1x),
+///   - trailing realized-vol targeting (the codebase's current VolTargeted input),
+///   - ML forecast-vol targeting.
+/// Vol-targeting scales exposure to hold risk constant; a *better* vol estimate
+/// should keep realized vol nearer the target and cut drawdowns. Everything runs
+/// in sample space (features[i] paired with the next-bar return rets[i]), so no
+/// kline alignment is needed and the sizing decision at i is strictly causal.
+fn run_volsize(
+    config: &HistoricalRunnerConfig,
+    train_frac: f64,
+    overrides: &Overrides,
+) -> Result<()> {
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    let feature_keys: Vec<String> = [
+        "ema_short", "ema_long", "rsi", "macd_hist", "bollinger_pct", "vwap", "atr", "momentum",
+        "roc", "adx", "return", "volume", "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let mut ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    ml_config.enabled = true;
+    ml_config.feature_keys = feature_keys.clone();
+    ml_config.walk_forward_folds = Some(0);
+    ml_config.feature_importance = Some(false);
+    ml_config.model_type = Some("mlp".to_string());
+    if let Some(e) = overrides.epochs {
+        ml_config.epochs = Some(e);
+    }
+
+    let k = overrides.horizon.unwrap_or(12).max(1); // forecast horizon (bars ahead)
+    let lookback = 100usize; // trailing realized-vol window
+    let wcap = 4.0; // leverage cap so a tiny vol estimate can't blow up
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    let bars_per_year = infer_bars_per_year(&config.timeframe);
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|kl| ml::MlCandleInput::from_ohlcv(kl.open, kl.high, kl.low, kl.close, kl.volume))
+        .collect();
+    let (features, rets) =
+        ml::build_dataset_from_candles(&candles, &bot, &indicator_cfg, &feature_keys, 1, label_clip);
+    let n = features.len();
+    let margin = lookback + k + 50;
+    if n < 2 * margin + 200 {
+        return Err(anyhow::anyhow!("dataset too small for vol-sizing ({n} samples)"));
+    }
+
+    let split = (((n as f64) * train_frac).round() as usize).clamp(margin, n - margin);
+    // Train labels = forward K-bar RMS of returns; cut off K before the split so
+    // no training label peeks into the test slice.
+    let train_end = split.saturating_sub(k);
+    let train_features = features[..train_end].to_vec();
+    let train_labels: Vec<f64> = (0..train_end).map(|i| fwd_rms(&rets, i, k)).collect();
+    let model =
+        ml::train_model_from_dataset(train_features, train_labels, feature_keys.clone(), &ml_config)?;
+    let fc_r2 = model.train_metrics().map(|m| m.val_r2).unwrap_or(f64::NAN);
+
+    // ---- Walk the held-out slice, building causal weights. ----
+    let mut r_next: Vec<f64> = Vec::new();
+    let mut trail: Vec<f64> = Vec::new();
+    let mut pred: Vec<f64> = Vec::new();
+    for i in split..n {
+        let tv = stdev(&rets[i - lookback..i]); // returns strictly before bar i
+        let pv = model
+            .predict_from_raw_features(&features[i])
+            .unwrap_or(tv)
+            .max(0.0);
+        r_next.push(rets[i]);
+        trail.push(tv);
+        pred.push(pv);
+    }
+    if r_next.len() < 100 {
+        return Err(anyhow::anyhow!("test slice too small ({})", r_next.len()));
+    }
+
+    // Common target = average trailing per-bar vol, so the trailing overlay sits
+    // at ~1x average leverage and all overlays aim at the same risk budget.
+    let target = mean(&trail).max(1e-9);
+    let floor = 0.25 * target; // don't let a near-zero vol estimate over-lever
+
+    let constant: Vec<f64> = r_next.clone();
+    let trailing: Vec<f64> = (0..r_next.len())
+        .map(|i| (target / trail[i].max(floor)).min(wcap) * r_next[i])
+        .collect();
+    let forecast: Vec<f64> = (0..r_next.len())
+        .map(|i| (target / pred[i].max(floor)).min(wcap) * r_next[i])
+        .collect();
+    // Asymmetric "risk-off" overlays: only ever CUT exposure (weight ≤ 1) when
+    // the vol estimate is above the target; never lever up. This isolates the
+    // drawdown-protection value of the forecast from the (regime-dependent)
+    // lever-up behaviour that hurt full vol-targeting in this bear slice.
+    let trailing_off: Vec<f64> = (0..r_next.len())
+        .map(|i| (target / trail[i].max(floor)).min(1.0) * r_next[i])
+        .collect();
+    let forecast_off: Vec<f64> = (0..r_next.len())
+        .map(|i| (target / pred[i].max(floor)).min(1.0) * r_next[i])
+        .collect();
+
+    println!(
+        "=== {} {} vol-targeted sizing (K={k} forecast, L={lookback} trailing, N_test={}) ===",
+        config.symbol,
+        config.timeframe,
+        r_next.len()
+    );
+    println!("  forecast model: fwd-vol val_R²={fc_r2:+.3}");
+    println!(
+        "  {:<20} {:>10} {:>9} {:>8} {:>8} {:>10}",
+        "overlay", "annRet%", "annVol%", "Sharpe", "maxDD%", "realizVol"
+    );
+    let c = sizing_metrics(&constant, bars_per_year);
+    let t = sizing_metrics(&trailing, bars_per_year);
+    let f = sizing_metrics(&forecast, bars_per_year);
+    let t_off = sizing_metrics(&trailing_off, bars_per_year);
+    let f_off = sizing_metrics(&forecast_off, bars_per_year);
+    print_sizing("constant (1x)", &c);
+    print_sizing("trailing-vol tgt", &t);
+    print_sizing("forecast-vol tgt", &f);
+    print_sizing("trailing risk-off", &t_off);
+    print_sizing("forecast risk-off", &f_off);
+    println!(
+        "  -> full vol-tgt   forecast vs trailing: Sharpe {:+.2}, maxDD {:+.1} pts",
+        f.sharpe - t.sharpe,
+        (f.max_dd - t.max_dd) * 100.0,
+    );
+    println!(
+        "  -> risk-off(≤1x)  forecast vs constant:  Sharpe {:+.2}, maxDD {:+.1} pts, return {:+.1} pts",
+        f_off.sharpe - c.sharpe,
+        (f_off.max_dd - c.max_dd) * 100.0,
+        (f_off.ann_ret - c.ann_ret) * 100.0,
+    );
+    println!();
+    Ok(())
+}
+
+/// Rolling multi-fold walk-forward validation of the forward-vol forecaster.
+/// Slides a (train → test) window across the whole history; every fold's test
+/// chunk is unseen future data, so collectively they cover all regimes. For each
+/// fold we report the ML forecast's out-of-sample R² AND the trailing-realized-
+/// vol baseline's R² on the same target — the ML is only worth using if it beats
+/// that free baseline robustly across folds.
+fn run_walk_forward(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    let feature_keys: Vec<String> = [
+        "ema_short", "ema_long", "rsi", "macd_hist", "bollinger_pct", "vwap", "atr", "momentum",
+        "roc", "adx", "return", "volume", "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let mut ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    ml_config.enabled = true;
+    ml_config.feature_keys = feature_keys.clone();
+    ml_config.walk_forward_folds = Some(0);
+    ml_config.feature_importance = Some(false);
+    ml_config.model_type = Some("mlp".to_string());
+    if let Some(e) = overrides.epochs {
+        ml_config.epochs = Some(e);
+    }
+
+    let k = overrides.horizon.unwrap_or(12).max(1);
+    let lookback = 100usize;
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|kl| ml::MlCandleInput::from_ohlcv(kl.open, kl.high, kl.low, kl.close, kl.volume))
+        .collect();
+    let (features, rets) =
+        ml::build_dataset_from_candles(&candles, &bot, &indicator_cfg, &feature_keys, 1, label_clip);
+    let n = features.len();
+
+    // Window sizing scaled to the dataset: ~12 test chunks across the history.
+    let test_window = (n / 12).clamp(1500, 40_000);
+    let train_window = (test_window * 4).min(n.saturating_sub(test_window + k + lookback + 100));
+    if train_window < lookback + k + 500 {
+        return Err(anyhow::anyhow!("dataset too small for walk-forward ({n} samples)"));
+    }
+
+    println!(
+        "=== {} {} forward-vol walk-forward (K={k}, train≈{train_window}, test≈{test_window} bars) ===",
+        config.symbol, config.timeframe
+    );
+    println!(
+        "  {:>4}  {:>9}  {:>9}  {:>9}  {:>10}",
+        "fold", "ml_R²", "trail_R²", "blend_R²", "regime(b&h%)"
+    );
+
+    let mut ml_r2s: Vec<f64> = Vec::new();
+    let mut blend_r2s: Vec<f64> = Vec::new();
+    let mut ml_beats = 0usize;
+    let mut fold = 0usize;
+    let mut s = 0usize;
+    while s + train_window + test_window + k < n {
+        let train_lo = s;
+        let train_hi = s + train_window; // train rows [lo, hi-k) to avoid label leak into test
+        let train_end = train_hi.saturating_sub(k);
+        let test_lo = train_hi;
+        let test_hi = (train_hi + test_window).min(n.saturating_sub(k));
+
+        let train_features: Vec<Vec<f64>> = features[train_lo..train_end].to_vec();
+        let train_labels: Vec<f64> = (train_lo..train_end).map(|i| fwd_rms(&rets, i, k)).collect();
+        let model =
+            ml::train_model_from_dataset(train_features, train_labels, feature_keys.clone(), &ml_config)?;
+
+        // Out-of-sample predictions vs actual forward vol on the test chunk.
+        let mut preds: Vec<f64> = Vec::new();
+        let mut trails: Vec<f64> = Vec::new();
+        let mut actuals: Vec<f64> = Vec::new();
+        for i in test_lo..test_hi {
+            if i < lookback {
+                continue;
+            }
+            let actual = fwd_rms(&rets, i, k);
+            let p = model.predict_from_raw_features(&features[i]).unwrap_or(0.0).max(0.0);
+            let trail = stdev(&rets[i - lookback..i]);
+            actuals.push(actual);
+            preds.push(p);
+            trails.push(trail);
+        }
+        if actuals.len() < 50 {
+            s += test_window;
+            continue;
+        }
+        let ml_r2 = r2(&preds, &actuals);
+        let trail_r2 = r2(&trails, &actuals);
+        // Floor-protected estimate = max(forecast, trailing): the production-safe
+        // form. Immune to the ML's catastrophic under-prediction during vol
+        // expansions because trailing vol acts as a floor.
+        let blend: Vec<f64> = (0..preds.len()).map(|i| preds[i].max(trails[i])).collect();
+        let blend_r2 = r2(&blend, &actuals);
+        // Regime proxy: buy & hold over the test chunk (compounded 1-bar returns).
+        let bh: f64 = rets[test_lo..test_hi].iter().fold(1.0, |a, r| a * (1.0 + r)) - 1.0;
+
+        ml_r2s.push(ml_r2);
+        blend_r2s.push(blend_r2);
+        if ml_r2 > trail_r2 {
+            ml_beats += 1;
+        }
+        println!(
+            "  {fold:>4}  {ml_r2:>+9.3}  {trail_r2:>+9.3}  {blend_r2:>+9.3}  {:>+9.1}",
+            bh * 100.0,
+        );
+
+        fold += 1;
+        s += test_window;
+    }
+
+    if ml_r2s.is_empty() {
+        return Err(anyhow::anyhow!("no usable folds"));
+    }
+    let med = |v: &[f64]| {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        s[s.len() / 2]
+    };
+    let min = |v: &[f64]| v.iter().cloned().fold(f64::INFINITY, f64::min);
+    let blend_pos = blend_r2s.iter().filter(|x| **x > 0.0).count();
+    println!(
+        "  -> {} folds | raw ml_R²: median={:+.3} min={:+.3} beats-trailing {}/{}",
+        ml_r2s.len(),
+        med(&ml_r2s),
+        min(&ml_r2s),
+        ml_beats,
+        ml_r2s.len(),
+    );
+    println!(
+        "  -> floor-protected max(ml,trail): median={:+.3} min={:+.3} | positive {}/{}",
+        med(&blend_r2s),
+        min(&blend_r2s),
+        blend_pos,
+        blend_r2s.len(),
+    );
+    // The deployable form is the floor-protected one; judge usability on it.
+    let verdict = if min(&blend_r2s) > 0.0 {
+        "USABLE — floor-protected forecast positive in EVERY fold"
+    } else if blend_pos * 5 >= blend_r2s.len() * 4 {
+        "USABLE with caution — floor-protected positive in ≥80% of folds"
+    } else {
+        "NOT USABLE — floor-protected form still fails too often"
+    };
+    println!("  -> verdict: {verdict}\n");
+    Ok(())
+}
+
+/// Information-Coefficient screen: for every candidate feature, compute the
+/// per-fold Spearman rank correlation against the forward return, then report
+/// how large and how *stable* that correlation is across walk-forward folds.
+/// This is the "does this variable contain any predictive information?" gate
+/// ChatGPT's quant framing puts before any model fit — run it first so you never
+/// train on features that are pure noise. Funding-rate features (level, z-score,
+/// cumulative) are joined in by timestamp so derivatives signal is screened on
+/// the same footing as the price indicators.
+fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    let feature_keys: Vec<String> = [
+        "ema_short", "ema_long", "rsi", "macd_hist", "bollinger_pct", "vwap", "atr", "momentum",
+        "roc", "adx", "return", "volume", "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    // Forward-return horizon in bars. Direction is the thing we're failing to
+    // predict, so the IC target is the *signed* forward return at this horizon.
+    let horizon = overrides.horizon.unwrap_or(12).max(1);
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|k| ml::MlCandleInput::from_ohlcv(k.open, k.high, k.low, k.close, k.volume))
+        .collect();
+
+    let (features, fwd_ret, kept_idx) = ml::build_dataset_from_candles_indexed(
+        &candles,
+        &bot,
+        &indicator_cfg,
+        &feature_keys,
+        horizon,
+        label_clip,
+    );
+    let n = features.len();
+    if n < 500 {
+        return Err(anyhow::anyhow!("insufficient samples ({n} < 500)"));
+    }
+
+    // Timestamp of the bar each retained sample anchors on — the join key for
+    // any external time-series (here: funding settlements).
+    let times_ms: Vec<i64> = kept_idx.iter().map(|&i| klines[i].open_time).collect();
+
+    // Candidate columns: price indicators first…
+    let mut columns: Vec<(String, Vec<f64>)> = feature_keys
+        .iter()
+        .enumerate()
+        .map(|(j, key)| (key.clone(), features.iter().map(|row| row[j]).collect()))
+        .collect();
+
+    // …then funding features (best-effort: a fetch failure or offline run just
+    // drops these and screens the price features alone). Prefer the full on-disk
+    // history (spans the whole candle range so funding is defined in every fold);
+    // fall back to the live endpoint's ~1000-event tail only when there's no CSV.
+    let funding_source;
+    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        &config.data_dir,
+        &config.symbol,
+    ) {
+        Ok(points) if !points.is_empty() => {
+            funding_source = "on-disk csv";
+            Ok(points)
+        }
+        _ => {
+            funding_source = "live binance (~1000-event tail)";
+            fetch_funding_blocking(&config.symbol)
+        }
+    };
+    let funding_note = match funding {
+        Ok(points) if !points.is_empty() => {
+            let z_window = 30; // ~10 days at 8h settlements — the regime-normalised form
+            let cum_window = 8; // recent cumulative funding pressure (~2.6 days)
+            let ff = ic::align_funding(&times_ms, &points, z_window, cum_window);
+            let defined = ff.rate.iter().filter(|x| x.is_finite()).count();
+            columns.push(("funding".to_string(), ff.rate));
+            columns.push(("funding_z".to_string(), ff.zscore));
+            columns.push(("funding_cum".to_string(), ff.cumulative));
+            format!(
+                "funding [{funding_source}]: {} settlements, defined on {defined}/{n} samples",
+                points.len()
+            )
+        }
+        Ok(_) => "funding: endpoint returned no settlements — price features only".to_string(),
+        Err(e) => format!("funding: fetch failed ({e}) — price features only"),
+    };
+
+    let folds = ic::equal_folds(n, 8);
+    let min_per_fold = 30;
+
+    println!(
+        "=== {} {} Information Coefficient (Spearman vs signed forward return, horizon={horizon} bars) ===",
+        config.symbol, config.timeframe
+    );
+    println!("  samples={n}, walk-forward folds={}", folds.len());
+    println!("  {funding_note}");
+    println!(
+        "  {:<13} {:>9} {:>8} {:>7} {:>9} {:>8}  verdict",
+        "feature", "mean_IC", "IC_std", "IR", "sign_st", "t_stat"
+    );
+
+    let mut rows: Vec<(String, ic::IcSummary)> = columns
+        .into_iter()
+        .map(|(name, col)| {
+            let s = ic::rolling_ic(&col, &fwd_ret, &folds, min_per_fold);
+            (name, s)
+        })
+        .collect();
+    // Rank by stable strength: |mean IC| weighted by how often the sign held.
+    rows.sort_by(|a, b| {
+        let ka = a.1.mean_ic.abs() * a.1.sign_stability;
+        let kb = b.1.mean_ic.abs() * b.1.sign_stability;
+        kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for (name, s) in &rows {
+        if s.n_folds == 0 {
+            println!("  {name:<13} {:>9}  (no usable folds)", "n/a");
+            continue;
+        }
+        println!(
+            "  {name:<13} {:>+9.4} {:>8.4} {:>+7.2} {:>8.0}% {:>+8.2}  {}",
+            s.mean_ic,
+            s.std_ic,
+            s.ir,
+            s.sign_stability * 100.0,
+            s.t_stat,
+            ic_verdict(name, s),
+        );
+    }
+    println!(
+        "  read: |mean_IC|<~0.02 with an unstable sign = no usable edge (the expected\n        \
+         outcome for most price indicators); a STABLE row is worth modelling.\n  \
+         NB: raw price-level features (price/ema_short/ema_long/vwap) are non-stationary,\n        \
+         so a big IC there is usually a trend artifact (price drifted one way over the\n        \
+         sample), NOT a tradeable edge — flagged 'level?' and never called STABLE.\n"
+    );
+    Ok(())
+}
+
+/// Raw price-scale features whose level wanders with the market. Their IC mostly
+/// reflects the sample's net drift (price ranks high near a top that later
+/// falls), so it survives walk-forward folds without being a usable signal.
+fn is_level_feature(name: &str) -> bool {
+    matches!(name, "price" | "ema_short" | "ema_long" | "vwap")
+}
+
+/// Walk-forward ridge model combining funding_z with the price-reversion
+/// features. For each fold (train = everything before it, test = the fold), we
+/// standardize on the train slice only, fit a ridge regression to the forward
+/// return, predict the test slice, and measure (a) the out-of-sample IC of the
+/// model's prediction vs the best single input feature, and (b) the net-of-cost
+/// P&L of trading the prediction's sign on non-overlapping `horizon`-bar holds.
+/// This is the "does combining independent axes beat one feature, and does it
+/// make money?" gate that comes after the IC screen flags a candidate.
+fn run_fmodel(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    // Same price feature universe the IC screen uses, so column indices line up.
+    let feature_keys: Vec<String> = [
+        "ema_short", "ema_long", "rsi", "macd_hist", "bollinger_pct", "vwap", "atr", "momentum",
+        "roc", "adx", "return", "volume", "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // The model inputs: funding_z (the new non-price axis) + the two stable
+    // price-reversion features. Kept deliberately small — a 3-feature linear
+    // model is the honest tool for a |IC|~0.05 signal; more features just overfit.
+    let model_price_keys = ["bollinger_pct", "momentum"];
+
+    let ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    let horizon = overrides.horizon.unwrap_or(288).max(1); // 24h at 5m by default
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|k| ml::MlCandleInput::from_ohlcv(k.open, k.high, k.low, k.close, k.volume))
+        .collect();
+    let (features, fwd_ret, kept_idx) = ml::build_dataset_from_candles_indexed(
+        &candles,
+        &bot,
+        &indicator_cfg,
+        &feature_keys,
+        horizon,
+        label_clip,
+    );
+    let n = features.len();
+    if n < 2000 {
+        return Err(anyhow::anyhow!("insufficient samples ({n} < 2000)"));
+    }
+    let times_ms: Vec<i64> = kept_idx.iter().map(|&i| klines[i].open_time).collect();
+
+    // Funding z-score, joined causally (prefer full on-disk history).
+    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        &config.data_dir,
+        &config.symbol,
+    ) {
+        Ok(p) if !p.is_empty() => Ok(p),
+        _ => fetch_funding_blocking(&config.symbol),
+    };
+    let points = match funding {
+        Ok(p) if !p.is_empty() => p,
+        _ => return Err(anyhow::anyhow!("no funding history — funding model needs it")),
+    };
+    let ff = ic::align_funding(&times_ms, &points, 30, 8);
+
+    // Assemble the model matrix: [funding_z, <price keys>], dropping any row with
+    // a non-finite entry (funding_z is NaN before the first settlement).
+    let price_idx: Vec<usize> = model_price_keys
+        .iter()
+        .map(|k| feature_keys.iter().position(|f| f == k).expect("known key"))
+        .collect();
+    let n_feat = 1 + price_idx.len();
+    let mut x: Vec<Vec<f64>> = Vec::with_capacity(n);
+    let mut y: Vec<f64> = Vec::with_capacity(n);
+    let mut fz_col: Vec<f64> = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut row = Vec::with_capacity(n_feat);
+        row.push(ff.zscore[i]);
+        for &j in &price_idx {
+            row.push(features[i][j]);
+        }
+        let target = fwd_ret[i];
+        if row.iter().all(|v| v.is_finite()) && target.is_finite() {
+            fz_col.push(row[0]);
+            x.push(row);
+            y.push(target);
+        }
+    }
+    let m = x.len();
+    if m < 2000 {
+        return Err(anyhow::anyhow!("too few funding-defined rows ({m})"));
+    }
+
+    // Cost per round trip (enter+exit) for a perp taker, in return units. 5 bps
+    // one-way → 10 bps round trip. Each non-overlapping hold is one round trip.
+    let one_way_cost = 0.0005;
+    let round_trip = 2.0 * one_way_cost;
+
+    let folds = ic::equal_folds(m, 8);
+    println!(
+        "=== {} {} funding ridge model (WF, horizon={horizon} bars ≈ {}h) ===",
+        config.symbol,
+        config.timeframe,
+        horizon * 5 / 60
+    );
+    println!(
+        "  features: [funding_z, {}]  | rows={m}, folds={}",
+        model_price_keys.join(", "),
+        folds.len()
+    );
+    println!(
+        "  {:>4} {:>9} {:>9} {:>10} {:>9} {:>9}",
+        "fold", "model_IC", "fundz_IC", "combo_gain", "net_ret", "trades"
+    );
+
+    let mut model_ics = Vec::new();
+    let mut fundz_ics = Vec::new();
+    let mut all_net: Vec<f64> = Vec::new(); // per-trade net returns pooled across folds
+    // Walk-forward: train on everything strictly before the fold, test on it.
+    for (fi, &(lo, hi)) in folds.iter().enumerate() {
+        if lo < 500 {
+            // Fold 0 (and any tiny prefix) has too little train data; skip.
+            println!("  {fi:>4}  (skipped — train prefix too small)");
+            continue;
+        }
+        // Standardize features on the train prefix [0, lo) only.
+        let (mut mean, mut std) = (vec![0.0; n_feat], vec![0.0; n_feat]);
+        for j in 0..n_feat {
+            let col: Vec<f64> = (0..lo).map(|i| x[i][j]).collect();
+            mean[j] = col.iter().sum::<f64>() / lo as f64;
+            let var = col.iter().map(|v| (v - mean[j]).powi(2)).sum::<f64>() / lo as f64;
+            std[j] = var.sqrt().max(1e-12);
+        }
+        let z = |row: &[f64]| -> Vec<f64> {
+            (0..n_feat).map(|j| (row[j] - mean[j]) / std[j]).collect()
+        };
+        // Ridge fit on the train prefix.
+        let train_x: Vec<Vec<f64>> = (0..lo).map(|i| z(&x[i])).collect();
+        let train_y: Vec<f64> = y[..lo].to_vec();
+        let beta = ridge_fit(&train_x, &train_y, 1.0);
+        // Predict the test fold.
+        let pred: Vec<f64> = (lo..hi).map(|i| predict_linear(&beta, &z(&x[i]))).collect();
+        let test_y: Vec<f64> = y[lo..hi].to_vec();
+        let test_fz: Vec<f64> = fz_col[lo..hi].to_vec();
+        let model_ic = ic::spearman(&pred, &test_y);
+        let fundz_ic = ic::spearman(&test_fz, &test_y);
+        model_ics.push(model_ic);
+        fundz_ics.push(fundz_ic);
+
+        // Non-overlapping trades inside the test fold: step `horizon` bars, take
+        // the position implied by the prediction's sign, realize that bar's
+        // forward return, charge a round trip.
+        let mut fold_net: Vec<f64> = Vec::new();
+        let mut i = 0usize;
+        while i < pred.len() {
+            let dir = pred[i].signum();
+            if dir != 0.0 {
+                fold_net.push(dir * test_y[i] - round_trip);
+            }
+            i += horizon;
+        }
+        let net_sum: f64 = fold_net.iter().sum();
+        println!(
+            "  {fi:>4} {:>+9.4} {:>+9.4} {:>+10.4} {:>+8.2}% {:>9}",
+            model_ic,
+            fundz_ic,
+            model_ic.abs() - fundz_ic.abs(),
+            net_sum * 100.0,
+            fold_net.len()
+        );
+        all_net.extend(fold_net);
+    }
+
+    let mean_model = mean(&model_ics);
+    let mean_fundz = mean(&fundz_ics);
+    let trades = all_net.len();
+    let gross_per: Vec<f64> = all_net.iter().map(|v| v + round_trip).collect();
+    let net_mean = if trades > 0 { mean(&all_net) } else { 0.0 };
+    let net_sd = if trades > 1 { stdev(&all_net) } else { 0.0 };
+    // Annualize the per-trade Sharpe: trades are `horizon`-bar holds.
+    let trades_per_year = (365.0 * 24.0 * 60.0) / (horizon as f64 * 5.0);
+    let sharpe = if net_sd > 0.0 {
+        (net_mean / net_sd) * trades_per_year.sqrt()
+    } else {
+        0.0
+    };
+    let wins = all_net.iter().filter(|v| **v > 0.0).count();
+    println!("  ----");
+    println!(
+        "  mean model_IC={mean_model:+.4}  mean funding_z_IC={mean_fundz:+.4}  combine gain={:+.4}",
+        mean_model.abs() - mean_fundz.abs()
+    );
+    println!(
+        "  trades={trades}  win_rate={:.1}%  gross/trade={:+.4}%  net/trade={:+.4}%  net Sharpe≈{sharpe:.2}",
+        if trades > 0 { 100.0 * wins as f64 / trades as f64 } else { 0.0 },
+        100.0 * mean(&gross_per),
+        100.0 * net_mean,
+    );
+    let _ = (net_mean, sharpe); // (kept for reference; the gated sweep below is the decisive test)
+
+    // ---- Conviction-gated turnover / cost sweep ----------------------------
+    // The deployable signal is the pure contrarian rule "fade funding": trade
+    // direction = -sign(funding_z), conviction = |funding_z|. We gate on
+    // conviction so only the extreme tails trade — fewer, higher-conviction
+    // holds amortize the fee over bigger moves. The gate threshold for each fold
+    // is taken from the TRAIN prefix's |funding_z| distribution (no look-ahead),
+    // then applied to the test fold. We report gross/trade and the breakeven
+    // round-trip cost, plus net at a maker (4 bps) and taker (10 bps) round trip,
+    // so the answer holds whatever the real fee tier turns out to be.
+    println!("\n  -- conviction-gated 'fade funding' sweep (signal = -funding_z) --");
+    println!(
+        "  {:>8} {:>7} {:>10} {:>7} {:>8} {:>9} {:>9} {:>9}",
+        "gate", "trades", "gross/trd", "t_stat", "net_Shrp", "folds+", "net@4bps", "net@10bps"
+    );
+    let maker_rt = 0.0004; // 2 bps one-way → 4 bps round trip
+    let taker_rt = 0.0010; // 5 bps one-way → 10 bps round trip
+    let gates: [(f64, &str); 4] = [(0.0, "all"), (0.50, "top50%"), (0.75, "top25%"), (0.90, "top10%")];
+    let trades_per_year = (365.0 * 24.0 * 60.0) / (horizon as f64 * 5.0);
+    // A gate only counts as deployable if its edge is statistically real
+    // (|t|≥2), sign-stable across folds (≥75% positive), AND clears the cost.
+    let mut best_real_breakeven = 0.0_f64;
+    for (q, label) in gates {
+        let mut gross: Vec<f64> = Vec::new(); // pooled per-trade gross returns
+        let mut fold_means: Vec<f64> = Vec::new(); // per-fold mean (sign stability)
+        for &(lo, hi) in folds.iter() {
+            if lo < 500 {
+                continue;
+            }
+            // |funding_z| gate threshold from the train prefix only (no look-ahead).
+            let mut train_abs: Vec<f64> = (0..lo).map(|i| fz_col[i].abs()).collect();
+            train_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let thresh = quantile(&train_abs, q);
+            let mut fold: Vec<f64> = Vec::new();
+            let mut i = lo;
+            while i < hi {
+                let fz = fz_col[i];
+                if fz.abs() >= thresh && fz != 0.0 {
+                    fold.push(-fz.signum() * y[i]); // fade: short crowded longs
+                }
+                i += horizon;
+            }
+            if !fold.is_empty() {
+                fold_means.push(mean(&fold));
+                gross.extend(fold);
+            }
+        }
+        if gross.len() < 30 {
+            println!("  {label:>8} {:>7}   (too few trades)", gross.len());
+            continue;
+        }
+        let g_mean = mean(&gross);
+        let g_sd = stdev(&gross);
+        let t_stat = if g_sd > 0.0 {
+            g_mean / (g_sd / (gross.len() as f64).sqrt())
+        } else {
+            0.0
+        };
+        // Net Sharpe at the taker cost (the conservative figure).
+        let net_sd = g_sd; // cost is a constant shift, doesn't change SD
+        let net_sharpe = if net_sd > 0.0 {
+            ((g_mean - taker_rt) / net_sd) * trades_per_year.sqrt()
+        } else {
+            0.0
+        };
+        let folds_pos = fold_means.iter().filter(|m| **m > 0.0).count();
+        let sign_stab = folds_pos as f64 / fold_means.len().max(1) as f64;
+        let is_real = t_stat.abs() >= 2.0 && sign_stab >= 0.75;
+        if is_real && g_mean > best_real_breakeven {
+            best_real_breakeven = g_mean;
+        }
+        println!(
+            "  {label:>8} {:>7} {:>+9.4}% {:>+7.2} {:>8.2} {:>6}/{:<2} {:>+8.4}% {:>+8.4}%{}",
+            gross.len(),
+            100.0 * g_mean,
+            t_stat,
+            net_sharpe,
+            folds_pos,
+            fold_means.len(),
+            100.0 * (g_mean - maker_rt),
+            100.0 * (g_mean - taker_rt),
+            if is_real { "  <-- real" } else { "" },
+        );
+    }
+    println!(
+        "  read: a gate is real only if |t_stat|≥2 AND folds+ ≥75% — a big gross/trade on a\n        \
+         handful of trades with a low t-stat is just 24h return noise, not an edge."
+    );
+
+    let verdict = if best_real_breakeven >= taker_rt {
+        "WORTH PURSUING — a statistically real gate (|t|≥2, sign-stable) clears a 10 bps taker round trip"
+    } else if best_real_breakeven >= maker_rt {
+        "MAKER-ONLY — a real gate clears ~4 bps maker but not taker; viable only with limit fills"
+    } else if best_real_breakeven > 0.0 {
+        "SUB-COST — real edge exists but below even maker fees; not deployable as a fee-paying strategy"
+    } else {
+        "NOT ROBUST — gross numbers may look positive but no gate is both significant (|t|≥2) and sign-stable"
+    };
+    println!("  -> verdict: {verdict}\n");
+    Ok(())
+}
+
+/// Holding-time sweep for the deployable "fade funding" rule (signal =
+/// −sign(funding_z)). For each holding horizon and each conviction gate it walks
+/// the history fold-by-fold and reports the per-trade gross edge plus net at a
+/// realistic maker (4 bps) and taker (10 bps) round trip. Answers the question
+/// `--fmodel` can't at a single horizon: **does holding longer let the edge clear
+/// real fees?** The rule needs no indicator features and no model — just funding
+/// z-score and the forward return — so it's cheap enough to sweep many horizons.
+///
+/// Honesty notes baked in: the gate threshold each fold comes from the TRAIN
+/// prefix's `|funding_z|` only (no look-ahead); a config counts as "real" only if
+/// its edge is significant (|t|≥2) AND sign-stable across folds (≥75% positive);
+/// net Sharpe is annualised by the ACTUAL trade cadence (so conviction gating's
+/// idle time lowers it honestly, rather than assuming back-to-back holds); and
+/// the maker figure assumes your limit order actually fills, which for a patient
+/// multi-day entry is plausible but not guaranteed.
+fn run_fsweep(config: &HistoricalRunnerConfig, _overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let klines = load_klines_from_runner_config(config)?;
+    let n = klines.len();
+    if n < 20_000 {
+        return Err(anyhow::anyhow!("need more candles for a horizon sweep ({n})"));
+    }
+    let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+    let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+
+    // Funding z-score on every candle (prefer the full on-disk history).
+    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        &config.data_dir,
+        &config.symbol,
+    ) {
+        Ok(p) if !p.is_empty() => Ok(p),
+        _ => fetch_funding_blocking(&config.symbol),
+    };
+    let points = match funding {
+        Ok(p) if !p.is_empty() => p,
+        _ => return Err(anyhow::anyhow!("no funding history — sweep needs it")),
+    };
+    let fz = ic::align_funding(&times_ms, &points, 30, 8).zscore;
+
+    let bar_min = infer_bar_minutes(&config.timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let maker_rt = 0.0004; // 2 bps one-way → 4 bps round trip (assumes limit fill)
+    let taker_rt = 0.0010; // 5 bps one-way → 10 bps round trip
+    // Holding horizons in bars: 12h, 24h, 48h, 4d, 7d (at this timeframe).
+    let hold_minutes = [720.0, 1440.0, 2880.0, 5760.0, 10080.0];
+    let gates: [(f64, &str); 4] = [(0.0, "all"), (0.50, "top50"), (0.75, "top25"), (0.90, "top10")];
+
+    println!(
+        "=== {} {} 'fade funding' holding-time × conviction sweep ===",
+        config.symbol, config.timeframe
+    );
+    println!("  signal = -sign(funding_z); maker=4bps taker=10bps round trip; folds=8");
+    println!(
+        "  {:>5} {:>6} {:>7} {:>10} {:>7} {:>9} {:>9} {:>9}",
+        "hold", "gate", "trades", "gross/trd", "t_stat", "net@4bps", "net@10bps", "netShrp10"
+    );
+
+    let mut best: Option<(String, f64)> = None; // (label, breakeven gross) among "real" rows
+    for &hm in &hold_minutes {
+        let h = (hm / bar_min).round() as usize; // horizon in bars
+        if h == 0 || n <= h + 5_000 {
+            continue;
+        }
+        let hold_label = fmt_hold(hm);
+
+        // Candle index universe for this horizon: a sample exists at i when its
+        // funding_z is known and the +h-bar forward return is in range.
+        let last = n - h;
+        let folds = ic::equal_folds(n, 8);
+
+        for (q, glabel) in gates {
+            let mut gross: Vec<f64> = Vec::new(); // pooled per-trade gross returns
+            let mut fold_means: Vec<f64> = Vec::new();
+            let mut test_bars_used = 0usize; // for honest annualisation
+            for &(lo, hi) in folds.iter() {
+                if lo < 5_000 {
+                    continue; // need a real train prefix
+                }
+                // Gate threshold from the train prefix's |funding_z| (no look-ahead).
+                let mut train_abs: Vec<f64> = (0..lo)
+                    .filter(|&i| fz[i].is_finite())
+                    .map(|i| fz[i].abs())
+                    .collect();
+                if train_abs.len() < 100 {
+                    continue;
+                }
+                train_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let thresh = quantile(&train_abs, q);
+
+                let mut fold: Vec<f64> = Vec::new();
+                let test_hi = hi.min(last);
+                let mut i = lo;
+                while i < test_hi {
+                    let z = fz[i];
+                    if z.is_finite() && z.abs() >= thresh && z != 0.0 {
+                        let c0 = close[i];
+                        let c1 = close[i + h];
+                        if c0 > 0.0 && c1 > 0.0 {
+                            let r = c1 / c0 - 1.0;
+                            fold.push(-z.signum() * r); // fade crowded side
+                        }
+                    }
+                    i += h; // non-overlapping holds
+                }
+                if hi.min(last) > lo {
+                    test_bars_used += hi.min(last) - lo;
+                }
+                if !fold.is_empty() {
+                    fold_means.push(mean(&fold));
+                    gross.extend(fold);
+                }
+            }
+            if gross.len() < 30 {
+                println!("  {hold_label:>5} {glabel:>6} {:>7}   (too few trades)", gross.len());
+                continue;
+            }
+            let g_mean = mean(&gross);
+            let g_sd = stdev(&gross);
+            let t_stat = if g_sd > 0.0 { g_mean / (g_sd / (gross.len() as f64).sqrt()) } else { 0.0 };
+            // Honest annualisation: trades actually taken per year of test time.
+            let test_years = (test_bars_used as f64 * bar_min) / minutes_per_year;
+            let trades_per_year = if test_years > 0.0 { gross.len() as f64 / test_years } else { 0.0 };
+            let net_sharpe = if g_sd > 0.0 {
+                ((g_mean - taker_rt) / g_sd) * trades_per_year.sqrt()
+            } else {
+                0.0
+            };
+            let folds_pos = fold_means.iter().filter(|m| **m > 0.0).count();
+            let sign_stab = folds_pos as f64 / fold_means.len().max(1) as f64;
+            let is_real = t_stat.abs() >= 2.0 && sign_stab >= 0.75;
+            if is_real {
+                if let Some((_, b)) = &best {
+                    if g_mean > *b {
+                        best = Some((format!("{hold_label} {glabel}"), g_mean));
+                    }
+                } else {
+                    best = Some((format!("{hold_label} {glabel}"), g_mean));
+                }
+            }
+            println!(
+                "  {hold_label:>5} {glabel:>6} {:>7} {:>+9.4}% {:>+7.2} {:>+8.4}% {:>+8.4}% {:>9.2}{}",
+                gross.len(),
+                100.0 * g_mean,
+                t_stat,
+                100.0 * (g_mean - maker_rt),
+                100.0 * (g_mean - taker_rt),
+                net_sharpe,
+                if is_real { "  <-- real" } else { "" },
+            );
+        }
+    }
+
+    let verdict = match &best {
+        Some((label, b)) if *b >= taker_rt => format!(
+            "WORTH PURSUING on taker — best real config '{label}' clears a 10 bps round trip ({:+.4}%/trade gross)",
+            100.0 * b
+        ),
+        Some((label, b)) if *b >= maker_rt => format!(
+            "MAKER-ONLY — best real config '{label}' clears ~4 bps maker but not taker; needs limit fills"
+        ),
+        Some((label, b)) => format!(
+            "SUB-COST — best real config '{label}' is gross-positive ({:+.4}%/trade) but below even maker fees",
+            100.0 * b
+        ),
+        None => "NOT ROBUST — no horizon/gate is both significant (|t|≥2) and sign-stable".to_string(),
+    };
+    println!("  -> verdict: {verdict}\n");
+    Ok(())
+}
+
+/// Pool the given symbols into one fade-funding book at a single holding horizon
+/// and report combined significance per conviction gate. Reuses run_fsweep's
+/// exact no-look-ahead trade logic (close-to-close, non-overlapping holds, gate
+/// threshold from the train prefix), but concatenates trades across symbols into
+/// one significance test. See the `--fpool` flag comment for rationale.
+fn run_fpool(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    if configs.is_empty() {
+        return Err(anyhow::anyhow!("no symbols to pool"));
+    }
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let maker_rt = 0.0004;
+    let taker_rt = 0.0010;
+    // Holding horizon in bars: default 1d (the robust middle ground where both
+    // majors were significant in --fsweep), overridable with --horizon.
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+    let gates: [(f64, &str); 4] = [(0.0, "all"), (0.50, "top50"), (0.75, "top25"), (0.90, "top10")];
+
+    // pooled[gate][fold] = trades, accumulated across symbols (folds are
+    // index-aligned, and all majors share the same 2022–2026 calendar).
+    let mut pooled: Vec<Vec<Vec<f64>>> = vec![Vec::new(); gates.len()];
+    let mut used: Vec<String> = Vec::new();
+    let mut test_bars_total = 0usize;
+
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => {
+                println!("  {} skipped (insufficient candles)", config.symbol);
+                continue;
+            }
+        };
+        let n = klines.len();
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        ) {
+            Ok(p) if !p.is_empty() => Ok(p),
+            _ => fetch_funding_blocking(&config.symbol),
+        };
+        let points = match funding {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                println!("  {} skipped (no funding history)", config.symbol);
+                continue;
+            }
+        };
+        let fz = ic::align_funding(&times_ms, &points, 30, 8).zscore;
+        let last = n - h;
+        let folds = ic::equal_folds(n, 8);
+
+        for (gi, (q, _)) in gates.iter().enumerate() {
+            if pooled[gi].len() < folds.len() {
+                pooled[gi].resize(folds.len(), Vec::new());
+            }
+            for (fi, &(lo, hi)) in folds.iter().enumerate() {
+                if lo < 5_000 {
+                    continue;
+                }
+                let mut train_abs: Vec<f64> =
+                    (0..lo).filter(|&i| fz[i].is_finite()).map(|i| fz[i].abs()).collect();
+                if train_abs.len() < 100 {
+                    continue;
+                }
+                train_abs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let thresh = quantile(&train_abs, *q);
+                let test_hi = hi.min(last);
+                let mut i = lo;
+                while i < test_hi {
+                    let z = fz[i];
+                    if z.is_finite() && z.abs() >= thresh && z != 0.0 {
+                        let (c0, c1) = (close[i], close[i + h]);
+                        if c0 > 0.0 && c1 > 0.0 {
+                            pooled[gi][fi].push(-z.signum() * (c1 / c0 - 1.0));
+                        }
+                    }
+                    i += h;
+                }
+            }
+        }
+        // Test bars (for annualisation): sum the post-train test spans once.
+        for &(lo, hi) in &folds {
+            if lo >= 5_000 {
+                let th = hi.min(last);
+                if th > lo {
+                    test_bars_total += th - lo;
+                }
+            }
+        }
+        used.push(config.symbol.clone());
+    }
+
+    if used.is_empty() {
+        return Err(anyhow::anyhow!("no symbols had usable funding data"));
+    }
+
+    println!(
+        "=== POOLED fade-funding book [{}] hold={} ===",
+        used.join("+"),
+        fmt_hold(h as f64 * bar_min)
+    );
+    println!("  signal=-sign(funding_z); maker=4bps taker=10bps round trip; time-aligned WF folds");
+    println!("  NOTE: major-coin 24h returns are correlated → pooling tightens significance more than it diversifies.");
+    println!(
+        "  {:>6} {:>7} {:>10} {:>7} {:>8} {:>9} {:>9} {:>9}",
+        "gate", "trades", "gross/trd", "t_stat", "folds+", "net@4bps", "net@10bps", "netShrp10"
+    );
+
+    // Per-symbol calendar years (test_bars_total sums all symbols' spans).
+    let test_years = (test_bars_total as f64 / used.len() as f64 * bar_min) / minutes_per_year;
+    let mut best_real = 0.0_f64;
+    for (gi, (_, glabel)) in gates.iter().enumerate() {
+        let per_fold = &pooled[gi];
+        let flat: Vec<f64> = per_fold.iter().flatten().cloned().collect();
+        if flat.len() < 30 {
+            println!("  {glabel:>6} {:>7}   (too few trades)", flat.len());
+            continue;
+        }
+        let g_mean = mean(&flat);
+        let g_sd = stdev(&flat);
+        let t = if g_sd > 0.0 { g_mean / (g_sd / (flat.len() as f64).sqrt()) } else { 0.0 };
+        let trades_per_year = if test_years > 0.0 { flat.len() as f64 / test_years } else { 0.0 };
+        let net_sharpe =
+            if g_sd > 0.0 { ((g_mean - taker_rt) / g_sd) * trades_per_year.sqrt() } else { 0.0 };
+        let fold_means: Vec<f64> =
+            per_fold.iter().filter(|f| !f.is_empty()).map(|f| mean(f)).collect();
+        let folds_pos = fold_means.iter().filter(|m| **m > 0.0).count();
+        let sign_stab = folds_pos as f64 / fold_means.len().max(1) as f64;
+        let is_real = t.abs() >= 2.0 && sign_stab >= 0.75;
+        if is_real && g_mean > best_real {
+            best_real = g_mean;
+        }
+        println!(
+            "  {glabel:>6} {:>7} {:>+9.4}% {:>+7.2} {:>6}/{:<2} {:>+8.4}% {:>+8.4}% {:>9.2}{}",
+            flat.len(),
+            100.0 * g_mean,
+            t,
+            folds_pos,
+            fold_means.len(),
+            100.0 * (g_mean - maker_rt),
+            100.0 * (g_mean - taker_rt),
+            net_sharpe,
+            if is_real { "  <-- real" } else { "" },
+        );
+    }
+    let verdict = if best_real >= taker_rt {
+        "WORTH PURSUING — pooled book has a real gate clearing 10 bps taker"
+    } else if best_real >= maker_rt {
+        "MAKER-ONLY — pooled real gate clears ~4 bps maker but not taker"
+    } else if best_real > 0.0 {
+        "SUB-COST — pooled real edge is below maker fees"
+    } else {
+        "NOT ROBUST — no pooled gate is both significant (|t|≥2) and sign-stable"
+    };
+    println!("  -> verdict: {verdict}\n");
+    Ok(())
+}
+
+/// Compound the deployable fade-funding book into an actual equity curve and
+/// report total return / CAGR / max drawdown vs buy-and-hold. Equal-weight across
+/// the given symbols, conviction-gated, fixed non-overlapping hold, net of taker
+/// fees. Each symbol gets a fixed `1/N` sleeve every window; a sleeve sits in
+/// cash (return 0) when its funding_z doesn't clear that fold's gate. 1x notional
+/// — leverage scales both return and drawdown ~linearly. Same no-look-ahead
+/// methodology as --fsweep/--fpool (per-fold train-prefix gate threshold).
+fn run_fequity(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    if configs.is_empty() {
+        return Err(anyhow::anyhow!("no symbols"));
+    }
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let taker_rt = 0.0010;
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+
+    // Load every symbol's close + funding_z, truncated to a common length so the
+    // window indices and WF folds align across the book.
+    let mut series: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new(); // (sym, close, fz)
+    let mut ref_times: Vec<i64> = Vec::new(); // timestamps of the first loaded symbol
+    let mut min_n = usize::MAX;
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => {
+                println!("  {} skipped (insufficient candles)", config.symbol);
+                continue;
+            }
+        };
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        ) {
+            Ok(p) if !p.is_empty() => Ok(p),
+            _ => fetch_funding_blocking(&config.symbol),
+        };
+        let points = match funding {
+            Ok(p) if !p.is_empty() => p,
+            _ => {
+                println!("  {} skipped (no funding history)", config.symbol);
+                continue;
+            }
+        };
+        let fz = ic::align_funding(&times_ms, &points, 30, 8).zscore;
+        if ref_times.is_empty() {
+            ref_times = times_ms;
+        }
+        min_n = min_n.min(close.len());
+        series.push((config.symbol.clone(), close, fz));
+    }
+    let a = series.len();
+    if a == 0 {
+        return Err(anyhow::anyhow!("no symbols had usable funding"));
+    }
+    let n = min_n;
+    let last = n - h;
+    let folds = ic::equal_folds(n, 8);
+    let weight = 1.0 / a as f64;
+
+    // Chronological list of entry windows in the OOS region + the fold each
+    // belongs to (for the per-fold gate threshold).
+    let mut windows: Vec<usize> = Vec::new();
+    let mut win_fold: Vec<usize> = Vec::new();
+    for (fi, &(lo, hi)) in folds.iter().enumerate() {
+        if lo < 5_000 {
+            continue;
+        }
+        let thi = hi.min(last);
+        let mut i = lo;
+        while i < thi {
+            windows.push(i);
+            win_fold.push(fi);
+            i += h;
+        }
+    }
+    if windows.len() < 30 {
+        return Err(anyhow::anyhow!("too few OOS windows"));
+    }
+    let win_per_year = minutes_per_year / (h as f64 * bar_min);
+    let years = windows.len() as f64 / win_per_year;
+
+    println!(
+        "=== fade-funding EQUITY [{}] hold={} | 1x notional, net of {}bps taker, equal-weight ===",
+        series.iter().map(|s| s.0.clone()).collect::<Vec<_>>().join("+"),
+        fmt_hold(h as f64 * bar_min),
+        (taker_rt * 10000.0) as i64
+    );
+    println!(
+        "  OOS: {:.1} years, {} windows; buy&hold over same span: {}",
+        years,
+        windows.len(),
+        series
+            .iter()
+            .map(|(s, c, _)| format!("{s} {:+.0}%", 100.0 * (c[windows[windows.len() - 1] + h] / c[windows[0]] - 1.0)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "  {:>7} {:>8} {:>10} {:>9} {:>8} {:>8} {:>7}",
+        "gate", "trades", "totalRet", "CAGR", "maxDD", "Sharpe", "expo%"
+    );
+
+    let gates: [(f64, &str); 4] = [(0.0, "all"), (0.50, "top50"), (0.75, "top25"), (0.90, "top10")];
+    // Stash the per-window portfolio return stream for the gates we want a
+    // per-year (bull-vs-bear) breakdown on.
+    let mut focus: Vec<(&str, Vec<f64>)> = Vec::new();
+    for (q, glabel) in gates {
+        // Per-symbol, per-fold |funding_z| gate threshold from the train prefix.
+        let mut thr: Vec<Vec<f64>> = vec![vec![f64::INFINITY; folds.len()]; a];
+        for (ai, (_, _, fz)) in series.iter().enumerate() {
+            for (fi, &(lo, _)) in folds.iter().enumerate() {
+                if lo < 5_000 {
+                    continue;
+                }
+                let mut tabs: Vec<f64> =
+                    (0..lo).filter(|&i| fz[i].is_finite()).map(|i| fz[i].abs()).collect();
+                if tabs.len() < 100 {
+                    continue;
+                }
+                tabs.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                thr[ai][fi] = quantile(&tabs, q);
+            }
+        }
+        // Per-window equal-weight portfolio return (a sleeve in cash earns 0).
+        let mut port: Vec<f64> = Vec::with_capacity(windows.len());
+        let mut trades = 0usize;
+        let mut exposure_slots = 0usize;
+        for (wi, &idx) in windows.iter().enumerate() {
+            let fi = win_fold[wi];
+            let mut r = 0.0;
+            for (ai, (_, close, fz)) in series.iter().enumerate() {
+                let z = fz[idx];
+                let t = thr[ai][fi];
+                if z.is_finite() && t.is_finite() && z.abs() >= t && z != 0.0 {
+                    let (c0, c1) = (close[idx], close[idx + h]);
+                    if c0 > 0.0 && c1 > 0.0 {
+                        r += weight * (-z.signum() * (c1 / c0 - 1.0) - taker_rt);
+                        trades += 1;
+                        exposure_slots += 1;
+                    }
+                }
+            }
+            port.push(r);
+        }
+        // Compound + drawdown.
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut max_dd = 0.0_f64;
+        for &x in &port {
+            eq *= 1.0 + x;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                max_dd = max_dd.max((peak - eq) / peak);
+            }
+        }
+        let total_ret = eq - 1.0;
+        let cagr = if years > 0.0 && eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { 0.0 };
+        let sd = stdev(&port);
+        let sharpe = if sd > 0.0 { (mean(&port) / sd) * win_per_year.sqrt() } else { 0.0 };
+        let expo = 100.0 * exposure_slots as f64 / (windows.len() * a) as f64;
+        println!(
+            "  {glabel:>7} {trades:>8} {:>+9.1}% {:>+8.1}% {:>7.1}% {:>8.2} {:>6.0}%",
+            100.0 * total_ret,
+            100.0 * cagr,
+            100.0 * max_dd,
+            sharpe,
+            expo,
+        );
+        if glabel == "top50" || glabel == "top25" {
+            focus.push((glabel, port));
+        }
+    }
+    println!(
+        "  read: totalRet/CAGR are 1x-notional, cash-when-idle, taker fees. Leverage scales\n        \
+         return AND max drawdown ~linearly. 'expo%' = fraction of sleeve-windows actually in a trade.\n        \
+         Compare CAGR to buy&hold above — the point is the DRAWDOWN, not beating a bull market."
+    );
+
+    // ---- Per-calendar-year breakdown: strategy vs buy&hold ----------------
+    // The whole-window CAGR is flattered by a net-bull sample. Splitting by year
+    // exposes how the fade-funding book does in the BEAR/flat years (2022 H2,
+    // 2025-26 chop) where buy&hold collapses — the real test of the
+    // "direction-agnostic" claim.
+    use chrono::{DateTime, Datelike, Utc};
+    let year_of = |idx: usize| -> i32 {
+        DateTime::<Utc>::from_timestamp_millis(ref_times.get(idx).copied().unwrap_or(0))
+            .map(|d| d.year())
+            .unwrap_or(0)
+    };
+    for (glabel, port) in &focus {
+        println!("\n  per-year [{glabel} gate]  (strat = this book; bh = mean buy&hold of the symbols)");
+        println!("  {:>6} {:>10} {:>10} {:>9}", "year", "strat", "bh", "edge");
+        // Group chronological windows into calendar-year runs.
+        let mut yr: Vec<(i32, f64, usize, usize)> = Vec::new(); // (year, compounded, first_idx, last_idx)
+        for (w, &idx) in windows.iter().enumerate() {
+            let y = year_of(idx);
+            if yr.last().map(|e| e.0) != Some(y) {
+                yr.push((y, 1.0, idx, idx));
+            }
+            let e = yr.last_mut().unwrap();
+            e.1 *= 1.0 + port[w];
+            e.3 = idx;
+        }
+        for (y, comp, first, last) in &yr {
+            let strat = comp - 1.0;
+            // Mean buy&hold of the book's symbols across this year's span.
+            let mut bh_sum = 0.0;
+            for (_, close, _) in &series {
+                let (c0, c1) = (close[*first], close[(last + h).min(close.len() - 1)]);
+                if c0 > 0.0 {
+                    bh_sum += c1 / c0 - 1.0;
+                }
+            }
+            let bh = bh_sum / a as f64;
+            println!(
+                "  {y:>6} {:>+9.1}% {:>+9.1}% {:>+8.1}%",
+                100.0 * strat,
+                100.0 * bh,
+                100.0 * (strat - bh),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Per-year trade autopsy for the deployable fade-funding config (top50 gate,
+/// fixed hold). Dumps every trade in `year`, plus win rate, per-asset / per-month
+/// P&L, the conviction-vs-outcome correlation, and the worst trades — to explain
+/// WHY a given year worked or failed. Same no-look-ahead methodology as the rest.
+fn run_fdiag(configs: &[HistoricalRunnerConfig], overrides: &Overrides, year: i32) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let taker_rt = 0.0010;
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+    let q = 0.50; // top50 conviction gate (the headline deployable config)
+
+    // Load each symbol; keep its own timestamps for dating trades.
+    struct Sym {
+        name: String,
+        close: Vec<f64>,
+        fz: Vec<f64>,
+        times: Vec<i64>,
+    }
+    let mut syms: Vec<Sym> = Vec::new();
+    let mut min_n = usize::MAX;
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => continue,
+        };
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        ) {
+            Ok(p) if !p.is_empty() => Ok(p),
+            _ => fetch_funding_blocking(&config.symbol),
+        };
+        let points = match funding {
+            Ok(p) if !p.is_empty() => p,
+            _ => continue,
+        };
+        let fz = ic::align_funding(&times, &points, 30, 8).zscore;
+        min_n = min_n.min(close.len());
+        syms.push(Sym { name: config.symbol.clone(), close, fz, times });
+    }
+    if syms.is_empty() {
+        return Err(anyhow::anyhow!("no symbols with funding"));
+    }
+    let n = min_n;
+    let last = n - h;
+    let folds = ic::equal_folds(n, 8);
+
+    // Per-symbol per-fold gate threshold (train prefix only).
+    let mut thr: Vec<Vec<f64>> = vec![vec![f64::INFINITY; folds.len()]; syms.len()];
+    for (ai, s) in syms.iter().enumerate() {
+        for (fi, &(lo, _)) in folds.iter().enumerate() {
+            if lo < 5_000 {
+                continue;
+            }
+            let mut tabs: Vec<f64> =
+                (0..lo).filter(|&i| s.fz[i].is_finite()).map(|i| s.fz[i].abs()).collect();
+            if tabs.len() < 100 {
+                continue;
+            }
+            tabs.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            thr[ai][fi] = quantile(&tabs, q);
+        }
+    }
+
+    // Collect trades in `year`.
+    struct Trade {
+        ms: i64,
+        asset: String,
+        fz: f64,
+        dir: f64,      // +1 long / -1 short (the fade)
+        fwd_ret: f64,  // raw close-to-close
+        net: f64,      // dir*fwd_ret - taker
+    }
+    let mut trades: Vec<Trade> = Vec::new();
+    for (fi, &(lo, hi)) in folds.iter().enumerate() {
+        if lo < 5_000 {
+            continue;
+        }
+        let thi = hi.min(last);
+        for (ai, s) in syms.iter().enumerate() {
+            let t = thr[ai][fi];
+            if !t.is_finite() {
+                continue;
+            }
+            let mut i = lo;
+            while i < thi {
+                let yr = DateTime::<Utc>::from_timestamp_millis(s.times[i]).map(|d| d.year()).unwrap_or(0);
+                if yr == year {
+                    let z = s.fz[i];
+                    if z.is_finite() && z.abs() >= t && z != 0.0 {
+                        let (c0, c1) = (s.close[i], s.close[i + h]);
+                        if c0 > 0.0 && c1 > 0.0 {
+                            let fwd = c1 / c0 - 1.0;
+                            let dir = -z.signum();
+                            trades.push(Trade {
+                                ms: s.times[i],
+                                asset: s.name.clone(),
+                                fz: z,
+                                dir,
+                                fwd_ret: fwd,
+                                net: dir * fwd - taker_rt,
+                            });
+                        }
+                    }
+                }
+                i += h;
+            }
+        }
+    }
+    if trades.is_empty() {
+        return Err(anyhow::anyhow!("no trades in {year}"));
+    }
+    trades.sort_by_key(|t| t.ms);
+
+    let nets: Vec<f64> = trades.iter().map(|t| t.net).collect();
+    let total: f64 = nets.iter().sum();
+    let wins = nets.iter().filter(|x| **x > 0.0).count();
+    let mean_net = total / nets.len() as f64;
+
+    println!(
+        "=== {year} fade-funding trade autopsy [{}] top50 gate, hold={} ===",
+        syms.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join("+"),
+        fmt_hold(h as f64 * bar_min)
+    );
+    println!(
+        "  trades={}  win_rate={:.0}%  mean_net={:+.4}%  SUM_net={:+.1}% (≈ equal-weight book if alternating)",
+        trades.len(),
+        100.0 * wins as f64 / trades.len() as f64,
+        100.0 * mean_net,
+        100.0 * total,
+    );
+
+    // Per asset.
+    for s in &syms {
+        let an: Vec<f64> = trades.iter().filter(|t| t.asset == s.name).map(|t| t.net).collect();
+        if an.is_empty() {
+            continue;
+        }
+        let w = an.iter().filter(|x| **x > 0.0).count();
+        println!(
+            "    {:<9} n={:<4} win={:.0}%  sum_net={:+.1}%  mean={:+.4}%",
+            s.name,
+            an.len(),
+            100.0 * w as f64 / an.len() as f64,
+            100.0 * an.iter().sum::<f64>(),
+            100.0 * an.iter().sum::<f64>() / an.len() as f64,
+        );
+    }
+
+    // Per month.
+    println!("  by month (sum net %):");
+    let mut cur = (0i32, 0u32);
+    let mut msum = 0.0;
+    let mut mcount = 0;
+    let mut flush = |y: i32, m: u32, s: f64, c: i32| {
+        if c > 0 {
+            println!("    {y}-{m:02}  {:+.1}%  ({c} trades)", 100.0 * s);
+        }
+    };
+    for t in &trades {
+        let d = DateTime::<Utc>::from_timestamp_millis(t.ms).unwrap();
+        let key = (d.year(), d.month());
+        if key != cur {
+            flush(cur.0, cur.1, msum, mcount);
+            cur = key;
+            msum = 0.0;
+            mcount = 0;
+        }
+        msum += t.net;
+        mcount += 1;
+    }
+    flush(cur.0, cur.1, msum, mcount);
+
+    // Conviction vs outcome: does a more extreme |funding_z| predict a BETTER net?
+    // Positive corr = the signal works (more crowded → bigger fade payoff).
+    // Negative = inverted (extreme funding kept being right = trend beat us).
+    let absfz: Vec<f64> = trades.iter().map(|t| t.fz.abs()).collect();
+    let conv_corr = ic::pearson(&absfz, &nets);
+    // How many losers were "crowd kept winning" (we faded but price continued the
+    // crowded direction): short (dir<0) while price rose, or long while it fell.
+    let crowd_won = trades
+        .iter()
+        .filter(|t| t.net < 0.0 && ((t.dir < 0.0 && t.fwd_ret > 0.0) || (t.dir > 0.0 && t.fwd_ret < 0.0)))
+        .count();
+    let losers = trades.iter().filter(|t| t.net < 0.0).count();
+    println!(
+        "  conviction corr(|fz|, net) = {conv_corr:+.3}  ({})",
+        if conv_corr < -0.05 {
+            "NEGATIVE — extreme-funding trades lost MORE; the contrarian signal inverted this year"
+        } else if conv_corr > 0.05 {
+            "positive — more extreme funding still paid; losses are just variance"
+        } else {
+            "~flat — conviction had little relation to outcome"
+        }
+    );
+    println!(
+        "  of {losers} losing trades, {crowd_won} ({:.0}%) were 'faded the crowd but price kept going the crowded way' (trend/continuation beat the fade)",
+        if losers > 0 { 100.0 * crowd_won as f64 / losers as f64 } else { 0.0 }
+    );
+
+    // Worst & best trades.
+    let mut by_net: Vec<&Trade> = trades.iter().collect();
+    by_net.sort_by(|a, b| a.net.partial_cmp(&b.net).unwrap_or(std::cmp::Ordering::Equal));
+    let fmt_t = |t: &Trade| -> String {
+        let d = DateTime::<Utc>::from_timestamp_millis(t.ms).unwrap();
+        format!(
+            "{}-{:02}-{:02} {:<8} fz={:+.2} {} fwd={:+.2}% net={:+.2}%",
+            d.year(), d.month(), d.day(), t.asset, t.fz,
+            if t.dir > 0.0 { "LONG " } else { "SHORT" },
+            100.0 * t.fwd_ret, 100.0 * t.net,
+        )
+    };
+    println!("  worst 6 trades:");
+    for t in by_net.iter().take(6) {
+        println!("    {}", fmt_t(t));
+    }
+    println!("  best 6 trades:");
+    for t in by_net.iter().rev().take(6) {
+        println!("    {}", fmt_t(t));
+    }
+    Ok(())
+}
+
+/// Approximate minutes per bar for a timeframe string (for horizon math).
+fn infer_bar_minutes(timeframe: &str) -> f64 {
+    match timeframe {
+        "1m" => 1.0,
+        "3m" => 3.0,
+        "5m" => 5.0,
+        "15m" => 15.0,
+        "30m" => 30.0,
+        "1h" => 60.0,
+        "2h" => 120.0,
+        "4h" => 240.0,
+        "1d" => 1440.0,
+        _ => 5.0,
+    }
+}
+
+/// Pretty-print a holding period given in minutes as "12h" / "4d".
+fn fmt_hold(minutes: f64) -> String {
+    if minutes >= 1440.0 {
+        format!("{}d", (minutes / 1440.0).round() as i64)
+    } else {
+        format!("{}h", (minutes / 60.0).round() as i64)
+    }
+}
+
+/// Linear-interpolated quantile of an ascending-sorted slice. `q` in [0,1].
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if q <= 0.0 {
+        return sorted[0];
+    }
+    if q >= 1.0 {
+        return sorted[sorted.len() - 1];
+    }
+    let pos = q * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Ridge regression with an (unpenalized) intercept, solved via the normal
+/// equations on the standardized design. `lambda` penalizes the slope terms.
+/// Returns `[intercept, b_0, b_1, ...]`. Small feature counts only.
+fn ridge_fit(x: &[Vec<f64>], y: &[f64], lambda: f64) -> Vec<f64> {
+    let n = x.len();
+    let p = if n > 0 { x[0].len() } else { 0 };
+    let dim = p + 1; // + intercept
+    // Augmented design with a leading 1 column for the intercept.
+    let mut ata = vec![vec![0.0_f64; dim]; dim];
+    let mut aty = vec![0.0_f64; dim];
+    for i in 0..n {
+        let mut row = Vec::with_capacity(dim);
+        row.push(1.0);
+        row.extend_from_slice(&x[i]);
+        for a in 0..dim {
+            for b in 0..dim {
+                ata[a][b] += row[a] * row[b];
+            }
+            aty[a] += row[a] * y[i];
+        }
+    }
+    // Ridge: add lambda to the diagonal of the slope terms (not the intercept).
+    for d in 1..dim {
+        ata[d][d] += lambda;
+    }
+    solve_linear_system(ata, aty)
+}
+
+/// Dot of `[intercept, slopes...]` with `[1, features...]`.
+fn predict_linear(beta: &[f64], features: &[f64]) -> f64 {
+    let mut acc = beta[0];
+    for (b, f) in beta[1..].iter().zip(features.iter()) {
+        acc += b * f;
+    }
+    acc
+}
+
+/// Gaussian elimination with partial pivoting for a small dense system `a x = b`.
+/// Returns the zero vector if the system is singular.
+fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
+    let n = b.len();
+    for col in 0..n {
+        // Partial pivot.
+        let mut piv = col;
+        for r in (col + 1)..n {
+            if a[r][col].abs() > a[piv][col].abs() {
+                piv = r;
+            }
+        }
+        if a[piv][col].abs() < 1e-12 {
+            return vec![0.0; n];
+        }
+        a.swap(col, piv);
+        b.swap(col, piv);
+        let d = a[col][col];
+        for r in (col + 1)..n {
+            let f = a[r][col] / d;
+            for c in col..n {
+                a[r][c] -= f * a[col][c];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for i in (0..n).rev() {
+        let mut s = b[i];
+        for c in (i + 1)..n {
+            s -= a[i][c] * x[c];
+        }
+        x[i] = s / a[i][i];
+    }
+    x
+}
+
+/// Verdict for one feature's cross-fold IC. Thresholds are deliberately strict —
+/// crypto forward-return ICs are tiny, so a *stable* |IC|≈0.03 with a t-stat
+/// past 2 is already a strong candidate, and most rows should read "noise".
+/// Non-stationary level features are never promoted to STABLE — their IC is a
+/// drift artifact regardless of how stable it looks.
+fn ic_verdict(name: &str, s: &epochalquant::research::ic::IcSummary) -> &'static str {
+    let a = s.mean_ic.abs();
+    let strong = a >= 0.03 && s.sign_stability >= 0.75 && s.t_stat.abs() >= 2.0;
+    if is_level_feature(name) {
+        return if strong { "level? (likely trend artifact)" } else { "level? (noise)" };
+    }
+    if strong {
+        "<-- STABLE SIGNAL"
+    } else if a >= 0.02 && s.sign_stability >= 0.625 {
+        "<-- weak/marginal"
+    } else {
+        "noise"
+    }
+}
+
+/// Fetch the most recent ~1000 funding settlements for `symbol` on a throwaway
+/// tokio runtime (the harness is otherwise synchronous). Best-effort: callers
+/// treat any error as "no funding data".
+fn fetch_funding_blocking(
+    symbol: &str,
+) -> Result<Vec<epochalquant::data_sources::binance_funding::FundingPoint>> {
+    use epochalquant::data_sources::binance_funding::fetch_funding_history;
+    let rt = tokio::runtime::Runtime::new().context("building tokio runtime for funding fetch")?;
+    rt.block_on(async { fetch_funding_history(symbol, 1000).await })
+}
+
+/// Coefficient of determination of predictions vs actuals (test-set mean
+/// baseline). 1.0 = perfect, 0 = no better than predicting the mean, <0 = worse.
+fn r2(pred: &[f64], actual: &[f64]) -> f64 {
+    let n = pred.len().min(actual.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let mean_a = actual[..n].iter().sum::<f64>() / n as f64;
+    let mut ss_res = 0.0;
+    let mut ss_tot = 0.0;
+    for i in 0..n {
+        ss_res += (actual[i] - pred[i]) * (actual[i] - pred[i]);
+        ss_tot += (actual[i] - mean_a) * (actual[i] - mean_a);
+    }
+    if ss_tot <= 0.0 {
+        return 0.0;
+    }
+    1.0 - ss_res / ss_tot
+}
+
+struct SizingMetrics {
+    ann_ret: f64,
+    ann_vol: f64,
+    sharpe: f64,
+    max_dd: f64,
+    realized_vol: f64,
+}
+
+fn sizing_metrics(r: &[f64], bars_per_year: f64) -> SizingMetrics {
+    let m = mean(r);
+    let sd = stdev(r);
+    let ann_ret = m * bars_per_year;
+    let ann_vol = sd * bars_per_year.sqrt();
+    let sharpe = if ann_vol > 0.0 { ann_ret / ann_vol } else { 0.0 };
+    // Equity curve & max drawdown (compounded).
+    let mut eq = 1.0_f64;
+    let mut peak = 1.0_f64;
+    let mut max_dd = 0.0_f64;
+    for &x in r {
+        eq *= 1.0 + x;
+        peak = peak.max(eq);
+        if peak > 0.0 {
+            max_dd = max_dd.max((peak - eq) / peak);
+        }
+    }
+    SizingMetrics { ann_ret, ann_vol, sharpe, max_dd, realized_vol: sd }
+}
+
+fn print_sizing(label: &str, m: &SizingMetrics) {
+    println!(
+        "  {:<20} {:>9.1} {:>8.1} {:>8.2} {:>7.1} {:>10.5}",
+        label,
+        m.ann_ret * 100.0,
+        m.ann_vol * 100.0,
+        m.sharpe,
+        m.max_dd * 100.0,
+        m.realized_vol,
+    );
+}
+
+/// RMS of the next `w` per-bar returns after index `i` (forward realized vol).
+fn fwd_rms(ret: &[f64], i: usize, w: usize) -> f64 {
+    let end = (i + w).min(ret.len().saturating_sub(1));
+    let mut s = 0.0;
+    let mut c = 0;
+    let mut j = i + 1;
+    while j <= end {
+        s += ret[j] * ret[j];
+        c += 1;
+        j += 1;
+    }
+    if c == 0 { 0.0 } else { (s / c as f64).sqrt() }
+}
+
+fn mean(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.iter().sum::<f64>() / v.len() as f64
+}
+
+fn stdev(v: &[f64]) -> f64 {
+    let n = v.len();
+    if n < 2 {
+        return 0.0;
+    }
+    let m = mean(v);
+    (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n as f64 - 1.0)).sqrt()
+}
+
+fn infer_bars_per_year(timeframe: &str) -> f64 {
+    match timeframe {
+        "1m" => 365.0 * 24.0 * 60.0,
+        "5m" => 365.0 * 24.0 * 12.0,
+        "15m" => 365.0 * 24.0 * 4.0,
+        "1h" => 365.0 * 24.0,
+        "4h" => 365.0 * 6.0,
+        "1d" => 365.0,
+        _ => 365.0 * 24.0 * 12.0,
+    }
+}
+
+/// Top-`k` features by absolute Pearson correlation with the target, formatted
+/// "name=r".
+fn pearson_top(features: &[Vec<f64>], labels: &[f64], keys: &[String], k: usize) -> String {
+    let ncols = keys.len();
+    let mut scored: Vec<(String, f64)> = (0..ncols)
+        .map(|j| {
+            let col: Vec<f64> = features.iter().map(|row| row[j]).collect();
+            (keys[j].clone(), pearson(&col, labels))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.abs()
+            .partial_cmp(&a.1.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scored
+        .iter()
+        .take(k)
+        .map(|(name, r)| format!("{name}={r:+.3}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// R² of the best single-feature ordinary-least-squares fit = max Pearson r².
+fn best_single_feature_r2(features: &[Vec<f64>], labels: &[f64]) -> f64 {
+    let ncols = features.first().map(|r| r.len()).unwrap_or(0);
+    (0..ncols)
+        .map(|j| {
+            let col: Vec<f64> = features.iter().map(|row| row[j]).collect();
+            let r = pearson(&col, labels);
+            r * r
+        })
+        .fold(0.0_f64, f64::max)
+}
+
+fn pearson(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mx = x[..n].iter().sum::<f64>() / nf;
+    let my = y[..n].iter().sum::<f64>() / nf;
+    let mut cov = 0.0;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    for i in 0..n {
+        let dx = x[i] - mx;
+        let dy = y[i] - my;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    if vx <= 0.0 || vy <= 0.0 {
+        return 0.0;
+    }
+    cov / (vx.sqrt() * vy.sqrt())
+}
+
+fn evaluate_symbol(
+    config: &HistoricalRunnerConfig,
+    train_frac: f64,
+    overrides: &Overrides,
+) -> Result<(MlBacktestReport, f64)> {
+    use rust_decimal::prelude::FromPrimitive;
+    use rust_decimal::Decimal;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let costs = resolve_costs_from_config(config);
+
+    let mut indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+
+    // The shipped config sets ml_weight=0, which zeroes any ML contribution at
+    // the scoring step regardless of the prediction. Let the caller raise it so
+    // the model can actually move trades.
+    if let Some(w) = overrides.ml_weight {
+        indicator_cfg.ml_weight = Decimal::from_f64(w).unwrap_or(indicator_cfg.ml_weight);
+    }
+
+    // Start from whatever the config carried, then force ML on with diagnostics
+    // so the train-time R²/accuracy and feature importances get computed.
+    let mut ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    ml_config.enabled = true;
+    if ml_config.walk_forward_folds.is_none() {
+        ml_config.walk_forward_folds = Some(4);
+    }
+    if ml_config.feature_importance.is_none() {
+        ml_config.feature_importance = Some(true);
+    }
+    if let Some(t) = overrides.threshold {
+        ml_config.prediction_threshold = Decimal::from_f64(t);
+    }
+    if let Some(h) = overrides.horizon {
+        ml_config.horizon = Some(h);
+    }
+    if let Some(e) = overrides.epochs {
+        ml_config.epochs = Some(e);
+    }
+    // Keep the indicator_cfg copy and the ml_config copy consistent so the
+    // backtest's embedded ml_config matches what we trained with.
+    indicator_cfg.ml_config = Some(ml_config.clone());
+
+    let report = train_and_backtest_ml_for_bot(
+        &bot,
+        &indicator_cfg,
+        &ml_config,
+        &klines,
+        INITIAL_BALANCE,
+        costs,
+        BacktestRules::default(),
+        train_frac,
+    )?;
+
+    let buy_hold_pct = buy_and_hold_return_pct(&klines, train_frac);
+    Ok((report, buy_hold_pct))
+}
+
+/// Buy-and-hold over the same test slice the report scored. Mirrors the
+/// split/clamp logic inside `train_and_backtest_ml_for_bot` so the reference is
+/// apples-to-apples.
+fn buy_and_hold_return_pct(klines: &[epochalquant::brokers::traits::Kline], train_frac: f64) -> f64 {
+    let frac = train_frac.clamp(0.3, 0.9);
+    let split = ((klines.len() as f64) * frac).round() as usize;
+    let split = split.clamp(50, klines.len().saturating_sub(20));
+    let test = &klines[split..];
+    if test.len() < 2 {
+        return 0.0;
+    }
+    let first = test.first().map(|k| k.close).unwrap_or_default();
+    let last = test.last().map(|k| k.close).unwrap_or_default();
+    use rust_decimal::prelude::ToPrimitive;
+    let first = first.to_f64().unwrap_or(0.0);
+    let last = last.to_f64().unwrap_or(0.0);
+    if first <= 0.0 {
+        return 0.0;
+    }
+    (last / first - 1.0) * 100.0
+}
+
+fn print_report(report: &MlBacktestReport, buy_hold_pct: f64) {
+    println!("=== {} {} ===", report.symbol, report.timeframe);
+    println!(
+        "  data: {} train candles ({} samples), {} test candles | model: {}",
+        report.train_candles, report.train_samples, report.test_candles, report.model_kind
+    );
+
+    if let Some(m) = &report.train_metrics {
+        println!("  train diagnostics (held-out validation during fit):");
+        println!(
+            "    val R²={:.4}  directional_acc={:.1}%  val_MAE={:.5}  train_loss={:.6}  val_loss={:.6}  epochs={}",
+            m.val_r2,
+            m.val_directional_accuracy * 100.0,
+            m.val_mae,
+            m.final_train_loss,
+            m.final_val_loss,
+            m.epochs_run,
+        );
+        if !m.walk_forward_folds.is_empty() {
+            let accs: Vec<String> = m
+                .walk_forward_folds
+                .iter()
+                .map(|f| format!("{:.0}%", f.val_directional_accuracy * 100.0))
+                .collect();
+            println!(
+                "    walk-forward folds ({}): directional_acc per fold = [{}]",
+                m.walk_forward_folds.len(),
+                accs.join(", ")
+            );
+        }
+        // A quick read on whether the model learned anything generalizable.
+        let verdict = if m.val_r2 > 0.0 && m.val_directional_accuracy > 0.52 {
+            "learned signal (R²>0 AND >52% directional)"
+        } else if m.val_directional_accuracy > 0.52 {
+            "weak edge (directional>52% but R²<=0)"
+        } else {
+            "no generalizable edge (≈ coin flip / worse than mean)"
+        };
+        println!("    -> {verdict}");
+    } else {
+        println!("  train diagnostics: (none reported)");
+    }
+
+    if let Some(importance) = &report.feature_importance {
+        let mut ranked = importance.clone();
+        ranked.sort_by(|a, b| b.importance.partial_cmp(&a.importance).unwrap_or(std::cmp::Ordering::Equal));
+        let top: Vec<String> = ranked
+            .iter()
+            .take(5)
+            .map(|f| format!("{}={:.4}", f.feature, f.importance))
+            .collect();
+        println!("  top features: {}", top.join(", "));
+    }
+
+    println!("  backtest on held-out test slice:");
+    print_backtest_line("baseline (no ML)", &report.baseline);
+    print_backtest_line("ML-enabled     ", &report.ml_enabled);
+    println!("    buy & hold      : return={buy_hold_pct:+.2}%");
+    println!(
+        "    ML uplift vs baseline: {:+.2} pts | ML vs buy&hold: {:+.2} pts\n",
+        report.uplift_return_pct,
+        report.ml_enabled.return_pct - buy_hold_pct,
+    );
+}
+
+fn print_backtest_line(label: &str, r: &epochalquant::research::BacktestReport) {
+    let sharpe = r
+        .sharpe_ratio
+        .map(|s| format!("{s:.2}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    println!(
+        "    {label}: return={:+.2}%  trades={}  win={:.0}%  maxDD={:.1}%  sharpe={sharpe}  final=${:.0}",
+        r.return_pct,
+        r.total_trades,
+        r.win_rate * 100.0,
+        r.max_drawdown * 100.0,
+        r.final_balance,
+    );
+}
+
+fn print_summary(summary: &[(String, f64, f64, f64)]) {
+    if summary.is_empty() {
+        return;
+    }
+    println!("================ SUMMARY (held-out test return %) ================");
+    println!(
+        "{:<10} {:>12} {:>12} {:>12} {:>14}",
+        "symbol", "baseline", "ml", "buy&hold", "ml-uplift"
+    );
+    let mut ml_wins = 0;
+    let mut uplift_sum = 0.0;
+    for (sym, base, ml, bh) in summary {
+        let uplift = ml - base;
+        if uplift > 0.0 {
+            ml_wins += 1;
+        }
+        uplift_sum += uplift;
+        println!("{sym:<10} {base:>11.2}% {ml:>11.2}% {bh:>11.2}% {uplift:>+13.2}");
+    }
+    println!("-----------------------------------------------------------------");
+    println!(
+        "ML beat baseline on {}/{} symbols | mean uplift {:+.2} pts",
+        ml_wins,
+        summary.len(),
+        uplift_sum / summary.len() as f64,
+    );
+}

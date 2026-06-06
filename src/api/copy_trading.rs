@@ -481,7 +481,7 @@ pub async fn follow_public_copy_trading_source(
                 bot_id: existing.bot_id,
                 source_bot_id,
                 created_new_bot: false,
-                message: format!("Already following {} with one of your copy-trading bots.", source.name),
+                message: format!("Already running {} as one of your preset bots.", source.name),
             }));
         }
     }

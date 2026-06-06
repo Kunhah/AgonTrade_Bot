@@ -31,6 +31,8 @@ struct HistoryRow {
     quoted_price: Option<String>,
     execution_fee_cost: Option<String>,
     network_cost: Option<String>,
+    status: Option<String>,
+    error_message: Option<String>,
 }
 
 pub async fn export_trades_json(
@@ -42,7 +44,7 @@ pub async fn export_trades_json(
 
     let limit = params.limit.unwrap_or(1000).min(5000);
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status, error_message
         FROM trading_history WHERE bot_id = ? LIMIT ?
     "#;
 
@@ -66,6 +68,8 @@ pub async fn export_trades_json(
                 "quoted_price": row.quoted_price,
                 "execution_fee_cost": row.execution_fee_cost,
                 "network_cost": row.network_cost,
+                "status": row.status.clone().unwrap_or_else(|| "FILLED".to_string()),
+                "error_message": row.error_message,
                 "timestamp": row.timestamp
             })
         })
@@ -83,7 +87,7 @@ pub async fn export_trades_csv(
 
     let limit = params.limit.unwrap_or(1000).min(5000);
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status, error_message
         FROM trading_history WHERE bot_id = ? LIMIT ?
     "#;
 
@@ -94,11 +98,15 @@ pub async fn export_trades_csv(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let mut csv = String::from(
-        "bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,quoted_price,execution_fee_cost,network_cost,timestamp\n",
+        "bot_id,trade_id,order_type,quantity,price,total_amount,profit_loss,quoted_price,execution_fee_cost,network_cost,status,error_message,timestamp\n",
     );
     for row in rows {
+        // error_message is free text (broker rejection reason) and may contain
+        // commas / quotes / newlines, so quote it per RFC 4180.
+        let error_message = row.error_message.unwrap_or_default();
+        let error_message_csv = format!("\"{}\"", error_message.replace('"', "\"\""));
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
             row.bot_id,
             row.trade_id,
             row.order_type,
@@ -109,6 +117,8 @@ pub async fn export_trades_csv(
             row.quoted_price.unwrap_or_default(),
             row.execution_fee_cost.unwrap_or_default(),
             row.network_cost.unwrap_or_default(),
+            row.status.unwrap_or_else(|| "FILLED".to_string()),
+            error_message_csv,
             row.timestamp
         ));
     }

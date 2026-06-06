@@ -14,6 +14,8 @@ pub mod vol_targeting;
 pub mod volatility;
 pub mod vrp;
 pub mod options_strategy;
+pub mod option_recording;
+pub mod options_management;
 pub mod options_pricer;
 pub mod options_backtest;
 pub mod options_research;

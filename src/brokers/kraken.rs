@@ -492,7 +492,7 @@ impl Broker for KrakenBroker {
 
         tokio::spawn(async move {
             loop {
-                match connect_with_retry(ws_url).await {
+                match connect_with_retry_kraken(ws_url).await {
                     Ok((ws_stream, _)) => {
                         println!("✅ Connected to Kraken WebSocket v2");
                         let (mut write, mut read) = ws_stream.split();
@@ -587,7 +587,7 @@ impl Broker for KrakenBroker {
 
         tokio::spawn(async move {
             loop {
-                match connect_with_retry(ws_url).await {
+                match connect_with_retry_kraken(ws_url).await {
                     Ok((ws_stream, _)) => {
                         let (mut write, mut read) = ws_stream.split();
                         let subscribe_msg = json!({

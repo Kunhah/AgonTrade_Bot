@@ -150,7 +150,13 @@ pub async fn create_credential(
     // the platform master key) ever leaks. Verified against the exchange's
     // permission API; an inconclusive result (testnet key, unsupported
     // exchange, transient error) proceeds with a warning rather than blocking.
-    match key_scope::withdrawal_scope(&request.broker, &request.api_key, &request.secret_key).await
+    match key_scope::withdrawal_scope(
+        &request.broker,
+        &request.api_key,
+        &request.secret_key,
+        request.passphrase.as_deref(),
+    )
+    .await
     {
         key_scope::WithdrawalScope::Enabled => {
             warn!(

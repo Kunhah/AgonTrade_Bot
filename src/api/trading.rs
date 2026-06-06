@@ -78,6 +78,8 @@ struct CassandraTradingHistoryRow {
     quoted_price: Option<CqlDecimal>,
     execution_fee_cost: Option<CqlDecimal>,
     network_cost: Option<CqlDecimal>,
+    status: Option<String>,
+    error_message: Option<String>,
 }
 
 // Per-broker baseline fee + slippage now lives in `crate::brokers::fee_schedules`.
@@ -97,23 +99,23 @@ const DEFAULT_FREE_BILLING_MODEL: &str = "none";
 const DEFAULT_FREE_PERFORMANCE_FEE_BPS: i64 = 0;
 
 #[derive(Debug, Clone)]
-struct UserBillingSnapshot {
-    tier: i32,
-    billing_model: String,
-    performance_fee_bps: i32,
-    performance_net_realized_pnl: Decimal,
-    performance_fee_high_water_mark: Decimal,
-    amount_traded: Decimal,
-    amount_tradeable: Decimal,
-    monthly_volume_addon: Decimal,
-    reset_timestamp: DateTime<Utc>,
+pub(crate) struct UserBillingSnapshot {
+    pub(crate) tier: i32,
+    pub(crate) billing_model: String,
+    pub(crate) performance_fee_bps: i32,
+    pub(crate) performance_net_realized_pnl: Decimal,
+    pub(crate) performance_fee_high_water_mark: Decimal,
+    pub(crate) amount_traded: Decimal,
+    pub(crate) amount_tradeable: Decimal,
+    pub(crate) monthly_volume_addon: Decimal,
+    pub(crate) reset_timestamp: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct PerformanceFeeComputation {
-    fee_cost: Decimal,
-    next_net_realized_pnl: Decimal,
-    next_high_water_mark: Decimal,
+pub(crate) struct PerformanceFeeComputation {
+    pub(crate) fee_cost: Decimal,
+    pub(crate) next_net_realized_pnl: Decimal,
+    pub(crate) next_high_water_mark: Decimal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -141,6 +143,9 @@ pub(crate) struct HistoricalTradeCostRow {
     total_amount: CqlDecimal,
     execution_fee_cost: Option<CqlDecimal>,
     network_cost: Option<CqlDecimal>,
+    // FAILED attempts must never contribute to cost basis / PnL — see
+    // build_open_cost_basis_lots which skips them.
+    status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +167,7 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "mexc" => Some(BrokerType::MEXC),
         "okx" => Some(BrokerType::OKX),
         "bybit" => Some(BrokerType::Bybit),
+        "bitget" => Some(BrokerType::Bitget),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
@@ -515,6 +521,11 @@ pub(crate) fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRo
 
     let mut lots = Vec::new();
     for row in ordered_rows {
+        // Skip FAILED attempts: they were never filled, so they neither open a
+        // cost-basis lot (a failed BUY) nor consume one (a failed SELL).
+        if crate::trading::trade_recording::is_failed_status(row.status.as_deref()) {
+            continue;
+        }
         let quantity = from_cassandra_decimal(row.quantity)
             .map_err(|_| "Invalid historical trade quantity while computing cost basis".to_string())?;
         let total_amount = from_cassandra_decimal(row.total_amount)
@@ -549,7 +560,7 @@ async fn load_open_cost_basis_lots(
     bot_id: Uuid,
 ) -> Result<Vec<CostBasisLot>, AxumStatusCode> {
     let query = r#"
-        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost
+        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost, status
         FROM trading_history
         WHERE bot_id = ? LIMIT ?
     "#;
@@ -968,7 +979,7 @@ fn billing_model_default_for_tier(tier: i32) -> &'static str {
     }
 }
 
-fn is_performance_billing_model(billing_model: &str) -> bool {
+pub(crate) fn is_performance_billing_model(billing_model: &str) -> bool {
     matches!(
         billing_model,
         PERFORMANCE_BILLING_MODEL_TIERED
@@ -1008,11 +1019,11 @@ fn monthly_volume_cap_for_snapshot(snapshot: &UserBillingSnapshot) -> Option<Dec
     Some(base + snapshot.monthly_volume_addon.max(Decimal::ZERO))
 }
 
-fn should_enforce_monthly_trade_volume_cap(snapshot: &UserBillingSnapshot) -> bool {
+pub(crate) fn should_enforce_monthly_trade_volume_cap(snapshot: &UserBillingSnapshot) -> bool {
     !is_performance_billing_model(snapshot.billing_model.as_str())
 }
 
-fn monthly_volume_would_be_exceeded(
+pub(crate) fn monthly_volume_would_be_exceeded(
     snapshot: &UserBillingSnapshot,
     trade_notional: Decimal,
 ) -> Option<(Decimal, Decimal)> {
@@ -1025,7 +1036,7 @@ fn monthly_volume_would_be_exceeded(
     }
 }
 
-async fn load_user_billing_snapshot(
+pub(crate) async fn load_user_billing_snapshot(
     pg_pool: &PgPool,
     user_id: Uuid,
 ) -> Result<UserBillingSnapshot, AxumStatusCode> {
@@ -1119,7 +1130,7 @@ async fn increment_monthly_traded_amount(
     Ok(())
 }
 
-fn calculate_performance_fee_state(
+pub(crate) fn calculate_performance_fee_state(
     net_before_performance_fee: Decimal,
     current_net_realized_pnl: Decimal,
     current_high_water_mark: Decimal,
@@ -2219,7 +2230,7 @@ pub async fn get_trading_history(
     let limit_i32: i32 = limit.try_into().unwrap_or(1000);
 
     let query = r#"
-        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost
+        SELECT bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status, error_message
         FROM trading_history
         WHERE bot_id = ? LIMIT ?
     "#;
@@ -2231,6 +2242,14 @@ pub async fn get_trading_history(
             tracing::error!(%bot_id, limit, error = ?e, "get_trading_history: cassandra query failed");
             AxumStatusCode::INTERNAL_SERVER_ERROR
         })?;
+
+    tracing::info!(
+        %bot_id,
+        %requester_id,
+        limit,
+        rows_returned = rows.len(),
+        "get_trading_history: query returned rows (0 means no fills recorded for this bot_id — check engine record_bot_trade logs)"
+    );
 
     let history = rows
         .into_iter()
@@ -2258,6 +2277,14 @@ pub async fn get_trading_history(
                 .map(from_cassandra_decimal)
                 .and_then(Result::ok),
             timestamp: DateTime::from_timestamp_millis(row.timestamp.0).unwrap_or_else(Utc::now),
+            // Normalize legacy NULL status to "FILLED" so the frontend can rely
+            // on a concrete value; carry the failure reason through verbatim.
+            status: Some(
+                row.status
+                    .clone()
+                    .unwrap_or_else(|| crate::trading::trade_recording::TRADE_STATUS_FILLED.to_string()),
+            ),
+            error_message: row.error_message.clone(),
         })
         .collect();
 

@@ -135,9 +135,57 @@ pub fn vol_targeted_quantity(
     Ok((weight * equity) / price)
 }
 
+/// Floor-protect an ML forward-vol *forecast* with the trailing realized
+/// estimate, returning the larger of the two annualized vols.
+///
+/// Walk-forward validation (rolling folds across 2022–2026, all regimes) showed
+/// the forward-vol forecaster beats trailing vol in the large majority of folds
+/// — but during abrupt vol *expansions* (e.g. a parabolic +400% leg) a model
+/// trained on calmer data badly UNDER-predicts. For inverse-vol sizing
+/// (`weight = target / vol`) under-predicting vol means *over*-sizing straight
+/// into a storm — the one failure you can't tolerate.
+///
+/// Taking the max with trailing vol keeps the forecaster's upside (it routinely
+/// sees expansion a few bars before trailing does, so it de-risks earlier) while
+/// making it impossible to size *more* aggressively than the realized-vol
+/// baseline. The floor-protected estimate is positive-R² in every validation
+/// fold, whereas the raw forecast occasionally collapses to R²≈-7. Always use
+/// this — never the raw forecast — to drive [`vol_targeted_quantity`].
+///
+/// Non-finite / non-positive inputs are treated as 0, so a degenerate forecast
+/// transparently falls back to the trailing estimate (and vice-versa).
+pub fn floor_protected_vol(forecast_annual_vol: f64, trailing_annual_vol: f64) -> f64 {
+    let f = if forecast_annual_vol.is_finite() && forecast_annual_vol > 0.0 {
+        forecast_annual_vol
+    } else {
+        0.0
+    };
+    let t = if trailing_annual_vol.is_finite() && trailing_annual_vol > 0.0 {
+        trailing_annual_vol
+    } else {
+        0.0
+    };
+    f.max(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_protected_vol_never_below_trailing() {
+        // Forecast under-predicts (the dangerous case) → fall back to trailing,
+        // so sizing can't become more aggressive than the realized baseline.
+        assert_eq!(floor_protected_vol(0.20, 0.50), 0.50);
+        // Forecast sees expansion early (higher than trailing) → use forecast,
+        // de-risking sooner.
+        assert_eq!(floor_protected_vol(0.60, 0.40), 0.60);
+        // Degenerate forecast transparently falls back to trailing.
+        assert_eq!(floor_protected_vol(f64::NAN, 0.30), 0.30);
+        assert_eq!(floor_protected_vol(-1.0, 0.30), 0.30);
+        // Degenerate trailing falls back to forecast.
+        assert_eq!(floor_protected_vol(0.30, 0.0), 0.30);
+    }
 
     #[test]
     fn realized_vol_doubles_when_returns_double() {

@@ -157,6 +157,11 @@ pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSched
             // Bybit perp retail: 2/5.5 bps; funding similar to Binance.
             _ => FeeSchedule::perp(2.0, 5.5, 6.0, 11.0),
         },
+        BrokerType::Bitget => match contract {
+            ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 8.0),
+            // Bitget USDT-M perp retail: 2/6 bps; funding similar to peers.
+            _ => FeeSchedule::perp(2.0, 6.0, 7.0, 11.0),
+        },
 
         // ---- DEX / on-chain ----
         // PancakeSwap V3 on BNB Chain: 0.01%, 0.05%, 0.25%, 1% pool tiers — most

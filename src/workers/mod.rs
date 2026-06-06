@@ -9,6 +9,9 @@ pub mod webhook_dispatcher;
 pub mod audit_archiver;
 pub mod audit_retention_cleanup;
 pub mod engine_heartbeat;
+pub mod options_manager;
+pub mod correlation_refresh;
+pub mod copy_leaderboard_ingestor;
 
 use std::sync::Arc;
 
@@ -42,6 +45,13 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let wallet_context = context.clone();
     tokio::spawn(async move {
         wallet_monitor::run_wallet_monitor(wallet_context).await;
+    });
+
+    // Spawn the autonomous options manager (opt-in via OPTIONS_AUTO_MANAGE=1;
+    // returns immediately when disabled).
+    let options_context = context.clone();
+    tokio::spawn(async move {
+        options_manager::run_options_manager(options_context).await;
     });
     
     // Spawn token launch detector for Sniper
@@ -103,6 +113,14 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     // powers /api/sla)
     tokio::spawn(async move {
         engine_heartbeat::run_engine_heartbeat().await;
+    });
+
+    // Spawn the real copy-trading leaderboard ingestor + mirror driver
+    // (refreshes lead_traders, mirrors followed leaders into subscriber
+    // accounts; disable with COPY_TRADING_INGEST_DISABLED=1).
+    let copy_ingest_context = context.clone();
+    tokio::spawn(async move {
+        copy_leaderboard_ingestor::run_copy_leaderboard_ingestor(copy_ingest_context).await;
     });
 
     tracing::info!("All background workers started");

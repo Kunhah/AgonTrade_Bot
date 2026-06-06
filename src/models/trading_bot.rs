@@ -113,6 +113,10 @@ pub struct IndicatorConfig {
     pub macd_slow: Option<usize>,
     pub macd_signal: Option<usize>,
     pub rsi_period: Option<usize>,
+    /// Core RSI computation mode: "wilder" selects standard Wilder RSI of
+    /// length `rsi_period`; any other value (or None) keeps the legacy
+    /// full-buffer RSI. Default None = legacy.
+    pub rsi_mode: Option<String>,
     pub rsi_overbought: Option<Decimal>,
     pub rsi_oversold: Option<Decimal>,
     pub stoch_rsi_period: Option<usize>,
@@ -169,6 +173,18 @@ pub struct IndicatorConfig {
     /// timeframe — see [`crate::trading::vol_targeting::bars_per_year`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol_lookback_bars: Option<usize>,
+
+    /// Hard cap (quote currency, e.g. USDT) on the *equity base* used by every
+    /// dynamic sizing mode (`vol_targeted`, `percent_of_equity`, `risk_per_trade`).
+    /// When set, the collateral the sizer treats as available is
+    /// `min(actual_wallet_collateral, sizing_equity_cap_usd)` — so the bot never
+    /// deploys more capital than allocated, regardless of how much sits in the
+    /// wallet. This is how the Fund (asset-manager) tier sizes each client bot to
+    /// its `allocation_target_usd` (AUM) rather than the client's whole balance.
+    /// `None` (legacy default) → no cap; sizing uses the full wallet balance.
+    /// Rides on the `indicator_config` JSON column — no Cassandra schema change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizing_equity_cap_usd: Option<Decimal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +448,10 @@ pub struct UpdateTradingBot {
     pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
     pub watchlist: Option<Vec<String>>,
     pub only_best_signal: Option<bool>,
+    /// Toggle paper trading on/off for an existing bot. Some(true) = simulate,
+    /// Some(false) = trade live against the connected broker, None = unchanged.
+    #[serde(default)]
+    pub simulation_mode: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]

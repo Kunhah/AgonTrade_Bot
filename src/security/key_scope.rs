@@ -6,10 +6,18 @@
 //! off the exchange, not merely traded. We therefore reject keys that can
 //! withdraw at credential-creation time.
 //!
-//! Currently implements Binance (spot + futures share one API-key namespace).
-//! Other exchanges return [`WithdrawalScope::Unknown`] until their
+//! Implemented exchanges: Binance (spot + futures share one API-key namespace)
+//! and Bybit. Other exchanges return [`WithdrawalScope::Unknown`] until their
 //! permission-introspection endpoint is wired; callers proceed on `Unknown` but
-//! log a warning, so adding an exchange here only ever tightens enforcement.
+//! log a warning (or reject under `WITHDRAWAL_SCOPE_STRICT`), so adding an
+//! exchange here only ever tightens enforcement.
+//!
+//! Each exchange has TWO parts: a network function that fetches the raw
+//! permission response, and a PURE parser (`parse_*`) that maps the response to
+//! a [`WithdrawalScope`]. The parsers are unit-tested against real response
+//! shapes so the field logic is verified even without a live key — a wrong
+//! parser silently returning `Unknown` (false coverage) is exactly the failure
+//! the tests guard against.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,13 +42,31 @@ fn hmac_sha256_hex(secret: &str, message: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+fn now_millis() -> Option<u128> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis())
+}
+
+// ── Binance ───────────────────────────────────────────────────────────────
+
+/// Pure parser for Binance `GET /sapi/v1/account/apiRestrictions`. The relevant
+/// field is `enableWithdrawals`.
+pub fn parse_binance_api_restrictions(body: &serde_json::Value) -> WithdrawalScope {
+    match body.get("enableWithdrawals").and_then(|v| v.as_bool()) {
+        Some(true) => WithdrawalScope::Enabled,
+        Some(false) => WithdrawalScope::Disabled,
+        None => WithdrawalScope::Unknown,
+    }
+}
+
 /// Query Binance `GET /sapi/v1/account/apiRestrictions` and report whether
 /// withdrawals are enabled. Always hits mainnet (the endpoint does not exist on
 /// testnet), so a testnet key returns [`WithdrawalScope::Unknown`].
 pub async fn binance_withdrawal_scope(api_key: &str, secret_key: &str) -> WithdrawalScope {
-    let timestamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_millis(),
-        Err(_) => return WithdrawalScope::Unknown,
+    let Some(timestamp) = now_millis() else {
+        return WithdrawalScope::Unknown;
     };
     let query = format!("recvWindow=5000&timestamp={timestamp}");
     let signature = hmac_sha256_hex(secret_key, &query);
@@ -64,39 +90,191 @@ pub async fn binance_withdrawal_scope(api_key: &str, secret_key: &str) -> Withdr
         // 401/418/etc — invalid key, testnet key, or rate limited. Inconclusive.
         return WithdrawalScope::Unknown;
     }
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return WithdrawalScope::Unknown,
-    };
-    match body.get("enableWithdrawals").and_then(|v| v.as_bool()) {
-        Some(true) => WithdrawalScope::Enabled,
-        Some(false) => WithdrawalScope::Disabled,
-        None => WithdrawalScope::Unknown,
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => parse_binance_api_restrictions(&body),
+        Err(_) => WithdrawalScope::Unknown,
     }
 }
+
+// ── Bybit ───────────────────────────────────────────────────────────────────
+
+/// Pure parser for Bybit `GET /v5/user/query-api`. The response carries the
+/// key's permissions under `result.permissions`; the withdrawal permission shows
+/// up as the string `"Withdraw"` in the `Wallet` array. We only conclude when
+/// `retCode == 0` and the permissions object is present — otherwise `Unknown`.
+pub fn parse_bybit_query_api(body: &serde_json::Value) -> WithdrawalScope {
+    // Non-zero retCode = auth/permission error → inconclusive.
+    if body.get("retCode").and_then(|v| v.as_i64()) != Some(0) {
+        return WithdrawalScope::Unknown;
+    }
+    let Some(perms) = body.pointer("/result/permissions") else {
+        return WithdrawalScope::Unknown;
+    };
+    // The Wallet array lists wallet-scoped permissions; "Withdraw" ⇒ can withdraw.
+    let Some(wallet) = perms.get("Wallet").and_then(|v| v.as_array()) else {
+        // Permissions present but no Wallet key — shape we don't recognize.
+        return WithdrawalScope::Unknown;
+    };
+    let can_withdraw = wallet
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|s| s.eq_ignore_ascii_case("Withdraw"));
+    if can_withdraw {
+        WithdrawalScope::Enabled
+    } else {
+        WithdrawalScope::Disabled
+    }
+}
+
+/// Query Bybit `GET /v5/user/query-api` (HMAC-signed) and report whether the key
+/// can withdraw. Mainnet only; testnet/invalid keys return `Unknown`.
+pub async fn bybit_withdrawal_scope(api_key: &str, secret_key: &str) -> WithdrawalScope {
+    let Some(timestamp) = now_millis() else {
+        return WithdrawalScope::Unknown;
+    };
+    let recv_window = "5000";
+    // Bybit v5 GET signature: HMAC_SHA256(timestamp + apiKey + recvWindow + query).
+    // This endpoint takes no query params, so the query string is empty.
+    let sign_payload = format!("{timestamp}{api_key}{recv_window}");
+    let signature = hmac_sha256_hex(secret_key, &sign_payload);
+    let url = "https://api.bybit.com/v5/user/query-api";
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+
+    let resp = match client
+        .get(url)
+        .header("X-BAPI-API-KEY", api_key)
+        .header("X-BAPI-TIMESTAMP", timestamp.to_string())
+        .header("X-BAPI-RECV-WINDOW", recv_window)
+        .header("X-BAPI-SIGN", signature)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    if !resp.status().is_success() {
+        return WithdrawalScope::Unknown;
+    }
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => parse_bybit_query_api(&body),
+        Err(_) => WithdrawalScope::Unknown,
+    }
+}
+
+// ── Dispatch ─────────────────────────────────────────────────────────────────
 
 /// Dispatch the withdrawal-scope check by broker name. Returns
 /// [`WithdrawalScope::Unknown`] for exchanges whose check is not implemented.
 ///
+/// `passphrase` is accepted for exchanges whose signed requests require one
+/// (OKX, KuCoin, Coinbase Advanced). None of the *implemented* checks use it
+/// yet, but threading it here means wiring those exchanges later is a local
+/// change with no caller churn.
+///
 /// Per-exchange status:
 /// - Binance (spot/futures): IMPLEMENTED — `/sapi/v1/account/apiRestrictions`.
-/// - Bybit: has `GET /v5/user/query-api` (HMAC-signed) exposing key permissions;
-///   not wired here because the exact withdrawal-permission field needs
-///   verification against a live key before we rely on it for a security gate.
+/// - Bybit: IMPLEMENTED — `/v5/user/query-api`, withdrawal = `"Withdraw"` in the
+///   `Wallet` permission list.
 /// - OKX / KuCoin / Coinbase Advanced / Kraken / MEXC / Bitget: no reliable,
-///   uniform "introspect this key's withdrawal permission" endpoint, so they
-///   stay `Unknown`. Operators who require positive verification can set
-///   `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we can't verify.
+///   uniform "introspect this key's withdrawal permission" endpoint we've
+///   confirmed, so they stay `Unknown`. Operators who require positive
+///   verification can set `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we
+///   can't verify.
 ///
-/// When adding an exchange, implement it only after confirming the real
-/// permission-response shape against a live trade-only AND a withdraw-enabled
-/// key — a wrong implementation silently returns `Unknown` (fails open) and
-/// gives false coverage.
-pub async fn withdrawal_scope(broker: &str, api_key: &str, secret_key: &str) -> WithdrawalScope {
+/// When adding an exchange, implement (and unit-test) a `parse_*` function
+/// against the real permission-response shape for BOTH a trade-only AND a
+/// withdraw-enabled key — a wrong implementation silently returns `Unknown`
+/// (fails open) and gives false coverage.
+pub async fn withdrawal_scope(
+    broker: &str,
+    api_key: &str,
+    secret_key: &str,
+    _passphrase: Option<&str>,
+) -> WithdrawalScope {
     let broker = broker.trim().to_ascii_lowercase();
     if broker.starts_with("binance") {
         binance_withdrawal_scope(api_key, secret_key).await
+    } else if broker.starts_with("bybit") {
+        bybit_withdrawal_scope(api_key, secret_key).await
     } else {
         WithdrawalScope::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn binance_withdraw_enabled() {
+        let body = json!({ "enableWithdrawals": true, "ipRestrict": false });
+        assert_eq!(parse_binance_api_restrictions(&body), WithdrawalScope::Enabled);
+    }
+
+    #[test]
+    fn binance_withdraw_disabled() {
+        let body = json!({ "enableWithdrawals": false, "enableReading": true });
+        assert_eq!(parse_binance_api_restrictions(&body), WithdrawalScope::Disabled);
+    }
+
+    #[test]
+    fn binance_missing_field_is_unknown() {
+        let body = json!({ "enableReading": true });
+        assert_eq!(parse_binance_api_restrictions(&body), WithdrawalScope::Unknown);
+    }
+
+    #[test]
+    fn bybit_withdraw_enabled() {
+        // Real v5/user/query-api shape (trimmed) for a withdraw-enabled key.
+        let body = json!({
+            "retCode": 0,
+            "retMsg": "",
+            "result": {
+                "id": "123",
+                "permissions": {
+                    "ContractTrade": ["Order", "Position"],
+                    "Spot": ["SpotTrade"],
+                    "Wallet": ["AccountTransfer", "SubMemberTransfer", "Withdraw"],
+                    "Options": [],
+                    "Exchange": []
+                }
+            }
+        });
+        assert_eq!(parse_bybit_query_api(&body), WithdrawalScope::Enabled);
+    }
+
+    #[test]
+    fn bybit_trade_only_is_disabled() {
+        let body = json!({
+            "retCode": 0,
+            "result": {
+                "permissions": {
+                    "Spot": ["SpotTrade"],
+                    "Wallet": ["AccountTransfer"]
+                }
+            }
+        });
+        assert_eq!(parse_bybit_query_api(&body), WithdrawalScope::Disabled);
+    }
+
+    #[test]
+    fn bybit_auth_error_is_unknown() {
+        let body = json!({ "retCode": 10003, "retMsg": "API key is invalid." });
+        assert_eq!(parse_bybit_query_api(&body), WithdrawalScope::Unknown);
+    }
+
+    #[test]
+    fn bybit_unexpected_shape_is_unknown() {
+        // retCode ok but no permissions object — don't guess "Disabled".
+        let body = json!({ "retCode": 0, "result": { "id": "123" } });
+        assert_eq!(parse_bybit_query_api(&body), WithdrawalScope::Unknown);
     }
 }

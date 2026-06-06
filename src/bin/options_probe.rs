@@ -17,11 +17,13 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use epochalquant::api::options::{execute_multi_leg, LegSpec};
 use epochalquant::brokers::deribit::DeribitBroker;
 use epochalquant::brokers::options::{nearest_strike, OptionKind, OptionsMarketData};
 use epochalquant::trading::options_strategy::{
-    evaluate_vrp_straddle, pick_expiry, OptionAction, VolDirection, VrpStraddleParams,
+    evaluate_vrp_strangle, pick_expiry, OptionAction, VolDirection, VrpStraddleParams,
 };
+use epochalquant::trading::options_pricer::{call_delta, put_delta};
 use epochalquant::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
 
 const HISTORY_DAYS: i64 = 90;
@@ -67,6 +69,7 @@ async fn main() -> Result<()> {
         .filter(|s| s == "BTC" || s == "ETH")
         .unwrap_or_else(|| "BTC".to_string());
     let place_order = args.iter().any(|a| a == "--order");
+    let place_straddle = args.iter().any(|a| a == "--straddle");
 
     let broker = DeribitBroker::from_env();
     println!("== EpochalQuant options probe ==");
@@ -114,6 +117,7 @@ async fn main() -> Result<()> {
 
     /* ---- 2. Chain (ATM at nearest 30d expiry) ---- */
     let instruments = broker.fetch_instruments(&underlying).await?;
+    let quotes = broker.fetch_book_summary(&underlying).await?;
     let spot = broker.fetch_spot_price(&underlying).await?;
     let expiry = pick_expiry(&instruments, now_ms(), params.target_expiry_days)
         .ok_or_else(|| anyhow::anyhow!("no future expiry on the live chain"))?;
@@ -143,15 +147,47 @@ async fn main() -> Result<()> {
     if let Some(p) = atm_put {
         println!("ATM put     : {} (strike {})", p.instrument_name, p.strike);
     }
+
+    // Show the 25Δ strangle legs the strategy WOULD pick at this expiry, even
+    // when the signal is flat — so the strike selection is testable live.
+    let t_years = ((expiry - now_ms()) as f64 / (365.0 * 86_400_000.0)).max(1e-9);
+    let iv_of = |name: &str| -> Option<f64> {
+        quotes
+            .iter()
+            .find(|q| q.instrument_name == name)
+            .and_then(|q| q.mark_iv)
+            .map(iv_from_deribit_mark_iv)
+            .filter(|iv| *iv > 0.0)
+    };
+    let pick = |cands: &[_], target: f64, is_call: bool| -> Option<(String, f64, f64)> {
+        cands
+            .iter()
+            .filter_map(|i: &epochalquant::brokers::options::OptionInstrument| {
+                let iv = iv_of(&i.instrument_name)?;
+                let d = if is_call {
+                    call_delta(spot, i.strike, t_years, 0.0, iv)
+                } else {
+                    put_delta(spot, i.strike, t_years, 0.0, iv)
+                };
+                Some((i.instrument_name.clone(), i.strike, d))
+            })
+            .min_by(|a, b| (a.2 - target).abs().partial_cmp(&(b.2 - target).abs()).unwrap())
+    };
+    if let Some((name, k, d)) = pick(&calls, 0.25, true) {
+        println!("25Δ call    : {name} (strike {k}, delta {d:+.3})");
+    }
+    if let Some((name, k, d)) = pick(&puts, -0.25, false) {
+        println!("25Δ put     : {name} (strike {k}, delta {d:+.3})");
+    }
     println!();
 
-    /* ---- 3. Strategy intent ---- */
-    println!("--- Strategy intent ---");
-    match evaluate_vrp_straddle(&snap, &params, &instruments, spot, now_ms()) {
+    /* ---- 3. Strategy intent (25Δ VRP strangle — the Volatility-Vibes edge) ---- */
+    println!("--- Strategy intent (25Δ VRP strangle) ---");
+    match evaluate_vrp_strangle(&snap, &params, &instruments, &quotes, spot, now_ms(), 0.25) {
         Some(intent) => {
             let dir = match intent.direction {
-                VolDirection::Short => "SHORT straddle",
-                VolDirection::Long => "LONG straddle",
+                VolDirection::Short => "SHORT strangle",
+                VolDirection::Long => "LONG strangle",
             };
             println!("signal: {dir}");
             for leg in &intent.legs {
@@ -184,6 +220,44 @@ async fn main() -> Result<()> {
             println!(
                 "PAPER fill at live mark: BUY 1 {inst} @ {:.6} (set DERIBIT_CLIENT_ID/SECRET for live)",
                 t.mark_price
+            );
+        }
+    }
+
+    /* ---- 5. Optional atomic straddle (short ATM call + ATM put) ---- */
+    if place_straddle {
+        let call = atm_call
+            .map(|c| c.instrument_name.clone())
+            .ok_or_else(|| anyhow::anyhow!("no ATM call for straddle"))?;
+        let put = atm_put
+            .map(|p| p.instrument_name.clone())
+            .ok_or_else(|| anyhow::anyhow!("no ATM put for straddle"))?;
+        println!("--- Placing ATOMIC short straddle (SELL 1 {call} + SELL 1 {put}) ---");
+        let specs = vec![
+            LegSpec {
+                instrument_name: call,
+                side: "sell".to_string(),
+                quantity: 1.0,
+                order_type: "market".to_string(),
+                price: None,
+            },
+            LegSpec {
+                instrument_name: put,
+                side: "sell".to_string(),
+                quantity: 1.0,
+                order_type: "market".to_string(),
+                price: None,
+            },
+        ];
+        let outcome = execute_multi_leg(&broker, &specs).await;
+        println!(
+            "success={} paper={}  {}",
+            outcome.success, outcome.paper, outcome.message
+        );
+        for f in &outcome.legs {
+            println!(
+                "  [{}] {} {} x{} @ {:.6}",
+                f.status, f.side, f.instrument_name, f.filled_amount, f.average_price
             );
         }
     }

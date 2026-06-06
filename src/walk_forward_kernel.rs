@@ -22,7 +22,8 @@
 //!     caps at ema_long). We replicate that exactly.
 //!   * MACD fast/slow EMAs are EMA(ema_short)/EMA(ema_long) — the same EMAs the
 //!     EMA indicator uses; signal line is an EMA of (fast−slow) over signal_period.
-//!   * Bollinger always uses stddev multiplier 2.0 (config value is ignored).
+//!   * Bollinger uses the configurable stddev multiplier
+//!     (cfg.bollinger_stddev = indicator_config.bollinger_stddev; default 2.0).
 //!   * Threshold gate is `|buy−sell| > (buy+sell)·threshold`.
 //!   * Position-aware pressure (when ≥2 lots): sell += (price/upper_half_avg)^selling_exp,
 //!     buy += (lower_half_avg/price)^buying_exp, where upper_half_avg is the avg
@@ -66,6 +67,14 @@ pub struct SampledConfig {
     pub senkou_span_b_period: u32,
     pub donchian_period: u32,
     pub adx_period: u32,
+    /// Bollinger stddev multiplier (production `indicator_config.bollinger_stddev`).
+    /// Appended 2026-06-04: was previously hardcoded to 2.0 in both engines.
+    pub bollinger_stddev: f64,
+    /// RSI length used by Wilder mode (production `indicator_config.rsi_period`).
+    pub rsi_period: u32,
+    /// 0 = legacy full-buffer RSI (period ignored, keyed on ema_long+1 gate —
+    /// effectively never fires); 1 = Wilder RSI of length rsi_period.
+    pub rsi_mode: u32,
 }
 
 // SAFETY: SampledConfig is `#[repr(C)]` with only POD fields, matching the
@@ -97,42 +106,33 @@ pub struct BacktestEnv {
     pub slippage_bps: f64,
     pub quantity_per_lot: f64,
     pub max_lots_cap: u32,
+    /// When true, a bearish signal while flat opens SHORT lots (profit when
+    /// price falls); covering on a bullish signal. When false the engine is
+    /// long-only and `run_segment` is byte-identical to the validated path.
+    /// EXPERIMENTAL — Rust kernel only; NOT yet in the CUDA kernel or the
+    /// production engine, so shorting configs are not parity-guaranteed.
+    pub allow_short: bool,
 }
 
 // ── Indicators (window scans over absolute segment indices) ────────────────
 
-/// ADX — EXACT mirror of production indicators.rs::calculate_adx (NOT Wilder's).
-/// A single-window DX over the last `period+1` bars: simple ATR = mean(TR),
-/// di± = sum(±DM)/ATR·100, adx = |di+ − di−|/(di+ + di−)·100. Needs period+1
-/// bars ending at `end_idx`.
-fn compute_adx_production(highs: &[f64], lows: &[f64], closes: &[f64], end_idx: usize, period: u32) -> f64 {
-    let p = period as usize;
-    if period == 0 || end_idx < p { return f64::NAN; }
-    let mut tr_sum = 0.0_f64;
-    let mut plus_sum = 0.0_f64;
-    let mut minus_sum = 0.0_f64;
-    // Production iterates i in 1..=period over the deque tail: h1=arr[end-i+1],
-    // h0=arr[end-i], c0=closes[end-i]. We index the absolute arrays the same way.
-    for i in 1..=p {
-        let h1 = highs[end_idx - i + 1];
-        let l1 = lows[end_idx - i + 1];
-        let h0 = highs[end_idx - i];
-        let l0 = lows[end_idx - i];
-        let c0 = closes[end_idx - i];
-        let tr = (h1 - l1).max((h1 - c0).abs()).max((l1 - c0).abs());
-        tr_sum += tr;
-        let up = h1 - h0;
-        let dn = l0 - l1;
-        plus_sum += if up > dn && up > 0.0 { up } else { 0.0 };
-        minus_sum += if dn > up && dn > 0.0 { dn } else { 0.0 };
-    }
-    let atr = tr_sum / period as f64;
-    if atr == 0.0 { return f64::NAN; }
-    let plus_di = plus_sum / atr * 100.0;
-    let minus_di = minus_sum / atr * 100.0;
-    let di_sum = plus_di + minus_di;
-    if di_sum == 0.0 { return f64::NAN; }
-    (plus_di - minus_di).abs() / di_sum * 100.0
+/// Wilder's ADX over the window [win_start, end_idx] — EXACT mirror of
+/// production indicators.rs::calculate_adx (which calls the SAME shared
+/// `adx_wilder_f64` over its bounded buffer) and regime::compute_adx_wilder.
+/// CHANGED 2026-06-04: was a noisy single-window DX (no smoothing); now Wilder
+/// smoothed, so the signal path and the regime classifier agree. The window
+/// [win_start, end_idx] mirrors production's `max_history`-bounded deque.
+/// Returns NaN if the window holds < 2*period+1 bars.
+fn compute_adx_wilder(highs: &[f64], lows: &[f64], closes: &[f64], win_start: usize, end_idx: usize, period: u32) -> f64 {
+    if end_idx < win_start { return f64::NAN; }
+    let n = end_idx - win_start + 1;
+    crate::trading::indicators::adx_wilder_f64(
+        |i| highs[win_start + i],
+        |i| lows[win_start + i],
+        |i| closes[win_start + i],
+        n,
+        period as usize,
+    ).unwrap_or(f64::NAN)
 }
 
 /// RSI over a window [win_start, end_idx] of all consecutive close changes.
@@ -154,6 +154,16 @@ fn compute_rsi_window(closes: &[f64], win_start: usize, end_idx: usize) -> f64 {
     100.0 - 100.0 / (1.0 + rs)
 }
 
+/// Wilder RSI of length `period` over the window [win_start, end_idx] — EXACT
+/// mirror of production indicators.rs::calculate_rsi_wilder (shared
+/// rsi_wilder_f64). Returns NaN if the window holds < period+1 bars.
+fn compute_rsi_wilder(closes: &[f64], win_start: usize, end_idx: usize, period: u32) -> f64 {
+    if end_idx < win_start { return f64::NAN; }
+    let n = end_idx - win_start + 1;
+    crate::trading::indicators::rsi_wilder_f64(|i| closes[win_start + i], n, period as usize)
+        .unwrap_or(f64::NAN)
+}
+
 /// VWAP = Σ(close·vol)/Σ(vol) over [win_start, end_idx]. Production uses
 /// close·volume (the `price` arg of add_price_data is the close), NOT typical price.
 fn compute_vwap_window(closes: &[f64], volumes: &[f64], win_start: usize, end_idx: usize) -> f64 {
@@ -167,8 +177,9 @@ fn compute_vwap_window(closes: &[f64], volumes: &[f64], win_start: usize, end_id
     pv / v
 }
 
-/// Bollinger over last `period` closes ending at end_idx. stddev mult fixed 2.0.
-fn compute_bollinger(closes: &[f64], end_idx: usize, period: u32) -> (f64, f64) {
+/// Bollinger over last `period` closes ending at end_idx. `std_dev` is the
+/// configurable multiplier (production indicator_config.bollinger_stddev).
+fn compute_bollinger(closes: &[f64], end_idx: usize, period: u32, std_dev: f64) -> (f64, f64) {
     if period == 0 || end_idx + 1 < period as usize { return (f64::NAN, f64::NAN); }
     let start = end_idx + 1 - period as usize;
     let mut sum = 0.0;
@@ -177,7 +188,7 @@ fn compute_bollinger(closes: &[f64], end_idx: usize, period: u32) -> (f64, f64) 
     let mut var = 0.0;
     for i in start..=end_idx { let d = closes[i] - mean; var += d * d; }
     let sd = (var / period as f64).sqrt();
-    (mean + sd * 2.0, mean - sd * 2.0)
+    (mean + sd * std_dev, mean - sd * std_dev)
 }
 
 /// Highest high / lowest low over `period` bars ending `offset` bars before end_idx.
@@ -297,10 +308,10 @@ pub fn snapshot_at(
     let win_start = if bar + 1 > max_history { bar + 1 - max_history } else { seg_start };
     let buffer_len = bar - win_start + 1;
     let (bb_upper, bb_lower) = if buffer_len >= cfg.bollinger_period as usize {
-        compute_bollinger(closes, bar, cfg.bollinger_period)
+        compute_bollinger(closes, bar, cfg.bollinger_period, cfg.bollinger_stddev)
     } else { (f64::NAN, f64::NAN) };
     let vwap = compute_vwap_window(closes, volumes, win_start, bar);
-    let adx = compute_adx_production(highs, lows, closes, bar, cfg.adx_period);
+    let adx = compute_adx_wilder(highs, lows, closes, win_start, bar, cfg.adx_period);
     let ich_needed = cfg.senkou_span_b_period.max(cfg.kijun_period).max(cfg.tenkan_period) as usize
         + cfg.kijun_period as usize;
     let (cloud_top, cloud_bottom) = if buffer_len >= ich_needed {
@@ -310,7 +321,11 @@ pub fn snapshot_at(
     KernelSnapshot {
         ema_short, ema_long, macd_line, macd_signal,
         bb_upper, bb_lower, vwap, adx, cloud_top, cloud_bottom,
-        rsi_fired: buffer_len >= cfg.ema_long_period as usize + 1,
+        rsi_fired: if cfg.rsi_mode == 1 {
+            buffer_len >= cfg.rsi_period as usize + 1
+        } else {
+            buffer_len >= cfg.ema_long_period as usize + 1
+        },
     }
 }
 
@@ -339,6 +354,9 @@ pub fn run_segment(
     let mut ema_long = 0.0;  let mut warm_l = false;
     let mut macd_signal = 0.0; let mut warm_macd = false;
     let mut lots: Vec<Lot> = Vec::new();
+    // Short book (only used when env.allow_short). Each short lot records the
+    // entry (sale) price and amount; P&L = (entry - cover_fill) * amount.
+    let mut shorts: Vec<Lot> = Vec::new();
     let mut peak_equity = env.initial_balance;
     let mut max_dd = 0.0_f64;
     let mut total_trades = 0u32;
@@ -362,7 +380,7 @@ pub fn run_segment(
         let regime_cutoff = cfg.regime_adx_threshold;
         let needs_adx = cfg.strategy_mode == 2 || cfg.adx_filter_min > 0.0 || cfg.adx_filter_max > 0.0;
         let adx_now = if needs_adx {
-            let a = compute_adx_production(highs, lows, closes, bar, cfg.adx_period);
+            let a = compute_adx_wilder(highs, lows, closes, win_start, bar, cfg.adx_period);
             if a.is_nan() { None } else { Some(a) }
         } else { None };
         let mode_blend = match cfg.strategy_mode {
@@ -392,7 +410,7 @@ pub fn run_segment(
             }
             // Bollinger (needs bollinger_period bars in buffer).
             if buffer_len >= cfg.bollinger_period as usize {
-                let (upper, lower) = compute_bollinger(closes, bar, cfg.bollinger_period);
+                let (upper, lower) = compute_bollinger(closes, bar, cfg.bollinger_period, cfg.bollinger_stddev);
                 if !upper.is_nan() && upper > 0.0 && lower > 0.0 {
                     let be = cfg.bollinger_exponent;
                     let buy_dip = (lower / cur).max(0.0).powf(be);
@@ -410,16 +428,22 @@ pub fn run_segment(
             if macd_line.abs() > 0.0 {
                 sell_pts += (macd_signal / macd_line).max(0.0).powf(cfg.macd_exponent) * (1.0 + ss);
             }
-            // RSI — fires only if buffer_len >= ema_long+1 (production gate).
-            // With max_history = ema_long, this requires ema_long < 50 so the
-            // 50-floor buffer can exceed ema_long. Otherwise RSI is dead.
-            if buffer_len >= cfg.ema_long_period as usize + 1 {
-                let rsi = compute_rsi_window(closes, win_start, bar);
-                if !rsi.is_nan() {
-                    let re = cfg.rsi_exponent;
-                    buy_pts += (((30.0 - rsi) / 120.0 + 1.0).max(0.0) / 10.0).powf(re) * (1.0 + sb);
-                    sell_pts += (((rsi - 70.0) / 120.0 + 1.0).max(0.0) / 10.0).powf(re) * (1.0 + ss);
-                }
+            // RSI. Legacy mode (rsi_mode==0): full-buffer RSI gated on
+            // buffer_len >= ema_long+1 — with max_history = ema_long this needs
+            // ema_long < 50, so for the searched range it never fires. Wilder
+            // mode (rsi_mode==1): standard Wilder RSI of length rsi_period,
+            // gated on buffer_len >= rsi_period+1.
+            let rsi = if cfg.rsi_mode == 1 {
+                if buffer_len >= cfg.rsi_period as usize + 1 {
+                    compute_rsi_wilder(closes, win_start, bar, cfg.rsi_period)
+                } else { f64::NAN }
+            } else if buffer_len >= cfg.ema_long_period as usize + 1 {
+                compute_rsi_window(closes, win_start, bar)
+            } else { f64::NAN };
+            if !rsi.is_nan() {
+                let re = cfg.rsi_exponent;
+                buy_pts += (((30.0 - rsi) / 120.0 + 1.0).max(0.0) / 10.0).powf(re) * (1.0 + sb);
+                sell_pts += (((rsi - 70.0) / 120.0 + 1.0).max(0.0) / 10.0).powf(re) * (1.0 + ss);
             }
             // VWAP over the buffer window.
             let vwap = compute_vwap_window(closes, volumes, win_start, bar);
@@ -503,7 +527,32 @@ pub fn run_segment(
         let diff = buy_pts - sell_pts;
         let triggered = total > 0.0 && diff.abs() > total * cfg.threshold;
         if triggered {
-            if diff > 0.0 && lots.len() < lot_cap {
+            // Bullish: first cover any open shorts, THEN open/add longs.
+            if diff > 0.0 && env.allow_short && !shorts.is_empty() {
+                let fill = cur * (1.0 + half_spread); // buy-to-cover pays the ask
+                // Cover the most-profitable shorts first (highest entry price):
+                // shorts are kept ascending by entry, so pop from the back.
+                let amount = shorts.last().map(|l| l.amount).unwrap_or(0.0);
+                if amount > 0.0 {
+                    let mut to_cover = amount;
+                    let mut pnl = 0.0;
+                    while to_cover > 0.0 && !shorts.is_empty() {
+                        let i = shorts.len() - 1;
+                        let back = shorts[i];
+                        let take = back.amount.min(to_cover);
+                        // short P&L = (entry - cover_fill) * qty, minus round-trip cost.
+                        pnl += (back.price - fill) * take;
+                        if take >= back.amount - 1e-12 { shorts.pop(); }
+                        else { shorts[i].amount -= take; }
+                        to_cover -= take;
+                    }
+                    let cost = (amount * fill) * rate; // fee on cover notional
+                    cash += pnl - cost;
+                    total_trades += 1;
+                    if pnl - cost > 0.0 { winning += 1; } else { losing += 1; }
+                    if trace { eprintln!("KTRACE bar={} side=COVER price={:.4} shorts={} pnl={:.4}", bar - seg_start, cur, shorts.len(), pnl); }
+                }
+            } else if diff > 0.0 && lots.len() < lot_cap {
                 let fill = cur * (1.0 + half_spread);
                 if fill > 0.0 && cash > 0.0 {
                     let max_aff = (cash * 0.99) / fill;
@@ -514,6 +563,21 @@ pub fn run_segment(
                         insert_lot_sorted(&mut lots, Lot { price: fill, amount: target });
                         total_trades += 1;
                         if trace { eprintln!("KTRACE bar={} side=BUY price={:.4} lots={} buy={:.6} sell={:.6}", bar - seg_start, cur, lots.len(), buy_pts, sell_pts); }
+                    }
+                }
+            } else if diff < 0.0 && lots.is_empty() && env.allow_short && shorts.len() < lot_cap {
+                // Flat and bearish → open/add a SHORT lot. Cash is unchanged
+                // (proceeds offset by the liability); P&L realised on cover.
+                let fill = cur * (1.0 - half_spread); // sell-to-open hits the bid
+                if fill > 0.0 {
+                    let max_aff = (cash * 0.99) / fill;
+                    let target = if user_lot > 0.0 { user_lot.min(max_aff.max(0.0)) } else { (cash * 0.10) / fill };
+                    let notional = target * fill;
+                    if target > 0.0 && notional >= 1.0 {
+                        cash -= notional * rate; // entry fee only
+                        insert_lot_sorted(&mut shorts, Lot { price: fill, amount: target });
+                        total_trades += 1;
+                        if trace { eprintln!("KTRACE bar={} side=SHORT price={:.4} shorts={} buy={:.6} sell={:.6}", bar - seg_start, cur, shorts.len(), buy_pts, sell_pts); }
                     }
                 }
             } else if diff < 0.0 && !lots.is_empty() {
@@ -543,9 +607,11 @@ pub fn run_segment(
             }
         }
 
-        // Mark-to-market equity + drawdown.
+        // Mark-to-market equity + drawdown. Shorts add unrealised
+        // (entry - cur) * qty on top of cash.
         let pos_qty: f64 = lots.iter().map(|l| l.amount).sum();
-        let equity = cash + pos_qty * cur;
+        let short_pnl: f64 = shorts.iter().map(|l| (l.price - cur) * l.amount).sum();
+        let equity = cash + pos_qty * cur + short_pnl;
         if equity > peak_equity { peak_equity = equity; }
         if peak_equity > 0.0 {
             let dd = (peak_equity - equity) / peak_equity * 100.0;
@@ -562,6 +628,16 @@ pub fn run_segment(
         if gross - basis > 0.0 { winning += 1; } else { losing += 1; }
         total_trades += 1;
         lots.clear();
+    }
+    // Cover any open shorts at the last close.
+    if !shorts.is_empty() {
+        let fill = closes[seg_end - 1] * (1.0 + half_spread);
+        let pnl: f64 = shorts.iter().map(|l| (l.price - fill) * l.amount).sum();
+        let notional: f64 = shorts.iter().map(|l| l.amount * fill).sum();
+        cash += pnl - notional * rate;
+        if pnl > 0.0 { winning += 1; } else { losing += 1; }
+        total_trades += 1;
+        shorts.clear();
     }
 
     let final_balance = cash;
@@ -616,6 +692,12 @@ pub fn sample_config<R: rand::Rng>(rng: &mut R) -> SampledConfig {
     let senkou_span_b_period = rng.random_range(40u32..80u32);
     let donchian_period = rng.random_range(20u32..60u32);
     let adx_period = 14u32;
+    // Bollinger stddev multiplier — now a live search dimension (was hardcoded 2.0).
+    let bollinger_stddev = rng.random_range(1.5..3.0);
+    // RSI: explore legacy (dead for this ema_long range) vs Wilder of length
+    // rsi_period — so the search can A/B whether activating RSI helps.
+    let rsi_period = rng.random_range(7u32..28u32);
+    let rsi_mode = rng.random_range(0u32..2u32);
     SampledConfig {
         strategy_mode, threshold,
         sensitivity_buy, sensitivity_sell,
@@ -626,6 +708,8 @@ pub fn sample_config<R: rand::Rng>(rng: &mut R) -> SampledConfig {
         ema_short_period, ema_long_period, signal_period, bollinger_period,
         tenkan_period, kijun_period, senkou_span_b_period, donchian_period,
         adx_period,
+        bollinger_stddev,
+        rsi_period, rsi_mode,
     }
 }
 
@@ -650,6 +734,8 @@ mod tests {
             ema_short_period: 24, ema_long_period: 168, signal_period: 30,
             bollinger_period: 48, tenkan_period: 24, kijun_period: 60,
             senkou_span_b_period: 120, donchian_period: 20, adx_period: 14,
+            bollinger_stddev: 2.0,
+            rsi_period: 14, rsi_mode: 0,
         }
     }
 
@@ -657,7 +743,7 @@ mod tests {
     fn impossible_threshold_no_trades() {
         let mut cfg = base_cfg();
         cfg.threshold = 0.999;
-        let env = BacktestEnv { initial_balance: 10_000.0, broker_fee_bps: 6.0, slippage_bps: 10.0, quantity_per_lot: 1.0, max_lots_cap: 100 };
+        let env = BacktestEnv { initial_balance: 10_000.0, broker_fee_bps: 6.0, slippage_bps: 10.0, quantity_per_lot: 1.0, max_lots_cap: 100, allow_short: false };
         let n = 400;
         let closes: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 0.5).collect();
         let highs: Vec<f64> = closes.iter().map(|c| c + 0.3).collect();
@@ -672,7 +758,7 @@ mod tests {
     #[test]
     fn trend_follow_uptrend_trades() {
         let cfg = base_cfg();
-        let env = BacktestEnv { initial_balance: 10_000.0, broker_fee_bps: 6.0, slippage_bps: 10.0, quantity_per_lot: 1.0, max_lots_cap: 50 };
+        let env = BacktestEnv { initial_balance: 10_000.0, broker_fee_bps: 6.0, slippage_bps: 10.0, quantity_per_lot: 1.0, max_lots_cap: 50, allow_short: false };
         let n = 600;
         let closes: Vec<f64> = (0..n).map(|i| 100.0 + i as f64 * 0.5 + ((i as f64 * 0.4).sin()) * 0.5).collect();
         let highs: Vec<f64> = closes.iter().map(|c| c + 0.3).collect();

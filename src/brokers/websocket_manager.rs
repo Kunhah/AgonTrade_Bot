@@ -29,6 +29,17 @@ const BINANCE_CONNECTION_WINDOW: Duration = Duration::from_secs(300);
 static BINANCE_CONNECTION_ATTEMPTS: Lazy<Mutex<VecDeque<TokioInstant>>> =
     Lazy::new(|| Mutex::new(VecDeque::new()));
 
+// Kraken rate-limits new WebSocket *handshakes* per IP (the 429 we see is
+// on the HTTP upgrade, not on subscribe). In legacy mode each
+// (broker, symbol, timeframe) stream opens its own connection, so a fleet
+// of bots produces a burst of simultaneous handshakes that trips the limit
+// and then retries in lockstep — a self-sustaining storm. Serialize
+// handshakes to at most one per interval to keep the IP under the ceiling.
+const KRAKEN_MIN_CONNECT_INTERVAL: Duration = Duration::from_millis(600);
+
+static KRAKEN_LAST_CONNECT: Lazy<Mutex<Option<TokioInstant>>> =
+    Lazy::new(|| Mutex::new(None));
+
 impl WebSocketManager {
     pub fn new(url: String) -> Self {
         Self {
@@ -116,6 +127,23 @@ pub async fn binance_wait_for_connection_slot() {
     }
 }
 
+/// Gate Kraken WS handshakes so at most one new connection is attempted per
+/// `KRAKEN_MIN_CONNECT_INTERVAL`. The lock is held across the sleep on
+/// purpose: concurrent callers queue and are released one spacing apart,
+/// which both throttles the burst and desynchronizes any lockstep retry
+/// cycle (each failed stream re-queues here and is re-spaced).
+pub async fn kraken_wait_for_connection_slot() {
+    let mut last = KRAKEN_LAST_CONNECT.lock().await;
+    let now = TokioInstant::now();
+    if let Some(prev) = *last {
+        let next_allowed = prev + KRAKEN_MIN_CONNECT_INTERVAL;
+        if now < next_allowed {
+            sleep_until(next_allowed).await;
+        }
+    }
+    *last = Some(TokioInstant::now());
+}
+
 pub async fn binance_wait_for_send_slot(last_sent_at: &mut TokioInstant) {
     let min_interval = Duration::from_millis(1000 / BINANCE_MAX_MSGS_PER_SEC);
     let next_allowed = *last_sent_at + min_interval;
@@ -178,6 +206,51 @@ pub async fn connect_with_retry_binance(
                 let delay = Duration::from_millis(
                     std::cmp::min(base_delay_ms * 2_u64.pow(retry_count), 60000),
                 );
+                warn!(
+                    "WebSocket connection failed (attempt {}/{}): {}. Retrying in {:?}",
+                    retry_count + 1,
+                    max_retries,
+                    e,
+                    delay
+                );
+                sleep(delay).await;
+                retry_count += 1;
+            }
+            Err(e) => {
+                error!(
+                    "WebSocket connection failed after {} attempts: {}",
+                    max_retries, e
+                );
+                return Err(e.into());
+            }
+        }
+    }
+}
+
+/// Kraken-gated connect: routes every handshake through
+/// `kraken_wait_for_connection_slot` so a fleet of streams can't burst the
+/// IP into a 429. Backoff carries ±25% jitter so streams that do fail don't
+/// retry in perfect lockstep.
+pub async fn connect_with_retry_kraken(
+    url: &str,
+) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, tokio_tungstenite::tungstenite::handshake::client::Response)> {
+    use rand::RngExt;
+
+    let mut retry_count = 0;
+    let max_retries = 5;
+    let base_delay_ms = 1000u64;
+
+    loop {
+        kraken_wait_for_connection_slot().await;
+        match connect_async(url).await {
+            Ok(result) => {
+                info!("✅ WebSocket connected to {}", url);
+                return Ok(result);
+            }
+            Err(e) if retry_count < max_retries => {
+                let base = std::cmp::min(base_delay_ms * 2_u64.pow(retry_count), 60000);
+                let jitter = rand::rng().random_range(0..=(base / 4).max(1));
+                let delay = Duration::from_millis(base + jitter);
                 warn!(
                     "WebSocket connection failed (attempt {}/{}): {}. Retrying in {:?}",
                     retry_count + 1,

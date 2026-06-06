@@ -8,6 +8,7 @@ pub mod billing_tiers;
 pub mod broker_endpoints;
 pub mod business;
 pub mod copy_trading;
+pub mod copytrade_live;
 pub mod credentials;
 pub mod dca;
 pub mod evm_swaps;
@@ -31,6 +32,7 @@ pub mod trading_bots;
 pub mod api_keys;
 pub mod branding;
 pub mod desks;
+pub mod funds;
 pub mod saml;
 pub mod sla;
 pub mod users;
@@ -177,7 +179,7 @@ pub fn create_router(
         .route("/api/public/prices", get(public_trading::get_market_prices))
         .route("/api/public/gas", get(public_trading::get_gas_prices))
         .route(
-            "/api/public/copy-trading/sources",
+            "/api/public/trading-presets/sources",
             get(copy_trading::list_public_copy_trading_sources_public),
         )
         .route("/api/public/quote", post(public_trading::get_quick_quote))
@@ -366,6 +368,7 @@ pub fn create_router(
             get(trading::get_trading_history),
         )
         // Crypto-options endpoints (VRP signal, chain, intent, order routing)
+        .route("/api/options/venues", get(options::get_venues))
         .route("/api/options/vrp", get(options::get_vrp))
         .route("/api/options/chain", get(options::get_chain))
         .route("/api/options/intent", get(options::get_intent))
@@ -382,6 +385,13 @@ pub fn create_router(
         .route(
             "/api/options/positions/close",
             post(options::close_position).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("buy_trade"),
+            )),
+        )
+        .route(
+            "/api/options/positions/roll",
+            post(options::roll_position).route_layer(middleware::from_fn_with_state(
                 auth_service.clone(),
                 create_rate_limit_middleware("buy_trade"),
             )),
@@ -517,6 +527,38 @@ pub fn create_router(
         .route(
             "/api/orgs/{org_id}/desks/{desk_id}/bots/{bot_id}",
             delete(desks::unassign_bot_from_desk),
+        )
+        // Fund (asset-manager) endpoints — manager-scoped, Fund-tier gated.
+        .route(
+            "/api/funds",
+            post(funds::create_fund).get(funds::list_funds),
+        )
+        .route("/api/funds/{fund_id}", get(funds::get_fund))
+        .route(
+            "/api/funds/{fund_id}/managed-accounts",
+            post(funds::add_managed_account).get(funds::list_managed_accounts),
+        )
+        .route(
+            "/api/funds/{fund_id}/managed-accounts/{managed_account_id}/activate",
+            post(funds::activate_managed_account),
+        )
+        .route(
+            "/api/funds/{fund_id}/deployments",
+            post(funds::create_deployment).get(funds::list_deployments),
+        )
+        .route("/api/funds/{fund_id}/performance", get(funds::fund_performance))
+        .route(
+            "/api/funds/{fund_id}/accounting",
+            post(funds::record_period),
+        )
+        // Client-side consent/revoke (not Fund-tier gated; the client is any user).
+        .route(
+            "/api/managed-accounts/{managed_account_id}/consent",
+            post(funds::grant_consent),
+        )
+        .route(
+            "/api/managed-accounts/{managed_account_id}",
+            delete(funds::revoke_managed_account),
         )
         // Risk management endpoints
         .route("/api/risk/limits", post(risk::upsert_risk_limits))
@@ -734,9 +776,12 @@ pub fn create_router(
             "/api/rebalance/{id}/execute",
             post(rebalance::execute_rebalance_plan),
         )
-        // Copy Trading endpoints with tier-based limits
+        // Trading Presets endpoints with tier-based limits.
+        // (Formerly "copy-trading" — these apply a pre-validated preset
+        // strategy config to the user's account. The /api/copy-trading/*
+        // namespace is now reserved for real exchange lead-trader copying.)
         .route(
-            "/api/copy-trading",
+            "/api/trading-presets",
             post(copy_trading::create_copy_trading_config).route_layer(
                 middleware::from_fn_with_state(
                     auth_service.clone(),
@@ -745,38 +790,73 @@ pub fn create_router(
             ),
         )
         .route(
-            "/api/copy-trading",
+            "/api/trading-presets",
             get(copy_trading::list_copy_trading_configs),
         )
         .route(
-            "/api/copy-trading/sources",
+            "/api/trading-presets/sources",
             get(copy_trading::list_public_copy_trading_sources),
         )
         .route(
-            "/api/copy-trading/sources/{source_bot_id}/follow",
+            "/api/trading-presets/sources/{source_bot_id}/apply",
             post(copy_trading::follow_public_copy_trading_source),
         )
-        // Featured-leader copy: takes the strategy id from the
+        // Featured preset: takes the strategy id from the
         // featured_leaders registry (same id surfaced by the
         // /api/marketplace/featured-leaders endpoint), picks one of the
         // user's saved broker keys whose broker class matches the
         // strategy, and creates a trading_bots row pre-wired with the
-        // leader's symbol / timeframe / EMA params.
+        // preset's symbol / timeframe / EMA params.
         .route(
-            "/api/copy-trading/featured/{leader_id}/follow",
+            "/api/trading-presets/featured/{leader_id}/apply",
             post(copy_trading::follow_featured_leader),
         )
         .route(
-            "/api/copy-trading/{id}",
+            "/api/trading-presets/{id}",
             get(copy_trading::get_copy_trading_config),
         )
         .route(
-            "/api/copy-trading/{id}",
+            "/api/trading-presets/{id}",
             put(copy_trading::update_copy_trading_config),
         )
         .route(
-            "/api/copy-trading/{id}",
+            "/api/trading-presets/{id}",
             delete(copy_trading::delete_copy_trading_config),
+        )
+        // Real copy trading: follow live exchange lead traders (OKX / Bitget …)
+        // and mirror their positions into the user's own account.
+        .route(
+            "/api/copy-trading/leaders",
+            get(copytrade_live::list_leaders),
+        )
+        .route(
+            "/api/copy-trading/leaders/{exchange}/{uid}",
+            get(copytrade_live::get_leader_detail),
+        )
+        .route(
+            "/api/copy-trading/subscriptions",
+            post(copytrade_live::create_subscription).route_layer(
+                middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    create_rate_limit_middleware("copy_trading_wallets"),
+                ),
+            ),
+        )
+        .route(
+            "/api/copy-trading/subscriptions",
+            get(copytrade_live::list_subscriptions),
+        )
+        .route(
+            "/api/copy-trading/subscriptions/{id}",
+            get(copytrade_live::get_subscription),
+        )
+        .route(
+            "/api/copy-trading/subscriptions/{id}",
+            put(copytrade_live::update_subscription),
+        )
+        .route(
+            "/api/copy-trading/subscriptions/{id}",
+            delete(copytrade_live::delete_subscription),
         )
         // Sniper endpoints with tier-based limits
         .route(

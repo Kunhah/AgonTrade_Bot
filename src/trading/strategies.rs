@@ -10,6 +10,12 @@ pub struct IndicatorParams {
     pub macd_slow: usize,
     pub macd_signal: usize,
     pub rsi_period: usize,
+    /// When true, the core RSI signal uses standard Wilder RSI of length
+    /// `rsi_period` (calculate_rsi_wilder); when false it uses the legacy
+    /// full-buffer RSI keyed on ema_long_period (which, given the bounded
+    /// buffer, effectively never fires for the searched ema_long range).
+    /// Set from `indicator_config.rsi_mode == "wilder"`.
+    pub rsi_use_wilder: bool,
     pub rsi_overbought: Decimal,
     pub rsi_oversold: Decimal,
     pub stoch_rsi_period: usize,
@@ -44,6 +50,7 @@ impl Default for IndicatorParams {
             macd_slow: 26,
             macd_signal: 9,
             rsi_period: 14,
+            rsi_use_wilder: false,
             rsi_overbought: Decimal::from(70),
             rsi_oversold: Decimal::from(30),
             stoch_rsi_period: 14,
@@ -313,8 +320,12 @@ impl EnhancedTradingStrategy {
             // buys when price extends above the upper band (breakout).
             // BUGFIX 2026-05-28: switched from `self.calculator` to the
             // populated `calculator` parameter (see EMA bugfix comment above).
+            // BUGFIX 2026-06-04: honour the configured stddev multiplier
+            // (`indicator_config.bollinger_stddev`, resolved into
+            // self.params.bollinger_stddev) instead of the hardcoded 2.0 — the
+            // searched knob (1.5–3.0) was previously dead in the signal path.
             if let Some((upper_band_d, lower_band_d, _)) =
-                calculator.calculate_bollinger_bands(bot.bollinger_period as usize, 2.0)
+                calculator.calculate_bollinger_bands(bot.bollinger_period as usize, self.params.bollinger_stddev)
             {
                 let upper_band = upper_band_d.to_f64().unwrap_or(0.0);
                 let lower_band = lower_band_d.to_f64().unwrap_or(0.0);
@@ -345,8 +356,17 @@ impl EnhancedTradingStrategy {
             }
 
             // RSI — mean-reversion on extremes. Legacy uses the full
-            // ema_long_period as the RSI window (longer than the textbook 14).
-            if let Some(rsi_d) = calculator.calculate_rsi(bot.ema_long_period as usize) {
+            // ema_long_period as the RSI window (longer than the textbook 14)
+            // and ignores the period, simple-averaging the whole buffer — which
+            // never fires for the searched ema_long range. The opt-in Wilder
+            // mode (indicator_config.rsi_mode = "wilder") uses a standard
+            // Wilder RSI of length rsi_period instead.
+            let rsi_opt = if self.params.rsi_use_wilder {
+                calculator.calculate_rsi_wilder(self.params.rsi_period)
+            } else {
+                calculator.calculate_rsi(bot.ema_long_period as usize)
+            };
+            if let Some(rsi_d) = rsi_opt {
                 let rsi = rsi_d.to_f64().unwrap_or(50.0);
                 buy_pts += ((((30.0 - rsi) / 120.0) + 1.0).max(0.0) / 10.0).powf(rsi_exp)
                     * (1.0 + sb);

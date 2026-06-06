@@ -42,6 +42,9 @@ pub struct SampledParams {
     pub macd_signal: usize,
     pub rsi_period: usize,
     pub bollinger_stddev: f64,
+    /// "legacy" (full-buffer RSI, effectively dead) or "wilder" (Wilder RSI of
+    /// length rsi_period). A/B'd by the search.
+    pub rsi_mode: String,
 }
 
 pub fn sample<R: Rng + ?Sized>(rng: &mut R) -> SampledParams {
@@ -86,6 +89,7 @@ pub fn sample<R: Rng + ?Sized>(rng: &mut R) -> SampledParams {
         macd_signal: rng.random_range(8..50),
         rsi_period: rng.random_range(7..28),
         bollinger_stddev: rng.random_range(1.5..3.0),
+        rsi_mode: if rng.random_range(0..2) == 0 { "legacy" } else { "wilder" }.to_string(),
     }
 }
 
@@ -159,6 +163,12 @@ pub fn perturb<R: Rng + ?Sized>(seed: &SampledParams, rng: &mut R) -> SampledPar
         macd_signal: jit_uperiod(seed.macd_signal, 8, 50, rng),
         rsi_period: jit_uperiod(seed.rsi_period, 7, 28, rng),
         bollinger_stddev: clamp(seed.bollinger_stddev * jitter_factor, 1.2, 3.2),
+        // Occasionally flip RSI mode while refining; mostly keep the seed's.
+        rsi_mode: if rng.random_range(0..5) == 0 {
+            if seed.rsi_mode == "wilder" { "legacy" } else { "wilder" }.to_string()
+        } else {
+            seed.rsi_mode.clone()
+        },
     }
 }
 
@@ -265,5 +275,6 @@ pub fn apply_sampled(base: &HistoricalRunnerConfig, p: &SampledParams) -> Histor
     cfg.bot.indicator_config.macd_signal = Some(p.macd_signal);
     cfg.bot.indicator_config.rsi_period = Some(p.rsi_period);
     cfg.bot.indicator_config.bollinger_stddev = Some(p.bollinger_stddev);
+    cfg.bot.indicator_config.rsi_mode = Some(p.rsi_mode.clone());
     cfg
 }

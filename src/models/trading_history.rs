@@ -17,6 +17,13 @@ pub struct TradingHistory {
     pub execution_fee_cost: Option<Decimal>,
     pub network_cost: Option<Decimal>,
     pub timestamp: DateTime<Utc>,
+    /// "FILLED" for a confirmed fill, "FAILED" for a rejected/aborted attempt.
+    /// None for legacy rows written before the column existed (treat as filled).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Broker/risk rejection reason on a FAILED row; None for fills.
+    #[serde(default)]
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

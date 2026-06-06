@@ -357,6 +357,8 @@ struct MlFeedbackTradeRow {
     order_type: String,
     profit_loss: Option<String>,
     timestamp: CqlTimestamp,
+    // FAILED attempts are not real fills — they must not feed ML realized-PnL.
+    status: Option<String>,
 }
 
 async fn verify_bot_owner(
@@ -1128,7 +1130,7 @@ pub async fn get_ml_status(
     }
 
     let feedback_q = r#"
-        SELECT order_type, profit_loss, timestamp
+        SELECT order_type, profit_loss, timestamp, status
         FROM trading_history
         WHERE bot_id = ?
         LIMIT 20
@@ -1141,6 +1143,7 @@ pub async fn get_ml_status(
 
     let realized_trades: Vec<(f64, i64)> = feedback_rows
         .into_iter()
+        .filter(|row| !crate::trading::trade_recording::is_failed_status(row.status.as_deref()))
         .filter(|row| row.order_type.eq_ignore_ascii_case("SELL"))
         .filter_map(|row| {
             row.profit_loss
@@ -1517,6 +1520,7 @@ struct UpdateTradingBotParams {
     indicator_config: Option<String>,
     watchlist: Option<Vec<String>>,
     only_best_signal: Option<bool>,
+    simulation_mode: Option<bool>,
     updated_at: CqlTimestamp,
     // PK on trading_bots is (user_id, bot_id); both are required on writes.
     user_id: Uuid,
@@ -2330,7 +2334,9 @@ pub async fn create_bot(
         watchlist,
         only_best_signal,
         is_minimal: request.is_minimal.unwrap_or(true),
-        simulation_mode: request.simulation_mode.unwrap_or(true),
+        // Live by default — paper trading is an explicit opt-in via the
+        // create form's simulation toggle, consistent with copy-trade/free-tier.
+        simulation_mode: request.simulation_mode.unwrap_or(false),
         sensitivity_buy: to_cass_dec_or_400(&request.sensitivity_buy.unwrap_or(Decimal::ONE))?,
         sensitivity_sell: to_cass_dec_or_400(&request.sensitivity_sell.unwrap_or(Decimal::ONE))?,
         threshold: to_cass_dec_or_400(&request.threshold.unwrap_or(Decimal::new(95, 2)))?,
@@ -2819,10 +2825,11 @@ pub async fn update_bot(
         },
         watchlist: watchlist_update,
         only_best_signal: update.only_best_signal,
+        simulation_mode: update.simulation_mode,
     };
 
     let update_q = r#"
-        UPDATE trading_bots SET 
+        UPDATE trading_bots SET
             name = COALESCE(?, name),
             is_active = COALESCE(?, is_active),
             sensitivity_buy = COALESCE(?, sensitivity_buy),
@@ -2842,6 +2849,7 @@ pub async fn update_bot(
             indicator_config = COALESCE(?, indicator_config),
             watchlist = COALESCE(?, watchlist),
             only_best_signal = COALESCE(?, only_best_signal),
+            simulation_mode = COALESCE(?, simulation_mode),
             updated_at = ?
         WHERE user_id = ? AND bot_id = ?
     "#;
@@ -3338,4 +3346,146 @@ pub async fn reset_grid_state(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(json!({ "success": true })))
+}
+
+// ── Fund deployment: create one live bot from a validated AccountBotSpec ─────
+//
+// Reuses the canonical trading_bots INSERT (same struct, same CQL, same cache +
+// publish) as `create_bot`, so a deployed fund bot can never drift from the
+// schema or the live-engine contract. Distinct from create_bot only in that the
+// config is already a VALIDATED IndicatorConfig (no user defaulting) and the
+// credential/sizing come from the managed account. Returns the new bot_id.
+//
+// Safety: caller (fund deployment) guarantees the account is active + consented
+// and the credential is the client's trade-only key. simulation_mode is taken
+// from the caller so deployments can be dry-run first.
+pub(crate) async fn deploy_fund_bot(
+    app_state: &AppState,
+    spec: &crate::funds::AccountBotSpec,
+    fund_id: Uuid,
+    deployment_id: Uuid,
+    symbol: &str,
+    broker: &str,
+    timeframe: &str,
+    org_id: Option<Uuid>,
+    simulation_mode: bool,
+) -> Result<Uuid, String> {
+    let bot_id = Uuid::new_v4();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let dec = |d: Decimal| to_cassandra_decimal(&d).map_err(|e| format!("decimal: {e}"));
+
+    // AUM-based sizing: the validated strategies size by vol-targeting, but a
+    // fund client's wallet may hold far more than the manager allocated. We stamp
+    // the account's allocation onto the bot's IndicatorConfig as a hard equity
+    // cap, so the sizer deploys against `min(wallet, allocation)` rather than the
+    // whole balance. allocation_target_usd is also recorded on the managed_account
+    // for reporting / fee math.
+    let mut indicator_config = spec.indicator_config.clone();
+    if spec.allocation_target_usd > Decimal::ZERO {
+        indicator_config.sizing_equity_cap_usd = Some(spec.allocation_target_usd);
+    }
+    let indicator_config_json = serde_json::to_string(&indicator_config)
+        .map_err(|e| format!("indicator_config serialize: {e}"))?;
+
+    // Fixed quantity stays 0 — the strategy's vol_targeted sizing (now AUM-capped)
+    // computes the order size each tick.
+    let zero = dec(Decimal::ZERO)?;
+    let one = dec(Decimal::ONE)?;
+    let bot_name = format!("Fund {fund_id} deployment");
+
+    let params = InsertTradingBotParams {
+        id: bot_id,
+        user_id: spec.client_user_id, // bot runs on the CLIENT's account
+        bot_id,
+        strategy_id: Some(deployment_id), // link bot → fund deployment
+        org_id,
+        name: &bot_name,
+        broker,
+        symbol,
+        watchlist: None,
+        only_best_signal: false,
+        is_minimal: false,
+        simulation_mode,
+        sensitivity_buy: one.clone(),
+        sensitivity_sell: one.clone(),
+        threshold: dec(Decimal::new(50, 2))?,
+        quantity: zero.clone(),
+        position_sizing_mode: "vol_targeted",
+        balance_allocation_pct: None,
+        risk_per_trade_pct: None,
+        stop_loss_partial: zero.clone(),
+        stop_loss_lower_half_average: zero.clone(),
+        stop_loss_last: zero.clone(),
+        stop_loss_trailing_start: zero.clone(),
+        stop_loss_trailing_end: zero.clone(),
+        take_profit_partial: zero.clone(),
+        take_profit_lower_half_average: zero.clone(),
+        take_profit_last: zero.clone(),
+        take_profit_trailing_start: zero.clone(),
+        take_profit_trailing_end: zero.clone(),
+        ema_short_period: 24,
+        ema_long_period: 168,
+        bollinger_period: 48,
+        signal_period: 30,
+        tenkan_period: 24,
+        kijun_period: 60,
+        senkou_span_b_period: 120,
+        chikou_span_period: 60,
+        ema_exponent: one.clone(),
+        bollinger_exponent: dec(Decimal::new(115, 2))?,
+        macd_exponent: dec(Decimal::new(125, 2))?,
+        rsi_exponent: dec(Decimal::new(115, 2))?,
+        vwap_exponent: dec(Decimal::new(12, 1))?,
+        ichimoku_exponent: dec(Decimal::new(12, 1))?,
+        selling_exponent: dec(Decimal::new(196, 2))?,
+        api_key_encrypted: None,
+        secret_key_encrypted: None,
+        passphrase_encrypted: None,
+        credential_id: Some(spec.client_credential_id),
+        timeframe,
+        leverage: None,
+        margin_type: None,
+        position_side: None,
+        profit: zero.clone(),
+        total_trades: 0,
+        winning_trades: 0,
+        created_at: CqlTimestamp(now_ms),
+        updated_at: CqlTimestamp(now_ms),
+        isvolumebased: false,
+        is_active: true,
+        indicator_config: Some(indicator_config_json.as_str()),
+        chain: None,
+    };
+
+    let insert_q = r#"
+        INSERT INTO trading_bots (
+            id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
+            sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
+            stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
+            stop_loss_trailing_start, stop_loss_trailing_end,
+            take_profit_partial, take_profit_lower_half_average, take_profit_last,
+            take_profit_trailing_start, take_profit_trailing_end,
+            ema_short_period, ema_long_period, bollinger_period, signal_period,
+            tenkan_period, kijun_period, senkou_span_b_period, chikou_span_period,
+            ema_exponent, bollinger_exponent, macd_exponent, rsi_exponent,
+            vwap_exponent, ichimoku_exponent, selling_exponent,
+            api_key_encrypted, secret_key_encrypted, passphrase_encrypted, credential_id,
+            timeframe, leverage, margin_type, position_side, indicator_config,
+            profit, total_trades, winning_trades,
+            created_at, updated_at, isVolumeBased, is_active, chain
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "#;
+
+    app_state
+        .cassandra
+        .execute_void(insert_q, params, Consistency::Quorum)
+        .await
+        .map_err(|e| format!("trading_bots INSERT failed: {e:#}"))?;
+
+    if let Ok(bot) = load_bot_by_id(app_state, bot_id).await {
+        let _ = cache_bot_preserving_live_state(app_state, &bot).await;
+    }
+    let _ = app_state.bot_cache.valkey().publish_bot_changed(&bot_id).await;
+
+    Ok(bot_id)
 }
