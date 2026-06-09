@@ -93,6 +93,9 @@ base64 = "0.22.1"
 aes-gcm = "0.10.3"
 rand = "0.10.0"
 
+# QR code generation for admin marketing/conversion-tracking routes (SVG only — no heavy image deps)
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
 # Time and utility
 chrono = { version = "0.4.40", features = ["serde"] }
 uuid = { version = "1.22.0", features = ["v4", "serde"] }

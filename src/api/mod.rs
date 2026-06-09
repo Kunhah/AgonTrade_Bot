@@ -21,12 +21,14 @@ pub mod options;
 pub mod orgs;
 pub mod portfolio;
 pub mod product_api;
+pub mod qr_codes;
 pub mod rebalance;
 pub mod public_trading;
 pub mod reports;
 pub mod risk;
 pub mod sniper;
 pub mod solana_swaps;
+pub mod strategy_library;
 pub mod trading;
 pub mod trading_bots;
 pub mod api_keys;
@@ -135,6 +137,9 @@ pub fn create_router(
             post(business::submit_business_request),
         )
         .route("/api/leads/events", post(lead_scoring::record_lead_event))
+        // Public QR scan redirect: records a scan + drops an attribution cookie,
+        // then 302s to the campaign target.
+        .route("/r/{code}", get(qr_codes::redirect_and_track))
         // Public branding lookup (white-label tenants — the dashboard
         // fetches this at boot before any auth happens)
         .route(
@@ -181,6 +186,10 @@ pub fn create_router(
         .route(
             "/api/public/trading-presets/sources",
             get(copy_trading::list_public_copy_trading_sources_public),
+        )
+        .route(
+            "/api/strategy-library",
+            get(strategy_library::list_strategy_library),
         )
         .route("/api/public/quote", post(public_trading::get_quick_quote))
         .route(
@@ -268,6 +277,19 @@ pub fn create_router(
         .route(
             "/api/admin/volume-addons/{code}",
             put(users::admin_upsert_volume_addon),
+        )
+        // Trackable marketing QR codes (scan + registration-conversion tracking)
+        .route(
+            "/api/admin/qr-codes",
+            get(qr_codes::admin_list_qr_codes).post(qr_codes::admin_create_qr_code),
+        )
+        .route(
+            "/api/admin/qr-codes/{id}",
+            delete(qr_codes::admin_delete_qr_code),
+        )
+        .route(
+            "/api/admin/qr-codes/{code}/svg",
+            get(qr_codes::admin_get_qr_svg),
         )
         // Trading bot endpoints with tier-based limits
         .route(

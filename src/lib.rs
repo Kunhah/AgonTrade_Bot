@@ -17,6 +17,7 @@ pub mod portfolio;
 pub mod research;
 pub mod research_portfolio;
 pub mod regime;
+pub mod strategy_library;
 pub mod strategy_search;
 pub mod walk_forward_kernel;
 pub mod validation_stats;

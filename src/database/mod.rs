@@ -1505,5 +1505,67 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    // Trackable QR codes for admin marketing campaigns: each row is a campaign
+    // QR that redirects scanners to `target_path` while counting scans and
+    // (registration) conversions. Mirror of migrations/20260607000015_add_qr_codes.sql.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS qr_codes (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            code TEXT UNIQUE NOT NULL,
+            name TEXT NOT NULL,
+            target_path TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            scan_count BIGINT NOT NULL DEFAULT 0,
+            conversion_count BIGINT NOT NULL DEFAULT 0,
+            created_by UUID,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT qr_codes_code_format CHECK (code ~ '^[A-Za-z0-9_-]{3,40}$')
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_qr_codes_active_created \
+         ON qr_codes(is_active, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Per-event log (scan / conversion) behind the denormalized counters above.
+    // The partial unique index makes registration-conversion attribution
+    // idempotent: a given user converts a given code at most once.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS qr_code_events (
+            event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            qr_id UUID NOT NULL REFERENCES qr_codes(id) ON DELETE CASCADE,
+            event_type TEXT NOT NULL,
+            user_id UUID,
+            referrer TEXT,
+            user_agent TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT qr_code_events_type_valid CHECK (event_type IN ('scan','conversion'))
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_qr_code_events_qr_created \
+         ON qr_code_events(qr_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_qr_conversion_user \
+         ON qr_code_events(qr_id, user_id) \
+         WHERE event_type = 'conversion' AND user_id IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
+
     Ok(())
 }

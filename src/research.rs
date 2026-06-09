@@ -3093,6 +3093,7 @@ impl HistoricalIndicatorConfig {
             ml_config: Some(self.ml_config.to_model()?),
             bot_type: None,
             grid_config: None,
+            cash_carry_config: None,
             // Regime filter lives on `HistoricalBotConfig`, not
             // `HistoricalIndicatorConfig`, so it isn't carried by this
             // research → persisted-model conversion.

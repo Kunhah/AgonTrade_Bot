@@ -534,6 +534,10 @@ pub async fn register_free_tier(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    // Attribute this signup to a QR campaign if the visitor arrived via a
+    // tracked scan (qr_ref cookie). Best-effort; never fails registration.
+    crate::api::qr_codes::record_conversion_from_cookie(&state, &headers, user_id).await;
+
     Ok(Json(FreeTierRegisterResponse {
         user_id: user_id.to_string(),
         username,

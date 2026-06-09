@@ -1085,6 +1085,16 @@ impl TradingEngine {
             return Ok(());
         }
 
+        // Cash-and-carry funding-yield bots are delta-neutral (long spot / short
+        // perp) — also not a signal-scoring strategy. The handler hard-gates live
+        // execution until the dual-leg coordinator is validated.
+        if matches!(bot_type_of(&bot), Some("cash_carry")) {
+            if let Err(err) = self.process_cash_carry_for_bot(&bot, signal.kline.close).await {
+                tracing::warn!("cash_carry tick failed for bot {}: {err:?}", bot.id);
+            }
+            return Ok(());
+        }
+
         let key = BotSymbolKey {
             bot_id,
             symbol: signal.symbol.clone(),
@@ -1610,6 +1620,49 @@ impl TradingEngine {
             .await;
         }
         self.bot_cache.set_grid_state(&bot.id, &state).await?;
+        Ok(())
+    }
+
+    /// Cash-and-carry funding-yield handler. Delta-neutral: long spot + short perp
+    /// of equal size, collecting the funding longs pay.
+    ///
+    /// SAFETY GATE: live dual-leg execution is intentionally NOT enabled yet. A
+    /// `cash_carry` bot can be created and run in **simulation** (paper) mode, but
+    /// this handler will never place real orders until the basis-validation +
+    /// integration-test gate is cleared and the live coordinator lands. This is
+    /// defense-in-depth behind the frontend's disabled Live toggle: even a bot
+    /// created live-by-API is refused execution here.
+    async fn process_cash_carry_for_bot(
+        &self,
+        bot: &TradingBot,
+        current_price: Decimal,
+    ) -> Result<()> {
+        let cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.cash_carry_config.clone())
+            .ok_or_else(|| anyhow::anyhow!("cash_carry bot {} has no cash_carry_config", bot.id))?;
+
+        if !bot.simulation_mode {
+            tracing::warn!(
+                "cash_carry bot {} is LIVE but live dual-leg execution is gated — no orders placed",
+                bot.id
+            );
+            return Ok(());
+        }
+
+        // SIMULATION preview: the pure selection/sizing logic runs and is logged;
+        // full paper yield-accrual (funding-rate feed + per-symbol sim ledger) and
+        // the live coordinator land in the next increment.
+        tracing::debug!(
+            "cash_carry sim tick: bot={} primary={} price={} symbols={} total_quote={} min_funding={}",
+            bot.id,
+            bot.symbol,
+            current_price,
+            cfg.symbols.len(),
+            cfg.total_quote,
+            cfg.min_funding()
+        );
         Ok(())
     }
 

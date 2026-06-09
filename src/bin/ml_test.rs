@@ -92,6 +92,31 @@ fn main() -> Result<()> {
     // trades. Answers "why did 2025 fail?".
     let mut fdiag = false;
     let mut diag_year: i32 = 2025;
+    // Trend-filtered fade-funding: the 2025 fix. Skip the fade when recent price
+    // has moved strongly AGAINST the intended position (price still trending in
+    // the crowded direction — the 96%-of-2025-losses failure mode). Sweeps the
+    // filter's lookback × adverse-move threshold and reports per-year so we can
+    // see if it rescues 2025 without killing the 2022/2026 liquidation winners.
+    let mut ftrend = false;
+    // Funding-persistence filter: the free alternative to OI for the 2025 fix.
+    // Distinguish a TRANSIENT funding spike (fresh crowding → tends to revert →
+    // fade) from SUSTAINED crowding (cumulative funding has been strongly in the
+    // crowded direction for many days → structural trend → don't fade). Sweeps
+    // the cumulative window × skip-percentile and reports per-year.
+    let mut fpersist = false;
+    // Cross-sectional market-NEUTRAL funding book: each rebalance, long the most-
+    // underfunded coins and short the most-overfunded, dollar-balanced. Near-zero
+    // market beta → an absolute-return product that ISN'T compared to buy&hold.
+    // The "diversify into something sellable" lever. Reports beta-to-BTC to prove
+    // neutrality. Defaults to the 18-coin funding universe.
+    let mut xfund = false;
+    // Cash-and-carry funding harvest: long spot / short perp (delta-neutral) to
+    // COLLECT the funding longs pay. Prediction-free, market-neutral by
+    // construction, not survivorship-prone — the genuinely sellable uncorrelated
+    // yield. Delta-neutral → per-settlement return ≈ funding rate collected, so
+    // it's estimable straight from the funding history. Reports annualized yield,
+    // Sharpe, drawdown (from negative-funding stretches), per-year, pooled.
+    let mut carry = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -154,6 +179,10 @@ fn main() -> Result<()> {
             "--fpool" => fpool = true,
             "--fequity" => fequity = true,
             "--fdiag" => fdiag = true,
+            "--ftrend" => ftrend = true,
+            "--fpersist" => fpersist = true,
+            "--xfund" => xfund = true,
+            "--carry" => carry = true,
             "--year" => {
                 diag_year = args
                     .next()
@@ -171,6 +200,10 @@ fn main() -> Result<()> {
         epochs,
     };
 
+    // Whether the user named symbols explicitly — cross-sectional/carry modes use
+    // this to decide between the user's list and their built-in broad universe
+    // (the auto-default below would otherwise masquerade as a user choice).
+    let user_syms = !symbols.is_empty();
     if symbols.is_empty() {
         symbols = ["ETHUSDT", "BTCUSDT", "SOLUSDT", "DOGEUSDT", "ADAUSDT"]
             .iter()
@@ -252,6 +285,108 @@ fn main() -> Result<()> {
         match run_fdiag(&configs, &overrides, diag_year) {
             Ok(()) => {}
             Err(err) => println!("DIAG SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if ftrend {
+        let configs: Vec<HistoricalRunnerConfig> = symbols
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_ftrend(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("TREND SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if fpersist {
+        let configs: Vec<HistoricalRunnerConfig> = symbols
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_fpersist(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("PERSIST SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if xfund {
+        // A cross-sectional book needs a broad universe; default to the full
+        // 18-coin funding set unless the user passed their own ≥6 symbols.
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_xfund(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("XFUND SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if carry {
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_carry(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("CARRY SKIPPED: {err:#}"),
         }
         return Ok(());
     }
@@ -2082,6 +2217,717 @@ fn run_fdiag(configs: &[HistoricalRunnerConfig], overrides: &Overrides, year: i3
     for t in by_net.iter().rev().take(6) {
         println!("    {}", fmt_t(t));
     }
+    Ok(())
+}
+
+/// Trend-filtered fade-funding sweep. For the deployable config (top50 gate,
+/// fixed hold), sweep a trend filter — skip the fade when the trailing-`W`-bar
+/// return has moved more than `thresh` AGAINST the intended position (price still
+/// trending in the crowded direction) — and report per-calendar-year returns plus
+/// full-period CAGR/DD/Sharpe. The 2025 autopsy showed 96% of losses were fading
+/// into a continuing trend; this tests whether filtering those out rescues 2025
+/// without sacrificing the 2022/2026 liquidation-reversal winners.
+fn run_ftrend(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let taker_rt = 0.0010;
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+    let q = 0.50;
+
+    // Load symbols.
+    let mut names = Vec::new();
+    let mut closes: Vec<Vec<f64>> = Vec::new();
+    let mut fzs: Vec<Vec<f64>> = Vec::new();
+    let mut times: Vec<i64> = Vec::new();
+    let mut min_n = usize::MAX;
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => continue,
+        };
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let tms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        ) {
+            Ok(p) if !p.is_empty() => Ok(p),
+            _ => fetch_funding_blocking(&config.symbol),
+        };
+        let points = match funding {
+            Ok(p) if !p.is_empty() => p,
+            _ => continue,
+        };
+        let fz = ic::align_funding(&tms, &points, 30, 8).zscore;
+        if times.is_empty() {
+            times = tms;
+        }
+        min_n = min_n.min(close.len());
+        names.push(config.symbol.clone());
+        closes.push(close);
+        fzs.push(fz);
+    }
+    let a = names.len();
+    if a == 0 {
+        return Err(anyhow::anyhow!("no symbols with funding"));
+    }
+    let n = min_n;
+    let last = n - h;
+    let folds = ic::equal_folds(n, 8);
+    let weight = 1.0 / a as f64;
+
+    // Per-symbol per-fold gate threshold.
+    let mut thr: Vec<Vec<f64>> = vec![vec![f64::INFINITY; folds.len()]; a];
+    for ai in 0..a {
+        for (fi, &(lo, _)) in folds.iter().enumerate() {
+            if lo < 5_000 {
+                continue;
+            }
+            let mut tabs: Vec<f64> =
+                (0..lo).filter(|&i| fzs[ai][i].is_finite()).map(|i| fzs[ai][i].abs()).collect();
+            if tabs.len() < 100 {
+                continue;
+            }
+            tabs.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            thr[ai][fi] = quantile(&tabs, q);
+        }
+    }
+
+    // Window list + fold + entry year.
+    let mut windows: Vec<usize> = Vec::new();
+    let mut win_fold: Vec<usize> = Vec::new();
+    let mut win_year: Vec<i32> = Vec::new();
+    for (fi, &(lo, hi)) in folds.iter().enumerate() {
+        if lo < 5_000 {
+            continue;
+        }
+        let thi = hi.min(last);
+        let mut i = lo;
+        while i < thi {
+            windows.push(i);
+            win_fold.push(fi);
+            win_year.push(
+                DateTime::<Utc>::from_timestamp_millis(times[i]).map(|d| d.year()).unwrap_or(0),
+            );
+            i += h;
+        }
+    }
+    let win_per_year = minutes_per_year / (h as f64 * bar_min);
+    let years_total = windows.len() as f64 / win_per_year;
+    let year_cols = [2022, 2023, 2024, 2025, 2026];
+
+    println!(
+        "=== fade-funding TREND-FILTER sweep [{}] top50 gate, hold={} ===",
+        names.join("+"),
+        fmt_hold(h as f64 * bar_min)
+    );
+    println!("  rule: skip the fade if trailing-W return moved >thresh AGAINST the intended position");
+    println!("  (none = the unfiltered baseline that lost -29% in 2025)");
+    print!("  {:>10}", "filter");
+    for y in year_cols {
+        print!(" {y:>7}");
+    }
+    println!(" | {:>7} {:>6} {:>6} {:>6}", "CAGR", "maxDD", "Shrp", "trades");
+
+    let lookbacks: [(usize, &str); 2] = [(288, "1d"), (864, "3d")];
+    let threshs: [(f64, &str); 4] = [(f64::INFINITY, "none"), (0.03, "3%"), (0.06, "6%"), (0.10, "10%")];
+    for (w, wl) in lookbacks {
+        for (th, tl) in threshs {
+            let mut port: Vec<f64> = Vec::with_capacity(windows.len());
+            let mut trades = 0usize;
+            for (wi, &idx) in windows.iter().enumerate() {
+                let fi = win_fold[wi];
+                let mut r = 0.0;
+                for ai in 0..a {
+                    let t = thr[ai][fi];
+                    if !t.is_finite() {
+                        continue;
+                    }
+                    let z = fzs[ai][idx];
+                    if !(z.is_finite() && z.abs() >= t && z != 0.0) {
+                        continue;
+                    }
+                    let (c0, c1) = (closes[ai][idx], closes[ai][idx + h]);
+                    if !(c0 > 0.0 && c1 > 0.0) {
+                        continue;
+                    }
+                    let dir = -z.signum();
+                    // Trend filter: skip if recent price moved strongly against `dir`.
+                    if th.is_finite() && idx >= w {
+                        let trail = closes[ai][idx] / closes[ai][idx - w] - 1.0;
+                        if trail * dir < -th {
+                            continue;
+                        }
+                    }
+                    r += weight * (dir * (c1 / c0 - 1.0) - taker_rt);
+                    trades += 1;
+                }
+                port.push(r);
+            }
+            // Per-year compounding + full-period stats.
+            let mut yr_comp: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+            let mut eq = 1.0_f64;
+            let mut peak = 1.0_f64;
+            let mut max_dd = 0.0_f64;
+            for (wi, &x) in port.iter().enumerate() {
+                *yr_comp.entry(win_year[wi]).or_insert(1.0) *= 1.0 + x;
+                eq *= 1.0 + x;
+                peak = peak.max(eq);
+                if peak > 0.0 {
+                    max_dd = max_dd.max((peak - eq) / peak);
+                }
+            }
+            let cagr = if years_total > 0.0 && eq > 0.0 { eq.powf(1.0 / years_total) - 1.0 } else { 0.0 };
+            let sd = stdev(&port);
+            let sharpe = if sd > 0.0 { (mean(&port) / sd) * win_per_year.sqrt() } else { 0.0 };
+            print!("  {:>10}", format!("{wl}/{tl}"));
+            for y in year_cols {
+                let r = yr_comp.get(&y).map(|c| c - 1.0).unwrap_or(0.0);
+                print!(" {:>+6.0}%", 100.0 * r);
+            }
+            println!(
+                " | {:>+6.0}% {:>5.0}% {:>6.2} {:>6}",
+                100.0 * cagr,
+                100.0 * max_dd,
+                sharpe,
+                trades
+            );
+        }
+    }
+    println!(
+        "  read: a good filter lifts 2025 toward >=0 while keeping 2022/2026 strong and CAGR/Sharpe up.\n        \
+         If every filter that fixes 2025 also guts 2022/2026, funding alone can't separate the regimes\n        \
+         → that's the signal to add the OI/liquidation data axis."
+    );
+    Ok(())
+}
+
+/// Funding-persistence filter sweep. Same deployable config (top50 gate, fixed
+/// hold, equal-weight book), but skip the fade when CUMULATIVE funding over a
+/// trailing window has been strongly in the crowded direction (sustained
+/// crowding = structural trend, the 2025 failure mode) vs a fresh transient spike
+/// (tends to revert = good fade). Sweeps cumulative-window × skip-percentile and
+/// reports per-year, to see if it rescues 2025 without killing 2022/2026.
+fn run_fpersist(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::data_sources::binance_funding::{load_funding_csv, FundingPoint};
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let taker_rt = 0.0010;
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+    let q = 0.50;
+
+    // Load close + timestamps + raw funding points (we re-align per cum window).
+    let mut names = Vec::new();
+    let mut closes: Vec<Vec<f64>> = Vec::new();
+    let mut points_v: Vec<Vec<FundingPoint>> = Vec::new();
+    let mut times_v: Vec<Vec<i64>> = Vec::new();
+    let mut min_n = usize::MAX;
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => continue,
+        };
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let tms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let pts = match load_funding_csv(&config.data_dir, &config.symbol) {
+            Ok(p) if !p.is_empty() => p,
+            _ => match fetch_funding_blocking(&config.symbol) {
+                Ok(p) if !p.is_empty() => p,
+                _ => continue,
+            },
+        };
+        min_n = min_n.min(close.len());
+        names.push(config.symbol.clone());
+        closes.push(close);
+        times_v.push(tms);
+        points_v.push(pts);
+    }
+    let a = names.len();
+    if a == 0 {
+        return Err(anyhow::anyhow!("no symbols with funding"));
+    }
+    let n = min_n;
+    let last = n - h;
+    let folds = ic::equal_folds(n, 8);
+    let weight = 1.0 / a as f64;
+
+    // Windows + fold + entry year.
+    let mut windows: Vec<usize> = Vec::new();
+    let mut win_fold: Vec<usize> = Vec::new();
+    let mut win_year: Vec<i32> = Vec::new();
+    for (fi, &(lo, hi)) in folds.iter().enumerate() {
+        if lo < 5_000 {
+            continue;
+        }
+        let thi = hi.min(last);
+        let mut i = lo;
+        while i < thi {
+            windows.push(i);
+            win_fold.push(fi);
+            win_year.push(DateTime::<Utc>::from_timestamp_millis(times_v[0][i]).map(|d| d.year()).unwrap_or(0));
+            i += h;
+        }
+    }
+    let win_per_year = minutes_per_year / (h as f64 * bar_min);
+    let years_total = windows.len() as f64 / win_per_year;
+    let year_cols = [2022, 2023, 2024, 2025, 2026];
+
+    // funding_z (z_window=30) — identical across cum windows; align once per symbol.
+    let mut fz_all: Vec<Vec<f64>> = Vec::new();
+    for ai in 0..a {
+        fz_all.push(ic::align_funding(&times_v[ai], &points_v[ai], 30, 8).zscore);
+    }
+    // Gate thresholds (on |fz|) per symbol per fold.
+    let mut gate: Vec<Vec<f64>> = vec![vec![f64::INFINITY; folds.len()]; a];
+    for ai in 0..a {
+        for (fi, &(lo, _)) in folds.iter().enumerate() {
+            if lo < 5_000 {
+                continue;
+            }
+            let mut t: Vec<f64> = (0..lo).filter(|&i| fz_all[ai][i].is_finite()).map(|i| fz_all[ai][i].abs()).collect();
+            if t.len() < 100 {
+                continue;
+            }
+            t.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            gate[ai][fi] = quantile(&t, q);
+        }
+    }
+
+    println!(
+        "=== fade-funding PERSISTENCE filter sweep [{}] top50 gate, hold={} ===",
+        names.join("+"),
+        fmt_hold(h as f64 * bar_min)
+    );
+    println!("  rule: skip the fade if trailing-cumulative funding (over cumW) is in the crowded");
+    println!("  direction beyond the train Pth percentile (sustained crowding = trend). none = baseline.");
+    print!("  {:>10}", "cumW/skip");
+    for y in year_cols {
+        print!(" {y:>7}");
+    }
+    println!(" | {:>7} {:>6} {:>6} {:>7}", "CAGR", "maxDD", "Shrp", "trades");
+
+    let cum_windows: [(usize, &str); 2] = [(21, "7d"), (42, "14d")];
+    let skips: [(f64, &str); 4] = [(f64::NAN, "none"), (0.50, "p50"), (0.75, "p75"), (0.90, "p90")];
+    for (cw, cwl) in cum_windows {
+        // Cumulative funding per symbol for this window.
+        let mut cum_all: Vec<Vec<f64>> = Vec::new();
+        for ai in 0..a {
+            cum_all.push(ic::align_funding(&times_v[ai], &points_v[ai], 30, cw).cumulative);
+        }
+        for (p, plabel) in skips {
+            let filter_on = p.is_finite();
+            // Baseline (no filter) is identical across cum windows — print it once.
+            if !filter_on && cwl != "7d" {
+                continue;
+            }
+            // Per-symbol per-fold persistence threshold = Pth percentile of train |cum|.
+            let mut pthr: Vec<Vec<f64>> = vec![vec![f64::INFINITY; folds.len()]; a];
+            if filter_on {
+                for ai in 0..a {
+                    for (fi, &(lo, _)) in folds.iter().enumerate() {
+                        if lo < 5_000 {
+                            continue;
+                        }
+                        let mut t: Vec<f64> = (0..lo).filter(|&i| cum_all[ai][i].is_finite()).map(|i| cum_all[ai][i].abs()).collect();
+                        if t.len() < 100 {
+                            continue;
+                        }
+                        t.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+                        pthr[ai][fi] = quantile(&t, p);
+                    }
+                }
+            }
+            let mut port: Vec<f64> = Vec::with_capacity(windows.len());
+            let mut trades = 0usize;
+            for (wi, &idx) in windows.iter().enumerate() {
+                let fi = win_fold[wi];
+                let mut r = 0.0;
+                for ai in 0..a {
+                    let g = gate[ai][fi];
+                    if !g.is_finite() {
+                        continue;
+                    }
+                    let z = fz_all[ai][idx];
+                    if !(z.is_finite() && z.abs() >= g && z != 0.0) {
+                        continue;
+                    }
+                    // Persistence filter: cumulative funding in the crowded direction.
+                    if filter_on {
+                        let cum = cum_all[ai][idx];
+                        // crowded side = sign(fz); aligned cumulative = cum*sign(fz).
+                        if cum.is_finite() && cum * z.signum() >= pthr[ai][fi] {
+                            continue; // sustained crowding → skip the fade
+                        }
+                    }
+                    let (c0, c1) = (closes[ai][idx], closes[ai][idx + h]);
+                    if !(c0 > 0.0 && c1 > 0.0) {
+                        continue;
+                    }
+                    let dir = -z.signum();
+                    r += weight * (dir * (c1 / c0 - 1.0) - taker_rt);
+                    trades += 1;
+                }
+                port.push(r);
+            }
+            let mut yr: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+            let mut eq = 1.0_f64;
+            let mut peak = 1.0_f64;
+            let mut max_dd = 0.0_f64;
+            for (wi, &x) in port.iter().enumerate() {
+                *yr.entry(win_year[wi]).or_insert(1.0) *= 1.0 + x;
+                eq *= 1.0 + x;
+                peak = peak.max(eq);
+                if peak > 0.0 {
+                    max_dd = max_dd.max((peak - eq) / peak);
+                }
+            }
+            let cagr = if years_total > 0.0 && eq > 0.0 { eq.powf(1.0 / years_total) - 1.0 } else { 0.0 };
+            let sd = stdev(&port);
+            let sharpe = if sd > 0.0 { (mean(&port) / sd) * win_per_year.sqrt() } else { 0.0 };
+            print!("  {:>10}", format!("{cwl}/{plabel}"));
+            for y in year_cols {
+                print!(" {:>+6.0}%", 100.0 * (yr.get(&y).map(|c| c - 1.0).unwrap_or(0.0)));
+            }
+            println!(" | {:>+6.0}% {:>5.0}% {:>6.2} {:>7}", 100.0 * cagr, 100.0 * max_dd, sharpe, trades);
+        }
+    }
+    println!(
+        "  read: success = 2025 lifts toward >=0 while 2022/2026 stay strong and Sharpe/CAGR hold.\n        \
+         If no setting separates them, sustained-funding can't distinguish the regimes either → OI is\n        \
+         genuinely required (and unobtainable free), so funding-fade ships as a liquidation-regime bet."
+    );
+    Ok(())
+}
+
+/// Cross-sectional market-NEUTRAL funding book. Each rebalance, rank the
+/// universe by funding_z, go long the most-underfunded fraction and short the
+/// most-overfunded fraction, dollar-balanced. The point is near-zero market beta
+/// — an absolute-return product not measured against buy&hold. Reports per-year
+/// returns, full-period CAGR/DD/Sharpe, and beta+correlation to BTC (the
+/// neutrality proof). All coins aligned to a common timestamp grid; coins missing
+/// data at a given time simply don't participate in that rebalance's ranking.
+fn run_xfund(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::data_sources::binance_funding::{load_funding_csv, FundingPoint};
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let taker_rt = 0.0010; // round-trip on $1 fully-turned-over gross notional / rebalance
+    let h = overrides
+        .horizon
+        .unwrap_or((1440.0 / bar_min).round() as usize)
+        .max(1);
+
+    // Load each symbol's candles (time->close) + funding points.
+    struct Raw {
+        name: String,
+        times: Vec<i64>,
+        close: Vec<f64>,
+        points: Vec<FundingPoint>,
+    }
+    let mut raws: Vec<Raw> = Vec::new();
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > h + 5_000 => k,
+            _ => continue,
+        };
+        let points = match load_funding_csv(&config.data_dir, &config.symbol) {
+            Ok(p) if !p.is_empty() => p,
+            _ => continue,
+        };
+        let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        raws.push(Raw { name: config.symbol.clone(), times, close, points });
+    }
+    if raws.len() < 6 {
+        return Err(anyhow::anyhow!("need >=6 coins with funding for a cross-section ({})", raws.len()));
+    }
+
+    // Reference grid = the longest-history symbol (BTC in practice).
+    let grid_owner = (0..raws.len()).max_by_key(|&i| raws[i].times.len()).unwrap();
+    let grid: Vec<i64> = raws[grid_owner].times.clone();
+    let n = grid.len();
+
+    // Align every coin's close + funding_z to the grid.
+    let mut names: Vec<String> = Vec::new();
+    let mut closes: Vec<Vec<f64>> = Vec::new();
+    let mut fzs: Vec<Vec<f64>> = Vec::new();
+    let mut btc_idx: Option<usize> = None;
+    for r in &raws {
+        let mut map: std::collections::HashMap<i64, f64> = std::collections::HashMap::with_capacity(r.times.len());
+        for (t, c) in r.times.iter().zip(r.close.iter()) {
+            map.insert(*t, *c);
+        }
+        let close_aligned: Vec<f64> = grid.iter().map(|t| map.get(t).copied().unwrap_or(f64::NAN)).collect();
+        let fz_aligned = ic::align_funding(&grid, &r.points, 30, 8).zscore;
+        if r.name == "BTCUSDT" {
+            btc_idx = Some(names.len());
+        }
+        names.push(r.name.clone());
+        closes.push(close_aligned);
+        fzs.push(fz_aligned);
+    }
+    let market = btc_idx.unwrap_or(0); // BTC return as the "market" for beta
+    let a = names.len();
+
+    let win_per_year = minutes_per_year / (h as f64 * bar_min);
+    let year_cols = [2022, 2023, 2024, 2025, 2026];
+
+    println!(
+        "=== CROSS-SECTIONAL market-neutral funding [{} coins] hold={} ===",
+        a,
+        fmt_hold(h as f64 * bar_min)
+    );
+    println!("  each rebalance: long lowest-funding_z frac, short highest, dollar-balanced; net {}bps/rebalance turnover",
+        (taker_rt * 10000.0) as i64);
+    println!("  beta/corr are vs BTC — near-zero = genuinely market-neutral (the selling point)");
+    print!("  {:>9}", "leg_frac");
+    for y in year_cols {
+        print!(" {y:>7}");
+    }
+    println!(" | {:>7} {:>6} {:>6} {:>7} {:>6} {:>7}", "CAGR", "maxDD", "Shrp", "beta", "corr", "rebals");
+
+    for frac in [0.5_f64, 0.33, 0.2] {
+        let mut port: Vec<f64> = Vec::new();
+        let mut mret: Vec<f64> = Vec::new(); // market (BTC) return per rebalance, for beta
+        let mut yrs: Vec<i32> = Vec::new();
+        let mut i = 5_000usize; // warmup for funding_z
+        while i + h < n {
+            // Cross-section: coins with finite fz + valid entry/exit price.
+            let mut row: Vec<(f64, f64)> = Vec::new(); // (fz, fwd_ret)
+            for ai in 0..a {
+                let z = fzs[ai][i];
+                let (c0, c1) = (closes[ai][i], closes[ai][i + h]);
+                if z.is_finite() && c0.is_finite() && c1.is_finite() && c0 > 0.0 && c1 > 0.0 {
+                    row.push((z, c1 / c0 - 1.0));
+                }
+            }
+            if row.len() >= 6 {
+                row.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+                let k = ((row.len() as f64 * frac).floor() as usize).max(1);
+                // Long lowest funding_z (crowded short → fade long); short highest.
+                let long_ret: f64 = row[..k].iter().map(|p| p.1).sum::<f64>() / k as f64;
+                let short_ret: f64 = row[row.len() - k..].iter().map(|p| p.1).sum::<f64>() / k as f64;
+                let gross = 0.5 * (long_ret - short_ret);
+                port.push(gross - taker_rt);
+                // Market return over the same window.
+                let (m0, m1) = (closes[market][i], closes[market][i + h]);
+                mret.push(if m0 > 0.0 && m1.is_finite() { m1 / m0 - 1.0 } else { 0.0 });
+                yrs.push(DateTime::<Utc>::from_timestamp_millis(grid[i]).map(|d| d.year()).unwrap_or(0));
+            }
+            i += h;
+        }
+        if port.len() < 30 {
+            println!("  {:>9}   (too few rebalances)", format!("{:.0}%", frac * 100.0));
+            continue;
+        }
+        // Per-year, full stats.
+        let mut yr: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut max_dd = 0.0_f64;
+        for (w, &x) in port.iter().enumerate() {
+            *yr.entry(yrs[w]).or_insert(1.0) *= 1.0 + x;
+            eq *= 1.0 + x;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                max_dd = max_dd.max((peak - eq) / peak);
+            }
+        }
+        let years_total = port.len() as f64 / win_per_year;
+        let cagr = if years_total > 0.0 && eq > 0.0 { eq.powf(1.0 / years_total) - 1.0 } else { 0.0 };
+        let sd = stdev(&port);
+        let sharpe = if sd > 0.0 { (mean(&port) / sd) * win_per_year.sqrt() } else { 0.0 };
+        // Beta = cov(port, market)/var(market); corr = pearson.
+        let mp = mean(&port);
+        let mm = mean(&mret);
+        let mut cov = 0.0;
+        let mut varm = 0.0;
+        for w in 0..port.len() {
+            cov += (port[w] - mp) * (mret[w] - mm);
+            varm += (mret[w] - mm) * (mret[w] - mm);
+        }
+        let beta = if varm > 0.0 { cov / varm } else { 0.0 };
+        let corr = ic::pearson(&port, &mret);
+        print!("  {:>9}", format!("{:.0}%", frac * 100.0));
+        for y in year_cols {
+            print!(" {:>+6.0}%", 100.0 * (yr.get(&y).map(|c| c - 1.0).unwrap_or(0.0)));
+        }
+        println!(
+            " | {:>+6.0}% {:>5.0}% {:>6.2} {:>+7.2} {:>+6.2} {:>7}",
+            100.0 * cagr,
+            100.0 * max_dd,
+            sharpe,
+            beta,
+            corr,
+            port.len()
+        );
+    }
+    println!(
+        "  read: the win condition here is NOT high CAGR — it's a positive Sharpe with beta≈0 and\n        \
+         corr≈0 to BTC. That's an uncorrelated absolute-return sleeve: the thing you can actually\n        \
+         'sell' to someone who already holds crypto, because it isn't competing with buy&hold."
+    );
+    Ok(())
+}
+
+/// Cash-and-carry funding harvest: long spot / short perp, delta-neutral, to
+/// collect the funding the longs pay. Because the position is price-neutral, the
+/// per-settlement return ≈ the funding rate received (the short-perp leg), so we
+/// estimate it straight from funding history. Reports, per symbol and pooled, the
+/// annualized gross yield, Sharpe, max drawdown (from negative-funding stretches),
+/// % of settlements where you PAID, and per-year — plus a net figure after a
+/// modest operational drag. IMPORTANT: this is GROSS of basis risk — it assumes
+/// the spot/perp legs track perfectly; real carry takes transient mark-to-market
+/// hits when the basis blows out during liquidation cascades.
+fn run_carry(configs: &[HistoricalRunnerConfig], _overrides: &Overrides) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::data_sources::binance_funding::load_funding_csv;
+
+    // 8h funding → 3 settlements/day. Annualization + a modest operational drag
+    // (periodic hedge rebalancing / rolls); carry is hold-not-trade so this is small.
+    let settlements_per_year = 3.0 * 365.0;
+    let op_drag_annual = 0.03; // ~3%/yr assumed for rolls/rebalancing/slippage
+
+    // Load each symbol's funding settlements.
+    let mut series: Vec<(String, Vec<(i64, f64)>)> = Vec::new();
+    for config in configs {
+        match load_funding_csv(&config.data_dir, &config.symbol) {
+            Ok(p) if p.len() >= 100 => {
+                let v: Vec<(i64, f64)> = p.iter().map(|x| (x.time_ms, x.rate)).collect();
+                series.push((config.symbol.clone(), v));
+            }
+            _ => {}
+        }
+    }
+    if series.is_empty() {
+        return Err(anyhow::anyhow!("no symbols with funding history"));
+    }
+
+    let year_of = |ms: i64| -> i32 {
+        DateTime::<Utc>::from_timestamp_millis(ms).map(|d| d.year()).unwrap_or(0)
+    };
+    // Stats over a per-settlement return stream (return == funding collected).
+    let stats = |rets: &[f64]| -> (f64, f64, f64, f64) {
+        // (ann_yield, sharpe, max_dd, pct_negative)
+        if rets.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let m = mean(rets);
+        let sd = stdev(rets);
+        let ann = m * settlements_per_year;
+        let sharpe = if sd > 0.0 { (m / sd) * settlements_per_year.sqrt() } else { 0.0 };
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut dd = 0.0_f64;
+        for &r in rets {
+            eq *= 1.0 + r;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                dd = dd.max((peak - eq) / peak);
+            }
+        }
+        let neg = rets.iter().filter(|x| **x < 0.0).count() as f64 / rets.len() as f64;
+        (ann, sharpe, dd, neg)
+    };
+
+    println!("=== CASH-AND-CARRY funding harvest (long spot / short perp, delta-neutral) ===");
+    println!("  per-settlement return = funding collected by the short-perp leg; GROSS of basis risk");
+    println!("  net_yield = gross annualized − ~{:.0}% operational drag (rolls/rebalancing)", op_drag_annual * 100.0);
+    println!(
+        "  {:<9} {:>9} {:>8} {:>7} {:>7} {:>6}  per-year gross yield",
+        "symbol", "grossYld", "netYld", "Sharpe", "maxDD", "%paid"
+    );
+
+    // Per-symbol + accumulate a pooled (equal-weight by timestamp) stream.
+    let mut pooled: std::collections::HashMap<i64, (f64, u32)> = std::collections::HashMap::new();
+    let mut rows: Vec<(String, f64, f64, f64, f64, Vec<(i32, f64)>)> = Vec::new();
+    for (name, v) in &series {
+        let rets: Vec<f64> = v.iter().map(|(_, r)| *r).collect();
+        let (ann, sharpe, dd, neg) = stats(&rets);
+        // Per-year gross yield (mean rate in year × settlements/year).
+        let mut by_year: std::collections::BTreeMap<i32, (f64, u32)> = std::collections::BTreeMap::new();
+        for (t, r) in v {
+            let e = by_year.entry(year_of(*t)).or_insert((0.0, 0));
+            e.0 += r;
+            e.1 += 1;
+            let pe = pooled.entry(*t).or_insert((0.0, 0));
+            pe.0 += r;
+            pe.1 += 1;
+        }
+        let yr_yields: Vec<(i32, f64)> = by_year
+            .iter()
+            .map(|(y, (s, c))| (*y, if *c > 0 { s / *c as f64 * settlements_per_year } else { 0.0 }))
+            .collect();
+        rows.push((name.clone(), ann, sharpe, dd, neg, yr_yields));
+    }
+    rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (name, ann, sharpe, dd, neg, yr) in &rows {
+        let years_str: String = yr
+            .iter()
+            .map(|(y, v)| format!("{y}:{:+.0}%", 100.0 * v))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "  {name:<9} {:>+8.1}% {:>+7.1}% {:>7.2} {:>6.1}% {:>5.0}%  {years_str}",
+            100.0 * ann,
+            100.0 * (ann - op_drag_annual),
+            sharpe,
+            100.0 * dd,
+            100.0 * neg,
+        );
+    }
+
+    // Pooled equal-weight portfolio: average funding across symbols available at
+    // each settlement, in chronological order.
+    let mut times: Vec<i64> = pooled.keys().copied().collect();
+    times.sort();
+    let pooled_rets: Vec<f64> = times.iter().map(|t| { let (s, c) = pooled[t]; s / c as f64 }).collect();
+    let (pann, psharpe, pdd, pneg) = stats(&pooled_rets);
+    let mut pby: std::collections::BTreeMap<i32, (f64, u32)> = std::collections::BTreeMap::new();
+    for t in &times {
+        let (s, c) = pooled[t];
+        let e = pby.entry(year_of(*t)).or_insert((0.0, 0));
+        e.0 += s / c as f64;
+        e.1 += 1;
+    }
+    let pstr: String = pby
+        .iter()
+        .map(|(y, (s, c))| format!("{y}:{:+.0}%", 100.0 * if *c > 0 { s / *c as f64 * settlements_per_year } else { 0.0 }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("  {:-<9}", "");
+    println!(
+        "  {:<9} {:>+8.1}% {:>+7.1}% {:>7.2} {:>6.1}% {:>5.0}%  {pstr}",
+        "POOLED",
+        100.0 * pann,
+        100.0 * (pann - op_drag_annual),
+        psharpe,
+        100.0 * pdd,
+        100.0 * pneg,
+    );
+    println!(
+        "  read: this is a prediction-free, delta-neutral YIELD — judge it on net yield & Sharpe,\n        \
+         not vs buy&hold. Negative per-year rows = bear-market funding (you PAY); that's the real risk,\n        \
+         alongside basis blowouts during cascades which this funding-only model does NOT capture."
+    );
     Ok(())
 }
 

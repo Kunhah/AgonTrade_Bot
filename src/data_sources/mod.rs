@@ -5,3 +5,4 @@
 pub mod defillama;
 pub mod binance_funding;
 pub mod bybit_funding;
+pub mod bybit_open_interest;

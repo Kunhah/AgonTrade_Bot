@@ -151,6 +151,12 @@ pub struct IndicatorConfig {
     pub bot_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid_config: Option<crate::trading::grid::GridConfig>,
+    /// Cash-and-carry funding-yield config, required when `bot_type ==
+    /// "cash_carry"`. Delta-neutral long-spot / short-perp to harvest funding.
+    /// Rides on the `indicator_config` JSON column (no schema change), same as
+    /// `grid_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cash_carry_config: Option<crate::trading::funding_yield::CashCarryConfig>,
     /// Adaptive market-regime filter. Lives inside `IndicatorConfig` so it
     /// rides on the `indicator_config` JSON column without a Cassandra schema
     /// change. `None` (legacy default) → no regime gating; the runtime config

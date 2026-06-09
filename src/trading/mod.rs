@@ -6,6 +6,7 @@ pub mod bot_distributor;
 pub mod execution;
 pub mod trade_recording;
 pub mod grid;
+pub mod funding_yield;
 pub mod ml;
 pub mod talib_compat;
 pub mod timeframe_aggregator;

@@ -1329,9 +1329,12 @@ fn validate_grid_bot_config(
     if bot_type == "signal" {
         return None;
     }
+    if bot_type == "cash_carry" {
+        return validate_cash_carry_config(cfg);
+    }
     if bot_type != "grid" {
         return Some(format!(
-            "Unknown bot_type '{}': expected 'signal' or 'grid'",
+            "Unknown bot_type '{}': expected 'signal', 'grid', or 'cash_carry'",
             bot_type
         ));
     }
@@ -1366,6 +1369,42 @@ fn validate_grid_bot_config(
             return Some(
                 "grid_config.stop_upper must be strictly above upper_price".to_string(),
             );
+        }
+    }
+    None
+}
+
+/// Validate a `cash_carry` bot's config at create/update time. Returns `Some(err)`
+/// on the first problem, `None` if valid.
+fn validate_cash_carry_config(
+    cfg: &crate::models::trading_bot::IndicatorConfig,
+) -> Option<String> {
+    let cc = match cfg.cash_carry_config.as_ref() {
+        Some(c) => c,
+        None => return Some("cash_carry bot requires cash_carry_config".to_string()),
+    };
+    if cc.symbols.is_empty() {
+        return Some("cash_carry_config.symbols must list at least one symbol".to_string());
+    }
+    if cc.symbols.len() > 50 {
+        return Some("cash_carry_config.symbols must not exceed 50".to_string());
+    }
+    if cc.total_quote <= Decimal::ZERO {
+        return Some("cash_carry_config.total_quote must be > 0".to_string());
+    }
+    if let Some(lev) = cc.perp_leverage {
+        if lev <= Decimal::ZERO || lev > Decimal::from(10) {
+            return Some("cash_carry_config.perp_leverage must be in (0, 10]".to_string());
+        }
+    }
+    if let Some(band) = cc.rebalance_threshold {
+        if band <= Decimal::ZERO || band > Decimal::ONE {
+            return Some("cash_carry_config.rebalance_threshold must be in (0, 1]".to_string());
+        }
+    }
+    if let Some(cap) = cc.max_symbols {
+        if cap == 0 {
+            return Some("cash_carry_config.max_symbols must be >= 1 when set".to_string());
         }
     }
     None
