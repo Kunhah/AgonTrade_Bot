@@ -1650,18 +1650,57 @@ impl TradingEngine {
             );
             return Ok(());
         }
+        let _ = current_price; // sim accrual is funding-driven, not price-driven
 
-        // SIMULATION preview: the pure selection/sizing logic runs and is logged;
-        // full paper yield-accrual (funding-rate feed + per-symbol sim ledger) and
-        // the live coordinator land in the next increment.
+        // SIMULATION: maintain a per-bot paper ledger of collected funding.
+        // Funding rates are refreshed (and legs re-selected) at most hourly; the
+        // accrued P&L is integrated pro-rata over time between refreshes so the
+        // simulated yield curve is smooth. No orders are ever placed.
+        use crate::trading::funding_yield;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self
+            .bot_cache
+            .get_carry_state(&bot.id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        let needs_refresh = !state.initialized || now - state.last_fetch_ms >= 3_600_000;
+        if needs_refresh {
+            let mut rates: Vec<(String, Decimal)> = Vec::new();
+            for sym in &cfg.symbols {
+                match crate::data_sources::binance_funding::fetch_funding_history(sym, 1).await {
+                    Ok(points) => {
+                        if let Some(p) = points.last() {
+                            if let Some(r) = Decimal::from_f64_retain(p.rate) {
+                                rates.push((sym.clone(), r));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("cash_carry funding fetch failed for {sym}: {e}");
+                    }
+                }
+            }
+            if !rates.is_empty() {
+                // Accrue under the OLD legs up to now, then re-select.
+                funding_yield::accrue(&mut state, now);
+                state.legs = funding_yield::select_notional_legs(&cfg, &rates);
+                state.last_fetch_ms = now;
+                state.initialized = true;
+            }
+        }
+
+        // Integrate funding since the last accrual.
+        funding_yield::accrue(&mut state, now);
+        if let Err(e) = self.bot_cache.set_carry_state(&bot.id, &state).await {
+            tracing::warn!("cash_carry bot {} failed to persist carry state: {e}", bot.id);
+        }
         tracing::debug!(
-            "cash_carry sim tick: bot={} primary={} price={} symbols={} total_quote={} min_funding={}",
+            "cash_carry sim bot {} legs={} accrued_pnl={}",
             bot.id,
-            bot.symbol,
-            current_price,
-            cfg.symbols.len(),
-            cfg.total_quote,
-            cfg.min_funding()
+            state.legs.len(),
+            state.accrued_pnl
         );
         Ok(())
     }

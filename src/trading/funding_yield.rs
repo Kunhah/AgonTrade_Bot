@@ -249,6 +249,76 @@ pub fn annualize_8h(per_settlement_return: f64) -> f64 {
     per_settlement_return * 3.0 * 365.0
 }
 
+const MS_PER_8H: i64 = 8 * 3600 * 1000;
+
+/// One held leg in the simulated carry book.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CarryLeg {
+    pub symbol: String,
+    /// Spot notional allocated to this leg (quote currency).
+    pub notional: Decimal,
+    /// Last known per-8h funding rate for this symbol (decimal).
+    pub funding_rate: Decimal,
+}
+
+/// Persisted per-bot simulated carry state (valkey, mirroring `GridState`). Holds
+/// the legs we're "in", the cumulative simulated funding collected, and the
+/// clocks used to accrue pro-rata and to throttle rate refreshes.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CarryState {
+    pub legs: Vec<CarryLeg>,
+    /// Cumulative simulated funding collected (quote currency).
+    pub accrued_pnl: Decimal,
+    /// Last time funding was accrued (ms epoch).
+    pub last_accrual_ms: i64,
+    /// Last time funding rates / leg selection were refreshed (ms epoch).
+    pub last_fetch_ms: i64,
+    pub initialized: bool,
+}
+
+/// Select held legs from current funding rates (price-free; sized by notional).
+/// Mirrors `select_and_size`'s gate/cap but returns notional legs for the sim
+/// ledger — the sim accrual only needs notional and rate, not base quantities.
+pub fn select_notional_legs(config: &CashCarryConfig, rates: &[(String, Decimal)]) -> Vec<CarryLeg> {
+    let min_f = config.min_funding();
+    let mut elig: Vec<&(String, Decimal)> = rates.iter().filter(|(_, r)| *r >= min_f).collect();
+    elig.sort_by(|a, b| b.1.cmp(&a.1)); // highest funders first
+    if let Some(cap) = config.max_symbols {
+        elig.truncate(cap as usize);
+    }
+    let n = elig.len();
+    if n == 0 || config.total_quote <= Decimal::ZERO {
+        return Vec::new();
+    }
+    let per = config.total_quote / Decimal::from(n as u64);
+    elig.into_iter()
+        .map(|(s, r)| CarryLeg { symbol: s.clone(), notional: per, funding_rate: *r })
+        .collect()
+}
+
+/// Accrue funding P&L pro-rata over the time since the last accrual, using each
+/// leg's last-known per-8h rate. Funding settles every 8h; accruing continuously
+/// keeps the simulated yield curve smooth. The first call only stamps the clock
+/// (no elapsed time yet). Returns the increment added this call.
+pub fn accrue(state: &mut CarryState, now_ms: i64) -> Decimal {
+    if state.last_accrual_ms == 0 {
+        state.last_accrual_ms = now_ms;
+        return Decimal::ZERO;
+    }
+    let elapsed = (now_ms - state.last_accrual_ms).max(0);
+    if elapsed == 0 {
+        return Decimal::ZERO;
+    }
+    let frac = Decimal::from(elapsed) / Decimal::from(MS_PER_8H);
+    let mut inc = Decimal::ZERO;
+    for leg in &state.legs {
+        inc += funding_pnl(leg.funding_rate, leg.notional) * frac;
+    }
+    state.accrued_pnl += inc;
+    state.last_accrual_ms = now_ms;
+    inc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +426,47 @@ mod tests {
     fn funding_pnl_signs() {
         assert_eq!(funding_pnl(d(0.0001), d(1000.0)), d(0.1)); // collect
         assert_eq!(funding_pnl(d(-0.0002), d(1000.0)), d(-0.2)); // pay
+    }
+
+    #[test]
+    fn select_notional_legs_gates_and_sizes() {
+        let rates = vec![
+            ("BTCUSDT".to_string(), d(0.0002)),
+            ("ETHUSDT".to_string(), d(0.0001)),
+            ("BNBUSDT".to_string(), d(-0.0001)), // negative → excluded
+        ];
+        let legs = select_notional_legs(&cfg(0.0, None), &rates);
+        assert_eq!(legs.len(), 2);
+        // $1000 / 2 = $500 notional each.
+        assert!(legs.iter().all(|l| l.notional == d(500.0)));
+    }
+
+    #[test]
+    fn accrue_is_prorata_over_8h_and_first_call_stamps() {
+        let mut s = CarryState::default();
+        s.legs = vec![CarryLeg { symbol: "BTCUSDT".into(), notional: d(1000.0), funding_rate: d(0.0001) }];
+        // First call: just stamps the clock, no accrual.
+        let t0 = 1_000_000_000_000i64;
+        assert_eq!(accrue(&mut s, t0), Decimal::ZERO);
+        assert_eq!(s.accrued_pnl, Decimal::ZERO);
+        // +8h later: full settlement → rate*notional = 0.0001*1000 = 0.1.
+        let inc = accrue(&mut s, t0 + MS_PER_8H);
+        assert_eq!(inc, d(0.1));
+        assert_eq!(s.accrued_pnl, d(0.1));
+        // +4h more: half a settlement → 0.05.
+        let inc2 = accrue(&mut s, t0 + MS_PER_8H + MS_PER_8H / 2);
+        assert_eq!(inc2, d(0.05));
+        assert_eq!(s.accrued_pnl, d(0.15));
+    }
+
+    #[test]
+    fn accrue_can_go_negative_when_funding_flips() {
+        let mut s = CarryState::default();
+        s.legs = vec![CarryLeg { symbol: "X".into(), notional: d(1000.0), funding_rate: d(-0.0002) }];
+        let t0 = 2_000_000_000_000i64;
+        accrue(&mut s, t0); // stamp
+        let inc = accrue(&mut s, t0 + MS_PER_8H); // -0.0002 * 1000 = -0.2
+        assert_eq!(inc, d(-0.2));
+        assert_eq!(s.accrued_pnl, d(-0.2));
     }
 }

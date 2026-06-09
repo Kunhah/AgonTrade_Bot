@@ -385,6 +385,43 @@ impl BotCacheValkey {
         Ok(())
     }
 
+    fn carry_state_key(bot_id: &Uuid) -> String {
+        format!("carry:state:{}", bot_id)
+    }
+
+    pub async fn set_carry_state(
+        &self,
+        bot_id: &Uuid,
+        state: &crate::trading::funding_yield::CarryState,
+    ) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::carry_state_key(bot_id);
+        let value = serde_json::to_string(state)?;
+        // No TTL — carry state (accrued yield, legs) must survive bot inactivity.
+        let _: () = conn.set(&key, value).await?;
+        Ok(())
+    }
+
+    pub async fn get_carry_state(
+        &self,
+        bot_id: &Uuid,
+    ) -> Result<Option<crate::trading::funding_yield::CarryState>> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::carry_state_key(bot_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_carry_state(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::carry_state_key(bot_id);
+        let _: i64 = conn.del(&key).await?;
+        Ok(())
+    }
+
     async fn get_indexed_bots(&self, index_key: &str, only_active: bool) -> Result<Vec<BotState>> {
         let mut conn = self.valkey.get_conn().await?;
         let bot_ids: Vec<String> = conn.smembers(index_key).await?;
