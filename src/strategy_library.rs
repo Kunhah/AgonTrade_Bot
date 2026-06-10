@@ -58,11 +58,16 @@ pub fn catalog() -> Vec<StrategyTemplate> {
     vec![
         StrategyTemplate {
             id: "vol_gated_mean_reversion",
-            name: "Defensive — choppy & high-volatility",
+            name: "Volatility-Gated Dip Buyer",
             category: "Choppy / high-volatility",
-            summary: "Buys dips, but only in the high-volatility regime where the edge \
-                      actually lives; sits in cash otherwise. Made money through the \
-                      drawdowns where simply holding lost 50–80%.",
+            summary: "What it does: waits for the market to get choppy and volatile, then \
+                      buys the dips and sells back into the bounces — but ONLY while \
+                      volatility is high, which is the one regime where buying fear \
+                      historically paid. In calm or trending markets it does nothing and \
+                      holds cash. What it's trying to do: harvest the panic-and-rebound \
+                      swings of a sideways, scary market while staying flat the rest of \
+                      the time. It made money through drawdowns where simply holding lost \
+                      50–80%.",
             honest_caveat: "Lags in a strong bull run and is not \"safe\" — individual \
                             periods still draw down. It's a downside-managed strategy, \
                             not a beat-the-market one.",
@@ -72,11 +77,15 @@ pub fn catalog() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             id: "trend_participation",
-            name: "Trend participation — bull markets",
+            name: "Trend Rider (exits when the trend breaks)",
             category: "Bull / trending up",
-            summary: "Participates while the asset is in a confirmed uptrend and steps \
-                      aside (cash) when the trend breaks — the holder-overlay mechanism \
-                      that reduced drawdown across nearly all alts.",
+            summary: "What it does: stays invested while the asset is in a confirmed \
+                      uptrend, then moves to cash the moment the trend rolls over, \
+                      stepping back in when a new uptrend confirms. What it's trying to \
+                      do: capture most of the upside of a bull run while sidestepping the \
+                      deep give-back when the trend ends — a holder-overlay that reduced \
+                      drawdown across nearly all alts. It's risk management on top of a \
+                      long, not a way to out-gain a clean bull market.",
             honest_caveat: "In a sustained bull market plain buy-and-hold still wins — \
                             no strategy we tested beats holding when the asset only goes \
                             up. This earns its keep by exiting before the trend rolls over.",
@@ -86,11 +95,15 @@ pub fn catalog() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             id: "regime_defensive",
-            name: "All-weather defensive — bull up / cash in bear",
+            name: "All-Weather Capital Preserver",
             category: "Bear & downturns (capital preservation)",
-            summary: "Trades through bull trends and calm ranges, but sits entirely in \
-                      cash during bear trends and volatile chop. Built for capital \
-                      preservation across a full cycle.",
+            summary: "What it does: classifies the market into four regimes and only \
+                      trades the two safe ones — confirmed bull trends and calm ranges — \
+                      while sitting 100% in cash during bear trends and volatile chop. \
+                      What it's trying to do: keep capital intact across a full market \
+                      cycle by being absent for the worst conditions, accepting smaller \
+                      gains in exchange for far shallower drawdowns. Capital preservation \
+                      first, growth second.",
             honest_caveat: "Gives up upside by staying out of volatile pushes; will \
                             under-perform a pure long in a fast, volatile rally.",
             validation: "Validated defensive profile, confirmed 3 independent ways (Tier-1)",
@@ -99,11 +112,14 @@ pub fn catalog() -> Vec<StrategyTemplate> {
         },
         StrategyTemplate {
             id: "balanced_growth",
-            name: "Balanced growth — more active",
+            name: "Active Balanced Growth",
             category: "Balanced / all-weather",
-            summary: "A more active middle ground: participates in bull trends and both \
-                      calm and volatile chop, only sitting out confirmed bear trends. \
-                      Aims to capture more upside than the defensive templates.",
+            summary: "What it does: trades in every regime except confirmed bear trends — \
+                      bull trends, calm ranges AND volatile chop — only going to cash when \
+                      the market is clearly falling. What it's trying to do: stay active \
+                      and capture more upside than the defensive templates by also working \
+                      the volatile-chop swings, accepting more risk and more trades in \
+                      return. The most aggressive of the four.",
             honest_caveat: "NOT yet run through the full multiple-testing guard — offered \
                             as a tunable middle ground, not a walk-forward-proven edge. \
                             Trading volatile chop adds risk. Bot-only (not fund-deployable).",
