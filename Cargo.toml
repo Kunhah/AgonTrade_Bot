@@ -68,6 +68,10 @@ hyper = { version = "1.8.1", features = ["server"] }
 # HTTP client
 reqwest = { version = "0.12.24", features = ["json", "rustls-tls"] }
 rustls = "0.23.37"
+# Error tracking (Sentry-class). rustls transport to match the rest of the
+# stack; panic integration captures spawned-worker crashes. No-op unless
+# SENTRY_DSN is set.
+sentry = { version = "0.34", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 clearscreen = "4.0.6"
 
 # Database
@@ -81,6 +85,7 @@ serde_urlencoded = "0.7"
 
 # Cryptography
 hmac = "0.12"
+hkdf = "0.12"
 sha2 = "0.10"
 sha3 = "0.10.8"
 secp256k1 = { version = "0.31.1", features = ["recovery"] }

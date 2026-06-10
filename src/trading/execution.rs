@@ -21,6 +21,10 @@ fn order_status_is_definitive(status: &OrderStatus) -> bool {
     !matches!(status, OrderStatus::New)
 }
 
+/// Max resubmits for a market order, and only for provably pre-send-safe
+/// failures (see `order_errors`). Timeouts / 5xx are never resubmitted.
+const ORDER_SUBMIT_MAX_RETRIES: u32 = 2;
+
 /// IOC / market orders return `status=New` from the venue for a few ms while
 /// the matching engine resolves them. Polling exactly once after submit
 /// routinely catches that transient window and reports a false zero-fill,
@@ -765,32 +769,95 @@ async fn place_market_order_inner(
         collateral: None,
     };
 
-    let submitted = match broker.place_order(order).await {
-        Ok(resp) => resp,
-        Err(err) => {
-            // Surface the venue's actual rejection reason on the order
-            // lifecycle log so the dashboard can show *why* the trade failed
-            // (e.g. PRICE_FILTER, LOT_SIZE, insufficient balance) instead of
-            // the operator seeing nothing.
-            let reason = err.to_string();
-            let lifecycle = OrderLifecycleService::new();
-            let _ = lifecycle
-                .record_event(
-                    user_id,
-                    bot.org_id,
-                    &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
-                    "rejected",
-                    Some(&reason),
-                    serde_json::json!({
-                        "bot_id": bot_id.to_string(),
-                        "symbol": venue_symbol,
-                        "side": format!("{:?}", side).to_lowercase(),
-                        "order_type": "market",
-                        "quantity": quantity.to_string(),
-                    }),
-                )
-                .await;
-            return Err(anyhow!(reason));
+    // Single lifecycle handle reused across this order's submit / settle /
+    // record path (it owns its own pool).
+    let lifecycle = OrderLifecycleService::new();
+
+    // Submit with a bounded retry that ONLY resubmits on provably pre-send-safe
+    // failures (connection refused / DNS / TLS). Timeouts, resets, and 5xx are
+    // *ambiguous* — the order may already be live on the venue — so we never
+    // blindly resubmit them; they're recorded as `unknown` and the
+    // reconciliation worker verifies the true outcome against the venue.
+    let submitted = {
+        let mut attempt: u32 = 0;
+        loop {
+            match broker.place_order(order.clone()).await {
+                Ok(resp) => break resp,
+                Err(err) => {
+                    let reason = err.to_string();
+                    let class = crate::trading::order_errors::classify_broker_error(&reason);
+                    if class.is_retryable() && attempt < ORDER_SUBMIT_MAX_RETRIES {
+                        attempt += 1;
+                        let backoff_ms = 200_u64 * attempt as u64;
+                        tracing::warn!(
+                            %bot_id,
+                            attempt,
+                            reason = %reason,
+                            "place_market_order: pre-send-safe submit error — retrying in {backoff_ms}ms"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    }
+                    // `unknown` for ambiguous outcomes (downstream alerting +
+                    // ops can flag for venue verification); `rejected` for hard
+                    // business errors and exhausted safe retries.
+                    let status_label = if matches!(
+                        class,
+                        crate::trading::order_errors::OrderErrorClass::Ambiguous
+                    ) {
+                        "unknown"
+                    } else {
+                        "rejected"
+                    };
+                    let _ = lifecycle
+                        .record_event(
+                            user_id,
+                            bot.org_id,
+                            &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
+                            status_label,
+                            Some(&reason),
+                            serde_json::json!({
+                                "bot_id": bot_id.to_string(),
+                                "symbol": venue_symbol,
+                                "side": format!("{:?}", side).to_lowercase(),
+                                "order_type": "market",
+                                "quantity": quantity.to_string(),
+                                "error_class": format!("{:?}", class),
+                                "submit_attempts": attempt + 1,
+                            }),
+                        )
+                        .await;
+                    return Err(anyhow!(reason));
+                }
+            }
+        }
+    };
+
+    // Safety net: record the in-flight order the instant the venue accepts it,
+    // BEFORE we poll/settle. If the process dies between here and fill
+    // recording, the reconciliation worker re-queries the venue so a real fill
+    // is never silently lost. Best-effort — never blocks the trade.
+    let pending_id: Option<Uuid> = if submitted.id.is_empty() {
+        None
+    } else {
+        match lifecycle
+            .record_pending_order(
+                user_id,
+                bot.org_id,
+                bot_id,
+                &format!("{:?}", broker.get_type()),
+                &venue_symbol,
+                &submitted.id,
+                &format!("{:?}", side),
+                quantity,
+            )
+            .await
+        {
+            Ok(id) => Some(id),
+            Err(err) => {
+                tracing::warn!(%bot_id, error = %err, "place_market_order: failed to record pending order (continuing)");
+                None
+            }
         }
     };
 
@@ -800,7 +867,11 @@ async fn place_market_order_inner(
     let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
         Ok(resp) => resp,
         Err(reason) => {
-            let lifecycle = OrderLifecycleService::new();
+            // settle_ioc_or_market_order cancels stuck orders, so the order is
+            // no longer live — resolve the pending row so reconciliation skips it.
+            if let Some(pid) = pending_id {
+                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+            }
             let _ = lifecycle
                 .record_event(
                     user_id,
@@ -822,7 +893,6 @@ async fn place_market_order_inner(
         }
     };
 
-    let lifecycle = OrderLifecycleService::new();
     let _ = lifecycle
         .record_event(
             user_id,
@@ -853,6 +923,11 @@ async fn place_market_order_inner(
         "place_market_order: LIVE fill confirmed — recording to trading_history"
     );
     record_filled_trade(cassandra, user_id, bot.org_id, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
+
+    // Fill is confirmed and recorded — clear the in-flight safety-net row.
+    if let Some(pid) = pending_id {
+        let _ = lifecycle.resolve_pending_order(pid, "filled").await;
+    }
 
     Ok(response)
 }
@@ -1070,6 +1145,124 @@ pub async fn execute_market_order_for_bot(
     place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
 }
 
+/// Outcome of re-querying the venue for a pending order whose local
+/// settle/record never completed (crash, restart, or a settle-stage error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    /// The order had filled on the venue — the fill has now been recorded.
+    Filled,
+    /// The order is terminal-not-filled (rejected/canceled/expired) — a FAILED
+    /// row was recorded. Carries a short reason.
+    Failed(String),
+    /// The venue couldn't be reached / the bot/broker couldn't be loaded right
+    /// now. Leave the row pending and try again next tick.
+    StillPending,
+}
+
+/// Re-query the venue for the true outcome of a pending order and reconcile the
+/// books accordingly. This is the crash-recovery half of the in-flight order
+/// ledger: a genuine fill that we never got to record is recovered here (so PnL
+/// and counters stay honest), and an order that died on the venue is recorded
+/// as FAILED. A still-resting market order past its grace window is canceled to
+/// avoid leaking a resting order. Transient errors return `StillPending` so the
+/// worker retries; the worker caps attempts to avoid hammering dead rows.
+pub async fn reconcile_pending_order(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    org_id: Option<Uuid>,
+    venue_symbol: &str,
+    venue_order_id: &str,
+    side_str: &str,
+    quantity: Decimal,
+) -> ReconcileOutcome {
+    let side = if side_str.eq_ignore_ascii_case("sell") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+
+    let (bot, _broker_type, broker) = match load_bot_and_broker(cassandra, user_id, bot_id).await {
+        Ok(triple) => triple,
+        Err(err) => {
+            tracing::warn!(%bot_id, error = %err, "reconcile_pending_order: cannot load bot/broker yet");
+            return ReconcileOutcome::StillPending;
+        }
+    };
+
+    let resp = match broker.get_order(venue_symbol, venue_order_id).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::warn!(
+                %bot_id,
+                venue_order_id,
+                error = %err,
+                "reconcile_pending_order: venue get_order failed — will retry"
+            );
+            return ReconcileOutcome::StillPending;
+        }
+    };
+
+    match resp.status {
+        OrderStatus::Filled | OrderStatus::PartiallyFilled if resp.filled_quantity > Decimal::ZERO => {
+            tracing::warn!(
+                %bot_id,
+                venue_order_id,
+                filled_quantity = %resp.filled_quantity,
+                "reconcile_pending_order: recovered an UNRECORDED fill — recording now"
+            );
+            record_filled_trade(
+                cassandra,
+                user_id,
+                org_id,
+                bot_id,
+                broker.get_type(),
+                bot.chain.as_deref(),
+                &resp,
+            )
+            .await;
+            ReconcileOutcome::Filled
+        }
+        OrderStatus::Rejected | OrderStatus::Canceled | OrderStatus::Expired => {
+            let reason = format!("reconciliation: venue status {:?}", resp.status);
+            let _ = crate::trading::trade_recording::record_failed_trade(
+                cassandra,
+                bot_id,
+                side,
+                quantity,
+                Decimal::ZERO,
+                &reason,
+            )
+            .await;
+            ReconcileOutcome::Failed(reason)
+        }
+        // Still New (or a zero-fill partial) past the grace window: anomalous
+        // for a market order. Cancel to avoid leaking a resting order, then
+        // record the attempt as failed.
+        _ => {
+            if let Err(err) = broker.cancel_order(venue_symbol, venue_order_id).await {
+                tracing::warn!(
+                    %bot_id,
+                    venue_order_id,
+                    error = %err,
+                    "reconcile_pending_order: cancel of stuck order failed — manual venue cleanup may be needed"
+                );
+            }
+            let reason = "reconciliation: stuck unfilled past grace window, canceled".to_string();
+            let _ = crate::trading::trade_recording::record_failed_trade(
+                cassandra,
+                bot_id,
+                side,
+                quantity,
+                Decimal::ZERO,
+                &reason,
+            )
+            .await;
+            ReconcileOutcome::Failed(reason)
+        }
+    }
+}
+
 /// Place a limit order for a bot at a specific price and quantity. Used by the grid runner,
 /// which already knows the exact level price + base quantity it wants to deploy. Goes through
 /// the same risk + simulation + lifecycle path as market orders.
@@ -1279,5 +1472,174 @@ mod sizing_cap_tests {
         let wallet = Decimal::new(5_000, 0);
         let alloc = Decimal::new(20_000, 0);
         assert_eq!(cap_collateral(wallet, Some(alloc)), wallet);
+    }
+}
+
+/// Order-settlement money-path tests. These exercise the poll/confirm/cancel
+/// logic that decides whether a live order is treated as filled, retried, or
+/// canceled — the exact path where a bug costs a customer real money — using a
+/// scriptable in-memory broker (no network, no DB).
+#[cfg(test)]
+mod settle_money_path_tests {
+    use super::*;
+    use crate::brokers::traits::{
+        AccountBalance, Broker, BrokerType, Kline, MarketData, OrderRequest, OrderResponse,
+        OrderSide, OrderStatus, Position, WebSocketSignal,
+    };
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
+
+    fn order_resp(id: &str, status: OrderStatus, filled: Decimal) -> OrderResponse {
+        OrderResponse {
+            id: id.to_string(),
+            symbol: "BTCUSDT".to_string(),
+            side: OrderSide::Buy,
+            quantity: Decimal::new(1, 0),
+            filled_quantity: filled,
+            price: Decimal::new(50_000, 0),
+            quoted_price: Some(Decimal::new(50_000, 0)),
+            execution_fee_cost: None,
+            network_cost: None,
+            status,
+            created_at: chrono::Utc::now(),
+        }
+    }
+
+    /// In-memory broker whose `get_order` plays back a scripted sequence of
+    /// statuses (the last one repeats), so we can simulate "resolves on the 2nd
+    /// poll" and "never resolves" deterministically.
+    struct MockBroker {
+        statuses: Mutex<VecDeque<OrderStatus>>,
+        cancel_called: AtomicBool,
+        cancel_should_fail: bool,
+    }
+
+    impl MockBroker {
+        fn new(statuses: Vec<OrderStatus>) -> Self {
+            Self {
+                statuses: Mutex::new(statuses.into()),
+                cancel_called: AtomicBool::new(false),
+                cancel_should_fail: false,
+            }
+        }
+    }
+
+    type BrokerErr = Box<dyn std::error::Error + Send + Sync>;
+
+    #[async_trait]
+    impl Broker for MockBroker {
+        fn get_type(&self) -> BrokerType {
+            BrokerType::BinanceSpot
+        }
+        async fn get_symbols(&self) -> Result<Vec<String>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_market_data(&self, _symbol: &str) -> Result<MarketData, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn place_order(&self, _order: OrderRequest) -> Result<OrderResponse, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> Result<(), BrokerErr> {
+            self.cancel_called.store(true, Ordering::SeqCst);
+            if self.cancel_should_fail {
+                Err("cancel failed".into())
+            } else {
+                Ok(())
+            }
+        }
+        async fn get_order(&self, _symbol: &str, order_id: &str) -> Result<OrderResponse, BrokerErr> {
+            let status = {
+                let mut q = self.statuses.lock().unwrap();
+                if q.len() > 1 {
+                    q.pop_front().unwrap()
+                } else {
+                    q.front().cloned().unwrap_or(OrderStatus::New)
+                }
+            };
+            let filled = if matches!(status, OrderStatus::Filled) {
+                Decimal::new(1, 0)
+            } else {
+                Decimal::ZERO
+            };
+            Ok(order_resp(order_id, status, filled))
+        }
+        async fn get_balances(&self) -> Result<Vec<AccountBalance>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_positions(&self) -> Result<Vec<Position>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_klines(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            _limit: Option<u32>,
+        ) -> Result<Vec<Kline>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn start_kline_websocket(
+            &self,
+            _symbol: &str,
+            _timeframe: &str,
+            _bot_id: uuid::Uuid,
+            _signal_sender: broadcast::Sender<WebSocketSignal>,
+        ) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+        async fn stop_kline_websocket(&self, _bot_id: uuid::Uuid) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn already_filled_returns_immediately_without_polling() {
+        let broker: Arc<dyn Broker> = Arc::new(MockBroker::new(vec![OrderStatus::New]));
+        let submitted = order_resp("o1", OrderStatus::Filled, Decimal::new(1, 0));
+        let out = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted)
+            .await
+            .expect("definitive status should pass through");
+        assert_eq!(out.status, OrderStatus::Filled);
+    }
+
+    #[tokio::test]
+    async fn resolves_to_filled_after_polling() {
+        // First poll still New, second poll Filled.
+        let broker: Arc<dyn Broker> =
+            Arc::new(MockBroker::new(vec![OrderStatus::New, OrderStatus::Filled]));
+        let submitted = order_resp("o2", OrderStatus::New, Decimal::ZERO);
+        let out = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted)
+            .await
+            .expect("should resolve to a filled order");
+        assert_eq!(out.status, OrderStatus::Filled);
+        assert_eq!(out.filled_quantity, Decimal::new(1, 0));
+    }
+
+    #[tokio::test]
+    async fn stuck_order_is_canceled_and_errs() {
+        // Always New → settle must cancel to avoid leaking a resting order.
+        let mock = Arc::new(MockBroker::new(vec![OrderStatus::New]));
+        let broker: Arc<dyn Broker> = mock.clone();
+        let submitted = order_resp("o3", OrderStatus::New, Decimal::ZERO);
+        let result = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted).await;
+        assert!(result.is_err(), "a never-resolving order must error");
+        assert!(
+            mock.cancel_called.load(Ordering::SeqCst),
+            "a stuck order must be canceled"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_order_id_errors() {
+        let broker: Arc<dyn Broker> = Arc::new(MockBroker::new(vec![OrderStatus::New]));
+        let submitted = order_resp("", OrderStatus::New, Decimal::ZERO);
+        let result = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted).await;
+        assert!(result.is_err(), "an empty broker order id can't be polled");
     }
 }

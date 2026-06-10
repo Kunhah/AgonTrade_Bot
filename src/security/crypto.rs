@@ -15,11 +15,23 @@ const ARGON2_TIME_COST: u32 = 3;
 const ARGON2_THREADS: u32 = 2;
 const PASSWORD_PEPPER_ENV: &str = "PASSWORD_PEPPER";
 
+/// Key-derivation version for the credential envelope. Legacy records written
+/// before versioning carry no `version` field (→ `None`), which we treat as
+/// Argon2id. New records are written with `KDF_VERSION_HKDF` and use HKDF —
+/// AES-256-GCM is unchanged, so only the KDF differs.
+const KDF_VERSION_HKDF: u8 = 2;
+/// HKDF context-separation label. Must never change without a new version.
+const HKDF_INFO: &[u8] = b"epochalquant-credential-key-v2";
+
 #[derive(Serialize, Deserialize)]
 struct EncryptedData {
     ciphertext: String,
     nonce: String,
     salt: String,
+    /// `None`/`Some(1)` = legacy Argon2id; `Some(2)` = HKDF-SHA256. Absent in
+    /// old serialized blobs (serde default), so existing keys still decrypt.
+    #[serde(default)]
+    version: Option<u8>,
 }
 
 /// Secure password hashing using Argon2id with a per-hash salt stored in the PHC string.
@@ -42,8 +54,9 @@ pub fn verify_password_secure(password: &str, hash: &str) -> Result<bool> {
     }
 }
 
-/// Derive a 256-bit key from the provided password using Argon2id and a supplied salt
-fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
+/// Legacy Argon2id key derivation. Retained ONLY to decrypt credentials stored
+/// before the HKDF migration; never used for new encryptions.
+fn derive_key_argon2(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     let mut key = [0u8; 32];
     Argon2::default()
         .hash_password_into(password.as_bytes(), salt, &mut key)
@@ -51,11 +64,33 @@ fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
+/// HKDF-SHA256 key derivation (current). The master key is already
+/// high-entropy, so a memory-hard KDF buys nothing here while making every
+/// encrypt/decrypt on the trade hot path needlessly expensive (a self-inflicted
+/// DoS vector). HKDF gives proper key separation per-record via the random salt
+/// at negligible cost.
+fn derive_key_hkdf(master_key: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    let hk = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), master_key.as_bytes());
+    let mut key = [0u8; 32];
+    hk.expand(HKDF_INFO, &mut key)
+        .map_err(|e| anyhow!("HKDF key derivation failed: {}", e))?;
+    Ok(key)
+}
+
+/// Derive the data key for a given envelope version. Unknown/absent versions
+/// fall back to Argon2id, matching how legacy records were written.
+fn derive_key_for_version(master_key: &str, salt: &[u8], version: Option<u8>) -> Result<[u8; 32]> {
+    match version {
+        Some(KDF_VERSION_HKDF) => derive_key_hkdf(master_key, salt),
+        _ => derive_key_argon2(master_key, salt),
+    }
+}
+
 /// Encrypt API keys and sensitive data using AES-256-GCM
 pub fn encrypt_api_key(api_key: &str, master_key: &str) -> Result<String> {
     let salt_bytes: [u8; 16] = rand::random();
     let salt_b64 = general_purpose::STANDARD.encode(salt_bytes);
-    let key_bytes = derive_key(master_key, &salt_bytes)?;
+    let key_bytes = derive_key_hkdf(master_key, &salt_bytes)?;
     let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
 
     let cipher = Aes256Gcm::new(key);
@@ -69,6 +104,7 @@ pub fn encrypt_api_key(api_key: &str, master_key: &str) -> Result<String> {
         ciphertext: general_purpose::STANDARD.encode(ciphertext),
         nonce: general_purpose::STANDARD.encode(nonce),
         salt: salt_b64,
+        version: Some(KDF_VERSION_HKDF),
     };
 
     let json = serde_json::to_string(&encrypted_data)?;
@@ -87,7 +123,7 @@ pub fn decrypt_api_key(encrypted_data: &str, master_key: &str) -> Result<String>
     let salt_bytes = general_purpose::STANDARD
         .decode(&encrypted.salt)
         .map_err(|e| anyhow!("Invalid salt encoding: {}", e))?;
-    let key_bytes = derive_key(master_key, &salt_bytes)?;
+    let key_bytes = derive_key_for_version(master_key, &salt_bytes, encrypted.version)?;
     let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
 
     let cipher = Aes256Gcm::new(key);
@@ -156,6 +192,39 @@ mod tests {
         let encrypted = encrypt_api_key(api_key, master_key).unwrap();
         let decrypted = decrypt_api_key(&encrypted, master_key).unwrap();
 
+        assert_eq!(api_key, decrypted);
+    }
+
+    #[test]
+    fn new_encryptions_use_hkdf_version() {
+        let blob = encrypt_api_key("k", "m").unwrap();
+        let json = String::from_utf8(general_purpose::STANDARD.decode(&blob).unwrap()).unwrap();
+        let parsed: EncryptedData = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.version, Some(KDF_VERSION_HKDF));
+    }
+
+    #[test]
+    fn legacy_argon2_envelope_still_decrypts() {
+        // Build an envelope EXACTLY as the pre-migration code did: Argon2id KDF
+        // and NO version field. This must still decrypt after the HKDF switch.
+        let api_key = "legacy_secret_key";
+        let master_key = "master_encryption_key";
+        let salt_bytes: [u8; 16] = rand::random();
+        let key_bytes = derive_key_argon2(master_key, &salt_bytes).unwrap();
+        let key = Key::<Aes256Gcm>::from_slice(&key_bytes);
+        let cipher = Aes256Gcm::new(key);
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let ciphertext = cipher.encrypt(&nonce, api_key.as_bytes()).unwrap();
+        // Legacy JSON: note the absence of a "version" field.
+        let legacy_json = format!(
+            r#"{{"ciphertext":"{}","nonce":"{}","salt":"{}"}}"#,
+            general_purpose::STANDARD.encode(&ciphertext),
+            general_purpose::STANDARD.encode(nonce),
+            general_purpose::STANDARD.encode(salt_bytes),
+        );
+        let legacy_blob = general_purpose::STANDARD.encode(legacy_json);
+
+        let decrypted = decrypt_api_key(&legacy_blob, master_key).unwrap();
         assert_eq!(api_key, decrypted);
     }
 }

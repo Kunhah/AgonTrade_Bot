@@ -325,15 +325,17 @@ pub struct CredentialRevealResponse {
     pub credential_id: Uuid,
     pub broker: String,
     pub label: String,
-    pub api_key: String,
-    pub secret_key: String,
-    pub passphrase: Option<String>,
     pub is_active: bool,
+    /// Stored secrets are write-only and are never returned by the API. To
+    /// change a key, rotate it (which re-enters the secret). Always `true`.
+    pub secrets_write_only: bool,
 }
 
-/// Returns the decrypted credential to its owner so the dashboard can
-/// pre-populate the edit form. The vault layer records the access in the
-/// audit trail; auth middleware ensures the caller owns the record.
+/// Returns credential METADATA only (broker, label, active state). Secrets are
+/// write-only: they are never decrypted or returned to a client. The previous
+/// behavior returned plaintext api_key/secret/passphrase to pre-fill an edit
+/// form, which put exchange secrets in client memory and on the wire on every
+/// view — the form now collects secrets fresh on rotation instead.
 pub async fn reveal_credential(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -343,12 +345,9 @@ pub async fn reveal_credential(
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let org_id = query.org_id;
 
-    // Authorize the org path. Without this, the vault queries below filter
-    // org-scoped credentials by org_id ALONE (user_id is ignored for the org
-    // table), so any authenticated user could pass an arbitrary org_id and
-    // read that org's DECRYPTED exchange secrets — a cross-tenant IDOR. The
-    // sibling create/rotate/revoke routes already gate on require_org_role;
-    // reveal returns plaintext secrets, so it requires Admin.
+    // Keep the org Admin gate as defense in depth even though no secrets are
+    // returned now — listing another org's credential metadata by passing an
+    // arbitrary org_id would still be a cross-tenant leak.
     if let Some(org_id) = org_id {
         require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
             .await
@@ -364,9 +363,6 @@ pub async fn reveal_credential(
     }
 
     let vault = VaultService::new();
-
-    // Pull metadata so we can return broker + label alongside the secrets,
-    // letting the form populate everything at once.
     let rows = vault
         .list_credentials(user_id, org_id)
         .await
@@ -384,35 +380,12 @@ pub async fn reveal_credential(
         .map(|(_, broker, label, is_active)| (broker, label, is_active))
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let secrets = vault
-        .load_credentials(user_id, org_id, credential_id, Some(user_id))
-        .await
-        .map_err(|err| {
-            warn!(
-                user = %user_id,
-                credential_id = %credential_id,
-                error = ?err,
-                "reveal_credential: load_credentials failed"
-            );
-            // Inactive credentials surface as 403 here so the UI can show a
-            // useful "rotate or recreate" hint instead of a generic 500.
-            StatusCode::FORBIDDEN
-        })?;
-
-    info!(
-        user = %user_id,
-        credential_id = %credential_id,
-        "reveal_credential: returned decrypted credential to owner"
-    );
-
     Ok(Json(CredentialRevealResponse {
         credential_id,
         broker,
         label,
-        api_key: secrets.api_key,
-        secret_key: secrets.secret_key,
-        passphrase: secrets.passphrase,
         is_active,
+        secrets_write_only: true,
     }))
 }
 

@@ -2654,6 +2654,63 @@ mod tests {
         }
     }
 
+    fn lot(qty: i64, cost: i64) -> CostBasisLot {
+        CostBasisLot {
+            remaining_quantity: Decimal::new(qty, 0),
+            remaining_cost: Decimal::new(cost, 0),
+        }
+    }
+
+    #[test]
+    fn cost_basis_consumes_single_lot() {
+        // One lot of 2 @ cost 200 (unit 100). Sell 1 → cost basis 100.
+        let mut lots = vec![lot(2, 200)];
+        let consumed = consume_cost_basis_lots(&mut lots, Decimal::new(1, 0)).unwrap();
+        assert_eq!(consumed, Decimal::new(100, 0));
+        assert_eq!(lots[0].remaining_quantity, Decimal::new(1, 0));
+        assert_eq!(lots[0].remaining_cost, Decimal::new(100, 0));
+    }
+
+    #[test]
+    fn cost_basis_is_fifo_across_lots() {
+        // Oldest lot first: 1 @ 100, then 1 @ 150. Selling 1 must consume the
+        // 100 lot (FIFO), not average and not the newer 150 lot.
+        let mut lots = vec![lot(1, 100), lot(1, 150)];
+        let consumed = consume_cost_basis_lots(&mut lots, Decimal::new(1, 0)).unwrap();
+        assert_eq!(consumed, Decimal::new(100, 0));
+        // First lot fully consumed; second intact.
+        assert_eq!(lots[0].remaining_quantity, Decimal::ZERO);
+        assert_eq!(lots[1].remaining_quantity, Decimal::new(1, 0));
+        assert_eq!(lots[1].remaining_cost, Decimal::new(150, 0));
+    }
+
+    #[test]
+    fn cost_basis_spans_multiple_lots_partially() {
+        // Sell 1.5 across a 1 @ 100 and a 2 @ 300 (unit 150) lot →
+        // 100 + 0.5*150 = 175.
+        let mut lots = vec![lot(1, 100), lot(2, 300)];
+        let consumed = consume_cost_basis_lots(&mut lots, Decimal::new(15, 1)).unwrap();
+        assert_eq!(consumed, Decimal::new(175, 0));
+        assert_eq!(lots[1].remaining_quantity, Decimal::new(15, 1));
+    }
+
+    #[test]
+    fn cost_basis_errors_when_selling_more_than_held() {
+        // Selling more than the open quantity must error, not silently
+        // under-report cost basis (which would inflate realized PnL).
+        let mut lots = vec![lot(1, 100)];
+        let result = consume_cost_basis_lots(&mut lots, Decimal::new(2, 0));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn cost_basis_zero_sell_is_noop() {
+        let mut lots = vec![lot(1, 100)];
+        let consumed = consume_cost_basis_lots(&mut lots, Decimal::ZERO).unwrap();
+        assert_eq!(consumed, Decimal::ZERO);
+        assert_eq!(lots[0].remaining_quantity, Decimal::new(1, 0));
+    }
+
     #[test]
     fn performance_fee_cost_matches_hwm_formula() {
         let pnl = Decimal::new(2500, 0); // 2500

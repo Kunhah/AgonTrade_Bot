@@ -27,7 +27,7 @@ struct PgLimitOrderRow {
 
 /// Limit order evaluator worker.
 /// Reacts to market events and only evaluates active orders for the event symbol.
-pub async fn run_limit_order_evaluator(_context: Arc<WorkerContext>) {
+pub async fn run_limit_order_evaluator(context: Arc<WorkerContext>) {
     tracing::info!("Limit order evaluator worker started");
 
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
@@ -61,7 +61,7 @@ pub async fn run_limit_order_evaluator(_context: Arc<WorkerContext>) {
                 Ok(events) => {
                     for event in events {
                         let stream_id = event.stream_id.clone();
-                        match process_market_event(&pg_pool, event_bus, event.envelope).await {
+                        match process_market_event(&context, &pg_pool, event_bus, event.envelope).await {
                             Ok(()) => {
                                 if let Err(err) = event_bus.ack(LIMIT_ORDER_GROUP, &stream_id).await
                                 {
@@ -107,6 +107,7 @@ fn limit_order_consumer_name() -> String {
 }
 
 async fn process_market_event(
+    context: &Arc<WorkerContext>,
     pg_pool: &PgPool,
     event_bus: &EventBus,
     envelope: EventEnvelope,
@@ -125,7 +126,7 @@ async fn process_market_event(
         .and_then(|kline| kline.get("close"))
         .and_then(parse_decimal_value)
         .ok_or_else(|| anyhow::anyhow!("market event missing close price"))?;
-    evaluate_limit_orders_for_symbol(pg_pool, event_bus, symbol, price).await
+    evaluate_limit_orders_for_symbol(context, pg_pool, event_bus, symbol, price).await
 }
 
 async fn evaluate_all_limit_orders(pg_pool: &PgPool) -> anyhow::Result<()> {
@@ -145,6 +146,7 @@ async fn evaluate_all_limit_orders(pg_pool: &PgPool) -> anyhow::Result<()> {
 }
 
 async fn evaluate_limit_orders_for_symbol(
+    context: &Arc<WorkerContext>,
     pg_pool: &PgPool,
     event_bus: &EventBus,
     symbol: &str,
@@ -183,6 +185,12 @@ async fn evaluate_limit_orders_for_symbol(
         .execute(pg_pool)
         .await?;
         if result.rows_affected() == 0 {
+            continue;
+        }
+        // Defensive multi-replica gate: the market-event stream already
+        // dedups via a consumer group, but gate the execution-request publish
+        // on the per-bot lease too so a future code path can't double-fire.
+        if !context.should_execute(order.bot_id).await {
             continue;
         }
         publish_limit_order_triggered(event_bus, &order, current_price).await;

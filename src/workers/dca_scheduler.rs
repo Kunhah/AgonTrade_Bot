@@ -106,6 +106,14 @@ async fn execute_due_dca_strategies(
             continue;
         }
 
+        // Multi-replica safety: only the lease-holding replica emits the
+        // execution request, so the same DCA buy isn't fired N times when
+        // scaled. (The downstream trade executor uses a consumer group, but the
+        // *publish* happens on every replica, so we gate here.)
+        if !context.should_execute(strategy.bot_id).await {
+            continue;
+        }
+
         let Some(event_bus) = event_bus else {
             tracing::warn!(
                 "DCA strategy {} is due but event bus is unavailable; skipping execution request",

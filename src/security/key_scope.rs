@@ -168,6 +168,84 @@ pub async fn bybit_withdrawal_scope(api_key: &str, secret_key: &str) -> Withdraw
     }
 }
 
+// ── OKX ──────────────────────────────────────────────────────────────────────
+
+fn hmac_sha256_base64(secret: &str, message: &str) -> String {
+    use base64::{engine::general_purpose, Engine as _};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(message.as_bytes());
+    general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+}
+
+/// Pure parser for OKX `GET /api/v5/account/config`. The API key's permissions
+/// are in `data[0].perm` as a comma-separated string (`read_only`, `trade`,
+/// `withdraw`). We only conclude on `code == "0"` with `perm` present.
+pub fn parse_okx_account_config(body: &serde_json::Value) -> WithdrawalScope {
+    if body.get("code").and_then(|v| v.as_str()) != Some("0") {
+        return WithdrawalScope::Unknown;
+    }
+    let Some(perm) = body.pointer("/data/0/perm").and_then(|v| v.as_str()) else {
+        return WithdrawalScope::Unknown;
+    };
+    let can_withdraw = perm
+        .split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("withdraw"));
+    if can_withdraw {
+        WithdrawalScope::Enabled
+    } else {
+        WithdrawalScope::Disabled
+    }
+}
+
+/// Query OKX `GET /api/v5/account/config` (HMAC-SHA256, base64 signature, ISO
+/// timestamp) and report whether the key can withdraw. OKX signing requires the
+/// API passphrase; without it we can't sign, so we return `Unknown`.
+pub async fn okx_withdrawal_scope(
+    api_key: &str,
+    secret_key: &str,
+    passphrase: &str,
+) -> WithdrawalScope {
+    let request_path = "/api/v5/account/config";
+    let timestamp = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    // OKX prehash = timestamp + method + requestPath + body (body empty for GET).
+    let prehash = format!("{timestamp}GET{request_path}");
+    let signature = hmac_sha256_base64(secret_key, &prehash);
+    let url = format!("https://www.okx.com{request_path}");
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+
+    let resp = match client
+        .get(&url)
+        .header("OK-ACCESS-KEY", api_key)
+        .header("OK-ACCESS-SIGN", signature)
+        .header("OK-ACCESS-TIMESTAMP", timestamp)
+        .header("OK-ACCESS-PASSPHRASE", passphrase)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    if !resp.status().is_success() {
+        return WithdrawalScope::Unknown;
+    }
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => parse_okx_account_config(&body),
+        Err(_) => WithdrawalScope::Unknown,
+    }
+}
+
 // ── Dispatch ─────────────────────────────────────────────────────────────────
 
 /// Dispatch the withdrawal-scope check by broker name. Returns
@@ -182,11 +260,16 @@ pub async fn bybit_withdrawal_scope(api_key: &str, secret_key: &str) -> Withdraw
 /// - Binance (spot/futures): IMPLEMENTED — `/sapi/v1/account/apiRestrictions`.
 /// - Bybit: IMPLEMENTED — `/v5/user/query-api`, withdrawal = `"Withdraw"` in the
 ///   `Wallet` permission list.
-/// - OKX / KuCoin / Coinbase Advanced / Kraken / MEXC / Bitget: no reliable,
-///   uniform "introspect this key's withdrawal permission" endpoint we've
-///   confirmed, so they stay `Unknown`. Operators who require positive
-///   verification can set `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we
-///   can't verify.
+/// - OKX: IMPLEMENTED — `/api/v5/account/config`, withdrawal = `"withdraw"` in
+///   the key's `perm` string. Requires the API passphrase to sign; without it we
+///   return `Unknown`.
+/// - Kraken: NOT POSSIBLE — Kraken exposes no endpoint that reports an API key's
+///   permission set, so it stays `Unknown` by necessity.
+/// - KuCoin / Coinbase Advanced / MEXC / Bitget: no reliable, uniform
+///   introspection endpoint confirmed yet, so they stay `Unknown`.
+///
+/// Operators who require positive verification can set
+/// `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we can't verify.
 ///
 /// When adding an exchange, implement (and unit-test) a `parse_*` function
 /// against the real permission-response shape for BOTH a trade-only AND a
@@ -196,13 +279,19 @@ pub async fn withdrawal_scope(
     broker: &str,
     api_key: &str,
     secret_key: &str,
-    _passphrase: Option<&str>,
+    passphrase: Option<&str>,
 ) -> WithdrawalScope {
     let broker = broker.trim().to_ascii_lowercase();
     if broker.starts_with("binance") {
         binance_withdrawal_scope(api_key, secret_key).await
     } else if broker.starts_with("bybit") {
         bybit_withdrawal_scope(api_key, secret_key).await
+    } else if broker.starts_with("okx") {
+        // OKX signing requires the passphrase; can't verify without it.
+        match passphrase.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(pass) => okx_withdrawal_scope(api_key, secret_key, pass).await,
+            None => WithdrawalScope::Unknown,
+        }
     } else {
         WithdrawalScope::Unknown
     }
@@ -276,5 +365,29 @@ mod tests {
         // retCode ok but no permissions object — don't guess "Disabled".
         let body = json!({ "retCode": 0, "result": { "id": "123" } });
         assert_eq!(parse_bybit_query_api(&body), WithdrawalScope::Unknown);
+    }
+
+    #[test]
+    fn okx_withdraw_enabled() {
+        let body = json!({ "code": "0", "data": [ { "perm": "read_only,trade,withdraw" } ] });
+        assert_eq!(parse_okx_account_config(&body), WithdrawalScope::Enabled);
+    }
+
+    #[test]
+    fn okx_trade_only_is_disabled() {
+        let body = json!({ "code": "0", "data": [ { "perm": "read_only,trade" } ] });
+        assert_eq!(parse_okx_account_config(&body), WithdrawalScope::Disabled);
+    }
+
+    #[test]
+    fn okx_error_code_is_unknown() {
+        let body = json!({ "code": "50111", "msg": "Invalid API Key", "data": [] });
+        assert_eq!(parse_okx_account_config(&body), WithdrawalScope::Unknown);
+    }
+
+    #[test]
+    fn okx_missing_perm_is_unknown() {
+        let body = json!({ "code": "0", "data": [ { "acctLv": "1" } ] });
+        assert_eq!(parse_okx_account_config(&body), WithdrawalScope::Unknown);
     }
 }

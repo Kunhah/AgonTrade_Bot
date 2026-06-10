@@ -399,6 +399,16 @@ async fn apply_plans(context: &Arc<WorkerContext>, sub: &ActiveSubRow, plans: &[
     let mut ok = 0i32;
     let mut failed = 0i32;
 
+    // Multi-replica safety: copy-mirror plans place real orders DIRECTLY (not
+    // through the consumer-group event path), so without a lease every replica
+    // would mirror the same plan. Only the lease holder for this subscription
+    // executes live plans; simulation is side-effect-free so it's left ungated.
+    // Keyed on sub_id since copy trading has no bot_id.
+    if !simulation && !context.should_execute(sub.sub_id).await {
+        tracing::debug!(sub = %sub.sub_id, "another replica holds the copy-mirror lease; skipping live apply");
+        return;
+    }
+
     // Build a live broker once if needed.
     let broker: Option<Arc<dyn Broker>> = if simulation {
         None

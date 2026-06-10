@@ -12,15 +12,23 @@ pub mod engine_heartbeat;
 pub mod options_manager;
 pub mod correlation_refresh;
 pub mod copy_leaderboard_ingestor;
+pub mod order_reconciliation;
+pub mod alerting;
 
 use std::sync::Arc;
 
 use crate::database::{CassandraClient, ValkeyClient, BotCacheValkey};
+use crate::utils::{InstanceManager, InstanceMembership};
 
 pub struct WorkerContext {
     pub cassandra: Arc<CassandraClient>,
     pub valkey: Arc<ValkeyClient>,
     pub bot_cache: Arc<BotCacheValkey>,
+    /// Shared per-replica execution-lease membership. Built ONCE here so every
+    /// worker in this process agrees on this replica's instance id; workers that
+    /// place orders gate on `acquire_execution_lease(bot_id)` so only one
+    /// replica fires for a given bot. See `should_execute`.
+    pub membership: InstanceMembership,
 }
 
 impl WorkerContext {
@@ -29,10 +37,36 @@ impl WorkerContext {
         valkey: Arc<ValkeyClient>,
         bot_cache: Arc<BotCacheValkey>,
     ) -> Self {
+        let instance_id = InstanceManager::new()
+            .map(|m| m.get_instance_id().to_string())
+            .unwrap_or_else(|_| "worker-instance".to_string());
+        let membership = InstanceMembership::new(valkey.clone(), instance_id);
         Self {
             cassandra,
             valkey,
             bot_cache,
+            membership,
+        }
+    }
+
+    /// At-most-one-replica gate for placing an order for `bot_id`. Mirrors the
+    /// trading engine's lease gate. Fails open on a Valkey error (we'd rather
+    /// risk a rare duplicate during a cache outage than silently halt all
+    /// scheduled orders) unless `EXECUTION_LEASE_STRICT` is set.
+    pub async fn should_execute(&self, bot_id: uuid::Uuid) -> bool {
+        match self
+            .membership
+            .acquire_execution_lease(&bot_id, 45)
+            .await
+        {
+            Ok(held) => held,
+            Err(err) => {
+                let strict = std::env::var("EXECUTION_LEASE_STRICT")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                tracing::warn!(%bot_id, error = %err, strict, "worker lease check failed");
+                !strict
+            }
         }
     }
 }
@@ -121,6 +155,21 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let copy_ingest_context = context.clone();
     tokio::spawn(async move {
         copy_leaderboard_ingestor::run_copy_leaderboard_ingestor(copy_ingest_context).await;
+    });
+
+    // Spawn order reconciliation — re-queries the venue for any in-flight order
+    // whose local settle/record never completed (crash/restart) so a real fill
+    // is never silently lost.
+    let reconciliation_context = context.clone();
+    tokio::spawn(async move {
+        order_reconciliation::run_order_reconciliation(reconciliation_context).await;
+    });
+
+    // Spawn alerting — watches for consecutive fill failures and engine
+    // downtime and pushes an alert to ALERT_WEBHOOK_URL (no-op if unset).
+    let alerting_context = context.clone();
+    tokio::spawn(async move {
+        alerting::run_alerting(alerting_context).await;
     });
 
     tracing::info!("All background workers started");

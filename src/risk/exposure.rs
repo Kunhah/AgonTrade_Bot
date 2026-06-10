@@ -195,3 +195,148 @@ pub async fn check_correlation_adjusted_exposure(
     }
     Ok(RiskDecision::Allow)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brokers::traits::{
+        AccountBalance, Broker, BrokerType, Kline, MarketData, OrderRequest, OrderResponse,
+        Position, WebSocketSignal,
+    };
+    use async_trait::async_trait;
+    use tokio::sync::broadcast;
+
+    type BrokerErr = Box<dyn std::error::Error + Send + Sync>;
+
+    struct PositionsBroker {
+        positions: Vec<Position>,
+    }
+
+    fn pos(symbol: &str, size: i64, mark: i64) -> Position {
+        Position {
+            symbol: symbol.to_string(),
+            side: OrderSide::Buy,
+            size: Decimal::new(size, 0),
+            entry_price: Decimal::new(mark, 0),
+            mark_price: Decimal::new(mark, 0),
+            unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+        }
+    }
+
+    #[async_trait]
+    impl Broker for PositionsBroker {
+        fn get_type(&self) -> BrokerType {
+            BrokerType::BinanceFutures
+        }
+        async fn get_symbols(&self) -> Result<Vec<String>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_market_data(&self, _symbol: &str) -> Result<MarketData, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn place_order(&self, _order: OrderRequest) -> Result<OrderResponse, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_order(&self, _symbol: &str, _order_id: &str) -> Result<OrderResponse, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_balances(&self) -> Result<Vec<AccountBalance>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_positions(&self) -> Result<Vec<Position>, BrokerErr> {
+            Ok(self.positions.clone())
+        }
+        async fn set_leverage(&self, _symbol: &str, _leverage: u32) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+        async fn get_klines(
+            &self,
+            _symbol: &str,
+            _interval: &str,
+            _limit: Option<u32>,
+        ) -> Result<Vec<Kline>, BrokerErr> {
+            Err("unused".into())
+        }
+        async fn start_kline_websocket(
+            &self,
+            _symbol: &str,
+            _timeframe: &str,
+            _bot_id: uuid::Uuid,
+            _signal_sender: broadcast::Sender<WebSocketSignal>,
+        ) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+        async fn stop_kline_websocket(&self, _bot_id: uuid::Uuid) -> Result<(), BrokerErr> {
+            Err("unused".into())
+        }
+    }
+
+    fn broker_with(positions: Vec<Position>) -> Arc<dyn Broker> {
+        Arc::new(PositionsBroker { positions })
+    }
+
+    #[tokio::test]
+    async fn no_caps_allows_without_breaching() {
+        // Even with large existing exposure, no caps configured → Allow.
+        let broker = broker_with(vec![pos("ETHUSDT", 100, 10_000)]);
+        let out = check_aggregate_exposure(&broker, "ETHUSDT", Decimal::new(1_000_000, 0), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(out.decision, RiskDecision::Allow));
+    }
+
+    #[tokio::test]
+    async fn within_aggregate_cap_allows() {
+        // Existing 30k + new 10k = 40k < 50k cap.
+        let broker = broker_with(vec![pos("ETHUSDT", 3, 10_000)]);
+        let out = check_aggregate_exposure(
+            &broker,
+            "BTCUSDT",
+            Decimal::new(10_000, 0),
+            Some(Decimal::new(50_000, 0)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.current_aggregate, Decimal::new(30_000, 0));
+        assert_eq!(out.projected_aggregate, Decimal::new(40_000, 0));
+        assert!(matches!(out.decision, RiskDecision::Allow));
+    }
+
+    #[tokio::test]
+    async fn over_aggregate_cap_denies() {
+        // Existing 30k + new 30k = 60k > 50k cap → Deny.
+        let broker = broker_with(vec![pos("ETHUSDT", 3, 10_000)]);
+        let out = check_aggregate_exposure(
+            &broker,
+            "BTCUSDT",
+            Decimal::new(30_000, 0),
+            Some(Decimal::new(50_000, 0)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out.decision, RiskDecision::Deny { .. }));
+    }
+
+    #[tokio::test]
+    async fn over_symbol_cap_denies_even_when_aggregate_ok() {
+        // Single-symbol cap catches concentration the aggregate cap would miss.
+        let broker = broker_with(vec![pos("BTCUSDT", 2, 10_000)]);
+        let out = check_aggregate_exposure(
+            &broker,
+            "BTCUSDT",
+            Decimal::new(15_000, 0),
+            Some(Decimal::new(1_000_000, 0)),
+            Some(Decimal::new(30_000, 0)),
+        )
+        .await
+        .unwrap();
+        // current symbol 20k + 15k = 35k > 30k symbol cap.
+        assert!(matches!(out.decision, RiskDecision::Deny { .. }));
+    }
+}

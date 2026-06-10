@@ -827,6 +827,37 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    // In-flight order ledger: a row is written the instant a live order is
+    // accepted by the venue (status='pending') and resolved once the fill is
+    // confirmed and recorded. Any row left 'pending' past its grace window is a
+    // crash/restart casualty — the reconciliation worker re-queries the venue
+    // to determine the true outcome so a real fill is never silently lost.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS pending_orders (
+            id UUID PRIMARY KEY,
+            user_id UUID NOT NULL,
+            org_id UUID,
+            bot_id UUID NOT NULL,
+            broker_type TEXT NOT NULL,
+            venue_symbol TEXT NOT NULL,
+            venue_order_id TEXT NOT NULL,
+            side TEXT NOT NULL,
+            quantity NUMERIC NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_checked_at TIMESTAMPTZ,
+            resolved_at TIMESTAMPTZ
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_pending_orders_open ON pending_orders(created_at) WHERE status = 'pending'")
+        .execute(pool)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS credential_vault (

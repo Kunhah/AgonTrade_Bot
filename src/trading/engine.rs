@@ -62,6 +62,18 @@ use crate::event_bus::EventBus;
 
 const RECONCILE_INTERVAL_SECS: u64 = 300;
 
+/// TTL of the per-bot Valkey execution lease. Must comfortably exceed the
+/// recheck interval so an actively-trading owner never lets its own lease
+/// lapse, yet stay short enough that a crashed instance's leases free up
+/// quickly for the survivor to claim.
+const EXECUTION_LEASE_TTL_SECS: u64 = 45;
+
+/// How often (per bot) we re-confirm the execution lease against Valkey. A
+/// confirmation is cached locally for this long so a high-frequency kline
+/// stream issues at most one lease EVAL per bot per interval, keeping Valkey
+/// load flat regardless of tick rate.
+const EXECUTION_LEASE_RECHECK_SECS: u64 = 10;
+
 // Broker instance identifier
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 pub struct BrokerInstanceKey {
@@ -160,6 +172,11 @@ pub struct TradingEngine {
     /// IndicatorConfig swaps and trade-vs-cash gating. Bots without an
     /// enabled regime filter never get an entry here.
     pub regime_states: Arc<dashmap::DashMap<Uuid, crate::regime::RegimeRuntimeState>>,
+    /// Local cache of when this instance last confirmed its Valkey execution
+    /// lease for a bot. Bounds lease checks to one EVAL per bot per
+    /// `EXECUTION_LEASE_RECHECK_SECS` even under fast kline streams. See
+    /// `may_execute`.
+    pub execution_lease_checked: Arc<dashmap::DashMap<Uuid, std::time::Instant>>,
 }
 
 impl TradingEngine {
@@ -206,6 +223,7 @@ impl TradingEngine {
             bot_cache,
             event_bus,
             regime_states: Arc::new(dashmap::DashMap::new()),
+            execution_lease_checked: Arc::new(dashmap::DashMap::new()),
         })
     }
 
@@ -730,6 +748,14 @@ impl TradingEngine {
         // active regime / streak.
         self.regime_states.remove(&bot_id);
 
+        // Release the execution lease so the bot's new owner can start trading
+        // immediately rather than waiting for the TTL to lapse. Best-effort:
+        // if Valkey is unreachable the lease simply expires on its own.
+        self.execution_lease_checked.remove(&bot_id);
+        if let Err(err) = self.membership.release_execution_lease(&bot_id).await {
+            tracing::warn!(%bot_id, error = %err, "remove_bot_internal: failed to release execution lease (will expire via TTL)");
+        }
+
         tracing::info!(%bot_id, "remove_bot_internal: bot removed");
         Ok(())
     }
@@ -1068,7 +1094,88 @@ impl TradingEngine {
         Some(active)
     }
 
+    /// At-most-one-executor gate for `bot_id`. Returns true if this instance
+    /// currently holds the Valkey execution lease and may place orders.
+    ///
+    /// HRW ownership decides which instance *runs* a bot, but during a
+    /// membership change two instances can transiently both have it in
+    /// `active_bots`; the lease guarantees only one of them trades. Results are
+    /// cached locally for `EXECUTION_LEASE_RECHECK_SECS` to keep Valkey load
+    /// flat under fast streams.
+    ///
+    /// On a Valkey error we cannot prove sole ownership. Default is fail-open —
+    /// we only reach here because reconcile believes this instance owns the bot,
+    /// and halting all trading on a transient cache blip is worse than the rare
+    /// tail of a Valkey outage coinciding with a rebalance. Operators who prefer
+    /// to halt trading instead can set `EXECUTION_LEASE_STRICT=true`.
+    /// Release every execution lease this instance currently holds. Called on
+    /// graceful shutdown so a redeploy fails over to the surviving replica
+    /// immediately rather than waiting out the lease TTL.
+    pub async fn release_all_leases(&self) {
+        let bot_ids: Vec<Uuid> = self
+            .execution_lease_checked
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        let count = bot_ids.len();
+        for bot_id in bot_ids {
+            let _ = self.membership.release_execution_lease(&bot_id).await;
+        }
+        self.execution_lease_checked.clear();
+        if count > 0 {
+            tracing::info!(count, "released execution leases on shutdown");
+        }
+    }
+
+    async fn may_execute(&self, bot_id: Uuid) -> bool {
+        if let Some(last) = self.execution_lease_checked.get(&bot_id) {
+            if last.elapsed().as_secs() < EXECUTION_LEASE_RECHECK_SECS {
+                return true;
+            }
+        }
+        match self
+            .membership
+            .acquire_execution_lease(&bot_id, EXECUTION_LEASE_TTL_SECS)
+            .await
+        {
+            Ok(true) => {
+                self.execution_lease_checked
+                    .insert(bot_id, std::time::Instant::now());
+                true
+            }
+            Ok(false) => {
+                self.execution_lease_checked.remove(&bot_id);
+                tracing::debug!(
+                    %bot_id,
+                    instance = %self.instance_manager.get_instance_id(),
+                    "may_execute: another instance holds the execution lease — skipping"
+                );
+                false
+            }
+            Err(err) => {
+                let strict = std::env::var("EXECUTION_LEASE_STRICT")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                tracing::warn!(
+                    %bot_id,
+                    error = %err,
+                    strict,
+                    "may_execute: execution-lease check failed"
+                );
+                !strict
+            }
+        }
+    }
+
     async fn process_signal_for_bot(&self, bot_id: Uuid, signal: &WebSocketSignal) -> Result<()> {
+        // Distributed safety gate: only the lease-holding instance processes
+        // signals (and therefore places trades) for this bot. Prevents
+        // duplicate execution when 2+ replicas transiently share a bot during a
+        // membership rebalance. Checked before any work so non-owners exit fast.
+        if !self.may_execute(bot_id).await {
+            return Ok(());
+        }
+
         let mut bot = {
             let active_bots = self.active_bots.read().await;
             match active_bots.get(&bot_id) {
@@ -1986,6 +2093,7 @@ impl Clone for TradingEngine {
             bot_cache: self.bot_cache.clone(),
             event_bus: self.event_bus.clone(),
             regime_states: Arc::clone(&self.regime_states),
+            execution_lease_checked: Arc::clone(&self.execution_lease_checked),
         }
     }
 }

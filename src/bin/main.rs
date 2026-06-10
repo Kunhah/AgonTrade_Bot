@@ -31,10 +31,38 @@ use crate::{
 async fn main() -> Result<()> {
     // Initialize tracing
     fmt::init();
-    
+
     // Load environment variables
     dotenv().ok();
-    
+
+    // Error tracking. Held for the lifetime of main so the panic integration
+    // (which captures spawned-worker crashes) and the background transport stay
+    // alive. No-op when SENTRY_DSN is unset.
+    let _sentry_guard = match env::var("SENTRY_DSN").ok().filter(|v| !v.trim().is_empty()) {
+        Some(dsn) => {
+            let environment = env::var("SENTRY_ENVIRONMENT").unwrap_or_else(|_| "production".to_string());
+            let traces_sample_rate: f32 = env::var("SENTRY_TRACES_SAMPLE_RATE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+            let guard = sentry::init((
+                dsn,
+                sentry::ClientOptions {
+                    release: sentry::release_name!(),
+                    environment: Some(environment.into()),
+                    traces_sample_rate,
+                    ..Default::default()
+                },
+            ));
+            info!("🛡️ Sentry error tracking initialized");
+            Some(guard)
+        }
+        None => {
+            info!("Sentry disabled (SENTRY_DSN unset)");
+            None
+        }
+    };
+
     info!("🚀 Starting EpochalQuant Trading Bot Platform - Trading bots for a new era");
 
     // Optional migrations-only mode for CI/deployment jobs
@@ -294,8 +322,41 @@ async fn main() -> Result<()> {
     println!("   gRPC: http://0.0.0.0:{}", grpc_port);
     println!();
 
-    // Start the server
-    axum::serve(listener, app).await?;
+    // Start the server with graceful shutdown: on SIGTERM/Ctrl-C, release this
+    // instance's execution leases so a redeploy fails over to the surviving
+    // replica immediately instead of waiting out the lease TTL, then let axum
+    // drain in-flight requests before exiting.
+    let shutdown_engine = trading_engine.clone();
+    let shutdown = async move {
+        #[cfg(unix)]
+        {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(sig) => sig,
+                    Err(err) => {
+                        error!("failed to install SIGTERM handler: {err}");
+                        // Fall back to Ctrl-C only.
+                        let _ = tokio::signal::ctrl_c().await;
+                        shutdown_engine.release_all_leases().await;
+                        return;
+                    }
+                };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        info!("🛑 Shutdown signal received — releasing execution leases and draining");
+        shutdown_engine.release_all_leases().await;
+    };
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
 
     Ok(())
 }

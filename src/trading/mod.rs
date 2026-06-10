@@ -4,6 +4,7 @@ pub mod engine;
 pub mod market_data;
 pub mod bot_distributor;
 pub mod execution;
+pub mod order_errors;
 pub mod trade_recording;
 pub mod grid;
 pub mod funding_yield;

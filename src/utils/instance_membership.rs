@@ -10,6 +10,28 @@ use crate::database::ValkeyClient;
 const LIVE_INSTANCES_KEY: &str = "instances:live";
 const DEFAULT_HEARTBEAT_SECS: u64 = 3;
 const DEFAULT_STALE_AFTER_MS: i64 = 10_000;
+const LEASE_KEY_PREFIX: &str = "bot:exec-lease:";
+
+/// Acquire the lease if it is free or already held by us, and (re)set its TTL.
+/// Atomic compare-and-set so two instances racing for a just-expired lease
+/// can't both win. Returns 1 if we now hold it, 0 if another instance does.
+const ACQUIRE_LEASE_LUA: &str = r#"
+local holder = redis.call('GET', KEYS[1])
+if holder == false or holder == ARGV[1] then
+  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+  return 1
+end
+return 0
+"#;
+
+/// Release the lease only if we still hold it — never stomp another instance
+/// that legitimately took over after our TTL lapsed.
+const RELEASE_LEASE_LUA: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"#;
 
 #[derive(Clone)]
 pub struct InstanceMembership {
@@ -70,6 +92,48 @@ impl InstanceMembership {
             .query_async(&mut *conn)
             .await?;
         Ok(members)
+    }
+
+    fn lease_key(bot_id: &Uuid) -> String {
+        format!("{LEASE_KEY_PREFIX}{bot_id}")
+    }
+
+    /// Try to acquire or renew this instance's exclusive execution lease for
+    /// `bot_id`, with a fresh `ttl_secs` TTL. Returns `Ok(true)` if we hold the
+    /// lease (and may place orders for the bot), `Ok(false)` if another live
+    /// instance currently holds it.
+    ///
+    /// HRW ownership (`owns_bot` / `reconcile`) decides which instance *runs* a
+    /// bot, but membership changes open a window — up to one reconcile interval
+    /// — where two instances can both have the bot in their in-memory
+    /// `active_bots`. This lease is the hard, atomic guarantee that only one of
+    /// them actually executes trades during that window.
+    pub async fn acquire_execution_lease(&self, bot_id: &Uuid, ttl_secs: u64) -> Result<bool> {
+        let mut conn = self.valkey.get_conn().await?;
+        let held: i64 = redis::cmd("EVAL")
+            .arg(ACQUIRE_LEASE_LUA)
+            .arg(1)
+            .arg(Self::lease_key(bot_id))
+            .arg(&self.instance_id)
+            .arg(ttl_secs)
+            .query_async(&mut *conn)
+            .await?;
+        Ok(held == 1)
+    }
+
+    /// Release our execution lease for `bot_id` (no-op if we no longer hold it).
+    /// Called when this instance drops a bot during reconcile so the new owner
+    /// can take over immediately instead of waiting for the TTL to lapse.
+    pub async fn release_execution_lease(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let _: i64 = redis::cmd("EVAL")
+            .arg(RELEASE_LEASE_LUA)
+            .arg(1)
+            .arg(Self::lease_key(bot_id))
+            .arg(&self.instance_id)
+            .query_async(&mut *conn)
+            .await?;
+        Ok(())
     }
 
     pub fn start_heartbeat_task(&self) {
