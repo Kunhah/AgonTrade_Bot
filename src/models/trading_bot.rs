@@ -197,6 +197,11 @@ pub struct IndicatorConfig {
 #[serde(default)]
 pub struct MlConfig {
     pub enabled: bool,
+    /// What the model predicts: `"direction"` (signed next-`horizon` return —
+    /// the legacy default) or `"volatility"` (forward realized vol over the next
+    /// `horizon` bars). Volatility is the empirically learnable target; direction
+    /// is near-unpredictable from price features. `None` ⇒ `"direction"`.
+    pub target: Option<String>,
     pub feature_keys: Vec<String>,
     pub data_timeframe: Option<String>,
     pub data_dir: Option<String>,
@@ -234,6 +239,7 @@ impl Default for MlConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            target: None,
             feature_keys: Vec::new(),
             data_timeframe: None,
             data_dir: None,

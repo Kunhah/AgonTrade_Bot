@@ -768,6 +768,9 @@ pub fn run_regime_filtered_backtest_from_config(
     // Project the meta report onto BacktestReport so callers see a
     // familiar shape. Sharpe is left as None — we don't thread a full
     // equity curve yet, so an honest Sharpe isn't available here.
+    let buy_hold_return_pct = crate::research::buy_hold_return_pct_for_klines(klines);
+    let buy_hold_final_balance = meta.initial_balance * (1.0 + buy_hold_return_pct / 100.0);
+    let alpha_vs_hold_pct = meta.return_pct - buy_hold_return_pct;
     Ok(crate::research::BacktestReport {
         symbol: meta.symbol,
         timeframe: meta.timeframe,
@@ -783,6 +786,9 @@ pub fn run_regime_filtered_backtest_from_config(
         profit_loss: meta.final_balance - meta.initial_balance,
         max_drawdown: meta.max_drawdown,
         sharpe_ratio: None,
+        buy_hold_return_pct,
+        buy_hold_final_balance,
+        alpha_vs_hold_pct,
         slippage_paid: 0.0,
         funding_paid: 0.0,
         stop_loss_hits: 0,

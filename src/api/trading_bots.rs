@@ -772,8 +772,11 @@ pub async fn train_ml_model(
     let bot_clone = bot.clone();
     let indicator_cfg_clone = indicator_cfg.clone();
     let ml_config_clone = ml_config.clone();
-    let model = tokio::task::spawn_blocking(move || {
-        ml::train_model_for_bot(&bot_clone, &indicator_cfg_clone, &ml_config_clone)
+    // One call: fit the deployable model AND walk-forward validate it, so the
+    // response carries an honest verdict the user can act on (no deploying a
+    // coin flip).
+    let (model, validation) = tokio::task::spawn_blocking(move || {
+        ml::train_and_validate_for_bot(&bot_clone, &indicator_cfg_clone, &ml_config_clone, 5)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -797,11 +800,16 @@ pub async fn train_ml_model(
     Ok(Json(serde_json::json!({
         "success": true,
         "bot_id": bot_id,
+        "target": ml_config.target.clone().unwrap_or_else(|| "direction".to_string()),
         "model_type": snapshot.kind.map(|k| k.name()).unwrap_or("linear"),
         "train_metrics": snapshot.train_metrics,
         "feature_importance": snapshot.feature_importance,
         "feature_keys": snapshot.feature_keys,
         "prediction_threshold": snapshot.prediction_threshold,
+        // Honest, plain-language out-of-sample validation. `validation.verdict`
+        // is "learnable" | "weak" | "no_edge"; `validation.deployable` gates
+        // whether the UI should let the user turn this model on.
+        "validation": validation,
     })))
 }
 

@@ -197,13 +197,29 @@ pub fn run_portfolio_backtest_on_klines(
 
     let bars_per_year = crate::research::bars_per_year_for_timeframe(&request.timeframe);
 
+    let return_pct = ((final_balance / request.initial_balance) - 1.0) * 100.0;
+    // Portfolio buy-and-hold baseline = equal-weight hold of every symbol over
+    // the same window. Average of each symbol's first→last close return.
+    let buy_hold_return_pct = if request.symbol_klines.is_empty() {
+        0.0
+    } else {
+        let sum: f64 = request
+            .symbol_klines
+            .values()
+            .map(|kl| crate::research::buy_hold_return_pct_for_klines(kl))
+            .sum();
+        sum / request.symbol_klines.len() as f64
+    };
+    let buy_hold_final_balance = request.initial_balance * (1.0 + buy_hold_return_pct / 100.0);
+    let alpha_vs_hold_pct = return_pct - buy_hold_return_pct;
+
     Ok(BacktestReport {
         symbol: symbol_label,
         timeframe: request.timeframe,
         candles: n_bars,
         initial_balance: request.initial_balance,
         final_balance,
-        return_pct: ((final_balance / request.initial_balance) - 1.0) * 100.0,
+        return_pct,
         total_trades,
         round_trips: total_trades / 2,
         winning_trades,
@@ -212,6 +228,9 @@ pub fn run_portfolio_backtest_on_klines(
         profit_loss,
         max_drawdown,
         sharpe_ratio,
+        buy_hold_return_pct,
+        buy_hold_final_balance,
+        alpha_vs_hold_pct,
         slippage_paid: 0.0,
         funding_paid: 0.0,
         stop_loss_hits: 0,

@@ -34,30 +34,35 @@ fn main() -> Result<()> {
     println!("symbol: {} | timeframe: {} | segments: {}", report.symbol, report.timeframe, report.n_segments);
     println!();
     println!(
-        "{:>4} {:>14} {:>10} {:>10} {:>10} {:>10} {:>10}",
-        "seg", "candles", "return %", "max DD %", "sharpe", "trades", "win %"
+        "{:>4} {:>21} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "seg", "window", "return %", "B&H %", "alpha %", "max DD %", "sharpe", "trades"
     );
-    println!("{}", "-".repeat(78));
+    println!("{}", "-".repeat(98));
     for s in &report.segments {
         let sh = s
             .sharpe_ratio
             .map(|v| format!("{:>10.2}", v))
             .unwrap_or_else(|| "         —".to_string());
+        let window = format!("{}→{}", s.start_date, s.end_date);
         println!(
-            "{:>4} {:>14} {:>10.2} {:>10.2} {} {:>10} {:>10.2}",
+            "{:>4} {:>21} {:>+10.2} {:>+10.2} {:>+10.2} {:>10.2} {} {:>10}",
             s.segment_index + 1,
-            s.candles,
+            window,
             s.return_pct,
+            s.buy_hold_return_pct,
+            s.alpha_vs_hold_pct,
             s.max_drawdown,
             sh,
             s.total_trades,
-            s.win_rate * 100.0,
         );
     }
     println!();
     println!("Aggregate");
     println!("---------");
     println!("positive periods:    {}/{} ({:.1}%)", report.positive_periods, report.total_periods, report.positive_pct);
+    println!("beat buy & hold:     {}/{}", report.segments_beating_hold, report.total_periods);
+    println!("mean buy & hold %:   {:+.2}", report.mean_buy_hold_return_pct);
+    println!("mean alpha %:        {:+.2}", report.mean_alpha_pct);
     println!("mean return %:       {:+.2}", report.mean_return_pct);
     println!("std return %:        {:.2}", report.std_return_pct);
     println!("worst segment %:     {:+.2}", report.worst_return_pct);

@@ -612,49 +612,13 @@ pub fn train_model_for_bot(
         return Err(anyhow!("Not enough past data to train ML model"));
     }
 
-    // Build the chronological feature/label tensor. Samples are ordered oldest
-    // → newest so walk-forward CV and the final train/val split can simply
-    // slice contiguous prefixes.
-    let mut calculator = TechnicalIndicatorCalculator::default();
-    let mut features: Vec<Vec<f64>> = Vec::new();
-    let mut labels: Vec<f64> = Vec::new();
-
-    // The loop stops `horizon` bars before the end because each label needs a
-    // future bar to compute the realised return from.
-    for idx in 0..candles.len() - horizon {
-        let candle = &candles[idx];
-        // Feed this bar into the running indicator calculator. The indicators
-        // are stateful (EMAs, RSI, etc. depend on history), so we have to
-        // walk forward in order.
-        calculator.add_price_data(
-            candle.open,
-            candle.close,
-            candle.volume,
-            candle.high,
-            candle.low,
-        );
-
-        // Look `horizon` bars into the future to compute the label.
-        let future = &candles[idx + horizon];
-        let label = future_return(candle.close, future.close, label_clip);
-        // Snapshot the indicators *as of this bar* — these are exactly what
-        // the live model would see at this point in time.
-        let sample = extract_features(
-            &mut calculator,
-            candle.close,
-            bot,
-            indicator_cfg,
-            &feature_keys,
-        );
-
-        // Both have to be valid for the row to count. Early bars often miss
-        // features (e.g. a 14-period RSI needs 14 bars of history) and get
-        // dropped here.
-        if let (Some(label), Some(sample)) = (label, sample) {
-            features.push(sample);
-            labels.push(label);
-        }
-    }
+    // Build the chronological feature/label tensor for the configured target
+    // (direction vs volatility). Samples are ordered oldest → newest so
+    // walk-forward CV and the final train/val split can slice contiguous
+    // prefixes.
+    let target = ml_target_of(ml_config);
+    let (features, labels, _idx) =
+        build_dataset_for_target(&candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
 
     if features.len() < min_samples {
         return Err(anyhow!(
@@ -665,6 +629,47 @@ pub fn train_model_for_bot(
     }
 
     train_model_from_dataset(features, labels, feature_keys, ml_config)
+}
+
+/// One-call **train + honest validate**: loads the bot's data once, fits the
+/// deployable model on all of it, and runs walk-forward validation so the caller
+/// gets both the model AND a plain-language verdict on whether it has any edge.
+/// This is the function the API uses so a user can't deploy an unvalidated model.
+pub fn train_and_validate_for_bot(
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    ml_config: &MlConfig,
+    folds: usize,
+) -> Result<(MlModel, MlValidationReport)> {
+    if !ml_config.enabled {
+        return Err(anyhow!("ML config is disabled"));
+    }
+    let feature_keys = effective_feature_keys(ml_config);
+    validate_feature_keys(&feature_keys)?;
+    let timeframe = ml_config.data_timeframe.as_deref().unwrap_or(&bot.timeframe);
+    let data_dir = ml_config.data_dir.as_deref().unwrap_or("past_data");
+    let horizon = ml_config.horizon.unwrap_or(1).max(1);
+    let min_samples = ml_config.min_samples.unwrap_or(200);
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    let target = ml_target_of(ml_config);
+
+    let candles = load_candles(data_dir, timeframe, &bot.symbol)?;
+    if candles.len() <= horizon {
+        return Err(anyhow!("Not enough past data to train ML model"));
+    }
+
+    let (features, labels, _idx) =
+        build_dataset_for_target(&candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
+    if features.len() < min_samples {
+        return Err(anyhow!(
+            "Insufficient ML samples (got {}, need {})",
+            features.len(),
+            min_samples
+        ));
+    }
+    let model = train_model_from_dataset(features, labels, feature_keys, ml_config)?;
+    let report = walk_forward_validate_ml(bot, indicator_cfg, ml_config, &candles, folds)?;
+    Ok((model, report))
 }
 
 /// Walk a candle slice in time order and extract `(features, labels)` using
@@ -687,6 +692,105 @@ pub fn build_dataset_from_candles(
     (features, labels)
 }
 
+/// What the model is trained to predict. `Direction` = the signed return
+/// `horizon` bars ahead (near-unpredictable from price features — validated to be
+/// a coin flip). `Volatility` = the forward *realized* volatility over the next
+/// `horizon` bars (RMS of the per-bar returns) — the empirically learnable target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MlTarget {
+    Direction,
+    Volatility,
+}
+
+impl MlTarget {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "volatility" | "vol" | "realized_vol" => MlTarget::Volatility,
+            _ => MlTarget::Direction,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            MlTarget::Direction => "direction",
+            MlTarget::Volatility => "volatility",
+        }
+    }
+}
+
+/// Resolve the training target from the config (defaults to `Direction`).
+pub fn ml_target_of(ml_config: &MlConfig) -> MlTarget {
+    ml_config
+        .target
+        .as_deref()
+        .map(MlTarget::parse)
+        .unwrap_or(MlTarget::Direction)
+}
+
+/// The label for sample `idx`, per target. Direction = clipped forward return;
+/// Volatility = RMS of the next `horizon` one-bar returns (forward realized vol).
+fn label_for_target(
+    candles: &[MlCandleInput],
+    idx: usize,
+    horizon: usize,
+    label_clip: f64,
+    target: MlTarget,
+) -> Option<f64> {
+    match target {
+        MlTarget::Direction => future_return(candles[idx].close, candles[idx + horizon].close, label_clip),
+        MlTarget::Volatility => {
+            let mut sumsq = 0.0;
+            let mut n = 0usize;
+            for j in (idx + 1)..=(idx + horizon) {
+                let p0 = candles[j - 1].close.to_f64()?;
+                let p1 = candles[j].close.to_f64()?;
+                if p0 > 0.0 {
+                    let r = p1 / p0 - 1.0;
+                    sumsq += r * r;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                None
+            } else {
+                Some((sumsq / n as f64).sqrt())
+            }
+        }
+    }
+}
+
+/// Target-aware version of [`build_dataset_from_candles_indexed`]. The feature
+/// pipeline is identical; only the label changes with `target`.
+pub fn build_dataset_for_target(
+    candles: &[MlCandleInput],
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    feature_keys: &[String],
+    horizon: usize,
+    label_clip: f64,
+    target: MlTarget,
+) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
+    let horizon = horizon.max(1);
+    if candles.len() <= horizon {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut calculator = TechnicalIndicatorCalculator::default();
+    let mut features: Vec<Vec<f64>> = Vec::new();
+    let mut labels: Vec<f64> = Vec::new();
+    let mut kept_idx: Vec<usize> = Vec::new();
+    for idx in 0..candles.len() - horizon {
+        let candle = &candles[idx];
+        calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
+        let label = label_for_target(candles, idx, horizon, label_clip, target);
+        let sample = extract_features(&mut calculator, candle.close, bot, indicator_cfg, feature_keys);
+        if let (Some(label), Some(sample)) = (label, sample) {
+            features.push(sample);
+            labels.push(label);
+            kept_idx.push(idx);
+        }
+    }
+    (features, labels, kept_idx)
+}
+
 /// Same dataset construction as [`build_dataset_from_candles`], but also returns,
 /// for every retained sample, the index of the *candle it was computed at*
 /// (the bar whose close is the feature anchor and the start of the forward
@@ -706,39 +810,15 @@ pub fn build_dataset_from_candles_indexed(
     horizon: usize,
     label_clip: f64,
 ) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
-    let horizon = horizon.max(1);
-    if candles.len() <= horizon {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    let mut calculator = TechnicalIndicatorCalculator::default();
-    let mut features: Vec<Vec<f64>> = Vec::new();
-    let mut labels: Vec<f64> = Vec::new();
-    let mut kept_idx: Vec<usize> = Vec::new();
-    for idx in 0..candles.len() - horizon {
-        let candle = &candles[idx];
-        calculator.add_price_data(
-            candle.open,
-            candle.close,
-            candle.volume,
-            candle.high,
-            candle.low,
-        );
-        let future = &candles[idx + horizon];
-        let label = future_return(candle.close, future.close, label_clip);
-        let sample = extract_features(
-            &mut calculator,
-            candle.close,
-            bot,
-            indicator_cfg,
-            feature_keys,
-        );
-        if let (Some(label), Some(sample)) = (label, sample) {
-            features.push(sample);
-            labels.push(label);
-            kept_idx.push(idx);
-        }
-    }
-    (features, labels, kept_idx)
+    build_dataset_for_target(
+        candles,
+        bot,
+        indicator_cfg,
+        feature_keys,
+        horizon,
+        label_clip,
+        MlTarget::Direction,
+    )
 }
 
 /// Public hook so callers (the API, the backtest path) can compute the same
@@ -747,6 +827,255 @@ pub fn resolve_feature_keys(ml_config: &MlConfig) -> Result<Vec<String>> {
     let keys = effective_feature_keys(ml_config);
     validate_feature_keys(&keys)?;
     Ok(keys)
+}
+
+/// One walk-forward fold's out-of-sample result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlFoldResult {
+    pub fold: usize,
+    pub train_samples: usize,
+    pub test_samples: usize,
+    /// Out-of-sample R² (1 = perfect, 0 = no better than predicting the mean).
+    pub oos_r2: f64,
+    /// Out-of-sample directional accuracy (fraction of correct sign calls).
+    /// Only meaningful for the direction target.
+    pub oos_directional_accuracy: f64,
+}
+
+/// Honest, plain-language validation of a model: trains on expanding windows and
+/// scores each on the next unseen block, then renders a verdict a non-quant can
+/// act on. This is the gate that stops users deploying a coin flip.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MlValidationReport {
+    pub target: String,
+    pub model_kind: String,
+    pub n_folds: usize,
+    pub folds: Vec<MlFoldResult>,
+    pub median_oos_r2: f64,
+    /// Median across folds; NaN is serialized as null for the volatility target
+    /// (where direction is undefined).
+    pub median_directional_accuracy: Option<f64>,
+    /// Machine code: `"learnable"` | `"weak"` | `"no_edge"`.
+    pub verdict: String,
+    /// Human sentence with guidance.
+    pub verdict_text: String,
+    /// True only when the verdict clears the bar to deploy with confidence.
+    pub deployable: bool,
+}
+
+fn r2_of(pred: &[f64], actual: &[f64]) -> f64 {
+    let n = pred.len().min(actual.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let mean = actual[..n].iter().sum::<f64>() / n as f64;
+    let mut ss_res = 0.0;
+    let mut ss_tot = 0.0;
+    for i in 0..n {
+        ss_res += (actual[i] - pred[i]) * (actual[i] - pred[i]);
+        ss_tot += (actual[i] - mean) * (actual[i] - mean);
+    }
+    if ss_tot <= 0.0 {
+        0.0
+    } else {
+        1.0 - ss_res / ss_tot
+    }
+}
+
+fn directional_accuracy_of(pred: &[f64], actual: &[f64]) -> f64 {
+    let n = pred.len().min(actual.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let hits = (0..n)
+        .filter(|&i| (pred[i] >= 0.0) == (actual[i] >= 0.0))
+        .count();
+    hits as f64 / n as f64
+}
+
+fn median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return f64::NAN;
+    }
+    let mut v: Vec<f64> = values.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return f64::NAN;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+/// Expanding-window walk-forward validation of a model on a candle series.
+/// Trains on `[0, k·block)`, tests on `[k·block, (k+1)·block)` for k = 1..folds.
+/// Every test block is unseen future data, so the aggregate is an honest
+/// out-of-sample read — and the verdict tells the user whether to trust it.
+pub fn walk_forward_validate_ml(
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    ml_config: &MlConfig,
+    candles: &[MlCandleInput],
+    folds: usize,
+) -> Result<MlValidationReport> {
+    let feature_keys = effective_feature_keys(ml_config);
+    validate_feature_keys(&feature_keys)?;
+    let target = ml_target_of(ml_config);
+    let horizon = ml_config.horizon.unwrap_or(1).max(1);
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+    let folds = folds.clamp(3, 8);
+
+    let (features, labels, _idx) =
+        build_dataset_for_target(candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
+    let n = features.len();
+    let min_samples = ml_config.min_samples.unwrap_or(200);
+    if n < min_samples * 2 {
+        return Err(anyhow!(
+            "Not enough samples ({n}) for walk-forward validation — need at least {}",
+            min_samples * 2
+        ));
+    }
+
+    // Per-fold trainings should skip the inner CV / importance work for speed.
+    let mut fold_cfg = ml_config.clone();
+    fold_cfg.walk_forward_folds = Some(0);
+    fold_cfg.feature_importance = Some(false);
+
+    let block = n / (folds + 1);
+    let mut results: Vec<MlFoldResult> = Vec::new();
+    for k in 1..=folds {
+        let train_end = k * block;
+        let test_end = ((k + 1) * block).min(n);
+        if train_end < min_samples || test_end - train_end < 20 {
+            continue;
+        }
+        let train_features = features[..train_end].to_vec();
+        let train_labels = labels[..train_end].to_vec();
+        let model =
+            train_model_from_dataset(train_features, train_labels, feature_keys.clone(), &fold_cfg)?;
+        let mut preds = Vec::with_capacity(test_end - train_end);
+        let mut acts = Vec::with_capacity(test_end - train_end);
+        for i in train_end..test_end {
+            if let Some(p) = model.predict_from_raw_features(&features[i]) {
+                preds.push(p);
+                acts.push(labels[i]);
+            }
+        }
+        if preds.len() < 10 {
+            continue;
+        }
+        results.push(MlFoldResult {
+            fold: k,
+            train_samples: train_end,
+            test_samples: preds.len(),
+            oos_r2: r2_of(&preds, &acts),
+            oos_directional_accuracy: directional_accuracy_of(&preds, &acts),
+        });
+    }
+
+    if results.is_empty() {
+        return Err(anyhow!("Walk-forward produced no usable folds"));
+    }
+
+    let median_r2 = median(&results.iter().map(|f| f.oos_r2).collect::<Vec<_>>());
+    let median_dir = median(&results.iter().map(|f| f.oos_directional_accuracy).collect::<Vec<_>>());
+    let model_kind = if ml_config.model_type.as_deref() == Some("linear") {
+        "linear"
+    } else {
+        "mlp"
+    };
+
+    let (verdict, verdict_text, deployable) = render_verdict(target, median_r2, median_dir, &results);
+
+    Ok(MlValidationReport {
+        target: target.name().to_string(),
+        model_kind: model_kind.to_string(),
+        n_folds: results.len(),
+        folds: results,
+        median_oos_r2: median_r2,
+        median_directional_accuracy: if target == MlTarget::Volatility {
+            None
+        } else {
+            Some(median_dir)
+        },
+        verdict,
+        verdict_text,
+        deployable,
+    })
+}
+
+/// Turn the out-of-sample numbers into a verdict a non-quant can act on.
+fn render_verdict(
+    target: MlTarget,
+    median_r2: f64,
+    median_dir: f64,
+    folds: &[MlFoldResult],
+) -> (String, String, bool) {
+    match target {
+        MlTarget::Volatility => {
+            let positive = folds.iter().filter(|f| f.oos_r2 > 0.0).count();
+            let consistent = positive * 2 >= folds.len();
+            if median_r2 >= 0.10 && consistent {
+                (
+                    "learnable".into(),
+                    format!(
+                        "Learnable. The model explains a meaningful share of future volatility \
+                         out-of-sample (median R² = {median_r2:.2}, positive in {positive}/{} folds). \
+                         Useful for risk sizing and vol-aware products.",
+                        folds.len()
+                    ),
+                    true,
+                )
+            } else if median_r2 >= 0.02 && consistent {
+                (
+                    "weak".into(),
+                    format!(
+                        "Weak but real. The model predicts volatility slightly better than the \
+                         average (median R² = {median_r2:.2}). Usable as a soft signal, not a \
+                         standalone edge.",
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    "no_edge".into(),
+                    format!(
+                        "No edge. The model does not predict volatility better than just using \
+                         the recent average (median R² = {median_r2:.2}). Don't deploy this."
+                    ),
+                    false,
+                )
+            }
+        }
+        MlTarget::Direction => {
+            let above = folds.iter().filter(|f| f.oos_directional_accuracy > 0.50).count();
+            let consistent = above * 2 > folds.len();
+            if median_dir >= 0.53 && consistent {
+                (
+                    "weak".into(),
+                    format!(
+                        "Weak directional signal. Out-of-sample the model is right on direction \
+                         {:.0}% of the time (above {}/{} folds) — slightly better than a coin flip, \
+                         but small edges are usually eaten by trading fees. Validate net of costs \
+                         before trusting it.",
+                        median_dir * 100.0,
+                        above,
+                        folds.len()
+                    ),
+                    false,
+                )
+            } else {
+                (
+                    "no_edge".into(),
+                    format!(
+                        "No edge. Out-of-sample direction accuracy is {:.0}% — a coin flip. Price \
+                         direction is near-unpredictable from indicators; consider the volatility \
+                         target instead, which is learnable.",
+                        median_dir * 100.0
+                    ),
+                    false,
+                )
+            }
+        }
+    }
 }
 
 /// **The actual training pipeline.** Given a ready dataset, does:

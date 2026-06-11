@@ -18,7 +18,8 @@ use anyhow::{Context, Result};
 use epochalquant::models::trading_bot::MlConfig;
 use epochalquant::research::{
     BacktestRules, HistoricalRunnerConfig, MlBacktestReport, build_trading_bot,
-    load_klines_from_runner_config, resolve_costs_from_config, train_and_backtest_ml_for_bot,
+    load_klines_from_runner_config, resolve_costs_from_config,
+    run_strategy_backtest_on_klines_with_rules, train_and_backtest_ml_for_bot,
 };
 
 const INITIAL_BALANCE: f64 = 10_000.0;
@@ -117,6 +118,17 @@ fn main() -> Result<()> {
     // it's estimable straight from the funding history. Reports annualized yield,
     // Sharpe, drawdown (from negative-funding stretches), per-year, pooled.
     let mut carry = false;
+    // Drawdown-gate test: run the real strategy backtest with vs without the
+    // slow-trend exposure gate (cash below the N-bar MA) and compare return /
+    // max drawdown / Sharpe. The reactive risk-management improvement.
+    let mut ddtest = false;
+    let mut trend_bars: Option<usize> = None;
+    // Preset walk-forward: run the curated strategy-library presets
+    // (trend_participation / regime_defensive / vol_gated_mean_reversion) through
+    // the real regime-filtered engine over sequential OOS windows vs buy&hold.
+    let mut presetwf = false;
+    // Exercise the new one-call train+validate pipeline (both targets + verdict).
+    let mut validate = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -173,6 +185,17 @@ fn main() -> Result<()> {
             "--study" => study = true,
             "--volsize" => volsize = true,
             "--wf" => wf = true,
+            "--ddtest" => ddtest = true,
+            "--presetwf" => presetwf = true,
+            "--validate" => validate = true,
+            "--trend-bars" => {
+                trend_bars = Some(
+                    args.next()
+                        .context("--trend-bars needs a value")?
+                        .parse()
+                        .context("--trend-bars must be an integer")?,
+                );
+            }
             "--ic" => ic = true,
             "--fmodel" => fmodel = true,
             "--fsweep" => fsweep = true,
@@ -427,6 +450,30 @@ fn main() -> Result<()> {
             continue;
         }
 
+        if ddtest {
+            match run_ddtest(&config, trend_bars) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if presetwf {
+            match run_preset_wf(&base_config, symbol) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
+        if validate {
+            match run_validate(&config) {
+                Ok(()) => {}
+                Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
+            }
+            continue;
+        }
+
         if ic {
             match run_ic(&config, &overrides) {
                 Ok(()) => {}
@@ -477,6 +524,266 @@ struct Overrides {
     threshold: Option<f64>,
     horizon: Option<usize>,
     epochs: Option<usize>,
+}
+
+/// Exercise the production train+validate pipeline (ml::train_and_validate_for_bot)
+/// for BOTH targets, printing the honest verdict — the same data the API returns.
+fn run_validate(config: &HistoricalRunnerConfig) -> Result<()> {
+    use epochalquant::trading::ml;
+
+    let bot = build_trading_bot(config)?;
+    let indicator_cfg = bot
+        .indicator_config
+        .clone()
+        .context("bot has no indicator_config")?;
+    let rich: Vec<String> = [
+        "ema_short", "ema_long", "rsi", "macd_hist", "bollinger_pct", "vwap", "atr", "momentum",
+        "roc", "adx", "return", "volume", "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    println!("=== {} {} train + validate ===", bot.symbol, bot.timeframe);
+    for target in ["direction", "volatility"] {
+        let mut ml = MlConfig::default();
+        ml.enabled = true;
+        ml.target = Some(target.to_string());
+        ml.feature_keys = rich.clone();
+        ml.model_type = Some("mlp".to_string());
+        ml.horizon = Some(if target == "volatility" { 12 } else { 1 });
+        ml.epochs = Some(40);
+        ml.walk_forward_folds = Some(0);
+        ml.feature_importance = Some(false);
+        match ml::train_and_validate_for_bot(&bot, &indicator_cfg, &ml, 5) {
+            Ok((_model, report)) => {
+                let dir = report
+                    .median_directional_accuracy
+                    .map(|d| format!("  dir_acc={:.0}%", d * 100.0))
+                    .unwrap_or_default();
+                println!(
+                    "  [{target:<10}] verdict={:<9} deployable={}  median_R²={:+.3}{dir}  ({} folds)",
+                    report.verdict, report.deployable, report.median_oos_r2, report.n_folds
+                );
+                println!("    → {}", report.verdict_text);
+            }
+            Err(e) => println!("  [{target:<10}] SKIPPED: {e:#}"),
+        }
+    }
+    println!();
+    Ok(())
+}
+
+/// Apply a strategy-library preset to a base runner config (mirrors
+/// strategy_library.rs). Only the regime/strategy-mode knobs differ; all base
+/// trade params stay equal so the comparison is apples-to-apples.
+fn apply_preset(base: &HistoricalRunnerConfig, preset: &str) -> HistoricalRunnerConfig {
+    use epochalquant::regime::RegimeFilterConfig;
+    let rf = |bull, bear, calm, vol| RegimeFilterConfig {
+        enabled: true,
+        hysteresis_days: 2,
+        adx_trending_threshold: 24.0,
+        vol_high_threshold: 0.85,
+        classification_window_bars: 84,
+        trade_bull_trending: bull,
+        trade_bear_trending: bear,
+        trade_choppy_low_vol: calm,
+        trade_choppy_high_vol: vol,
+    };
+    let mut c = base.clone();
+    c.bot.indicator_config.adx_filter_min = None;
+    c.bot.indicator_config.adx_filter_max = None;
+    match preset {
+        "trend_participation" => {
+            c.bot.indicator_config.strategy_mode = Some("adaptive".to_string());
+            c.bot.regime_filter = rf(true, false, false, false);
+        }
+        "regime_defensive" => {
+            c.bot.indicator_config.strategy_mode = Some("adaptive".to_string());
+            c.bot.regime_filter = rf(true, false, true, false);
+        }
+        "vol_gated_mean_reversion" => {
+            c.bot.indicator_config.strategy_mode = Some("mean_reversion".to_string());
+            c.bot.indicator_config.adx_filter_min = Some(0.0);
+            c.bot.indicator_config.adx_filter_max = Some(22.0);
+            c.bot.position_sizing_mode = "vol_targeted".to_string();
+            c.bot.regime_filter.enabled = false;
+        }
+        _ => {}
+    }
+    c
+}
+
+/// Walk-forward the curated presets through the real regime-filtered engine:
+/// sequential out-of-sample 1h windows, fixed config (no per-fold tuning, so
+/// every window is OOS by construction), benchmarked vs buy & hold.
+fn run_preset_wf(base: &HistoricalRunnerConfig, symbol: &str) -> Result<()> {
+    use epochalquant::regime::run_regime_filtered_backtest_from_config;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let mut cfg0 = base.clone();
+    cfg0.symbol = symbol.to_string();
+    cfg0.timeframe = "1h".to_string();
+    cfg0.data_timeframe = Some("5m".to_string());
+    let klines = load_klines_from_runner_config(&cfg0)?;
+    let n = klines.len();
+    let win = 180 * 24; // 180 days of 1h bars
+    if n < win * 2 {
+        return Err(anyhow::anyhow!("not enough 1h bars ({n}) for preset walk-forward"));
+    }
+    let mut windows: Vec<(usize, usize)> = Vec::new();
+    let mut s = 0;
+    while s + win <= n {
+        windows.push((s, s + win));
+        s += win;
+    }
+
+    // Buy & hold per window (benchmark).
+    let bh: Vec<(f64, f64)> = windows
+        .iter()
+        .map(|&(a, b)| {
+            let seg = &klines[a..b];
+            let f = seg.first().map(|k| k.close.to_f64().unwrap_or(0.0)).unwrap_or(0.0);
+            let l = seg.last().map(|k| k.close.to_f64().unwrap_or(0.0)).unwrap_or(0.0);
+            let ret = if f > 0.0 { (l / f - 1.0) * 100.0 } else { 0.0 };
+            let mut peak = f;
+            let mut dd = 0.0_f64;
+            for k in seg {
+                let cl = k.close.to_f64().unwrap_or(0.0);
+                peak = peak.max(cl);
+                if peak > 0.0 {
+                    dd = dd.max((peak - cl) / peak);
+                }
+            }
+            (ret, dd * 100.0)
+        })
+        .collect();
+
+    println!(
+        "=== {symbol} 1h preset walk-forward ({} OOS windows × 180d) ===",
+        windows.len()
+    );
+    println!(
+        "  {:<28} {:>9} {:>9} {:>7} {:>9}",
+        "preset", "mean_ret%", "mean_DD%", "%pos", "%beatBH"
+    );
+
+    let presets = [
+        "buy&hold",
+        "trend_participation",
+        "regime_defensive",
+        "vol_gated_mean_reversion",
+    ];
+    for preset in presets {
+        let (rets, dds): (Vec<f64>, Vec<f64>) = if preset == "buy&hold" {
+            (bh.iter().map(|x| x.0).collect(), bh.iter().map(|x| x.1).collect())
+        } else {
+            let cfg = apply_preset(&cfg0, preset);
+            let mut r = Vec::new();
+            let mut d = Vec::new();
+            for &(a, b) in &windows {
+                match run_regime_filtered_backtest_from_config(&cfg, &klines[a..b]) {
+                    Ok(rep) => {
+                        r.push(rep.return_pct);
+                        d.push(rep.max_drawdown * 100.0);
+                    }
+                    Err(_) => {
+                        r.push(0.0);
+                        d.push(0.0);
+                    }
+                }
+            }
+            (r, d)
+        };
+        let m = rets.len().max(1) as f64;
+        let mean_ret = rets.iter().sum::<f64>() / m;
+        let mean_dd = dds.iter().sum::<f64>() / m;
+        let pos = rets.iter().filter(|x| **x > 0.0).count();
+        let beat = (0..rets.len()).filter(|&i| rets[i] > bh[i].0).count();
+        println!(
+            "  {:<28} {:>+8.1} {:>8.1} {:>7} {:>9}",
+            preset,
+            mean_ret,
+            mean_dd,
+            format!("{}/{}", pos, rets.len()),
+            format!("{}/{}", beat, rets.len()),
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// Run the real strategy backtest on the full series WITH and WITHOUT the
+/// slow-trend drawdown gate, and compare. The gate goes to cash when price is
+/// below its N-bar SMA (default: 200 days for the config timeframe). This proves
+/// the validated drawdown reduction on the actual bot strategy, not just a long.
+fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Result<()> {
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let costs = resolve_costs_from_config(config);
+
+    // Default to a 200-day MA expressed in bars of the config timeframe.
+    let bars_per_day = (infer_bars_per_year(&config.timeframe) / 365.0).round() as usize;
+    let n_bars = trend_bars.unwrap_or((200 * bars_per_day).max(2));
+    if klines.len() < n_bars + 200 {
+        return Err(anyhow::anyhow!(
+            "not enough candles ({}) for a {n_bars}-bar trend filter",
+            klines.len()
+        ));
+    }
+
+    let base_rules = BacktestRules::default();
+    let gated_rules = BacktestRules {
+        trend_filter_ma_bars: Some(n_bars),
+        ..BacktestRules::default()
+    };
+
+    let off = run_strategy_backtest_on_klines_with_rules(
+        &bot.symbol,
+        &bot.timeframe,
+        &klines,
+        &bot,
+        INITIAL_BALANCE,
+        costs,
+        base_rules,
+    )?;
+    let on = run_strategy_backtest_on_klines_with_rules(
+        &bot.symbol,
+        &bot.timeframe,
+        &klines,
+        &bot,
+        INITIAL_BALANCE,
+        costs,
+        gated_rules,
+    )?;
+
+    println!(
+        "=== {} {} drawdown gate (trend MA = {n_bars} bars ≈ {} days) ===",
+        config.symbol,
+        config.timeframe,
+        n_bars / bars_per_day.max(1)
+    );
+    let line = |label: &str, r: &epochalquant::research::BacktestReport| {
+        let sharpe = r
+            .sharpe_ratio
+            .map(|s| format!("{s:.2}"))
+            .unwrap_or_else(|| "n/a".into());
+        println!(
+            "  {label:<14} return={:+.1}%  maxDD={:.1}%  sharpe={sharpe}  trades={}  final=${:.0}",
+            r.return_pct,
+            r.max_drawdown * 100.0,
+            r.total_trades,
+            r.final_balance,
+        );
+    };
+    line("no gate", &off);
+    line("trend gate", &on);
+    println!(
+        "  -> drawdown {:+.1} pts, return {:+.1} pts\n",
+        (on.max_drawdown - off.max_drawdown) * 100.0,
+        on.return_pct - off.return_pct,
+    );
+    Ok(())
 }
 
 /// Train the SAME network on three different targets off ONE feature matrix and

@@ -115,6 +115,17 @@ pub struct SimulationResponse {
     pub student_t_df: Option<f64>,
     /// "stochastic" or "strategy_replay" — which engine produced this result.
     pub engine_mode: Option<String>,
+    // ── Buy-and-hold comparison ──
+    /// Per-path B&H distribution (strategy_replay mode). `None` in stochastic.
+    pub bh_avg_ending: Option<f64>,
+    pub bh_p05_ending: Option<f64>,
+    pub bh_median_ending: Option<f64>,
+    pub bh_p95_ending: Option<f64>,
+    pub bh_profit_probability: Option<f64>,
+    /// Share of paths (0..1) where the strategy ended above buy-and-hold.
+    pub strategy_beats_hold_pct: Option<f64>,
+    /// Historical B&H return % over the calibration window (both modes).
+    pub bh_reference_return_pct: Option<f64>,
     /// Informational note shown to the user when the bot config has
     /// `regime_filter.enabled = true`. MC by design simulates the raw
     /// strategy on synthetic price paths and does NOT apply the regime
@@ -165,6 +176,18 @@ struct MonteCarloAnalysis {
     /// "stochastic" (parametric GBM) or "strategy_replay" (real strategy on
     /// synthetic OHLC). Surfaced in the UI so the user knows what was tested.
     engine_mode: Option<String>,
+    // ── Buy-and-hold baseline (strategy_replay: per-path distribution) ──
+    bh_avg_ending: Option<f64>,
+    bh_p05_ending: Option<f64>,
+    bh_median_ending: Option<f64>,
+    bh_p95_ending: Option<f64>,
+    bh_profit_probability: Option<f64>,
+    /// Share of paths (0..1) where the strategy beat simply holding.
+    strategy_beats_hold_pct: Option<f64>,
+    /// Historical buy-and-hold return % over the calibration window. Set in
+    /// both modes so the card always has a hold reference even when there's no
+    /// per-path B&H distribution (stochastic mode).
+    bh_reference_return_pct: Option<f64>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -447,6 +470,9 @@ pub async fn create_simulation(
     // stochastic-only callers that don't go through the calibration block.
     let mut last_close_for_replay: Option<f64> = None;
     let mut mean_volume_for_replay: Option<rust_decimal::Decimal> = None;
+    // Historical buy-and-hold return % over the calibration window. Attached to
+    // the analysis as a hold reference for BOTH engine modes.
+    let mut historical_bh_return_pct: Option<f64> = None;
     // Set when strategy-aware calibration kicks in; signals that mu already
     // reflects the strategy's fee-net returns, so the per-step trade-cost
     // drag below must NOT be applied (would double-charge fees).
@@ -609,6 +635,12 @@ pub async fn create_simulation(
             .filter(|v| *v > 0.0)
             .collect();
 
+        // Historical buy-and-hold over the calibration window: first→last close.
+        if closes.len() >= 2 && closes[0] > 0.0 {
+            historical_bh_return_pct =
+                Some((closes[closes.len() - 1] / closes[0] - 1.0) * 100.0);
+        }
+
         // Asset-price calibration from log returns. Skipped when the caller
         // supplied explicit mu/sigma (the catalog presets bake validated 2y
         // values into the envelope's `monte_carlo.mu/sigma` — those are
@@ -667,13 +699,20 @@ pub async fn create_simulation(
                     if !too_short && bt.initial_balance > 0.0 && bt.final_balance > 0.0 && strat_made_money {
                         let mu_strat = (bt.final_balance / bt.initial_balance).ln() / bars;
                         let bars_per_year = bt.bars_per_year.max(1.0);
-                        let sigma_strat = match bt.sharpe_ratio {
-                            Some(s) if s.abs() > 0.05 => {
-                                let mu_per_year = mu_strat * bars_per_year;
-                                (mu_per_year / (s * bars_per_year.sqrt())).abs()
-                            }
-                            _ => 0.01, // ~1% per bar fallback for crypto
-                        };
+                        // Prefer the strategy's REALIZED equity-curve vol. The
+                        // Sharpe-inversion overstates σ for cash-heavy
+                        // (regime/vol-gated) bots, which then over-applies the
+                        // −σ²/2 drag over long horizons and makes good
+                        // strategies look broken. Fall back to Sharpe only when
+                        // the equity curve isn't usable.
+                        let sigma_strat = crate::research::equity_curve_sigma_per_bar(&bt.equity_curve)
+                            .unwrap_or_else(|| match bt.sharpe_ratio {
+                                Some(s) if s.abs() > 0.05 => {
+                                    let mu_per_year = mu_strat * bars_per_year;
+                                    (mu_per_year / (s * bars_per_year.sqrt())).abs()
+                                }
+                                _ => 0.01, // ~1% per bar fallback for crypto
+                            });
                         // Clamp to [0.002, 0.05] per bar so MC bands stay
                         // interpretable.
                         let sigma_clamped = sigma_strat.clamp(0.002, 0.05);
@@ -1021,6 +1060,15 @@ pub async fn create_simulation(
     analysis.engine_mode = Some(
         if strategy_replay_mode { "strategy_replay" } else { "stochastic" }.to_string(),
     );
+    // Buy-and-hold comparison. strategy_replay carries a full per-path B&H
+    // distribution; both modes carry the historical hold reference.
+    analysis.bh_avg_ending = mc.bh_final_avg;
+    analysis.bh_p05_ending = mc.bh_p05;
+    analysis.bh_median_ending = mc.bh_p50;
+    analysis.bh_p95_ending = mc.bh_p95;
+    analysis.bh_profit_probability = mc.bh_profit_prob;
+    analysis.strategy_beats_hold_pct = mc.strategy_beats_hold_pct;
+    analysis.bh_reference_return_pct = historical_bh_return_pct;
 
     let simulation_id = Uuid::new_v4();
     let created_at = Utc::now().timestamp_millis();
@@ -1414,6 +1462,33 @@ fn aggregate_strategy_replay(
     let final_min = finals.iter().copied().fold(f64::INFINITY, f64::min);
     let final_max = finals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
 
+    // Buy-and-hold-on-the-same-paths distribution. Each path carries the ending
+    // balance from simply holding the asset over that exact synthetic series.
+    let bh_finals: Vec<f64> = paths.iter().map(|p| p.buy_hold_final_balance).collect();
+    let (bh_final_avg, bh_p05, bh_p50, bh_p95, bh_profit_prob, strategy_beats_hold_pct) =
+        if bh_finals.is_empty() {
+            (None, None, None, None, None, None)
+        } else {
+            let sorted_bh = sorted_values(&bh_finals);
+            let avg = bh_finals.iter().sum::<f64>() / bh_finals.len() as f64;
+            let profit = bh_finals.iter().filter(|v| **v > initial_balance).count() as f64
+                / bh_finals.len() as f64;
+            // Pairwise: in how many paths did the strategy beat just holding.
+            let beats = paths
+                .iter()
+                .filter(|p| p.final_balance > p.buy_hold_final_balance)
+                .count() as f64
+                / paths.len() as f64;
+            (
+                Some(avg),
+                percentile_sorted(&sorted_bh, 0.05),
+                percentile_sorted(&sorted_bh, 0.50),
+                percentile_sorted(&sorted_bh, 0.95),
+                Some(profit),
+                Some(beats),
+            )
+        };
+
     McRun {
         final_avg,
         final_std,
@@ -1432,6 +1507,12 @@ fn aggregate_strategy_replay(
         // Strategy-replay also uses Student-t internally for synthetic OHLC,
         // so the fat-tails marker is true here too.
         fat_tails: true,
+        bh_final_avg,
+        bh_p05,
+        bh_p50,
+        bh_p95,
+        bh_profit_prob,
+        strategy_beats_hold_pct,
     }
     .tagged_strategy(student_t_df)
 }
@@ -1467,6 +1548,17 @@ struct McRun {
     final_max: f64,
     // Whether we used a Student-t (true) or normal (false) shock distribution.
     fat_tails: bool,
+    // ── Buy-and-hold-on-same-paths distribution (strategy_replay only) ──
+    // For each synthetic path the strategy traded, we also hold the asset and
+    // record the ending balance. These summarize that B&H distribution so the
+    // UI can show strategy-vs-hold like-for-like. `None` in stochastic mode.
+    bh_final_avg: Option<f64>,
+    bh_p05: Option<f64>,
+    bh_p50: Option<f64>,
+    bh_p95: Option<f64>,
+    bh_profit_prob: Option<f64>,
+    /// Share of paths where the strategy ended above buy-and-hold (0..1).
+    strategy_beats_hold_pct: Option<f64>,
 }
 
 /// Monte Carlo path simulator.
@@ -1625,6 +1717,15 @@ fn run_monte_carlo(
         final_min,
         final_max,
         fat_tails: true,
+        // Stochastic GBM mode doesn't run a per-path strategy, so there's no
+        // per-path B&H distribution. The caller attaches a historical B&H
+        // reference (`bh_reference_return_pct`) to the analysis instead.
+        bh_final_avg: None,
+        bh_p05: None,
+        bh_p50: None,
+        bh_p95: None,
+        bh_profit_prob: None,
+        strategy_beats_hold_pct: None,
     })
 }
 
@@ -1695,6 +1796,13 @@ fn build_simulation_response(
         fat_tails: analysis.fat_tails,
         student_t_df: analysis.student_t_df,
         engine_mode: analysis.engine_mode.clone(),
+        bh_avg_ending: analysis.bh_avg_ending,
+        bh_p05_ending: analysis.bh_p05_ending,
+        bh_median_ending: analysis.bh_median_ending,
+        bh_p95_ending: analysis.bh_p95_ending,
+        bh_profit_probability: analysis.bh_profit_probability,
+        strategy_beats_hold_pct: analysis.strategy_beats_hold_pct,
+        bh_reference_return_pct: analysis.bh_reference_return_pct,
         // Caller decides whether to fill this — the response builder doesn't
         // know about the request's bot config. Endpoints that have the bot
         // config in hand set this when regime_filter.enabled is true.
@@ -1763,6 +1871,15 @@ fn monte_carlo_analysis_from_finals(
         fat_tails: None,
         student_t_df: None,
         engine_mode: None,
+        // B&H comparison filled in by the create_simulation handler from McRun
+        // (per-path distribution) and the historical calibration window.
+        bh_avg_ending: None,
+        bh_p05_ending: None,
+        bh_median_ending: None,
+        bh_p95_ending: None,
+        bh_profit_probability: None,
+        strategy_beats_hold_pct: None,
+        bh_reference_return_pct: None,
         summary: Some(summarize_monte_carlo(
             final_balance_avg,
             initial_balance,

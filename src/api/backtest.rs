@@ -188,6 +188,13 @@ pub struct BacktestResponse {
     /// Echo of the timeframe the backtest ran on so the summary can compute
     /// the window length without guessing from the result's date strings.
     pub timeframe: Option<String>,
+    /// Buy-and-hold return % over the same candle window — the baseline the
+    /// active strategy is compared against. `None` for legacy DB rows.
+    pub buy_hold_return_pct: Option<f64>,
+    /// What the initial balance would have become under buy-and-hold.
+    pub buy_hold_final_balance: Option<f64>,
+    /// Strategy return − buy-and-hold return, in percentage points.
+    pub alpha_vs_hold_pct: Option<f64>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -794,6 +801,9 @@ pub async fn create_backtest(
                 bars_per_year: Some(report.bars_per_year),
                 candles: Some(filtered.len() as u32),
                 timeframe: Some(config.timeframe.clone()),
+                buy_hold_return_pct: Some(report.buy_hold_return_pct),
+                buy_hold_final_balance: Some(report.buy_hold_final_balance),
+                alpha_vs_hold_pct: Some(report.alpha_vs_hold_pct),
             };
             (
                 report.initial_balance,
@@ -1564,6 +1574,9 @@ struct BacktestExtras {
     bars_per_year: Option<f64>,
     candles: Option<u32>,
     timeframe: Option<String>,
+    buy_hold_return_pct: Option<f64>,
+    buy_hold_final_balance: Option<f64>,
+    alpha_vs_hold_pct: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1629,6 +1642,13 @@ fn build_backtest_response(
         bars_per_year: extras.bars_per_year,
         candles: extras.candles,
         timeframe: extras.timeframe,
+        buy_hold_return_pct: extras.buy_hold_return_pct,
+        buy_hold_final_balance: extras.buy_hold_final_balance,
+        // Prefer the report's alpha; fall back to recomputing from the
+        // response's own return_pct so DB-row rebuilds stay consistent.
+        alpha_vs_hold_pct: extras
+            .alpha_vs_hold_pct
+            .or_else(|| extras.buy_hold_return_pct.map(|bh| return_pct - bh)),
     }
 }
 
