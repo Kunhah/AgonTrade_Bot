@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod crypto;
 pub mod key_scope;
+pub mod tenant_keys;
 pub mod validation;
 pub mod rate_limiting;
 pub mod vault;

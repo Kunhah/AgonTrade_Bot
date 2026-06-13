@@ -266,6 +266,17 @@ impl TechnicalIndicatorCalculator {
         self.bar_count = self.bar_count.saturating_add(1);
     }
 
+    /// Simple moving average of the last `period` closes. `None` until at least
+    /// `period` bars are buffered (warmup). Used by the slow-trend exit-to-cash
+    /// gate (`indicator_config.trend_filter_ma_bars`) — see the live engine.
+    pub fn calculate_sma(&self, period: usize) -> Option<Decimal> {
+        if period == 0 || self.prices.len() < period {
+            return None;
+        }
+        let sum: Decimal = self.prices.iter().rev().take(period).sum();
+        Some(sum / Decimal::from(period))
+    }
+
     pub fn calculate_ema(&mut self, period: usize) -> Option<Decimal> {
         if self.prices.len() < period {
             return None;
@@ -730,14 +741,6 @@ impl IchimokuCloud {
 
 // --- Additional high-value indicators ---
 impl TechnicalIndicatorCalculator {
-    pub fn calculate_sma(&self, period: usize) -> Option<Decimal> {
-        if self.prices.len() < period {
-            return None;
-        }
-        let sum: Decimal = self.prices.iter().rev().take(period).sum();
-        Some(sum / Decimal::from(period))
-    }
-
     pub fn calculate_wma(&self, period: usize) -> Option<Decimal> {
         if self.prices.len() < period {
             return None;

@@ -65,6 +65,12 @@ pub struct AdminUpsertVolumeAddonRequest {
 pub struct InternalSubscriptionTierSyncRequest {
     pub email: String,
     pub tier: i32,
+    /// When this tier should lapse (the operator/billing side passes the crypto
+    /// period end). `None` → no expiry (Stripe-managed autopay or free tier); the
+    /// subscription-expiry worker only downgrades users with a non-NULL value in
+    /// the past. Forced to NULL for tier 0.
+    #[serde(default)]
+    pub tier_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,7 +357,7 @@ fn default_enterprise_config_for_tier(tier: i32) -> Option<Value> {
     }
 }
 
-fn billing_profile_for_tier(tier: i32) -> (&'static str, &'static str, &'static str, Value, i32, Option<Value>) {
+pub(crate) fn billing_profile_for_tier(tier: i32) -> (&'static str, &'static str, &'static str, Value, i32, Option<Value>) {
     let billing_model = default_billing_model_for_tier(tier);
     let payment_mode = default_payment_mode_for_billing_model(billing_model);
     let default_payment_method = default_payment_method_for_billing_model(billing_model);
@@ -796,6 +802,55 @@ pub async fn update_current_user(
         "default_payment_method": default_payment_method,
         "allowed_payment_methods": allowed_payment_methods,
         "message": "Billing preference updated"
+    })))
+}
+
+/// Returns true if the user has durably acknowledged the live-trading risk
+/// disclosure. Used to gate any bot from running live. Read failures default to
+/// `false` (fail closed — never let a bot go live on a DB error).
+pub async fn user_has_acknowledged_risk(pool: &sqlx::PgPool, user_id: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT risk_acknowledged FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+/// Authenticated, durable risk acknowledgement. The frontend calls this when the
+/// user accepts the live-trading risk disclosure, so the acknowledgement survives
+/// across devices and is the server-side source of truth for the live-trading
+/// gate (browser localStorage alone is not trustworthy or auditable).
+pub async fn acknowledge_risk(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let affected = sqlx::query(
+        r#"
+        UPDATE users
+        SET risk_acknowledged = TRUE,
+            risk_acknowledged_at = COALESCE(risk_acknowledged_at, NOW()),
+            updated_at = NOW()
+        WHERE id = $1
+        "#,
+    )
+    .bind(user_id)
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .rows_affected();
+
+    if affected == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    Ok(Json(json!({
+        "success": true,
+        "risk_acknowledged": true,
+        "message": "Live-trading risk acknowledged"
     })))
 }
 
@@ -1368,6 +1423,13 @@ pub async fn internal_sync_subscription_tier(
         enterprise_config,
     ) = billing_profile_for_tier(target_tier);
 
+    // Tier 0 never carries an expiry; otherwise honor the operator-supplied end.
+    let tier_expires_at = if target_tier == 0 {
+        None
+    } else {
+        payload.tier_expires_at
+    };
+
     let updated_user_ids: Vec<(Uuid,)> = sqlx::query_as(
         r#"
         UPDATE users
@@ -1378,6 +1440,7 @@ pub async fn internal_sync_subscription_tier(
             allowed_payment_methods = $5,
             performance_fee_bps = $6,
             enterprise_config = $7,
+            tier_expires_at = $9,
             updated_at = NOW()
         WHERE LOWER(email) = $8
         RETURNING id
@@ -1391,6 +1454,7 @@ pub async fn internal_sync_subscription_tier(
     .bind(performance_fee_bps)
     .bind(enterprise_config)
     .bind(&normalized_email)
+    .bind(tier_expires_at)
     .fetch_all(&app_state.pg_pool)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1402,10 +1466,52 @@ pub async fn internal_sync_subscription_tier(
         }
     }
 
+    // Auditable subscription history (best-effort; never fail the sync on it).
+    for (user_id,) in &updated_user_ids {
+        record_subscription_event(
+            &app_state.pg_pool,
+            *user_id,
+            None,
+            target_tier,
+            "tier_synced",
+            tier_expires_at,
+        )
+        .await;
+    }
+
     Ok(Json(json!({
         "success": true,
         "updated": !updated_user_ids.is_empty()
     })))
+}
+
+/// Append a tier-change record to `subscription_events`. Best-effort: logs and
+/// swallows errors so a logging failure never blocks the tier change itself.
+/// Every tier-change path (sync, expiry worker, future renewal) should call this.
+pub async fn record_subscription_event(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    from_tier: Option<i32>,
+    to_tier: i32,
+    reason: &str,
+    expires_at: Option<DateTime<Utc>>,
+) {
+    let res = sqlx::query(
+        r#"
+        INSERT INTO bot_subscription_events (user_id, from_tier, to_tier, reason, expires_at)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(user_id)
+    .bind(from_tier)
+    .bind(to_tier)
+    .bind(reason)
+    .bind(expires_at)
+    .execute(pool)
+    .await;
+    if let Err(e) = res {
+        tracing::warn!(user = %user_id, reason = %reason, error = ?e, "record_subscription_event: insert failed");
+    }
 }
 
 pub async fn internal_upsert_mirror_user(

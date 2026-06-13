@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::api::billing_tiers::{
-    STARTER_PERFORMANCE_FEE_BPS, performance_fee_percent_for_tier, tiered_performance_summary,
+    STARTER_PERFORMANCE_FEE_BPS, effective_performance_fee_percent_for_tier,
+    effective_tiered_performance_summary,
 };
 use crate::security::auth::UserInfo;
 use crate::web3::chains::{ChainRegistry, ExecuteRequest, QuoteRequest};
@@ -159,7 +160,11 @@ pub struct BuildTxResponse {
 
 /// Default fee surfaced by unauthenticated quote endpoints. Authenticated
 /// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
-pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
+pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
+    STARTER_PERFORMANCE_FEE_BPS
+} else {
+    0
+};
 
 /// Map an `EvmChain` enum to the lowercase chain name `ChainRegistry` is
 /// keyed by.
@@ -486,8 +491,8 @@ pub async fn get_supported_chains() -> Json<Value> {
             { "name": "Avalanche", "chain_id": 43114, "symbol": "AVAX" }
         ],
         "user_performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "user_performance_fee_percent": performance_fee_percent_for_tier(0),
-        "fee_description": tiered_performance_summary(),
+        "user_performance_fee_percent": effective_performance_fee_percent_for_tier(0),
+        "fee_description": effective_tiered_performance_summary(),
     }))
 }
 

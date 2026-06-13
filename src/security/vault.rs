@@ -4,7 +4,6 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::observability::AuditService;
-use crate::security::crypto::{decrypt_api_key, encrypt_api_key};
 
 /// Strip credentials from a postgres URL so it's safe to log.
 /// `postgres://user:pass@host:5432/db` → `postgres://***:***@host:5432/db`
@@ -83,6 +82,25 @@ impl VaultService {
         Self { pg_pool, audit }
     }
 
+    /// Encrypt a secret under the owner's per-tenant DEK (software KMS). The
+    /// single entry point other modules reuse so the pool + keyring live here.
+    pub async fn tenant_encrypt(
+        &self,
+        scope: crate::security::tenant_keys::KeyScope,
+        plaintext: &str,
+    ) -> Result<String> {
+        crate::security::tenant_keys::tenant_encrypt(&self.pg_pool, scope, plaintext).await
+    }
+
+    /// Decrypt a stored secret (DEK path, or legacy master-key fallback).
+    pub async fn tenant_decrypt(
+        &self,
+        scope: crate::security::tenant_keys::KeyScope,
+        blob: &str,
+    ) -> Result<String> {
+        crate::security::tenant_keys::tenant_decrypt(&self.pg_pool, scope, blob).await
+    }
+
     pub async fn list_credentials(
         &self,
         user_id: Uuid,
@@ -153,43 +171,31 @@ impl VaultService {
             return Err(err.into());
         }
 
-        let master_key = match std::env::var("MASTER_ENCRYPTION_KEY") {
-            Ok(key) if !key.trim().is_empty() => {
-                // Don't log anything about the key itself — not even its length,
-                // which leaks information about the secret. Presence is implied
-                // by reaching the store step.
-                key
-            }
-            Ok(_) => {
-                error!("vault.store_credentials: MASTER_ENCRYPTION_KEY is set but empty");
-                return Err(anyhow!("Missing MASTER_ENCRYPTION_KEY"));
-            }
-            Err(_) => {
-                error!("vault.store_credentials: MASTER_ENCRYPTION_KEY env var not set on this server");
-                return Err(anyhow!("Missing MASTER_ENCRYPTION_KEY"));
-            }
-        };
-
+        // Encrypt under the owner's per-tenant DEK (software KMS). The KEK
+        // (master keyring) wraps the DEK; a missing master key surfaces here.
+        let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, org_id);
         let credential_id = Uuid::new_v4();
-        let api_key_encrypted = encrypt_api_key(&credentials.api_key, &master_key)
+        let api_key_encrypted = self
+            .tenant_encrypt(scope, &credentials.api_key)
+            .await
             .map_err(|err| {
                 error!(error = ?err, "vault.store_credentials: encrypt(api_key) failed");
                 err
             })?;
-        let secret_key_encrypted = encrypt_api_key(&credentials.secret_key, &master_key)
+        let secret_key_encrypted = self
+            .tenant_encrypt(scope, &credentials.secret_key)
+            .await
             .map_err(|err| {
                 error!(error = ?err, "vault.store_credentials: encrypt(secret_key) failed");
                 err
             })?;
-        let passphrase_encrypted = credentials
-            .passphrase
-            .as_ref()
-            .map(|p| encrypt_api_key(p, &master_key))
-            .transpose()
-            .map_err(|err| {
+        let passphrase_encrypted = match credentials.passphrase.as_ref() {
+            Some(p) => Some(self.tenant_encrypt(scope, p).await.map_err(|err| {
                 error!(error = ?err, "vault.store_credentials: encrypt(passphrase) failed");
                 err
-            })?;
+            })?),
+            None => None,
+        };
 
         if let Some(org_id) = org_id {
             if let Err(err) = sqlx::query(
@@ -388,13 +394,13 @@ impl VaultService {
             return Err(anyhow!("Credential is inactive"));
         }
 
-        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-            .map_err(|_| anyhow!("Missing MASTER_ENCRYPTION_KEY"))?;
-
-        let api_key = decrypt_api_key(&row.api_key_encrypted, &master_key)?;
-        let secret_key = decrypt_api_key(&row.secret_key_encrypted, &master_key)?;
+        // Decrypt under the owner's DEK (or the legacy master-key fallback for
+        // pre-KMS blobs — tenant_decrypt picks the right key per-blob).
+        let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, org_id);
+        let api_key = self.tenant_decrypt(scope, &row.api_key_encrypted).await?;
+        let secret_key = self.tenant_decrypt(scope, &row.secret_key_encrypted).await?;
         let passphrase = match row.passphrase_encrypted {
-            Some(enc) => Some(decrypt_api_key(&enc, &master_key)?),
+            Some(enc) => Some(self.tenant_decrypt(scope, &enc).await?),
             None => None,
         };
 
@@ -416,16 +422,15 @@ impl VaultService {
         credentials: VaultCredentials,
         actor_id: Option<Uuid>,
     ) -> Result<()> {
-        let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-            .map_err(|_| anyhow!("Missing MASTER_ENCRYPTION_KEY"))?;
-
-        let api_key_encrypted = encrypt_api_key(&credentials.api_key, &master_key)?;
-        let secret_key_encrypted = encrypt_api_key(&credentials.secret_key, &master_key)?;
-        let passphrase_encrypted = credentials
-            .passphrase
-            .as_ref()
-            .map(|p| encrypt_api_key(p, &master_key))
-            .transpose()?;
+        // Re-encrypt under the owner's DEK (this also migrates a legacy blob to
+        // the per-tenant path on rotation).
+        let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, org_id);
+        let api_key_encrypted = self.tenant_encrypt(scope, &credentials.api_key).await?;
+        let secret_key_encrypted = self.tenant_encrypt(scope, &credentials.secret_key).await?;
+        let passphrase_encrypted = match credentials.passphrase.as_ref() {
+            Some(p) => Some(self.tenant_encrypt(scope, p).await?),
+            None => None,
+        };
 
         if let Some(org_id) = org_id {
             sqlx::query(

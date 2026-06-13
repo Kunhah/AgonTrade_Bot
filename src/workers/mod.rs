@@ -14,6 +14,7 @@ pub mod correlation_refresh;
 pub mod copy_leaderboard_ingestor;
 pub mod order_reconciliation;
 pub mod alerting;
+pub mod subscription_expiry;
 
 use std::sync::Arc;
 
@@ -104,6 +105,12 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let dca_context = context.clone();
     tokio::spawn(async move {
         dca_scheduler::run_dca_scheduler(dca_context).await;
+    });
+
+    // Spawn subscription-expiry worker (downgrades lapsed crypto/operator tiers)
+    let subscription_expiry_context = context.clone();
+    tokio::spawn(async move {
+        subscription_expiry::run_subscription_expiry(subscription_expiry_context).await;
     });
     
     // Spawn trade executor

@@ -62,55 +62,55 @@ pub struct TierLimits {
 impl TierLimits {
     pub fn free() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(1000),
-            max_active_bots: 1,
-            max_active_bots_full: 0,
-            max_online_backtests: 0,
+            amount_tradeable: rust_decimal::Decimal::from(10000),
+            max_active_bots: 3,
+            max_active_bots_full: 2,
+            max_online_backtests: 10,
         }
     }
 
     pub fn basic() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(10000),
-            max_active_bots: 3,
-            max_active_bots_full: 1,
-            max_online_backtests: 1,
+            amount_tradeable: rust_decimal::Decimal::from(25000),
+            max_active_bots: 6,
+            max_active_bots_full: 3,
+            max_online_backtests: 25,
         }
     }
 
     pub fn pro() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(35000),
-            max_active_bots: 10,
-            max_active_bots_full: 3,
-            max_online_backtests: 2,
+            amount_tradeable: rust_decimal::Decimal::from(100000),
+            max_active_bots: 15,
+            max_active_bots_full: 8,
+            max_online_backtests: 100,
         }
     }
 
     pub fn advanced() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(100000),
-            max_active_bots: 25,
-            max_active_bots_full: 8,
-            max_online_backtests: 5,
+            amount_tradeable: rust_decimal::Decimal::from(250000),
+            max_active_bots: 40,
+            max_active_bots_full: 20,
+            max_online_backtests: 250,
         }
     }
 
     pub fn vip() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(350000),
-            max_active_bots: 50,
-            max_active_bots_full: 15,
-            max_online_backtests: 10,
+            amount_tradeable: rust_decimal::Decimal::from(750000),
+            max_active_bots: 75,
+            max_active_bots_full: 35,
+            max_online_backtests: 1000,
         }
     }
 
     pub fn fund() -> Self {
         Self {
-            amount_tradeable: rust_decimal::Decimal::from(800000),
-            max_active_bots: 100,
-            max_active_bots_full: 30,
-            max_online_backtests: 25,
+            amount_tradeable: rust_decimal::Decimal::from(2000000),
+            max_active_bots: 150,
+            max_active_bots_full: 75,
+            max_online_backtests: 5000,
         }
     }
 

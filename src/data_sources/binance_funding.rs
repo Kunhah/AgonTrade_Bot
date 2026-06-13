@@ -75,6 +75,36 @@ pub async fn fetch_funding_history(symbol: &str, limit: u32) -> Result<Vec<Fundi
     Ok(points)
 }
 
+const PRICE_URL: &str = "https://fapi.binance.com/fapi/v1/ticker/price";
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawBinancePrice {
+    price: String,
+}
+
+/// Current mark/last price for a USDT-perp `symbol` from Binance's public
+/// futures ticker (no auth). Used by the funding-fade paper simulation to mark
+/// per-symbol entry/exit returns; quote units per base.
+pub async fn fetch_mark_price(symbol: &str) -> Result<f64> {
+    let client = build_client()?;
+    let resp = client
+        .get(PRICE_URL)
+        .query(&[("symbol", symbol)])
+        .send()
+        .await
+        .context("binance price request failed")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("binance price returned non-2xx: {}", resp.status()));
+    }
+    let raw: RawBinancePrice = resp
+        .json()
+        .await
+        .context("binance price response parse failed")?;
+    raw.price
+        .parse::<f64>()
+        .map_err(|e| anyhow!("binance price parse failed: {e}"))
+}
+
 /// Fetch every funding settlement for `symbol` in `[start_ms, end_ms]`,
 /// paginating forward over Binance's 1000-event page cap. Binance funding
 /// history reaches back to contract inception, so this covers multi-year

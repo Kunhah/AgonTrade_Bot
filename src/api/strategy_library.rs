@@ -9,6 +9,7 @@ use axum::{response::IntoResponse, Json};
 use serde::Serialize;
 
 use crate::models::trading_bot::IndicatorConfig;
+use crate::strategy_library::StrategyStat;
 
 #[derive(Serialize)]
 struct StrategyTemplateDto {
@@ -18,6 +19,8 @@ struct StrategyTemplateDto {
     summary: &'static str,
     honest_caveat: &'static str,
     validation: &'static str,
+    /// Labelled walk-forward performance stats shown on the strategy card.
+    metrics: Vec<StrategyStat>,
     fund_deployable: bool,
     /// The validated config the frontend pre-fills the bot form with.
     config: IndicatorConfig,
@@ -34,6 +37,7 @@ pub async fn list_strategy_library() -> impl IntoResponse {
             summary: t.summary,
             honest_caveat: t.honest_caveat,
             validation: t.validation,
+            metrics: t.metrics,
             fund_deployable: t.fund_deployable,
             config: t.config,
         })

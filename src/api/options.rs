@@ -27,7 +27,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::api::billing_tiers::performance_fee_bps_for_tier;
+use crate::api::billing_tiers::effective_performance_fee_bps;
 use crate::api::trading::{
     calculate_performance_fee_state, is_performance_billing_model, load_user_billing_snapshot,
     monthly_volume_would_be_exceeded, should_enforce_monthly_trade_volume_cap,
@@ -318,12 +318,7 @@ async fn accrue_options_performance_fee(state: &AppState, uid: Uuid, realized_us
     let Ok(billing) = load_user_billing_snapshot(state.pg_reader(), uid).await else {
         return;
     };
-    let default_bps = performance_fee_bps_for_tier(billing.tier);
-    let effective_bps = if billing.performance_fee_bps > 0 {
-        billing.performance_fee_bps
-    } else {
-        default_bps
-    };
+    let effective_bps = effective_performance_fee_bps(billing.performance_fee_bps, billing.tier);
     let performance_mode_selected =
         effective_bps > 0 && is_performance_billing_model(billing.billing_model.as_str());
     let fee = calculate_performance_fee_state(

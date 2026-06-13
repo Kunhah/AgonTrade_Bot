@@ -354,6 +354,13 @@ pub struct HistoricalIndicatorConfig {
     pub volume_osc_long: Option<usize>,
     pub cmf_period: Option<usize>,
     pub support_resistance_lookback: Option<usize>,
+    /// Slow-trend drawdown gate, in bars of the bot's SIGNAL timeframe (the same
+    /// unit as the live `IndicatorConfig::trend_filter_ma_bars`). When set, the
+    /// backtest goes to cash while close < SMA(close, n) so the user-facing
+    /// backtest reproduces a Drawdown-Shield bot's live behavior instead of
+    /// silently ignoring the gate. None = gate off (default).
+    #[serde(default)]
+    pub trend_filter_ma_bars: Option<usize>,
     pub ml_config: HistoricalMlConfig,
 }
 
@@ -574,6 +581,7 @@ impl Default for HistoricalIndicatorConfig {
             volume_osc_long: Some(14),
             cmf_period: Some(20),
             support_resistance_lookback: Some(50),
+            trend_filter_ma_bars: None,
             ml_config: HistoricalMlConfig::default(),
         }
     }
@@ -2316,7 +2324,15 @@ fn run_strategy_backtest_on_klines_inner(
     // Slow-trend drawdown gate: precompute SMA(close, bars) once. `trend_ma[i]`
     // is None during warm-up (before the window fills), which disables the gate
     // for those bars (we never have enough history to judge the trend yet).
-    let trend_ma: Option<Vec<Option<f64>>> = rules.trend_filter_ma_bars.and_then(|n| {
+    //
+    // Honor the LIVE config's gate (`indicator_config.trend_filter_ma_bars`) when
+    // the caller didn't set an explicit `rules.trend_filter_ma_bars`, so the
+    // backtest reproduces what the live engine does for a Drawdown-Shield bot.
+    // Both run on the bot's signal timeframe, so `bars` is the same unit (1:1).
+    let effective_trend_ma_bars = rules
+        .trend_filter_ma_bars
+        .or_else(|| bot.indicator_config.as_ref().and_then(|c| c.trend_filter_ma_bars));
+    let trend_ma: Option<Vec<Option<f64>>> = effective_trend_ma_bars.and_then(|n| {
         if n < 2 {
             return None;
         }
@@ -2742,6 +2758,27 @@ fn run_strategy_backtest_on_klines_inner(
             strategy.calculator = calc;
             Some(s)
         };
+
+        // Pure-hold override for trend-gated ("Drawdown Shield") bots: when
+        // `trend_filter_ma_bars` is set the bot is driven ENTIRELY by the trend,
+        // not the indicator strategy — exactly like the LIVE two-sided gate
+        // (engine.rs `trend_gate_action`). Above the MA: hold a full (vol-target)
+        // position, entering with one synthetic BUY when flat. Below the MA: stay
+        // in cash (the liquidate above already flattened us). This makes a fund
+        // manager's backtest match what the live bot will actually do.
+        if effective_trend_ma_bars.is_some() {
+            signal = if halted || trend_risk_off {
+                None
+            } else if lots.is_empty() {
+                let mut s = crate::trading::strategies::TradingSignal::new();
+                s.buy_strength = rust_decimal::Decimal::ONE;
+                s.recommendation = "STRONG_BUY".to_string();
+                s.confidence = rust_decimal::Decimal::ONE;
+                Some(s)
+            } else {
+                None // holding above the trend → do nothing (ignore indicator signals)
+            };
+        }
 
         // Position-aware sell + buy pressure. Both terms need the lot queue,
         // so they live in the backtest loop rather than the pure strategy.
@@ -3229,6 +3266,9 @@ impl HistoricalIndicatorConfig {
             // ML override-via-regime is out of scope for V1 — drop. The
             // base config's ML setup carries through.
             ml_config: HistoricalMlConfig::default(),
+            // Carry the slow-trend exit-to-cash gate so the backtest applies it
+            // (live ↔ backtest parity for the Drawdown-Shield mechanism).
+            trend_filter_ma_bars: cfg.trend_filter_ma_bars,
         }
     }
 
@@ -3316,6 +3356,18 @@ impl HistoricalIndicatorConfig {
             // AUM equity cap is a live Fund-tier deployment concern, not a
             // research/backtest one; backtests size against the simulated equity.
             sizing_equity_cap_usd: None,
+            // Funding-fade strategy is a live-bot concern the research config
+            // doesn't expose (same rationale as regime_filter).
+            funding_fade_config: None,
+            // Carry the slow-trend drawdown gate through so a Drawdown-Shield
+            // backtest actually honors it (the live engine + research.rs backtest
+            // both read IndicatorConfig::trend_filter_ma_bars). Without this the
+            // user-facing backtest silently ran the gate OFF.
+            trend_filter_ma_bars: self.trend_filter_ma_bars,
+            // Balanced-Shield partial exposure is a live-only concern for now;
+            // the backtest's pure-hold override is full/cash. Carry None until the
+            // backtest learns fractional target weights.
+            trend_below_exposure: None,
         })
     }
 }

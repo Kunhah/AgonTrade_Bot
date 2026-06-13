@@ -236,6 +236,7 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             password_hash TEXT NOT NULL,
             email VARCHAR(255),
             tier INTEGER NOT NULL DEFAULT 0,
+            tier_expires_at TIMESTAMPTZ,
             roles TEXT[] NOT NULL DEFAULT ARRAY['10001']::TEXT[],
             billing_model VARCHAR(32) NOT NULL DEFAULT 'none',
             payment_mode VARCHAR(16) NOT NULL DEFAULT 'none',
@@ -257,6 +258,7 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             terms_accepted BOOLEAN NOT NULL DEFAULT FALSE,
             privacy_accepted BOOLEAN NOT NULL DEFAULT FALSE,
             risk_acknowledged BOOLEAN NOT NULL DEFAULT FALSE,
+            risk_acknowledged_at TIMESTAMPTZ,
             terms_version TEXT,
             privacy_version TEXT,
             consent_language TEXT,
@@ -366,6 +368,15 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS risk_acknowledged BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS risk_acknowledged_at TIMESTAMPTZ")
+        .execute(pool)
+        .await?;
+    // Subscription expiry for crypto/operator-confirmed tiers. NULL = no expiry
+    // (free tier or Stripe-managed autopay). The subscription-expiry worker
+    // downgrades users past this timestamp.
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS tier_expires_at TIMESTAMPTZ")
         .execute(pool)
         .await?;
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_version TEXT")
@@ -770,6 +781,29 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    // Append-only log of bot-side tier changes (operator syncs + auto-expiries).
+    // Named distinctly from the Frontend backend's richer `subscription_events`
+    // (event_type/source/billing_period) so the two never collide if they share a
+    // Postgres database. Written via `record_subscription_event`.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS bot_subscription_events (
+            event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            from_tier INTEGER,
+            to_tier INTEGER NOT NULL,
+            reason TEXT NOT NULL,
+            expires_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_bot_subscription_events_user_created ON bot_subscription_events(user_id, created_at DESC)")
+        .execute(pool)
+        .await?;
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS org_audit_events (
@@ -879,6 +913,28 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_credential_vault_user ON credential_vault(user_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Per-tenant Data Encryption Keys (software KMS). One active DEK per scope
+    // (user/org), stored WRAPPED under the master keyring (KEK). Customer secrets
+    // are encrypted under the tenant DEK; this isolates blast radius and makes
+    // KEK rotation a cheap re-wrap. See src/security/tenant_keys.rs.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS tenant_data_keys (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            scope_type TEXT NOT NULL,
+            scope_id UUID NOT NULL,
+            dek_wrapped TEXT NOT NULL,
+            version INTEGER NOT NULL DEFAULT 1,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (scope_type, scope_id)
+        )
+        "#,
     )
     .execute(pool)
     .await?;

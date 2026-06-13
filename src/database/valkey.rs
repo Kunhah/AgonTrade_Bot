@@ -422,6 +422,43 @@ impl BotCacheValkey {
         Ok(())
     }
 
+    fn fade_state_key(bot_id: &Uuid) -> String {
+        format!("fade:state:{}", bot_id)
+    }
+
+    pub async fn set_fade_state(
+        &self,
+        bot_id: &Uuid,
+        state: &crate::trading::funding_fade::FundingFadeState,
+    ) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::fade_state_key(bot_id);
+        let value = serde_json::to_string(state)?;
+        // No TTL — paper ledger (positions, realized P&L) must survive inactivity.
+        let _: () = conn.set(&key, value).await?;
+        Ok(())
+    }
+
+    pub async fn get_fade_state(
+        &self,
+        bot_id: &Uuid,
+    ) -> Result<Option<crate::trading::funding_fade::FundingFadeState>> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::fade_state_key(bot_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_fade_state(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::fade_state_key(bot_id);
+        let _: i64 = conn.del(&key).await?;
+        Ok(())
+    }
+
     async fn get_indexed_bots(&self, index_key: &str, only_active: bool) -> Result<Vec<BotState>> {
         let mut conn = self.valkey.get_conn().await?;
         let bot_ids: Vec<String> = conn.smembers(index_key).await?;

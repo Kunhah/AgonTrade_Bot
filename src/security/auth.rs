@@ -235,9 +235,13 @@ impl TierLimits {
     /// Get limits for a specific tier - EASILY CONFIGURABLE PER TIER
     pub fn for_tier(tier: &UserTier) -> Self {
         match tier {
+            // NOTE: bots / backtests / monte_carlo here MUST stay >= the values
+            // advertised on the pricing page (Frontend home.rs + i18n) to avoid
+            // false advertising. Keep in sync with free_tier.rs (/api/tiers) and
+            // default_monthly_trade_volume_cap_for_tier (api/trading.rs).
             UserTier::Free => TierLimits {
-                create_bot: 1,
-                active_bots: 1,
+                create_bot: 3,
+                active_bots: 3,
                 api_calls_per_day: 50,
                 trading_calls_per_day: 5,
                 get_bots: 25,
@@ -246,8 +250,8 @@ impl TierLimits {
                 sell_trade: 3,
                 get_market_data: 10,
                 websocket_connections: 1,
-                monte_carlo_simulations: 2,
-                backtests: 2,
+                monte_carlo_simulations: 10,
+                backtests: 10,
                 
                 copy_trading_wallets: 0,
                 active_limit_orders: 1,
@@ -261,8 +265,8 @@ impl TierLimits {
                 max_exchanges: 1,
             },
             UserTier::Basic => TierLimits {
-                create_bot: 3,
-                active_bots: 3,
+                create_bot: 6,
+                active_bots: 6,
                 api_calls_per_day: 800,
                 trading_calls_per_day: 80,
                 get_bots: 400,
@@ -271,8 +275,8 @@ impl TierLimits {
                 sell_trade: 40,
                 get_market_data: 160,
                 websocket_connections: 3,
-                monte_carlo_simulations: 10,
-                backtests: 10,
+                monte_carlo_simulations: 25,
+                backtests: 25,
                 
                 copy_trading_wallets: 1,
                 active_limit_orders: 4,
@@ -286,8 +290,8 @@ impl TierLimits {
                 max_exchanges: 2,
             },
             UserTier::Pro => TierLimits {
-                create_bot: 10,
-                active_bots: 10,
+                create_bot: 15,
+                active_bots: 15,
                 api_calls_per_day: 8000,
                 trading_calls_per_day: 800,
                 get_bots: 1600,
@@ -295,9 +299,9 @@ impl TierLimits {
                 buy_trade: 400,
                 sell_trade: 400,
                 get_market_data: 800,
-                websocket_connections: 10,
-                monte_carlo_simulations: 50,
-                backtests: 50,
+                websocket_connections: 15,
+                monte_carlo_simulations: 100,
+                backtests: 100,
                 
                 copy_trading_wallets: 4,
                 active_limit_orders: 16,
@@ -311,8 +315,8 @@ impl TierLimits {
                 max_exchanges: 3,
             },
             UserTier::Advanced => TierLimits {
-                create_bot: 25,
-                active_bots: 25,
+                create_bot: 40,
+                active_bots: 40,
                 api_calls_per_day: 40000,
                 trading_calls_per_day: 4000,
                 get_bots: 4000,
@@ -320,9 +324,9 @@ impl TierLimits {
                 buy_trade: 1600,
                 sell_trade: 1600,
                 get_market_data: 4000,
-                websocket_connections: 25,
-                monte_carlo_simulations: 200,
-                backtests: 200,
+                websocket_connections: 40,
+                monte_carlo_simulations: 250,
+                backtests: 250,
                 
                 copy_trading_wallets: 8,
                 active_limit_orders: 40,
@@ -336,8 +340,8 @@ impl TierLimits {
                 max_exchanges: 5,
             },
             UserTier::VIP => TierLimits {
-                create_bot: 50,
-                active_bots: 50,
+                create_bot: 75,
+                active_bots: 75,
                 api_calls_per_day: 150000,
                 trading_calls_per_day: 15000,
                 get_bots: 8000,
@@ -345,7 +349,7 @@ impl TierLimits {
                 buy_trade: 8000,
                 sell_trade: 8000,
                 get_market_data: 15000,
-                websocket_connections: 50,
+                websocket_connections: 75,
                 monte_carlo_simulations: 1000,
                 backtests: 1000,
                 
@@ -361,8 +365,10 @@ impl TierLimits {
                 max_exchanges: 8,
             },
             UserTier::Fund => TierLimits {
-                create_bot: 100,
-                active_bots: 100,
+                // Pricing page advertises "Unlimited Bots" for Fund. Honor it so
+                // enforcement matches the ad; revisit if abuse/cost warrants a cap.
+                create_bot: 999_999,
+                active_bots: 999_999,
                 api_calls_per_day: 500_000,
                 trading_calls_per_day: 50_000,
                 get_bots: 20_000,

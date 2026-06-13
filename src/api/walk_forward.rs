@@ -136,6 +136,55 @@ pub struct WalkForwardResponse {
     pub segments_beating_hold: u32,
     pub robustness_score: f64,
     pub summary: String,
+    /// Plain-language verdict: "Validated" | "Promising" | "Unvalidated" | "Likely no edge".
+    pub verdict: String,
+    /// One-sentence honest explanation of the verdict, safe to show a beginner.
+    pub verdict_detail: String,
+}
+
+/// Plain-language, deliberately conservative verdict on whether a strategy's
+/// walk-forward evidence supports running it live. Honesty over optimism: we
+/// only say "Validated" when the strategy beat buy-and-hold out-of-sample in a
+/// clear majority of unseen folds with positive average alpha. Pure function so
+/// it can be unit-tested and reused by any consumer of a walk-forward report.
+pub fn validation_verdict(
+    robustness_score: f64,
+    segments_beating_hold: u32,
+    n_segments: u32,
+    mean_alpha_pct: f64,
+) -> (&'static str, String) {
+    if n_segments == 0 {
+        return (
+            "Unvalidated",
+            "No out-of-sample folds were evaluated — not enough data to judge this strategy."
+                .to_string(),
+        );
+    }
+    let beat = segments_beating_hold;
+    let n = n_segments;
+    let frac = beat as f64 / n as f64;
+    let beats_line = format!("beat buy & hold in {beat}/{n} unseen periods");
+    if frac >= 0.60 && mean_alpha_pct > 0.0 && robustness_score >= 60.0 {
+        (
+            "Validated",
+            format!("Held up out-of-sample: {beats_line}, with {mean_alpha_pct:+.2}% average alpha and a robustness score of {robustness_score:.0}/100."),
+        )
+    } else if frac >= 0.40 && (mean_alpha_pct > 0.0 || robustness_score >= 45.0) {
+        (
+            "Promising",
+            format!("Mixed but encouraging: {beats_line} ({mean_alpha_pct:+.2}% average alpha, robustness {robustness_score:.0}/100). Run it in paper first."),
+        )
+    } else if mean_alpha_pct <= 0.0 && frac < 0.40 {
+        (
+            "Likely no edge",
+            format!("Did not beat simply holding: {beats_line}, {mean_alpha_pct:+.2}% average alpha. Buy & hold was as good or better out-of-sample."),
+        )
+    } else {
+        (
+            "Unvalidated",
+            format!("Not enough evidence of a durable edge: {beats_line} ({mean_alpha_pct:+.2}% average alpha, robustness {robustness_score:.0}/100). Treat as experimental."),
+        )
+    }
 }
 
 impl WalkForwardResponse {
@@ -153,6 +202,12 @@ impl WalkForwardResponse {
             report.best_return_pct,
             report.worst_drawdown_pct,
             report.robustness_score,
+        );
+        let (verdict, verdict_detail) = validation_verdict(
+            report.robustness_score,
+            report.segments_beating_hold,
+            report.n_segments,
+            report.mean_alpha_pct,
         );
         Self {
             bot_id,
@@ -174,6 +229,8 @@ impl WalkForwardResponse {
             segments_beating_hold: report.segments_beating_hold,
             robustness_score: report.robustness_score,
             summary,
+            verdict: verdict.to_string(),
+            verdict_detail,
         }
     }
 }
@@ -367,4 +424,41 @@ pub async fn create_walk_forward(
 
     let response = WalkForwardResponse::from_report(request.bot_id, report);
     Ok((StatusCode::OK, Json(response)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validation_verdict;
+
+    #[test]
+    fn validated_requires_majority_oos_positive_alpha_and_robustness() {
+        let (label, _) = validation_verdict(72.0, 7, 10, 3.1);
+        assert_eq!(label, "Validated");
+    }
+
+    #[test]
+    fn positive_alpha_but_weak_robustness_is_only_promising() {
+        let (label, _) = validation_verdict(50.0, 5, 10, 1.2);
+        assert_eq!(label, "Promising");
+    }
+
+    #[test]
+    fn loses_to_hold_is_likely_no_edge() {
+        let (label, _) = validation_verdict(30.0, 2, 10, -1.5);
+        assert_eq!(label, "Likely no edge");
+    }
+
+    #[test]
+    fn thin_evidence_is_unvalidated_not_no_edge() {
+        // Beats hold in half the folds (so not "no edge") but with negative
+        // alpha and weak robustness (so not "Promising") — genuinely ambiguous.
+        let (label, _) = validation_verdict(30.0, 5, 10, -0.2);
+        assert_eq!(label, "Unvalidated");
+    }
+
+    #[test]
+    fn zero_segments_is_unvalidated() {
+        let (label, _) = validation_verdict(0.0, 0, 0, 0.0);
+        assert_eq!(label, "Unvalidated");
+    }
 }

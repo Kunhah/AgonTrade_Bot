@@ -327,22 +327,20 @@ async fn load_credentials(
         return Ok((creds.api_key, creds.secret_key, creds.passphrase));
     }
 
-    let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-        .map_err(|_| anyhow!("Missing MASTER_ENCRYPTION_KEY"))?;
-    let api_key = bot
-        .api_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or_else(|| anyhow!("missing API key on bot {}", bot.bot_id))?;
-    let secret_key = bot
-        .secret_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or_else(|| anyhow!("missing secret key on bot {}", bot.bot_id))?;
-    let passphrase = bot
-        .passphrase_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok());
+    // Inline keys: decrypt under the owner's per-tenant DEK (legacy fallback inside).
+    let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, bot.org_id);
+    let api_key = match bot.api_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await?,
+        None => return Err(anyhow!("missing API key on bot {}", bot.bot_id)),
+    };
+    let secret_key = match bot.secret_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await?,
+        None => return Err(anyhow!("missing secret key on bot {}", bot.bot_id)),
+    };
+    let passphrase = match bot.passphrase_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await.ok(),
+        None => None,
+    };
     Ok((api_key, secret_key, passphrase))
 }
 

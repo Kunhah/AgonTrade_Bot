@@ -8,6 +8,7 @@ pub mod order_errors;
 pub mod trade_recording;
 pub mod grid;
 pub mod funding_yield;
+pub mod funding_fade;
 pub mod ml;
 pub mod talib_compat;
 pub mod timeframe_aggregator;

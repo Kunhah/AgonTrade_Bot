@@ -29,6 +29,7 @@ pub mod risk;
 pub mod sniper;
 pub mod solana_swaps;
 pub mod strategy_library;
+pub mod strategy_verification;
 pub mod trading;
 pub mod trading_bots;
 pub mod api_keys;
@@ -246,6 +247,10 @@ pub fn create_router(
             "/api/internal/users/mirror",
             post(users::internal_upsert_mirror_user),
         )
+        .route(
+            "/api/internal/strategy-verification",
+            post(strategy_verification::verify_strategy),
+        )
         // User management endpoints
         .route("/api/users", post(users::create_user))
         .route(
@@ -253,6 +258,10 @@ pub fn create_router(
             get(users::get_current_user)
                 .put(users::update_current_user)
                 .delete(users::delete_current_user),
+        )
+        .route(
+            "/api/users/me/risk-acknowledge",
+            post(users::acknowledge_risk),
         )
         .route(
             "/api/users/me/volume-addons",

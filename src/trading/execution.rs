@@ -197,22 +197,21 @@ async fn load_credentials(
         return Ok((creds.api_key, creds.secret_key, creds.passphrase));
     }
 
-    let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-        .map_err(|_| anyhow!("Missing MASTER_ENCRYPTION_KEY"))?;
-
-    let api_key = bot.api_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or_else(|| anyhow!("Missing API key"))?;
-
-    let secret_key = bot.secret_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or_else(|| anyhow!("Missing secret key"))?;
-
-    let passphrase = bot.passphrase_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok());
+    // Inline keys: decrypt under the owner's per-tenant DEK (legacy blobs fall
+    // back to the master key inside tenant_decrypt).
+    let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, bot.org_id);
+    let api_key = match bot.api_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await?,
+        None => return Err(anyhow!("Missing API key")),
+    };
+    let secret_key = match bot.secret_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await?,
+        None => return Err(anyhow!("Missing secret key")),
+    };
+    let passphrase = match bot.passphrase_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc).await.ok(),
+        None => None,
+    };
 
     Ok((api_key, secret_key, passphrase))
 }
@@ -932,6 +931,355 @@ async fn place_market_order_inner(
     Ok(response)
 }
 
+/// Best-effort FAILED-trade row for the perp helpers. `attempted_price` is
+/// recorded as 0 (the failure may precede pricing); `error_message` is the
+/// actionable field. A logging failure never masks the original error.
+async fn record_failed_perp_trade(
+    cassandra: &Arc<CassandraClient>,
+    bot_id: Uuid,
+    side: OrderSide,
+    quantity: Decimal,
+    error_message: &str,
+) {
+    if let Err(rec_err) = crate::trading::trade_recording::record_failed_trade(
+        cassandra,
+        bot_id,
+        side,
+        quantity,
+        Decimal::ZERO,
+        error_message,
+    )
+    .await
+    {
+        tracing::warn!(
+            %bot_id,
+            error = ?rec_err,
+            "failed to record FAILED perp trade to trading_history — dashboard will be missing this rejection"
+        );
+    }
+}
+
+/// Pre-trade risk gate for an OPENING perp leg (funding-fade pool). Mirrors the
+/// spot engine path: kill-switch / pause / leverage / position-size / notional
+/// caps via [`RiskService::check_pre_trade`], then cross-bot aggregate and
+/// correlation-adjusted exposure. Returns `Err` on any denial so the caller can
+/// record a FAILED trade. Deliberately NOT used when flattening — closing a
+/// position reduces risk and must never be blocked, or a tripped kill-switch
+/// would strand a naked perp.
+async fn perp_open_risk_gate(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    venue_symbol: &str,
+    side: OrderSide,
+    quantity: Decimal,
+    notional: Decimal,
+    leverage: u32,
+) -> Result<()> {
+    let risk_service = RiskService::new(cassandra.clone());
+    match risk_service
+        .check_pre_trade(
+            bot.org_id,
+            user_id,
+            Some(bot_id),
+            bot.strategy_id,
+            quantity,
+            Some(notional),
+            Some(leverage as i32),
+            bot.margin_type.as_deref(),
+        )
+        .await?
+    {
+        RiskDecision::Allow => {}
+        RiskDecision::Deny { reason } => {
+            let lifecycle = OrderLifecycleService::new();
+            let _ = lifecycle
+                .record_event(
+                    user_id,
+                    bot.org_id,
+                    "pre_trade_perp",
+                    "rejected",
+                    Some(&reason),
+                    json!({ "bot_id": bot_id.to_string(), "symbol": venue_symbol }),
+                )
+                .await;
+            return Err(anyhow!("Risk check failed: {}", reason));
+        }
+    }
+
+    let effective_limits = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+    let agg = check_aggregate_exposure(
+        broker,
+        venue_symbol,
+        notional,
+        effective_limits.max_aggregate_notional,
+        effective_limits.max_symbol_notional,
+    )
+    .await?;
+    if let RiskDecision::Deny { reason } = agg.decision {
+        return Err(anyhow!("Aggregate exposure check failed: {}", reason));
+    }
+
+    if effective_limits.max_correlation_adjusted_notional.is_some() {
+        let corr = risk_service.load_correlation_matrix().await.unwrap_or_default();
+        let corr_decision = check_correlation_adjusted_exposure(
+            broker,
+            venue_symbol,
+            notional,
+            side,
+            &corr,
+            effective_limits.max_correlation_adjusted_notional,
+        )
+        .await?;
+        if let RiskDecision::Deny { reason } = corr_decision {
+            return Err(anyhow!(
+                "Correlation-adjusted exposure check failed: {}",
+                reason
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Place a perpetual MARKET order for an ARBITRARY symbol on the bot's account.
+/// Unlike [`place_market_order_for_bot`] (which trades `bot.symbol`), this is
+/// parameterized by symbol/side/quantity so a pool strategy (funding_fade) can
+/// open a leg on any of its symbols. Sets leverage best-effort, then records the
+/// pending-order safety net + the confirmed fill. This NEVER simulates — the
+/// caller owns the live/paper gate.
+///
+/// Thin wrapper over [`place_perp_market_for_symbol_inner`] that records a FAILED
+/// `trading_history` row on any error (risk denial, broker rejection, settle
+/// timeout) so a rejected open never vanishes from the dashboard.
+pub(crate) async fn place_perp_market_for_symbol(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    symbol: &str,
+    side: OrderSide,
+    quantity: Decimal,
+    leverage: u32,
+) -> Result<OrderResponse> {
+    let result = place_perp_market_for_symbol_inner(
+        cassandra, user_id, bot_id, symbol, side, quantity, leverage,
+    )
+    .await;
+    if let Err(ref err) = result {
+        record_failed_perp_trade(cassandra, bot_id, side, quantity, &err.to_string()).await;
+    }
+    result
+}
+
+async fn place_perp_market_for_symbol_inner(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    symbol: &str,
+    side: OrderSide,
+    quantity: Decimal,
+    leverage: u32,
+) -> Result<OrderResponse> {
+    if quantity <= Decimal::ZERO {
+        return Err(anyhow!(
+            "place_perp_market_for_symbol: non-positive quantity for {symbol}"
+        ));
+    }
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), symbol);
+
+    // Pre-trade risk gate BEFORE any leverage change or order submission. An
+    // opening funding-fade leg must honor the same kill-switch / pause / caps /
+    // aggregate+correlation exposure limits as the spot engine path. Price the
+    // leg first so the notional caps and exposure checks are meaningful.
+    let market_data = broker
+        .get_market_data(&venue_symbol)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let notional = quantity * market_data.price;
+    perp_open_risk_gate(
+        cassandra,
+        user_id,
+        bot_id,
+        &bot,
+        &broker,
+        &venue_symbol,
+        side,
+        quantity,
+        notional,
+        leverage,
+    )
+    .await?;
+
+    // Best-effort leverage set so notional sizing is faithful (1x = full margin,
+    // most conservative). "No need to change" errors are benign.
+    if let Err(e) = broker.set_leverage(&venue_symbol, leverage).await {
+        tracing::debug!(%bot_id, symbol = %venue_symbol, error = %e, "place_perp_market_for_symbol: set_leverage failed (continuing)");
+    }
+
+    let order = OrderRequest {
+        symbol: venue_symbol.clone(),
+        side,
+        order_type: OrderType::Market,
+        quantity,
+        price: None,
+        stop_price: None,
+        time_in_force: Some(TimeInForce::GTC),
+        leverage: Some(leverage),
+        contract_type: crate::brokers::traits::ContractType::LinearPerpetual,
+        margin_mode: None,
+        collateral: None,
+    };
+
+    let lifecycle = OrderLifecycleService::new();
+    let submitted = broker
+        .place_order(order)
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let pending_id: Option<Uuid> = if submitted.id.is_empty() {
+        None
+    } else {
+        lifecycle
+            .record_pending_order(
+                user_id,
+                bot.org_id,
+                bot_id,
+                &format!("{:?}", broker.get_type()),
+                &venue_symbol,
+                &submitted.id,
+                &format!("{:?}", side),
+                quantity,
+            )
+            .await
+            .ok()
+    };
+    let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
+        Ok(r) => r,
+        Err(reason) => {
+            if let Some(pid) = pending_id {
+                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+            }
+            return Err(anyhow!(reason));
+        }
+    };
+    record_filled_trade(
+        cassandra,
+        user_id,
+        bot.org_id,
+        bot_id,
+        broker.get_type(),
+        bot.chain.as_deref(),
+        &response,
+    )
+    .await;
+    if let Some(pid) = pending_id {
+        let _ = lifecycle.resolve_pending_order(pid, "filled").await;
+    }
+    Ok(response)
+}
+
+/// Flatten any open perpetual position for `symbol` on the bot's account with an
+/// opposite MARKET order sized to the live position. Returns `Ok(None)` if the
+/// account is already flat on that symbol (idempotent — safe to call again).
+pub(crate) async fn flatten_perp_for_symbol(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    symbol: &str,
+) -> Result<Option<OrderResponse>> {
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), symbol);
+
+    let positions = broker
+        .get_positions()
+        .await
+        .map_err(|e| anyhow!(e.to_string()))?;
+    let pos = match positions
+        .into_iter()
+        .find(|p| p.symbol == venue_symbol && p.size > Decimal::ZERO)
+    {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let close_side = match pos.side {
+        OrderSide::Buy => OrderSide::Sell,
+        OrderSide::Sell => OrderSide::Buy,
+    };
+
+    let order = OrderRequest {
+        symbol: venue_symbol.clone(),
+        side: close_side,
+        order_type: OrderType::Market,
+        quantity: pos.size,
+        price: None,
+        stop_price: None,
+        time_in_force: Some(TimeInForce::GTC),
+        leverage: pos.leverage,
+        contract_type: crate::brokers::traits::ContractType::LinearPerpetual,
+        margin_mode: None,
+        collateral: None,
+    };
+
+    // NB: a flatten is risk-reducing, so it is NOT subject to the pre-trade risk
+    // gate — a tripped kill-switch must never prevent closing a position. But a
+    // FAILED close is exactly the naked-exposure case, so any failure here is
+    // recorded to trading_history (we know the close side + size) for visibility.
+    let lifecycle = OrderLifecycleService::new();
+    let submitted = match broker.place_order(order).await {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            record_failed_perp_trade(cassandra, bot_id, close_side, pos.size, &msg).await;
+            return Err(anyhow!(msg));
+        }
+    };
+    let pending_id: Option<Uuid> = if submitted.id.is_empty() {
+        None
+    } else {
+        lifecycle
+            .record_pending_order(
+                user_id,
+                bot.org_id,
+                bot_id,
+                &format!("{:?}", broker.get_type()),
+                &venue_symbol,
+                &submitted.id,
+                &format!("{:?}", close_side),
+                pos.size,
+            )
+            .await
+            .ok()
+    };
+    let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
+        Ok(r) => r,
+        Err(reason) => {
+            if let Some(pid) = pending_id {
+                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+            }
+            record_failed_perp_trade(cassandra, bot_id, close_side, pos.size, &reason).await;
+            return Err(anyhow!(reason));
+        }
+    };
+    record_filled_trade(
+        cassandra,
+        user_id,
+        bot.org_id,
+        bot_id,
+        broker.get_type(),
+        bot.chain.as_deref(),
+        &response,
+    )
+    .await;
+    if let Some(pid) = pending_id {
+        let _ = lifecycle.resolve_pending_order(pid, "filled").await;
+    }
+    Ok(Some(response))
+}
+
 /// Shared best-effort bridge from a confirmed broker fill to the analytical
 /// store (`trading_history` + performance counters/metrics) AND the daily risk
 /// metrics (`risk_daily_metrics`). Logs and swallows errors so persistence
@@ -1143,6 +1491,149 @@ pub async fn execute_market_order_for_bot(
         );
     }
     place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
+}
+
+/// True if the bot currently holds a trend-gate position. Used to reconstruct
+/// the in-memory in-cash flag after a process restart (the flag lives only in
+/// `EngineState.trend_gate_cash`, so without this a restarted bot would assume
+/// cash and re-enter, DOUBLING an existing position). Spot: the base balance is
+/// worth more than a $1 dust floor at `ref_price`. Perp/margin: there is a live
+/// position for the symbol. Errors propagate so the caller can retry rather than
+/// guess.
+pub async fn trend_gate_is_holding(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    ref_price: Decimal,
+) -> Result<bool> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    if is_spot_broker(broker_type) {
+        let (base_asset, _quote) = split_symbol_assets(&bot.symbol);
+        let Some(base_asset) = base_asset else {
+            return Ok(false);
+        };
+        let balances = broker
+            .get_balances()
+            .await
+            .map_err(|e| anyhow!("trend-gate holding check: failed to load balances: {e}"))?;
+        let base_free = balance_free_for_asset(&balances, &base_asset).unwrap_or(Decimal::ZERO);
+        // Dust floor: a sub-$1 residual balance must not suppress a legitimate
+        // entry, so it does not count as "holding".
+        Ok(base_free * ref_price > Decimal::ONE)
+    } else {
+        let positions = broker
+            .get_positions()
+            .await
+            .map_err(|e| anyhow!("trend-gate holding check: failed to load positions: {e}"))?;
+        Ok(positions
+            .iter()
+            .any(|p| p.symbol == venue_symbol && p.size > Decimal::ZERO))
+    }
+}
+
+/// Exit to cash: market-SELL the entire free base balance (spot) or flatten the
+/// open perp position (leveraged/margin) for the bot's symbol. Used by the
+/// slow-trend gate (`indicator_config.trend_filter_ma_bars`) when price closes
+/// below the trend MA. Returns `Ok(None)` when there's nothing to exit (already
+/// flat) so the caller can mark itself in-cash without churning failed orders.
+/// The engine calls this once per above→below transition, never every bar.
+pub async fn execute_full_exit_for_bot(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Result<Option<OrderResponse>> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    if !is_spot_broker(broker_type) {
+        // Leveraged/perp trend-gate bot: "exit to cash" means flattening the
+        // open perp position. Previously this returned Ok(None) — a silent
+        // no-op — so the engine marked itself in-cash while the leveraged long
+        // stayed open forever. flatten_perp_for_symbol is idempotent (Ok(None)
+        // when already flat) and records a FAILED row on close failure.
+        return flatten_perp_for_symbol(cassandra, user_id, bot_id, &bot.symbol).await;
+    }
+    let (base_asset, _quote) = split_symbol_assets(&bot.symbol);
+    let Some(base_asset) = base_asset else { return Ok(None) };
+    let balances = broker
+        .get_balances()
+        .await
+        .map_err(|e| anyhow!("trend-gate exit: failed to load balances: {e}"))?;
+    let base_free = balance_free_for_asset(&balances, &base_asset).unwrap_or(Decimal::ZERO);
+    if base_free <= Decimal::ZERO {
+        return Ok(None); // already flat — nothing to sell
+    }
+    tracing::info!(
+        %bot_id, %user_id, symbol = %bot.symbol, base_free = %base_free,
+        "trend-gate exit: price below trend MA — selling full base balance to cash"
+    );
+    place_market_order(cassandra, user_id, bot_id, bot, broker, OrderSide::Sell, base_free)
+        .await
+        .map(Some)
+}
+
+/// Rebalance a SPOT bot to hold `target_weight` (0..1) of its account equity in
+/// the base asset, trading ONLY the delta vs current holdings. This is the
+/// "Balanced Shield" primitive: the trend gate targets a full position above the
+/// trend and a partial one (e.g. 50%) below it, rather than all-or-nothing. Skips
+/// deltas inside a 2%-of-equity (min $5) band to avoid fee churn / min-notional
+/// rejects. Spot-only; returns `Ok(None)` when no trade is needed. Called only on
+/// trend crossings, so turnover stays low.
+pub async fn rebalance_to_target_weight_for_bot(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    target_weight: f64,
+) -> Result<Option<OrderResponse>> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    if !is_spot_broker(broker_type) {
+        return Ok(None);
+    }
+    let tw = target_weight.clamp(0.0, 1.0);
+    let (base_asset, quote_asset) = split_symbol_assets(&bot.symbol);
+    let Some(base_asset) = base_asset else { return Ok(None) };
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    let price = broker
+        .get_market_data(&venue_symbol)
+        .await
+        .map_err(|e| anyhow!("rebalance: market data failed: {e}"))?
+        .price;
+    let price_f = price.to_string().parse::<f64>().unwrap_or(0.0);
+    if !(price_f > 0.0) {
+        return Ok(None);
+    }
+    let balances = broker
+        .get_balances()
+        .await
+        .map_err(|e| anyhow!("rebalance: balances failed: {e}"))?;
+    let to_f = |d: Option<Decimal>| d.map(|v| v.to_string().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+    let base_free = to_f(balance_free_for_asset(&balances, &base_asset));
+    let quote_free = to_f(quote_asset.as_deref().and_then(|q| balance_free_for_asset(&balances, q)));
+    let base_val = base_free * price_f;
+    let equity = base_val + quote_free;
+    if equity <= 0.0 {
+        return Ok(None);
+    }
+    let delta_val = tw * equity - base_val;
+    let band = (equity * 0.02).max(5.0);
+    if delta_val.abs() < band {
+        return Ok(None); // already within band — no churn
+    }
+    let (side, qty_f) = if delta_val > 0.0 {
+        (OrderSide::Buy, (delta_val.min(quote_free * 0.99)) / price_f)
+    } else {
+        (OrderSide::Sell, ((-delta_val) / price_f).min(base_free))
+    };
+    let qty = Decimal::from_f64_retain(qty_f).unwrap_or(Decimal::ZERO);
+    if qty <= Decimal::ZERO {
+        return Ok(None);
+    }
+    tracing::info!(
+        %bot_id, %user_id, symbol = %bot.symbol, target_weight = tw, side = ?side, qty = %qty,
+        "trend-gate rebalance: moving toward target exposure"
+    );
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, qty)
+        .await
+        .map(Some)
 }
 
 /// Outcome of re-querying the venue for a pending order whose local

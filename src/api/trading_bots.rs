@@ -1340,9 +1340,12 @@ fn validate_grid_bot_config(
     if bot_type == "cash_carry" {
         return validate_cash_carry_config(cfg);
     }
+    if bot_type == "funding_fade" {
+        return validate_funding_fade_config(cfg);
+    }
     if bot_type != "grid" {
         return Some(format!(
-            "Unknown bot_type '{}': expected 'signal', 'grid', or 'cash_carry'",
+            "Unknown bot_type '{}': expected 'signal', 'grid', 'cash_carry', or 'funding_fade'",
             bot_type
         ));
     }
@@ -1413,6 +1416,42 @@ fn validate_cash_carry_config(
     if let Some(cap) = cc.max_symbols {
         if cap == 0 {
             return Some("cash_carry_config.max_symbols must be >= 1 when set".to_string());
+        }
+    }
+    None
+}
+
+/// Validate a `funding_fade` bot's config at create/update time. Returns
+/// `Some(err)` on the first problem, `None` if valid.
+fn validate_funding_fade_config(
+    cfg: &crate::models::trading_bot::IndicatorConfig,
+) -> Option<String> {
+    let ff = match cfg.funding_fade_config.as_ref() {
+        Some(c) => c,
+        None => return Some("funding_fade bot requires funding_fade_config".to_string()),
+    };
+    if ff.symbols.is_empty() {
+        return Some("funding_fade_config.symbols must list at least one symbol".to_string());
+    }
+    if ff.symbols.len() > 20 {
+        return Some("funding_fade_config.symbols must not exceed 20".to_string());
+    }
+    if ff.total_quote <= Decimal::ZERO {
+        return Some("funding_fade_config.total_quote must be > 0".to_string());
+    }
+    if let Some(w) = ff.z_window {
+        if w < 2 {
+            return Some("funding_fade_config.z_window must be >= 2 when set".to_string());
+        }
+    }
+    if let Some(q) = ff.gate_quantile {
+        if !(q > 0.0 && q < 1.0) {
+            return Some("funding_fade_config.gate_quantile must be in (0, 1)".to_string());
+        }
+    }
+    if let Some(h) = ff.hold_hours {
+        if h < 1 {
+            return Some("funding_fade_config.hold_hours must be >= 1 when set".to_string());
         }
     }
     None
@@ -2303,44 +2342,45 @@ pub async fn create_bot(
         if request.credential_id.is_some() {
             (None, None, None)
         } else if request.api_key.is_some() || request.secret_key.is_some() {
-            let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-                .map_err(|e| {
-                    tracing::error!(user = %user_id, error = ?e, "create_bot: MASTER_ENCRYPTION_KEY env var missing");
-                    err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Server is not configured to store API credentials. Please contact support.",
-                    )
-                })?;
+            // Inline keys are encrypted under the owner's per-tenant DEK (software
+            // KMS), same as vault credentials.
+            let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, request.org_id);
             let api_key = request.api_key.clone().unwrap_or_default();
             let secret_key = request.secret_key.clone().unwrap_or_default();
-            let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
-                .map_err(|e| {
-                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt api_key failed");
-                    err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to encrypt your API key. Please contact support.",
-                    )
-                })?;
-            let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
-                .map_err(|e| {
-                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt secret_key failed");
-                    err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to encrypt your secret key. Please contact support.",
-                    )
-                })?;
-            let passphrase_encrypted = request
-                .passphrase
-                .as_ref()
-                .map(|p| encrypt_api_key(p, &master_key))
-                .transpose()
-                .map_err(|e| {
-                    tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt passphrase failed");
-                    err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Failed to encrypt your passphrase. Please contact support.",
-                    )
-                })?;
+            let api_key_encrypted =
+                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &api_key)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt api_key failed");
+                        err_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to encrypt your API key. Please contact support.",
+                        )
+                    })?;
+            let secret_key_encrypted =
+                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &secret_key)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt secret_key failed");
+                        err_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to encrypt your secret key. Please contact support.",
+                        )
+                    })?;
+            let passphrase_encrypted = match request.passphrase.as_ref() {
+                Some(p) => Some(
+                    crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, p)
+                        .await
+                        .map_err(|e| {
+                            tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt passphrase failed");
+                            err_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "Failed to encrypt your passphrase. Please contact support.",
+                            )
+                        })?,
+                ),
+                None => None,
+            };
             (
                 Some(api_key_encrypted),
                 Some(secret_key_encrypted),
@@ -2349,6 +2389,26 @@ pub async fn create_bot(
         } else {
             (None, None, None)
         };
+
+    // Resolve the effective trading mode and gate live trading on a durable,
+    // server-side risk acknowledgement. A bot may only run against real funds
+    // after the user has explicitly accepted the live-trading risk disclosure
+    // (POST /api/users/me/risk-acknowledge). The browser localStorage flag is
+    // not trustworthy, so the server is the source of truth.
+    let simulation_mode = request.simulation_mode.unwrap_or(true);
+    if !simulation_mode
+        && !crate::api::users::user_has_acknowledged_risk(&app_state.pg_pool, user_id).await
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "error": "acknowledge_live_risk",
+                "message": "Acknowledge the live-trading risk disclosure before creating a live bot.",
+            })),
+        )
+            .into_response());
+    }
 
     let insert_q = r#"
         INSERT INTO trading_bots (
@@ -2381,9 +2441,9 @@ pub async fn create_bot(
         watchlist,
         only_best_signal,
         is_minimal: request.is_minimal.unwrap_or(true),
-        // Live by default — paper trading is an explicit opt-in via the
-        // create form's simulation toggle, consistent with copy-trade/free-tier.
-        simulation_mode: request.simulation_mode.unwrap_or(false),
+        // Paper by default — live trading is an explicit opt-in, resolved and
+        // risk-gated above into `simulation_mode`.
+        simulation_mode,
         sensitivity_buy: to_cass_dec_or_400(&request.sensitivity_buy.unwrap_or(Decimal::ONE))?,
         sensitivity_sell: to_cass_dec_or_400(&request.sensitivity_sell.unwrap_or(Decimal::ONE))?,
         threshold: to_cass_dec_or_400(&request.threshold.unwrap_or(Decimal::new(95, 2)))?,
@@ -2540,6 +2600,27 @@ pub async fn create_bot(
         "bot_created",
     )
     .await;
+
+    // Audit any bot that starts live against real funds (it passed the risk
+    // gate above). Best-effort — never block bot creation on an audit failure.
+    if !simulation_mode {
+        let _ = crate::observability::AuditService::new()
+            .record_event(
+                user_id,
+                request.org_id,
+                Some(requester_id),
+                "bot_live_enabled",
+                "trading_bot",
+                serde_json::json!({
+                    "bot_id": bot_id.to_string(),
+                    "event": "create",
+                    "broker": request.broker,
+                    "symbol": request.symbol,
+                    "simulation_mode_after": false,
+                }),
+            )
+            .await;
+    }
 
     tracing::info!(user = %user_id, bot_id = %bot_id, broker = %request.broker, symbol = %request.symbol, "create_bot: success");
     Ok(Json(serde_json::json!({
@@ -2800,20 +2881,28 @@ pub async fn update_bot(
         if update.credential_id.is_some() {
             (None, None, None)
         } else if update.api_key.is_some() || update.secret_key.is_some() {
-            let master_key = std::env::var("MASTER_ENCRYPTION_KEY")
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let scope = crate::security::tenant_keys::KeyScope::for_owner(
+                owner_row.user_id,
+                owner_row.org_id,
+            );
             let api_key = update.api_key.clone().unwrap_or_default();
             let secret_key = update.secret_key.clone().unwrap_or_default();
-            let api_key_encrypted = encrypt_api_key(&api_key, &master_key)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let secret_key_encrypted = encrypt_api_key(&secret_key, &master_key)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let passphrase_encrypted = update
-                .passphrase
-                .as_ref()
-                .map(|p| encrypt_api_key(p, &master_key))
-                .transpose()
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let api_key_encrypted =
+                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &api_key)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let secret_key_encrypted =
+                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &secret_key)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let passphrase_encrypted = match update.passphrase.as_ref() {
+                Some(p) => Some(
+                    crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, p)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                ),
+                None => None,
+            };
             (
                 Some(api_key_encrypted),
                 Some(secret_key_encrypted),
@@ -2822,6 +2911,32 @@ pub async fn update_bot(
         } else {
             (None, None, None)
         };
+
+    // Gate switching a bot to live on the same durable risk acknowledgement as
+    // create_bot, and audit the sim→live transition. Returns 403 as a backstop;
+    // the frontend acknowledges (POST /api/users/me/risk-acknowledge) before
+    // sending a live switch, so this only trips on direct API access.
+    if update.simulation_mode == Some(false) {
+        if !crate::api::users::user_has_acknowledged_risk(&app_state.pg_pool, owner_row.user_id).await {
+            tracing::info!(bot_id = %bot_id, user = %owner_row.user_id, "update_bot: live switch blocked — risk not acknowledged");
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let _ = crate::observability::AuditService::new()
+            .record_event(
+                owner_row.user_id,
+                owner_row.org_id,
+                Some(user_id),
+                "bot_live_enabled",
+                "trading_bot",
+                serde_json::json!({
+                    "bot_id": bot_id.to_string(),
+                    "event": "update",
+                    "simulation_mode_after": false,
+                }),
+            )
+            .await;
+    }
+
     let params = UpdateTradingBotParams {
         name: update.name.clone(),
         is_active: update.is_active,

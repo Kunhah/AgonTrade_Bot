@@ -21,7 +21,7 @@ use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 
-use crate::api::billing_tiers::performance_fee_bps_for_tier;
+use crate::api::billing_tiers::effective_performance_fee_bps;
 use crate::api::{AppState, lead_scoring};
 use crate::brokers::{
     factory::{BrokerConfig, BrokerFactory},
@@ -263,23 +263,26 @@ async fn load_bot_credentials(
         return Ok((creds.api_key, creds.secret_key, creds.passphrase));
     }
 
-    let master_key =
-        env::var("MASTER_ENCRYPTION_KEY").map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let api_key = bot
-        .api_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or(AxumStatusCode::BAD_REQUEST)?;
-    let secret_key = bot
-        .secret_key_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok())
-        .ok_or(AxumStatusCode::BAD_REQUEST)?;
-    let passphrase = bot
-        .passphrase_encrypted
-        .as_ref()
-        .and_then(|enc| decrypt_api_key(enc, &master_key).ok());
+    // Inline keys: decrypt under the owner's per-tenant DEK (legacy fallback inside).
+    let scope = crate::security::tenant_keys::KeyScope::for_owner(bot.user_id, bot.org_id);
+    let api_key = match bot.api_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc)
+            .await
+            .map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        None => return Err(AxumStatusCode::BAD_REQUEST),
+    };
+    let secret_key = match bot.secret_key_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc)
+            .await
+            .map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        None => return Err(AxumStatusCode::BAD_REQUEST),
+    };
+    let passphrase = match bot.passphrase_encrypted.as_ref() {
+        Some(enc) => crate::security::tenant_keys::tenant_decrypt_default(scope, enc)
+            .await
+            .ok(),
+        None => None,
+    };
 
     Ok((api_key, secret_key, passphrase))
 }
@@ -993,13 +996,15 @@ pub(crate) fn is_performance_billing_model(billing_model: &str) -> bool {
 }
 
 fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
+    // Must be >= the "Monthly trading volume" advertised on the pricing page
+    // (Frontend home.rs). Keep in sync with TierLimits::for_tier and free_tier.rs.
     match tier {
-        0 => Some(Decimal::from(1000)),
-        1 => Some(Decimal::from(5000)),
-        2 => Some(Decimal::from(8000)),
-        3 => Some(Decimal::from(60000)),
-        4 => Some(Decimal::from(250000)),
-        5 => Some(Decimal::from(1_000_000)),
+        0 => Some(Decimal::from(10_000)),    // Free — advertised $10,000
+        1 => Some(Decimal::from(25_000)),    // Basic — advertised $25,000
+        2 => Some(Decimal::from(100_000)),   // Pro — advertised $100,000
+        3 => Some(Decimal::from(250_000)),   // Advanced — advertised $250,000
+        4 => Some(Decimal::from(750_000)),   // VIP — advertised $750,000
+        5 => Some(Decimal::from(1_000_000)), // Fund — advertised $800,000 (kept higher)
         _ => None,
     }
 }
@@ -1970,13 +1975,8 @@ pub async fn sell_order(
     let net_sell_proceeds = trade_net_proceeds(total_amount, execution_fee_cost, network_cost);
     let net_before_performance_fee = net_sell_proceeds - entry_cost_basis;
 
-    let default_bps = performance_fee_bps_for_tier(user_billing.tier);
-
-    let effective_bps = if user_billing.performance_fee_bps > 0 {
-        user_billing.performance_fee_bps
-    } else {
-        default_bps
-    };
+    let effective_bps =
+        effective_performance_fee_bps(user_billing.performance_fee_bps, user_billing.tier);
 
     let performance_mode_selected =
         effective_bps > 0 && is_performance_billing_model(user_billing.billing_model.as_str());

@@ -59,17 +59,18 @@ pub struct FreeTierRegisterResponse {
 }
 
 pub async fn get_free_tier_info() -> Json<FreeTierLimits> {
+    // Limits MUST match the pricing page (Frontend home.rs) and TierLimits::for_tier.
     Json(FreeTierLimits {
         tier_name: "Starter".to_string(),
-        active_bots: 1,
+        active_bots: 3,
         api_calls_per_day: 50,
-        backtests_per_day: 2,
+        backtests_per_day: 10,
         copy_trading_wallets: 0,
         limit_orders: 1,
         dca_strategies: 1,
         sniper_configs: 0,
         performance_fee_bps: 0,
-        monthly_volume_cap_usd: Some(1000.0),
+        monthly_volume_cap_usd: Some(10000.0),
         billing_options: vec!["none".to_string()],
         billing_option_details: json!({
             "none": {
@@ -78,7 +79,7 @@ pub async fn get_free_tier_info() -> Json<FreeTierLimits> {
             }
         }),
         features: vec![
-            "1 active trading bot".to_string(),
+            "3 active trading bots".to_string(),
             "Basic market data".to_string(),
             "Manual trading".to_string(),
             "Limited backtesting".to_string(),
@@ -96,15 +97,15 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "Starter",
                 "price_usd": "Performance percentage",
-                "active_bots": 1,
+                "active_bots": 3,
                 "api_calls_per_day": 50,
-                "backtests_per_day": 2,
+                "backtests_per_day": 10,
                 "copy_trading_wallets": 0,
                 "limit_orders": 1,
                 "dca_strategies": 1,
                 "sniper_configs": 0,
                 "performance_fee_bps": 0,
-                "monthly_volume_cap_usd": 1000.0,
+                "monthly_volume_cap_usd": 10000.0,
                 "billing_options": ["none"],
                 "billing_option_details": {
                     "none": {
@@ -116,15 +117,15 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "Basic",
                 "price_usd": 27.70,
-                "active_bots": 3,
+                "active_bots": 6,
                 "api_calls_per_day": 800,
-                "backtests_per_day": 10,
+                "backtests_per_day": 25,
                 "copy_trading_wallets": 1,
                 "limit_orders": 4,
                 "dca_strategies": 2,
                 "sniper_configs": 1,
                 "performance_fee_bps": 1690,
-                "monthly_volume_cap_usd": 5000.0,
+                "monthly_volume_cap_usd": 25000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
                     "monthly": {
@@ -140,15 +141,15 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "Pro",
                 "price_usd": 77.70,
-                "active_bots": 10,
+                "active_bots": 15,
                 "api_calls_per_day": 8000,
-                "backtests_per_day": 50,
+                "backtests_per_day": 100,
                 "copy_trading_wallets": 4,
                 "limit_orders": 16,
                 "dca_strategies": 8,
                 "sniper_configs": 2,
                 "performance_fee_bps": 1390,
-                "monthly_volume_cap_usd": 8000.0,
+                "monthly_volume_cap_usd": 100000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
                     "monthly": {
@@ -164,15 +165,15 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "Advanced",
                 "price_usd": 147.70,
-                "active_bots": 25,
+                "active_bots": 40,
                 "api_calls_per_day": 40000,
-                "backtests_per_day": 200,
+                "backtests_per_day": 250,
                 "copy_trading_wallets": 8,
                 "limit_orders": 40,
                 "dca_strategies": 20,
                 "sniper_configs": 4,
                 "performance_fee_bps": 990,
-                "monthly_volume_cap_usd": 60000.0,
+                "monthly_volume_cap_usd": 250000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
                     "monthly": {
@@ -188,7 +189,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "VIP",
                 "price_usd": 277.70,
-                "active_bots": 50,
+                "active_bots": 75,
                 "api_calls_per_day": 150000,
                 "backtests_per_day": 1000,
                 "copy_trading_wallets": 20,
@@ -196,7 +197,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "dca_strategies": 80,
                 "sniper_configs": 8,
                 "performance_fee_bps": 590,
-                "monthly_volume_cap_usd": 250000.0,
+                "monthly_volume_cap_usd": 750000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
                     "monthly": {
@@ -212,7 +213,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
             {
                 "name": "Fund",
                 "price_usd": 477.70,
-                "active_bots": 100,
+                "active_bots": "Unlimited",
                 "api_calls_per_day": 500000,
                 "backtests_per_day": 5000,
                 "copy_trading_wallets": 100,
@@ -710,12 +711,12 @@ async fn provision_starter_bot(state: &AppState, user_id: Uuid) -> Result<(), St
         watchlist: Some(vec![symbol.to_string()]),
         only_best_signal: false,
         is_minimal: true,
-        // Live by default (no silent paper-trading). The starter bot ships
-        // without broker keys, so until the user connects a credential its
-        // trades will record as FAILED ("no credentials") in history — which
-        // is the intended, visible signal that a key is required. The user can
-        // toggle simulation on from the bot details page.
-        simulation_mode: false,
+        // Paper by default — a brand-new user should never be put live without
+        // an explicit, acknowledged opt-in. In paper mode the starter bot runs
+        // immediately with no broker keys (simulated fills), giving a working
+        // first-run instead of FAILED "no credentials" rows. The user switches
+        // to live from the bot details page, which enforces the risk gate.
+        simulation_mode: true,
         sensitivity_buy: to_cassandra_decimal(&Decimal::ONE)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         sensitivity_sell: to_cassandra_decimal(&Decimal::ONE)

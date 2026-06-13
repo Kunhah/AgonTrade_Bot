@@ -177,6 +177,38 @@ pub struct TradingEngine {
     /// `EXECUTION_LEASE_RECHECK_SECS` even under fast kline streams. See
     /// `may_execute`.
     pub execution_lease_checked: Arc<dashmap::DashMap<Uuid, std::time::Instant>>,
+    /// Per-bot in-cash flag for the slow-trend exit-to-cash gate
+    /// (`indicator_config.trend_filter_ma_bars`). True once we've sold to cash
+    /// below the trend MA; cleared when price reclaims it. Lets the engine act
+    /// only on above→below transitions (one liquidation, then suppress) instead
+    /// of fetching balances / re-selling every bar.
+    pub trend_gate_cash: Arc<dashmap::DashMap<Uuid, bool>>,
+}
+
+/// What the two-sided slow-trend gate should do this bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrendGateAction {
+    /// Flat and price is above the trend → buy the full (vol-target) position.
+    Enter,
+    /// Holding and price dropped below the trend → sell to cash.
+    Exit,
+    /// Holding above the trend, or already flat below it → do nothing.
+    Hold,
+}
+
+/// Pure two-sided trend-gate rule (the validated "Drawdown Shield" mechanism):
+/// be fully long while `above` the slow trend MA, in cash while below it. The
+/// only trades are the cross-up (Enter) and cross-down (Exit); every other bar
+/// Holds. `in_cash` is the bot's current flat/holding state. A gate-enabled bot
+/// is driven ENTIRELY by this rule — its indicator strategy does not run — so
+/// the live behaviour reproduces the hold-above / cash-below overlay that was
+/// walk-forward-validated, rather than churning on indicator signals.
+pub(crate) fn trend_gate_action(above: bool, in_cash: bool) -> TrendGateAction {
+    match (above, in_cash) {
+        (true, true) => TrendGateAction::Enter,
+        (false, false) => TrendGateAction::Exit,
+        _ => TrendGateAction::Hold,
+    }
 }
 
 impl TradingEngine {
@@ -224,6 +256,7 @@ impl TradingEngine {
             event_bus,
             regime_states: Arc::new(dashmap::DashMap::new()),
             execution_lease_checked: Arc::new(dashmap::DashMap::new()),
+            trend_gate_cash: Arc::new(dashmap::DashMap::new()),
         })
     }
 
@@ -1202,6 +1235,16 @@ impl TradingEngine {
             return Ok(());
         }
 
+        // Funding-fade bots are directional (fade the funding z-score) — the
+        // platform's one validated return edge. The handler hard-gates live
+        // execution (paper-only) until the live-order integration gate clears.
+        if matches!(bot_type_of(&bot), Some("funding_fade")) {
+            if let Err(err) = self.process_funding_fade_for_bot(&bot).await {
+                tracing::warn!("funding_fade tick failed for bot {}: {err:?}", bot.id);
+            }
+            return Ok(());
+        }
+
         let key = BotSymbolKey {
             bot_id,
             symbol: signal.symbol.clone(),
@@ -1216,6 +1259,151 @@ impl TradingEngine {
             symbol: signal.symbol.clone(),
             timeframe: signal.timeframe.clone(),
         };
+
+        // Two-sided slow-trend gate (the validated "Drawdown Shield"). When
+        // `indicator_config.trend_filter_ma_bars` is set, the bot is driven
+        // ENTIRELY by the trend: fully long (vol-target sized) above the SMA of
+        // that many bars, in cash below it. The only trades are the cross-up
+        // (buy) and cross-down (sell); every other bar holds. The indicator
+        // strategy does NOT run for these bots — that's what makes live behaviour
+        // reproduce the hold-above / cash-below overlay that was walk-forward-
+        // validated, instead of churning on indicator signals. Bots without
+        // `trend_filter_ma_bars` skip this block entirely (unchanged behaviour).
+        if let Some(n) = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.trend_filter_ma_bars)
+            .filter(|n| *n >= 2)
+        {
+            // Compute the SMA in a tight block so the DashMap guard drops before
+            // any .await (holding it across await risks a shard-cycle deadlock).
+            let sma = self
+                .calculators
+                .get(&stream_key)
+                .and_then(|c| c.calculate_sma(n));
+            match sma {
+                None => return Ok(()), // warmup: not enough history → stay flat, no trade
+                Some(sma) => {
+                    let above = signal.kline.close >= sma;
+
+                    // Balanced Shield: partial de-risk. With `trend_below_exposure`
+                    // = k in (0,1], the bot targets a FULL position above the trend
+                    // and a k-fraction position below it (instead of all-cash). We
+                    // rebalance to the target only on trend crossings (and first
+                    // sighting), trading just the delta — restart-safe and low-
+                    // turnover. k == 0 / None falls through to the binary
+                    // Drawdown-Shield path below (unchanged, validated).
+                    let k = bot
+                        .indicator_config
+                        .as_ref()
+                        .and_then(|c| c.trend_below_exposure)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    if k > 0.0 {
+                        let now_below = !above;
+                        if self.trend_gate_cash.get(&bot_id).map(|v| *v) != Some(now_below) {
+                            let target = if above { 1.0 } else { k };
+                            tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n, target,
+                                "balanced shield: trend crossing — rebalancing to target exposure");
+                            match crate::trading::execution::rebalance_to_target_weight_for_bot(
+                                &self.cassandra,
+                                bot.user_id,
+                                bot.id,
+                                target,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    self.trend_gate_cash.insert(bot_id, now_below);
+                                }
+                                Err(err) => {
+                                    tracing::error!(%bot_id, error = ?err, "balanced shield: rebalance failed — will retry next crossing eval");
+                                }
+                            }
+                        }
+                        return Ok(()); // gate-driven bot: indicator strategy never runs
+                    }
+
+                    // The in-cash flag lives only in memory. On the first bar we
+                    // see this bot in this process (e.g. after a restart) the map
+                    // is empty — reconstruct the flag from the live account rather
+                    // than assuming cash, or a bot that is already holding would
+                    // re-enter and DOUBLE its position. On a read error, skip this
+                    // bar and retry next tick (never guess "flat").
+                    let in_cash = match self.trend_gate_cash.get(&bot_id).map(|v| *v) {
+                        Some(v) => v,
+                        None => match crate::trading::execution::trend_gate_is_holding(
+                            &self.cassandra,
+                            bot.user_id,
+                            bot.id,
+                            signal.kline.close,
+                        )
+                        .await
+                        {
+                            Ok(holding) => {
+                                let derived = !holding;
+                                self.trend_gate_cash.insert(bot_id, derived);
+                                derived
+                            }
+                            Err(err) => {
+                                tracing::warn!(%bot_id, error = ?err,
+                                    "trend gate: cannot derive in-cash state from account — skipping bar, will retry");
+                                return Ok(());
+                            }
+                        },
+                    };
+                    match trend_gate_action(above, in_cash) {
+                        TrendGateAction::Enter => {
+                            tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n,
+                                "trend gate: price above trend MA & flat — entering full (vol-target) position");
+                            // Only commit the state transition once the order
+                            // succeeds — otherwise a failed buy would leave the
+                            // gate believing it holds, suppressing the retry.
+                            match crate::trading::execute_market_order_for_bot(
+                                &self.cassandra,
+                                bot.user_id,
+                                bot.id,
+                                crate::brokers::traits::OrderSide::Buy,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    self.trend_gate_cash.insert(bot_id, false);
+                                }
+                                Err(err) => {
+                                    tracing::error!(%bot_id, error = ?err, "trend gate: entry buy failed — staying flat, will retry");
+                                }
+                            }
+                        }
+                        TrendGateAction::Exit => {
+                            tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n,
+                                "trend gate: price below trend MA — exiting to cash");
+                            // Only mark in-cash once the exit actually completes
+                            // (Ok(None) = already flat counts as success). A failed
+                            // close must leave the flag holding so the next bar
+                            // retries instead of stranding an open position.
+                            match crate::trading::execute_full_exit_for_bot(
+                                &self.cassandra,
+                                bot.user_id,
+                                bot.id,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    self.trend_gate_cash.insert(bot_id, true);
+                                }
+                                Err(err) => {
+                                    tracing::error!(%bot_id, error = ?err, "trend gate: exit-to-cash failed — staying in position, will retry");
+                                }
+                            }
+                        }
+                        TrendGateAction::Hold => {}
+                    }
+                    // Gate-driven bot: the indicator strategy never runs.
+                    return Ok(());
+                }
+            }
+        }
 
         // Regime filter — adaptive per-bar strategy swap. When the bot's
         // `indicator_config.regime_filter.enabled` is true, classify the
@@ -1812,6 +2000,239 @@ impl TradingEngine {
         Ok(())
     }
 
+    /// Funding-fade handler — the validated contrarian funding-rate fade. Goes
+    /// short when the trailing funding z-score is high (longs crowded), long
+    /// when it is very negative, gated to top-conviction |z|, held 24h, equal
+    /// weight across the pool.
+    ///
+    /// LIVE GATE: real order placement requires a TRIPLE gate — the bot is live
+    /// (`!simulation_mode`), the user acknowledged risk (enforced at create), AND
+    /// the operator env `FUNDING_FADE_LIVE_ENABLED=true`. Default-off means a live
+    /// bot still runs as a faithful PAPER simulation until an operator flips the
+    /// env flag per deployment. Same `decide()` drives both modes.
+    async fn process_funding_fade_for_bot(&self, bot: &TradingBot) -> Result<()> {
+        let cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.funding_fade_config.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("funding_fade bot {} has no funding_fade_config", bot.id)
+            })?;
+
+        // Triple gate (see doc). Default-off env flag is the operator master switch.
+        let go_live = !bot.simulation_mode
+            && std::env::var("FUNDING_FADE_LIVE_ENABLED").ok().as_deref() == Some("true");
+
+        use crate::trading::funding_fade::{self, SymbolObs};
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self
+            .bot_cache
+            .get_fade_state(&bot.id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        // Evaluate (and hit Binance) at most hourly — z only moves on 8h
+        // settlements and holds are 24h, so a per-kline cadence would be wasteful
+        // and rate-limit-prone. A position closes within an hour of its 24h mark.
+        let needs_refresh = !state.initialized || now - state.last_fetch_ms >= 3_600_000;
+        if !needs_refresh {
+            return Ok(());
+        }
+        // Recompute the per-symbol conviction gate from the historical |z|
+        // distribution at most daily (it's stable; the live z is what moves).
+        let recompute_gate = state.gate.is_empty() || now - state.last_gate_ms >= 86_400_000;
+
+        let zw = cfg.z_window();
+        let cum = crate::trading::funding_fade::DEFAULT_CUM_WINDOW;
+        let q = cfg.gate_quantile();
+
+        let mut observations: Vec<SymbolObs> = Vec::new();
+        for sym in &cfg.symbols {
+            // One page (~1000 settlements ≈ 333d) feeds both the live z and the
+            // gate's historical |z| distribution.
+            let funding =
+                match crate::data_sources::binance_funding::fetch_funding_history(sym, 1000).await {
+                    Ok(f) if !f.is_empty() => f,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::debug!("funding_fade funding fetch failed for {sym}: {e}");
+                        continue;
+                    }
+                };
+
+            // Live trailing z at `now` (same validated function as the research).
+            let live = crate::research::ic::align_funding(&[now], &funding, zw, cum);
+            let z = live.zscore.first().copied().unwrap_or(f64::NAN);
+
+            if recompute_gate {
+                let times: Vec<i64> = funding.iter().map(|p| p.time_ms).collect();
+                let zs = crate::research::ic::align_funding(&times, &funding, zw, cum).zscore;
+                let gate = funding_fade::gate_threshold(&zs, q);
+                state.gate.insert(sym.clone(), gate);
+            }
+            let gate = state.gate.get(sym).copied().unwrap_or(f64::INFINITY);
+
+            let price = match crate::data_sources::binance_funding::fetch_mark_price(sym).await {
+                Ok(p) if p > 0.0 => p,
+                _ => {
+                    tracing::debug!("funding_fade price fetch failed for {sym}");
+                    continue;
+                }
+            };
+
+            observations.push(SymbolObs {
+                symbol: sym.clone(),
+                z,
+                gate,
+                price,
+            });
+        }
+
+        if go_live {
+            // LIVE: plan intent on a clone so nothing is committed until orders
+            // fill. Real `state` is the source of truth for what we hold;
+            // broker positions are reality at flatten time. Commit per fill so a
+            // crash/restart can't desync the ledger from the venue.
+            let mut planned = state.clone();
+            let actions = funding_fade::decide(&mut planned, &cfg, &observations, now);
+            for action in &actions {
+                self.apply_funding_fade_live_action(bot, &cfg, action, now, &mut state)
+                    .await;
+            }
+            if !actions.is_empty() {
+                tracing::info!(
+                    "funding_fade LIVE bot {} actions={:?} open_positions={}",
+                    bot.id,
+                    actions,
+                    state.positions.len()
+                );
+            }
+        } else {
+            // PAPER: decide() runs the state machine; book net paper P&L per close.
+            let actions = funding_fade::decide(&mut state, &cfg, &observations, now);
+            for action in &actions {
+                state.realized_pnl += funding_fade::paper_pnl(action);
+            }
+            if !actions.is_empty() {
+                tracing::info!(
+                    "funding_fade sim bot {} actions={:?} open_positions={} realized_pnl={:.2}",
+                    bot.id,
+                    actions,
+                    state.positions.len(),
+                    state.realized_pnl
+                );
+            }
+        }
+
+        if recompute_gate {
+            state.last_gate_ms = now;
+        }
+        state.last_fetch_ms = now;
+        state.initialized = true;
+        if let Err(e) = self.bot_cache.set_fade_state(&bot.id, &state).await {
+            tracing::warn!("funding_fade bot {} failed to persist state: {e}", bot.id);
+        }
+        Ok(())
+    }
+
+    /// Translate one planned funding-fade `FadeAction` into a real perp order and,
+    /// only on success, commit the matching change to the persisted `state`.
+    /// Failures are logged and left for the next tick to retry (open is skipped;
+    /// close keeps the position so it's re-attempted).
+    async fn apply_funding_fade_live_action(
+        &self,
+        bot: &TradingBot,
+        cfg: &crate::trading::funding_fade::FundingFadeConfig,
+        action: &crate::trading::funding_fade::FadeAction,
+        now: i64,
+        state: &mut crate::trading::funding_fade::FundingFadeState,
+    ) {
+        use crate::trading::funding_fade::{FadeAction, FadePosition};
+        use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+        match action {
+            FadeAction::Closed { symbol, .. } => {
+                match crate::trading::execution::flatten_perp_for_symbol(
+                    &self.cassandra,
+                    bot.user_id,
+                    bot.id,
+                    symbol,
+                )
+                .await
+                {
+                    Ok(_) => state.positions.retain(|p| &p.symbol != symbol),
+                    Err(e) => tracing::warn!(
+                        "funding_fade live flatten {symbol} failed for bot {}: {e}",
+                        bot.id
+                    ),
+                }
+            }
+            FadeAction::Opened {
+                symbol,
+                dir,
+                notional,
+                entry_price,
+            } => {
+                if state.positions.iter().any(|p| &p.symbol == symbol) {
+                    return; // already holding — defensive
+                }
+                let side = if *dir > 0.0 {
+                    crate::brokers::traits::OrderSide::Buy
+                } else {
+                    crate::brokers::traits::OrderSide::Sell
+                };
+                let qty = Decimal::from_f64_retain(notional / entry_price)
+                    .map(|d| {
+                        d.round_dp_with_strategy(
+                            cfg.quantity_scale(),
+                            rust_decimal::RoundingStrategy::ToZero,
+                        )
+                    })
+                    .unwrap_or(Decimal::ZERO);
+                if qty <= Decimal::ZERO {
+                    tracing::warn!(
+                        "funding_fade live open {symbol} skipped for bot {}: rounded qty <= 0",
+                        bot.id
+                    );
+                    return;
+                }
+                match crate::trading::execution::place_perp_market_for_symbol(
+                    &self.cassandra,
+                    bot.user_id,
+                    bot.id,
+                    symbol,
+                    side,
+                    qty,
+                    1, // validated 1x notional
+                )
+                .await
+                {
+                    Ok(resp) => {
+                        let fill_price = resp.price.to_f64().filter(|p| *p > 0.0).unwrap_or(*entry_price);
+                        let filled = if resp.filled_quantity > Decimal::ZERO {
+                            resp.filled_quantity
+                        } else {
+                            qty
+                        };
+                        let real_notional =
+                            (resp.price * filled).to_f64().unwrap_or(*notional);
+                        state.positions.push(FadePosition {
+                            symbol: symbol.clone(),
+                            dir: *dir,
+                            entry_ms: now,
+                            entry_price: fill_price,
+                            notional: real_notional,
+                        });
+                    }
+                    Err(e) => tracing::warn!(
+                        "funding_fade live open {symbol} failed for bot {}: {e}",
+                        bot.id
+                    ),
+                }
+            }
+        }
+    }
+
     /// Sends each `PlaceLimit` action to the broker and stores the resulting order id back
     /// onto the matching pending entry in `state.orders`. Marks failures as Canceled so the
     /// runner doesn't keep retrying forever.
@@ -2094,6 +2515,60 @@ impl Clone for TradingEngine {
             event_bus: self.event_bus.clone(),
             regime_states: Arc::clone(&self.regime_states),
             execution_lease_checked: Arc::clone(&self.execution_lease_checked),
+            trend_gate_cash: Arc::clone(&self.trend_gate_cash),
         }
+    }
+}
+
+#[cfg(test)]
+mod trend_gate_tests {
+    use super::{trend_gate_action, TrendGateAction};
+
+    #[test]
+    fn flat_and_above_enters() {
+        assert_eq!(trend_gate_action(true, true), TrendGateAction::Enter);
+    }
+
+    #[test]
+    fn holding_and_below_exits() {
+        assert_eq!(trend_gate_action(false, false), TrendGateAction::Exit);
+    }
+
+    #[test]
+    fn holding_above_holds() {
+        assert_eq!(trend_gate_action(true, false), TrendGateAction::Hold);
+    }
+
+    #[test]
+    fn flat_below_holds_no_spurious_sell() {
+        // Fresh bot starts flat; a first bar below the MA must NOT sell.
+        assert_eq!(trend_gate_action(false, true), TrendGateAction::Hold);
+    }
+
+    // After a restart the in-memory in-cash flag is rebuilt from the live
+    // account: in_cash = !holding. These encode that a restarted bot which is
+    // ALREADY holding must never re-enter (the position-doubling bug), and must
+    // still exit when the trend has since broken down.
+    #[test]
+    fn restart_holding_above_does_not_double() {
+        let holding = true;
+        let in_cash = !holding; // = false
+        // Price reclaimed/above the MA while we already hold → Hold, not Enter.
+        assert_eq!(trend_gate_action(true, in_cash), TrendGateAction::Hold);
+    }
+
+    #[test]
+    fn restart_holding_below_exits() {
+        let holding = true;
+        let in_cash = !holding; // = false
+        // Trend broke down while we were offline → close on the next bar.
+        assert_eq!(trend_gate_action(false, in_cash), TrendGateAction::Exit);
+    }
+
+    #[test]
+    fn restart_flat_above_enters() {
+        let holding = false;
+        let in_cash = !holding; // = true
+        assert_eq!(trend_gate_action(true, in_cash), TrendGateAction::Enter);
     }
 }

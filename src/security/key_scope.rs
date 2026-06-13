@@ -246,6 +246,158 @@ pub async fn okx_withdrawal_scope(
     }
 }
 
+// ── KuCoin ─────────────────────────────────────────────────────────────────
+//
+// BEST-EFFORT: the endpoint/shape below has NOT been verified against a live
+// KuCoin key from this codebase. The pure parser is tested against the shape we
+// expect; if the real response differs, the fetcher fails safe to `Unknown`
+// (which only blocks under `WITHDRAWAL_SCOPE_STRICT`). Verify with a real
+// trade-only AND a withdraw-enabled key before relying on this for enforcement.
+
+/// Pure parser for KuCoin's API-key info. KuCoin reports a key's granted
+/// permissions as a comma-separated string (e.g. `"General,Spot,Futures,Withdraw"`).
+/// We only conclude on `code == "200000"` with the permission string present.
+pub fn parse_kucoin_api_key_perms(body: &serde_json::Value) -> WithdrawalScope {
+    if body.get("code").and_then(|v| v.as_str()) != Some("200000") {
+        return WithdrawalScope::Unknown;
+    }
+    let perm = body
+        .pointer("/data/permission")
+        .or_else(|| body.pointer("/data/permissions"))
+        .and_then(|v| v.as_str());
+    let Some(perm) = perm else {
+        return WithdrawalScope::Unknown;
+    };
+    if perm
+        .split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("withdraw"))
+    {
+        WithdrawalScope::Enabled
+    } else {
+        WithdrawalScope::Disabled
+    }
+}
+
+/// Query KuCoin for the calling key's permissions. KuCoin signs
+/// `base64(HMAC-SHA256(secret, ts+method+endpoint+body))`, with the passphrase
+/// itself HMAC-signed (key version 2). Requires the passphrase.
+pub async fn kucoin_withdrawal_scope(
+    api_key: &str,
+    secret_key: &str,
+    passphrase: &str,
+) -> WithdrawalScope {
+    let Some(ts) = now_millis() else {
+        return WithdrawalScope::Unknown;
+    };
+    let timestamp = ts.to_string();
+    let endpoint = "/api/v1/user/api-key";
+    let sign = hmac_sha256_base64(secret_key, &format!("{timestamp}GET{endpoint}"));
+    let signed_passphrase = hmac_sha256_base64(secret_key, passphrase);
+    let url = format!("https://api.kucoin.com{endpoint}");
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    let resp = match client
+        .get(&url)
+        .header("KC-API-KEY", api_key)
+        .header("KC-API-SIGN", sign)
+        .header("KC-API-TIMESTAMP", timestamp)
+        .header("KC-API-PASSPHRASE", signed_passphrase)
+        .header("KC-API-KEY-VERSION", "2")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    if !resp.status().is_success() {
+        return WithdrawalScope::Unknown;
+    }
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => parse_kucoin_api_key_perms(&body),
+        Err(_) => WithdrawalScope::Unknown,
+    }
+}
+
+// ── Bitget ─────────────────────────────────────────────────────────────────
+//
+// BEST-EFFORT (see the KuCoin note): unverified endpoint/shape, fails safe to
+// `Unknown`. Verify with real keys before relying on it.
+
+/// Pure parser for Bitget account info. Bitget reports a key's granted
+/// authorities as an array (e.g. `["spot_trade","withdraw"]`). We only conclude
+/// on `code == "00000"` with the authorities array present.
+pub fn parse_bitget_account_info(body: &serde_json::Value) -> WithdrawalScope {
+    if body.get("code").and_then(|v| v.as_str()) != Some("00000") {
+        return WithdrawalScope::Unknown;
+    }
+    let auth = body
+        .pointer("/data/authorities")
+        .or_else(|| body.pointer("/data/permList"))
+        .and_then(|v| v.as_array());
+    let Some(auth) = auth else {
+        return WithdrawalScope::Unknown;
+    };
+    let can_withdraw = auth.iter().filter_map(|v| v.as_str()).any(|s| {
+        s.eq_ignore_ascii_case("withdraw") || s.eq_ignore_ascii_case("withdrawal")
+    });
+    if can_withdraw {
+        WithdrawalScope::Enabled
+    } else {
+        WithdrawalScope::Disabled
+    }
+}
+
+/// Query Bitget for the calling key's authorities. Bitget signs
+/// `base64(HMAC-SHA256(secret, ts+method+path+body))` with a plaintext
+/// `ACCESS-PASSPHRASE`. Requires the passphrase.
+pub async fn bitget_withdrawal_scope(
+    api_key: &str,
+    secret_key: &str,
+    passphrase: &str,
+) -> WithdrawalScope {
+    let Some(ts) = now_millis() else {
+        return WithdrawalScope::Unknown;
+    };
+    let timestamp = ts.to_string();
+    let path = "/api/v2/spot/account/info";
+    let sign = hmac_sha256_base64(secret_key, &format!("{timestamp}GET{path}"));
+    let url = format!("https://api.bitget.com{path}");
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    let resp = match client
+        .get(&url)
+        .header("ACCESS-KEY", api_key)
+        .header("ACCESS-SIGN", sign)
+        .header("ACCESS-TIMESTAMP", timestamp)
+        .header("ACCESS-PASSPHRASE", passphrase)
+        .header("locale", "en-US")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return WithdrawalScope::Unknown,
+    };
+    if !resp.status().is_success() {
+        return WithdrawalScope::Unknown;
+    }
+    match resp.json::<serde_json::Value>().await {
+        Ok(body) => parse_bitget_account_info(&body),
+        Err(_) => WithdrawalScope::Unknown,
+    }
+}
+
 // ── Dispatch ─────────────────────────────────────────────────────────────────
 
 /// Dispatch the withdrawal-scope check by broker name. Returns
@@ -263,10 +415,14 @@ pub async fn okx_withdrawal_scope(
 /// - OKX: IMPLEMENTED — `/api/v5/account/config`, withdrawal = `"withdraw"` in
 ///   the key's `perm` string. Requires the API passphrase to sign; without it we
 ///   return `Unknown`.
+/// - KuCoin / Bitget: IMPLEMENTED best-effort (passphrase required). The endpoint
+///   shapes are UNVERIFIED against live keys; the fetchers fail safe to `Unknown`
+///   on any unexpected response, so they only ever tighten enforcement once
+///   confirmed. Verify with real keys before trusting them.
 /// - Kraken: NOT POSSIBLE — Kraken exposes no endpoint that reports an API key's
 ///   permission set, so it stays `Unknown` by necessity.
-/// - KuCoin / Coinbase Advanced / MEXC / Bitget: no reliable, uniform
-///   introspection endpoint confirmed yet, so they stay `Unknown`.
+/// - Coinbase Advanced / MEXC: no reliable, uniform introspection endpoint
+///   confirmed yet, so they stay `Unknown`.
 ///
 /// Operators who require positive verification can set
 /// `WITHDRAWAL_SCOPE_STRICT=true` to reject any key we can't verify.
@@ -290,6 +446,16 @@ pub async fn withdrawal_scope(
         // OKX signing requires the passphrase; can't verify without it.
         match passphrase.map(str::trim).filter(|p| !p.is_empty()) {
             Some(pass) => okx_withdrawal_scope(api_key, secret_key, pass).await,
+            None => WithdrawalScope::Unknown,
+        }
+    } else if broker.starts_with("kucoin") {
+        match passphrase.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(pass) => kucoin_withdrawal_scope(api_key, secret_key, pass).await,
+            None => WithdrawalScope::Unknown,
+        }
+    } else if broker.starts_with("bitget") {
+        match passphrase.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(pass) => bitget_withdrawal_scope(api_key, secret_key, pass).await,
             None => WithdrawalScope::Unknown,
         }
     } else {
@@ -389,5 +555,53 @@ mod tests {
     fn okx_missing_perm_is_unknown() {
         let body = json!({ "code": "0", "data": [ { "acctLv": "1" } ] });
         assert_eq!(parse_okx_account_config(&body), WithdrawalScope::Unknown);
+    }
+
+    #[test]
+    fn kucoin_withdraw_enabled() {
+        let body = json!({ "code": "200000", "data": { "permission": "General,Spot,Futures,Withdraw" } });
+        assert_eq!(parse_kucoin_api_key_perms(&body), WithdrawalScope::Enabled);
+    }
+
+    #[test]
+    fn kucoin_trade_only_is_disabled() {
+        let body = json!({ "code": "200000", "data": { "permission": "General,Spot" } });
+        assert_eq!(parse_kucoin_api_key_perms(&body), WithdrawalScope::Disabled);
+    }
+
+    #[test]
+    fn kucoin_error_or_missing_is_unknown() {
+        assert_eq!(
+            parse_kucoin_api_key_perms(&json!({ "code": "400001", "msg": "bad" })),
+            WithdrawalScope::Unknown
+        );
+        assert_eq!(
+            parse_kucoin_api_key_perms(&json!({ "code": "200000", "data": { "level": 1 } })),
+            WithdrawalScope::Unknown
+        );
+    }
+
+    #[test]
+    fn bitget_withdraw_enabled() {
+        let body = json!({ "code": "00000", "data": { "authorities": ["spot_trade", "withdraw"] } });
+        assert_eq!(parse_bitget_account_info(&body), WithdrawalScope::Enabled);
+    }
+
+    #[test]
+    fn bitget_trade_only_is_disabled() {
+        let body = json!({ "code": "00000", "data": { "authorities": ["spot_trade", "contract_trade"] } });
+        assert_eq!(parse_bitget_account_info(&body), WithdrawalScope::Disabled);
+    }
+
+    #[test]
+    fn bitget_error_or_missing_is_unknown() {
+        assert_eq!(
+            parse_bitget_account_info(&json!({ "code": "40001", "msg": "bad" })),
+            WithdrawalScope::Unknown
+        );
+        assert_eq!(
+            parse_bitget_account_info(&json!({ "code": "00000", "data": { "userId": "1" } })),
+            WithdrawalScope::Unknown
+        );
     }
 }

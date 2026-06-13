@@ -59,6 +59,13 @@ fn main() -> Result<()> {
     // features (level / z-score / cumulative) alongside the price indicators so
     // we can see whether derivatives data carries signal the indicators don't.
     let mut ic = false;
+    // Permutation-test add-on to --ic: when set, every feature's walk-forward IC
+    // is compared against a null distribution built by circularly shifting the
+    // target (preserving its autocorrelation). Turns "the IC looks like 0.03"
+    // into "p=0.21, i.e. noise this data makes all the time" or "p<0.005, real".
+    // The hard statistical floor every other signal should clear before we model
+    // it. Implies --ic.
+    let mut permtest = false;
     // Funding-model mode: the follow-up to --ic. Once the IC screen flags
     // funding_z as a stable, non-price signal on the majors, this trains a small
     // ridge regression combining funding_z with the price-reversion features at a
@@ -111,6 +118,14 @@ fn main() -> Result<()> {
     // The "diversify into something sellable" lever. Reports beta-to-BTC to prove
     // neutrality. Defaults to the 18-coin funding universe.
     let mut xfund = false;
+    // Cross-sectional momentum mode: the "which coin outperforms?" question
+    // instead of "will BTC go up?". Each rebalance it ranks the universe by
+    // trailing return and goes long the top fraction / short the bottom, holding
+    // one period. Reports a market-neutral long-short sleeve AND a long-only
+    // top-decile book benchmarked against equal-weight buy&hold — the only
+    // honest yardstick — with rolling walk-forward fold stability so a single
+    // bull-run artifact can't masquerade as an edge.
+    let mut xmom = false;
     // Cash-and-carry funding harvest: long spot / short perp (delta-neutral) to
     // COLLECT the funding longs pay. Prediction-free, market-neutral by
     // construction, not survivorship-prone — the genuinely sellable uncorrelated
@@ -123,6 +138,13 @@ fn main() -> Result<()> {
     // max drawdown / Sharpe. The reactive risk-management improvement.
     let mut ddtest = false;
     let mut trend_bars: Option<usize> = None;
+    // Drawdown-shield walk-forward: the deployable "risk-managed buy&hold". An
+    // overlay on holding the asset — cash out below a slow MA AND vol-target the
+    // held exposure — rebalanced daily, walk-forwarded fold-by-fold against plain
+    // buy&hold across the whole universe. This is the honest product: not beating
+    // hold on return, but cutting the 75% drawdown to something holdable. The
+    // validated drawdown-shield from prototype, promoted to a first-class harness.
+    let mut ddwf = false;
     // Preset walk-forward: run the curated strategy-library presets
     // (trend_participation / regime_defensive / vol_gated_mean_reversion) through
     // the real regime-filtered engine over sequential OOS windows vs buy&hold.
@@ -186,6 +208,7 @@ fn main() -> Result<()> {
             "--volsize" => volsize = true,
             "--wf" => wf = true,
             "--ddtest" => ddtest = true,
+            "--ddwf" => ddwf = true,
             "--presetwf" => presetwf = true,
             "--validate" => validate = true,
             "--trend-bars" => {
@@ -197,6 +220,10 @@ fn main() -> Result<()> {
                 );
             }
             "--ic" => ic = true,
+            "--permtest" => {
+                ic = true;
+                permtest = true;
+            }
             "--fmodel" => fmodel = true,
             "--fsweep" => fsweep = true,
             "--fpool" => fpool = true,
@@ -205,6 +232,7 @@ fn main() -> Result<()> {
             "--ftrend" => ftrend = true,
             "--fpersist" => fpersist = true,
             "--xfund" => xfund = true,
+            "--xmom" => xmom = true,
             "--carry" => carry = true,
             "--year" => {
                 diag_year = args
@@ -383,6 +411,71 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if xmom {
+        // Same broad universe as --xfund: cross-sectional ranking needs breadth,
+        // not just the majors. The user's own ≥6 symbols override the default.
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_xmom(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("XMOM SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if ddwf {
+        // Broad universe so the DD claim is tested across many alts, not just BTC.
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_ddwf(&configs, trend_bars) {
+            Ok(()) => {}
+            Err(err) => println!("DDWF SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
     if carry {
         let universe: Vec<String> = if user_syms {
             symbols.clone()
@@ -475,7 +568,7 @@ fn main() -> Result<()> {
         }
 
         if ic {
-            match run_ic(&config, &overrides) {
+            match run_ic(&config, &overrides, permtest) {
                 Ok(()) => {}
                 Err(err) => println!("=== {symbol} ===\n  SKIPPED: {err:#}\n"),
             }
@@ -782,6 +875,239 @@ fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Res
         "  -> drawdown {:+.1} pts, return {:+.1} pts\n",
         (on.max_drawdown - off.max_drawdown) * 100.0,
         on.return_pct - off.return_pct,
+    );
+    Ok(())
+}
+
+/// Drawdown-shield walk-forward: the "risk-managed buy&hold" product, tested
+/// honestly. The shield is a causal overlay on simply holding the asset:
+///
+///   exposure_d = [close_d > MA_d] · clamp(target_vol / realised_vol_d, 0, 1)
+///
+/// i.e. go to **cash below the slow MA** (the trend gate that historically dodges
+/// the worst bear legs) AND **scale the held position down when realised vol runs
+/// hot** (vol-targeting, never levering past 1×). Decisions use only data up to
+/// day d and are applied to day d→d+1's return, rebalanced daily, net of turnover
+/// cost. We then walk it forward fold-by-fold against plain buy&hold across the
+/// whole universe and ask the only question that matters for this product: does
+/// it cut the drawdown in a MAJORITY of folds while keeping a comparable Sharpe?
+/// It is NOT expected to beat hold on raw return — the honest cost is lagging in
+/// rips. The selling point is survivability: turning a −75% hold into something
+/// an actual human will keep holding.
+fn run_ddwf(configs: &[HistoricalRunnerConfig], trend_bars: Option<usize>) -> Result<()> {
+    use epochalquant::trading::vol_targeting;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let ma_days = trend_bars.unwrap_or(200); // slow trend MA, in days
+    let vol_days = 30usize; // realised-vol lookback for sizing
+    let target_vol = 0.50; // annualised vol target for the held leg
+    let cap = 1.0; // never lever a hold past 1×; this is a de-risk shield
+    let taker = 0.0010; // round-trip cost charged on |Δexposure| each rebalance
+    let warmup = ma_days.max(vol_days);
+    let ann = 365.0_f64;
+
+    // Per-coin daily-return series for hold and shield, plus their stats.
+    let stats = |rets: &[f64]| -> (f64, f64, f64) {
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut dd = 0.0_f64;
+        for &x in rets {
+            eq *= 1.0 + x;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                dd = dd.max((peak - eq) / peak);
+            }
+        }
+        let years = rets.len() as f64 / ann;
+        let cagr = if years > 0.0 && eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { -1.0 };
+        let sd = stdev(rets);
+        let sharpe = if sd > 0.0 { (mean(rets) / sd) * ann.sqrt() } else { 0.0 };
+        (cagr, sharpe, dd)
+    };
+
+    println!(
+        "=== DRAWDOWN-SHIELD walk-forward vs buy&hold ===\n  \
+         overlay on HOLD: cash below {ma_days}d MA + vol-target {:.0}% (cap {:.0}×), daily rebalance, \
+         {}bps/turnover",
+        target_vol * 100.0,
+        cap,
+        (taker * 10000.0) as i64
+    );
+    let n_folds = 5usize;
+    println!(
+        "  per coin: HOLD vs SHIELD (CAGR / maxDD / Sharpe); WF over {n_folds} folds counts\n  \
+         folds where the shield CUTS drawdown and where it keeps Sharpe >= hold\n"
+    );
+    println!(
+        "  {:<9} {:>20} {:>20} | {:>7} {:>9} {:>9}",
+        "coin", "HOLD c/dd/sh", "SHIELD c/dd/sh", "ΔDD pts", "WF DD-cut", "WF Sh>=h"
+    );
+
+    // Universe aggregates.
+    let mut n_coins = 0usize;
+    let mut dd_cut_coins = 0usize;
+    let (mut sum_hold_dd, mut sum_shield_dd) = (0.0_f64, 0.0_f64);
+    let (mut sum_hold_cagr, mut sum_shield_cagr) = (0.0_f64, 0.0_f64);
+    let (mut sum_hold_sh, mut sum_shield_sh) = (0.0_f64, 0.0_f64);
+    let (mut fold_dd_cuts, mut fold_sh_keeps, mut fold_total) = (0usize, 0usize, 0usize);
+    // Bull-vs-bear honest-cost split: classify each coin-fold by the SIGN of the
+    // buy&hold return over that fold, then measure what the shield gives back when
+    // holding was winning (bull lag) vs saves when holding was losing (bear save).
+    let (mut bull_n, mut bear_n) = (0usize, 0usize);
+    let (mut bull_ret_delta, mut bear_ret_delta) = (0.0_f64, 0.0_f64); // shield − hold, summed
+    let (mut bull_hold_dd, mut bull_shield_dd) = (0.0_f64, 0.0_f64);
+    let (mut bear_hold_dd, mut bear_shield_dd) = (0.0_f64, 0.0_f64);
+    let cum = |s: &[f64]| -> f64 { s.iter().fold(1.0_f64, |a, &x| a * (1.0 + x)) - 1.0 };
+
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        // Bars per day for this timeframe, to sample a daily close series.
+        let bpd = (infer_bars_per_year(&config.timeframe) / 365.0).round().max(1.0) as usize;
+        let mut dc: Vec<f64> = Vec::new();
+        let mut i = 0usize;
+        while i < klines.len() {
+            let c = klines[i].close.to_f64().unwrap_or(0.0);
+            if c > 0.0 && c.is_finite() {
+                dc.push(c);
+            }
+            i += bpd;
+        }
+        let d = dc.len();
+        if d < warmup + 60 {
+            continue; // not enough daily history for a 200d MA + folds
+        }
+
+        // Build hold & shield daily-return series from the first decision day.
+        let mut hold: Vec<f64> = Vec::new();
+        let mut shield: Vec<f64> = Vec::new();
+        let mut prev_exp = 0.0_f64; // start flat, buy in on the first in-trend day
+        for t in warmup..d - 1 {
+            let ret = dc[t + 1] / dc[t] - 1.0;
+            let ma = dc[t + 1 - ma_days..=t].iter().sum::<f64>() / ma_days as f64;
+            let rvol = vol_targeting::realized_annualized_vol(&dc[t + 1 - vol_days..=t], ann);
+            let vol_scale = rvol
+                .filter(|v| *v > 0.0)
+                .map(|v| (target_vol / v).min(cap))
+                .unwrap_or(cap);
+            let exp = if dc[t] > ma { vol_scale } else { 0.0 };
+            let cost = taker * (exp - prev_exp).abs();
+            prev_exp = exp;
+            hold.push(ret);
+            shield.push(exp * ret - cost);
+        }
+        if hold.len() < n_folds * 10 {
+            continue;
+        }
+
+        let (hc, hsh, hdd) = stats(&hold);
+        let (sc, ssh, sdd) = stats(&shield);
+
+        // Rolling walk-forward: per fold, does the shield cut DD / keep Sharpe?
+        let fw = hold.len() / n_folds;
+        let (mut ddc, mut shk) = (0usize, 0usize);
+        for f in 0..n_folds {
+            let hi = if f + 1 == n_folds { hold.len() } else { (f + 1) * fw };
+            let (s, e) = (f * fw, hi);
+            let (_, fhsh, fhdd) = stats(&hold[s..e]);
+            let (_, fssh, fsdd) = stats(&shield[s..e]);
+            if fsdd < fhdd {
+                ddc += 1;
+            }
+            if fssh >= fhsh {
+                shk += 1;
+            }
+            // Bull/bear honest-cost split, keyed on the hold's fold return.
+            let (h_cum, s_cum) = (cum(&hold[s..e]), cum(&shield[s..e]));
+            if h_cum >= 0.0 {
+                bull_n += 1;
+                bull_ret_delta += s_cum - h_cum;
+                bull_hold_dd += fhdd;
+                bull_shield_dd += fsdd;
+            } else {
+                bear_n += 1;
+                bear_ret_delta += s_cum - h_cum;
+                bear_hold_dd += fhdd;
+                bear_shield_dd += fsdd;
+            }
+        }
+
+        n_coins += 1;
+        if sdd < hdd {
+            dd_cut_coins += 1;
+        }
+        sum_hold_dd += hdd;
+        sum_shield_dd += sdd;
+        sum_hold_cagr += hc;
+        sum_shield_cagr += sc;
+        sum_hold_sh += hsh;
+        sum_shield_sh += ssh;
+        fold_dd_cuts += ddc;
+        fold_sh_keeps += shk;
+        fold_total += n_folds;
+
+        println!(
+            "  {:<9} {:>+6.0}%/{:>3.0}%/{:>4.2} {:>+6.0}%/{:>3.0}%/{:>4.2} | {:>+6.1} {:>6}/{} {:>7}/{}",
+            config.symbol.trim_end_matches("USDT"),
+            100.0 * hc,
+            100.0 * hdd,
+            hsh,
+            100.0 * sc,
+            100.0 * sdd,
+            ssh,
+            100.0 * (sdd - hdd),
+            ddc,
+            n_folds,
+            shk,
+            n_folds,
+        );
+    }
+
+    if n_coins == 0 {
+        return Err(anyhow::anyhow!("no coins had enough daily history"));
+    }
+    let nf = n_coins as f64;
+    println!(
+        "\n  AGGREGATE over {n_coins} coins:\n  \
+         mean maxDD  hold {:.0}%  ->  shield {:.0}%   ({:+.0} pts, DD cut on {}/{} coins)\n  \
+         mean CAGR   hold {:+.0}%  ->  shield {:+.0}%   (the honest give-back for the risk cut)\n  \
+         mean Sharpe hold {:.2}  ->  shield {:.2}\n  \
+         walk-forward: shield cut DD in {}/{} coin-folds, kept Sharpe>=hold in {}/{}",
+        100.0 * sum_hold_dd / nf,
+        100.0 * sum_shield_dd / nf,
+        100.0 * (sum_shield_dd - sum_hold_dd) / nf,
+        dd_cut_coins,
+        n_coins,
+        100.0 * sum_hold_cagr / nf,
+        100.0 * sum_shield_cagr / nf,
+        sum_hold_sh / nf,
+        sum_shield_sh / nf,
+        fold_dd_cuts,
+        fold_total,
+        fold_sh_keeps,
+        fold_total,
+    );
+    // Bull-vs-bear honest-cost split: the number that quantifies "lags in a bull".
+    let (bn, brn) = (bull_n.max(1) as f64, bear_n.max(1) as f64);
+    println!(
+        "\n  HONEST COST (bull lag vs bear save), per coin-fold split by the SIGN of hold's return:\n  \
+         BULL folds [{bull_n}]: shield return {:+.1} pts/fold (the give-back),  maxDD {:.0}% -> {:.0}%\n  \
+         BEAR folds [{bear_n}]: shield return {:+.1} pts/fold (the save),       maxDD {:.0}% -> {:.0}%",
+        100.0 * bull_ret_delta / bn,
+        100.0 * bull_hold_dd / bn,
+        100.0 * bull_shield_dd / bn,
+        100.0 * bear_ret_delta / brn,
+        100.0 * bear_hold_dd / brn,
+        100.0 * bear_shield_dd / brn,
+    );
+    println!(
+        "\n  read: the product claim is the DD line — a shield that cuts drawdown on the MAJORITY of\n        \
+         coins AND coin-folds is a real, sellable 'hold crypto without the −75%' overlay, EVEN IF\n        \
+         CAGR is lower (it will be — that's the honest trade). If Sharpe holds up too, it's strictly\n        \
+         a better way to hold. If the shield cuts CAGR more than it cuts DD with no Sharpe gain,\n        \
+         it's just timing drag — say so and don't ship it."
     );
     Ok(())
 }
@@ -1271,7 +1597,7 @@ fn run_walk_forward(config: &HistoricalRunnerConfig, overrides: &Overrides) -> R
 /// train on features that are pure noise. Funding-rate features (level, z-score,
 /// cumulative) are joined in by timestamp so derivatives signal is screened on
 /// the same footing as the price indicators.
-fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
+fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool) -> Result<()> {
     use epochalquant::research::ic;
     use epochalquant::trading::ml;
 
@@ -1370,16 +1696,48 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> 
     );
     println!("  samples={n}, walk-forward folds={}", folds.len());
     println!("  {funding_note}");
-    println!(
-        "  {:<13} {:>9} {:>8} {:>7} {:>9} {:>8}  verdict",
-        "feature", "mean_IC", "IC_std", "IR", "sign_st", "t_stat"
-    );
 
-    let mut rows: Vec<(String, ic::IcSummary)> = columns
+    // Number of circular-shift permutations per feature. 500 gives a p-value
+    // resolution of ~0.002 (1/501), which is plenty to separate "noise" from
+    // "real" without making the screen slow.
+    const N_PERMS: usize = 500;
+
+    if permtest {
+        println!(
+            "  permutation test ON: {N_PERMS} circular shifts/feature, null preserves target autocorrelation"
+        );
+        println!(
+            "  {:<13} {:>9} {:>9} {:>8} {:>9} {:>7}  verdict",
+            "feature", "mean_IC", "null_p95", "p_value", "sign_st", "t_stat"
+        );
+    } else {
+        println!(
+            "  {:<13} {:>9} {:>8} {:>7} {:>9} {:>8}  verdict",
+            "feature", "mean_IC", "IC_std", "IR", "sign_st", "t_stat"
+        );
+    }
+
+    // Compute IC (and, when requested, the permutation p-value) per feature. The
+    // permutation seed is derived from the feature index so each column gets an
+    // independent-but-reproducible null.
+    let mut rows: Vec<(String, ic::IcSummary, Option<ic::PermIc>)> = columns
         .into_iter()
-        .map(|(name, col)| {
+        .enumerate()
+        .map(|(j, (name, col))| {
             let s = ic::rolling_ic(&col, &fwd_ret, &folds, min_per_fold);
-            (name, s)
+            let p = if permtest {
+                Some(ic::permutation_ic(
+                    &col,
+                    &fwd_ret,
+                    &folds,
+                    min_per_fold,
+                    N_PERMS,
+                    0x5EED_0000 ^ j as u64,
+                ))
+            } else {
+                None
+            };
+            (name, s, p)
         })
         .collect();
     // Rank by stable strength: |mean IC| weighted by how often the sign held.
@@ -1389,28 +1747,51 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> 
         kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    for (name, s) in &rows {
+    for (name, s, perm) in &rows {
         if s.n_folds == 0 {
             println!("  {name:<13} {:>9}  (no usable folds)", "n/a");
             continue;
         }
+        if let Some(p) = perm {
+            println!(
+                "  {name:<13} {:>+9.4} {:>9.4} {:>8.3} {:>8.0}% {:>+7.2}  {}",
+                s.mean_ic,
+                p.null_p95_abs,
+                p.p_value,
+                s.sign_stability * 100.0,
+                s.t_stat,
+                perm_verdict(name, s, p),
+            );
+        } else {
+            println!(
+                "  {name:<13} {:>+9.4} {:>8.4} {:>+7.2} {:>8.0}% {:>+8.2}  {}",
+                s.mean_ic,
+                s.std_ic,
+                s.ir,
+                s.sign_stability * 100.0,
+                s.t_stat,
+                ic_verdict(name, s),
+            );
+        }
+    }
+    if permtest {
         println!(
-            "  {name:<13} {:>+9.4} {:>8.4} {:>+7.2} {:>8.0}% {:>+8.2}  {}",
-            s.mean_ic,
-            s.std_ic,
-            s.ir,
-            s.sign_stability * 100.0,
-            s.t_stat,
-            ic_verdict(name, s),
+            "  read: p_value = chance pure noise (autocorrelation-preserving) matches this |IC|.\n  \
+             p>0.10 = indistinguishable from noise (kill it); p<0.05 = survives the floor,\n        \
+             worth modelling; null_p95 is the noise CEILING — |mean_IC| under it is luck.\n        \
+             Level features (price/ema/vwap) can clear the floor on a trend artifact alone,\n        \
+             so a low p there still isn't a tradeable edge — cross-check the 'level?' flag.\n"
+        );
+    } else {
+        println!(
+            "  read: |mean_IC|<~0.02 with an unstable sign = no usable edge (the expected\n        \
+             outcome for most price indicators); a STABLE row is worth modelling.\n  \
+             NB: raw price-level features (price/ema_short/ema_long/vwap) are non-stationary,\n        \
+             so a big IC there is usually a trend artifact (price drifted one way over the\n        \
+             sample), NOT a tradeable edge — flagged 'level?' and never called STABLE.\n  \
+             TIP: re-run with --permtest to get a hard p-value floor for each feature.\n"
         );
     }
-    println!(
-        "  read: |mean_IC|<~0.02 with an unstable sign = no usable edge (the expected\n        \
-         outcome for most price indicators); a STABLE row is worth modelling.\n  \
-         NB: raw price-level features (price/ema_short/ema_long/vwap) are non-stationary,\n        \
-         so a big IC there is usually a trend artifact (price drifted one way over the\n        \
-         sample), NOT a tradeable edge — flagged 'level?' and never called STABLE.\n"
-    );
     Ok(())
 }
 
@@ -3094,6 +3475,410 @@ fn run_xfund(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resul
     Ok(())
 }
 
+/// Cross-sectional momentum ranker. Instead of "will BTC go up?" (the direction
+/// question we keep failing to predict), this asks the easier cross-sectional
+/// question "which coin outperforms the others?". Every `h` bars it ranks the
+/// universe by trailing momentum and forms long-short / long-only books.
+///
+/// REFINED per the "position sizing > signal" lesson — the first run's signal
+/// was real but the raw book had a 58–86% drawdown, so three risk refinements
+/// (all causal, no fitting) turn it from "interesting" toward "runnable":
+///
+///   1. **Skip-recent (12-1) momentum** — rank on returns over the formation
+///      window but *excluding the most recent `h` bars*, so short-term mean
+///      reversion doesn't contaminate the medium-term momentum signal.
+///   2. **Inverse-vol (risk-parity) leg weighting** — within each leg, weight a
+///      coin by 1/σ instead of equally, so one manic alt can't dominate the book
+///      and manufacture the drawdown.
+///   3. **Portfolio vol-target overlay** — scale the whole book each rebalance to
+///      a constant target annualised vol using only *past* realised vol, capped
+///      at a max leverage. This is the direct drawdown fix (de-risks into
+///      turbulence, the standard volatility-clustering edge ChatGPT pointed at).
+///
+/// The headline is still the **rolling walk-forward** (does the long-only book
+/// beat equal-weight hold in a MAJORITY of folds), and the long-short block now
+/// reports raw vs vol-targeted side by side so the overlay's effect is visible.
+fn run_xmom(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::ic;
+    use epochalquant::trading::vol_targeting;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let bpy = vol_targeting::bars_per_year(&configs[0].timeframe);
+    let taker_rt = 0.0010; // round-trip taker on a fully turned-over book per rebalance
+    // Hold/rebalance period: default one week. Formation window: 4× the hold
+    // (≈4 weeks). Gap: skip the most recent `h` bars (12-1 style). Vol window
+    // for per-coin and portfolio sizing: the formation length.
+    let h = overrides
+        .horizon
+        .unwrap_or((7.0 * 1440.0 / bar_min).round() as usize)
+        .max(1);
+    let form = 4 * h;
+    let gap = h;
+    let vol_lb = form;
+    let warmup = form + gap;
+    let min_coins = 6usize;
+    // Portfolio vol-target overlay parameters.
+    let target_vol = 0.15; // 15% annualised — a calm, holdable risk level
+    let max_lev = 2.0; // never synthetically lever the book past 2×
+    let vt_window = 12usize; // trailing rebalances used to estimate book vol (~3mo weekly)
+
+    // Load each coin's close series (no funding needed for price momentum).
+    struct Raw {
+        name: String,
+        times: Vec<i64>,
+        close: Vec<f64>,
+    }
+    let mut raws: Vec<Raw> = Vec::new();
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) if k.len() > warmup + h + 2_000 => k,
+            _ => continue,
+        };
+        let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        raws.push(Raw { name: config.symbol.clone(), times, close });
+    }
+    if raws.len() < min_coins {
+        return Err(anyhow::anyhow!(
+            "need >={min_coins} coins with history for a cross-section ({})",
+            raws.len()
+        ));
+    }
+
+    // Reference grid = longest-history coin (BTC in practice). Coins that don't
+    // exist yet at a given timestamp align to NaN and are skipped per-rebalance,
+    // so a coin listing mid-sample simply joins the cross-section when its data
+    // begins — no look-ahead, but note this is NOT survivorship-bias-free (we
+    // only have coins that exist today).
+    let grid_owner = (0..raws.len()).max_by_key(|&i| raws[i].times.len()).unwrap();
+    let grid: Vec<i64> = raws[grid_owner].times.clone();
+    let n = grid.len();
+
+    let mut names: Vec<String> = Vec::new();
+    let mut closes: Vec<Vec<f64>> = Vec::new();
+    let mut btc_idx: Option<usize> = None;
+    for r in &raws {
+        let mut map: std::collections::HashMap<i64, f64> =
+            std::collections::HashMap::with_capacity(r.times.len());
+        for (t, c) in r.times.iter().zip(r.close.iter()) {
+            map.insert(*t, *c);
+        }
+        let aligned: Vec<f64> = grid.iter().map(|t| map.get(t).copied().unwrap_or(f64::NAN)).collect();
+        if r.name == "BTCUSDT" {
+            btc_idx = Some(names.len());
+        }
+        names.push(r.name.clone());
+        closes.push(aligned);
+    }
+    let market = btc_idx.unwrap_or(0);
+    let a = names.len();
+    let win_per_year = minutes_per_year / (h as f64 * bar_min);
+
+    // One pass over rebalances. For each rebalance we store the cross-section as
+    // momentum-ordered (low→high) entries carrying both the forward return and an
+    // inverse-vol weight, plus the equal-weight basket return, the market (BTC)
+    // return, and the calendar year. All books derive from this.
+    struct Entry {
+        fwd: f64,     // realized forward return over the hold
+        inv_vol: f64, // 1/σ risk-parity weight (1.0 if vol undefined)
+    }
+    struct Reb {
+        by_mom: Vec<Entry>, // ascending by skip-recent momentum
+        ew: f64,
+        market: f64,
+    }
+    let mut rebs: Vec<Reb> = Vec::new();
+    let mut i = warmup.max(1);
+    while i + h < n {
+        // (momentum, forward_return, inv_vol) per eligible coin.
+        let mut row: Vec<(f64, Entry)> = Vec::new();
+        for ai in 0..a {
+            // Skip-recent momentum: formation window [i-gap-form, i-gap].
+            let c_form = closes[ai][i - gap - form];
+            let c_gap = closes[ai][i - gap];
+            let (c0, c1) = (closes[ai][i], closes[ai][i + h]);
+            if c_form.is_finite() && c_gap.is_finite() && c0.is_finite() && c1.is_finite()
+                && c_form > 0.0 && c_gap > 0.0 && c0 > 0.0
+            {
+                let mom = c_gap / c_form - 1.0;
+                let fwd = c1 / c0 - 1.0;
+                // Per-coin trailing vol over the last `vol_lb` bars ending now.
+                let inv_vol = vol_targeting::realized_annualized_vol(&closes[ai][i + 1 - vol_lb..=i], bpy)
+                    .filter(|v| *v > 0.0)
+                    .map(|v| 1.0 / v)
+                    .unwrap_or(1.0);
+                row.push((mom, Entry { fwd, inv_vol }));
+            }
+        }
+        if row.len() >= min_coins {
+            row.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+            let ew = row.iter().map(|p| p.1.fwd).sum::<f64>() / row.len() as f64;
+            let (m0, m1) = (closes[market][i], closes[market][i + h]);
+            let mkt = if m0 > 0.0 && m1.is_finite() { m1 / m0 - 1.0 } else { ew };
+            rebs.push(Reb {
+                by_mom: row.into_iter().map(|p| p.1).collect(),
+                ew,
+                market: mkt,
+            });
+        }
+        i += h;
+    }
+    if rebs.len() < 30 {
+        return Err(anyhow::anyhow!("too few rebalances ({})", rebs.len()));
+    }
+
+    // Inverse-vol (risk-parity) weighted mean forward return over a leg of
+    // momentum-ordered entries; falls back to equal weight if no vol is defined.
+    let leg = |entries: &[Entry]| -> f64 {
+        let wsum: f64 = entries.iter().map(|e| e.inv_vol).sum();
+        if wsum > 0.0 {
+            entries.iter().map(|e| e.inv_vol * e.fwd).sum::<f64>() / wsum
+        } else {
+            entries.iter().map(|e| e.fwd).sum::<f64>() / entries.len().max(1) as f64
+        }
+    };
+
+    // Full-period (CAGR, Sharpe, maxDD) for a per-rebalance return series.
+    let stats = |series: &[f64]| -> (f64, f64, f64) {
+        let mut eq = 1.0_f64;
+        let mut peak = 1.0_f64;
+        let mut max_dd = 0.0_f64;
+        for &x in series {
+            eq *= 1.0 + x;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                max_dd = max_dd.max((peak - eq) / peak);
+            }
+        }
+        let years = series.len() as f64 / win_per_year;
+        let cagr = if years > 0.0 && eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { 0.0 };
+        let sd = stdev(series);
+        let sharpe = if sd > 0.0 { (mean(series) / sd) * win_per_year.sqrt() } else { 0.0 };
+        (cagr, sharpe, max_dd)
+    };
+    // Annualized return + Sharpe for one walk-forward fold (a slice of rebalances).
+    let fold_perf = |series: &[f64]| -> (f64, f64) {
+        if series.is_empty() {
+            return (0.0, 0.0);
+        }
+        let eq = series.iter().fold(1.0_f64, |acc, &x| acc * (1.0 + x));
+        let years = series.len() as f64 / win_per_year;
+        let ann = if years > 0.0 && eq > 0.0 { eq.powf(1.0 / years) - 1.0 } else { -1.0 };
+        let sd = stdev(series);
+        let sharpe = if sd > 0.0 { (mean(series) / sd) * win_per_year.sqrt() } else { 0.0 };
+        (ann, sharpe)
+    };
+    // Causal portfolio vol-target overlay: scale each period's return by
+    // target_per_period / trailing_realised, using ONLY past returns, capped at
+    // max_lev (and at 1.0 during warmup). Constant-risk targeting.
+    let target_per = target_vol / win_per_year.sqrt();
+    let vol_target = |raw: &[f64]| -> Vec<f64> {
+        let mut out = vec![0.0_f64; raw.len()];
+        for t in 0..raw.len() {
+            let scale = if t >= vt_window {
+                let sd = stdev(&raw[t - vt_window..t]);
+                if sd > 0.0 { (target_per / sd).min(max_lev) } else { 1.0 }
+            } else {
+                1.0
+            };
+            out[t] = scale * raw[t];
+        }
+        out
+    };
+
+    let bench: Vec<f64> = rebs.iter().map(|r| r.ew).collect();
+    let market_series: Vec<f64> = rebs.iter().map(|r| r.market).collect();
+    let (b_cagr, b_sharpe, b_dd) = stats(&bench);
+    let n_folds = 6usize;
+    let fold_w = rebs.len() / n_folds;
+
+    println!(
+        "=== CROSS-SECTIONAL MOMENTUM [{a} coins] hold={}, formation={}, skip-recent={} ===",
+        fmt_hold(h as f64 * bar_min),
+        fmt_hold(form as f64 * bar_min),
+        fmt_hold(gap as f64 * bar_min)
+    );
+    println!(
+        "  {} rebalances; risk-parity (1/σ) leg weighting; long WINNERS / short losers",
+        rebs.len()
+    );
+    println!(
+        "  BENCHMARK equal-weight weekly-rebalanced basket (the honest buy&hold): \
+         CAGR {:+.0}%  Sharpe {:.2}  maxDD {:.0}%",
+        100.0 * b_cagr,
+        b_sharpe,
+        100.0 * b_dd
+    );
+    let (m_cagr, m_sharpe, m_dd) = stats(&market_series);
+    println!(
+        "  reference BTC-only buy&hold: CAGR {:+.0}%  Sharpe {:.2}  maxDD {:.0}%\n",
+        100.0 * m_cagr,
+        m_sharpe,
+        100.0 * m_dd
+    );
+
+    // ---- WHERE IS THE EDGE? skip-recent decomposition --------------------
+    // Isolate the skip effect from the weighting change: equal-weight 10% legs,
+    // varying only how many of the most-recent bars the ranking excludes. If the
+    // Sharpe is strong at skip=0 and decays to ~0 by skip=h, the "momentum" is
+    // really SHORT-TERM CONTINUATION (last period's move continuing) — the
+    // fragile, fee-sensitive kind — not robust medium-term momentum.
+    let ls_series_eq = |skip: usize, frac: f64| -> Vec<f64> {
+        let mut out = Vec::new();
+        let mut i = (form + skip).max(1);
+        while i + h < n {
+            let mut row: Vec<(f64, f64)> = Vec::new();
+            for ai in 0..a {
+                let c_form = closes[ai][i - skip - form];
+                let c_gap = closes[ai][i - skip];
+                let (c0, c1) = (closes[ai][i], closes[ai][i + h]);
+                if c_form.is_finite() && c_gap.is_finite() && c0.is_finite() && c1.is_finite()
+                    && c_form > 0.0 && c_gap > 0.0 && c0 > 0.0
+                {
+                    row.push((c_gap / c_form - 1.0, c1 / c0 - 1.0));
+                }
+            }
+            if row.len() >= min_coins {
+                row.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+                let k = ((row.len() as f64 * frac).floor() as usize).max(1);
+                let len = row.len();
+                let top = row[len - k..].iter().map(|p| p.1).sum::<f64>() / k as f64;
+                let bot = row[..k].iter().map(|p| p.1).sum::<f64>() / k as f64;
+                out.push(0.5 * (top - bot) - taker_rt);
+            }
+            i += h;
+        }
+        out
+    };
+    println!("  WHERE IS THE EDGE? equal-weight 10% long-short by skip-recent gap:");
+    for skip in [0usize, h, 2 * h, 3 * h] {
+        let s = ls_series_eq(skip, 0.1);
+        let (c, sh, d) = stats(&s);
+        let label = if skip == 0 { "0 (incl. recent)".to_string() } else { fmt_hold(skip as f64 * bar_min) };
+        println!(
+            "    skip={:>16}: CAGR {:>+5.0}%  Sharpe {:>+5.2}  maxDD {:>3.0}%  ({} rebs)",
+            label,
+            100.0 * c,
+            sh,
+            100.0 * d,
+            s.len()
+        );
+    }
+    println!();
+
+    // ---- Long-only top-fraction vs equal-weight hold, with rolling WF ----
+    println!("  LONG-ONLY top fraction (competes with buy&hold) — net {}bps/rebalance turnover:", (taker_rt * 10000.0) as i64);
+    println!(
+        "  {:>8} {:>8} {:>7} {:>6} | {:>10} {:>10} | {:>10}",
+        "leg_frac", "CAGR", "Sharpe", "maxDD", "WF ret>hold", "WF Shrp>hold", "vs hold"
+    );
+    for frac in [0.1_f64, 0.2, 0.33] {
+        let lo: Vec<f64> = rebs
+            .iter()
+            .map(|r| {
+                let k = ((r.by_mom.len() as f64 * frac).floor() as usize).max(1);
+                leg(&r.by_mom[r.by_mom.len() - k..]) - taker_rt
+            })
+            .collect();
+        let (cagr, sharpe, dd) = stats(&lo);
+        // Rolling walk-forward: per-fold, does long-only beat equal-weight hold?
+        let (mut ret_wins, mut shrp_wins) = (0usize, 0usize);
+        for f in 0..n_folds {
+            let lo_hi = if f + 1 == n_folds { rebs.len() } else { (f + 1) * fold_w };
+            let (s, e) = (f * fold_w, lo_hi);
+            let (lo_ret, lo_sh) = fold_perf(&lo[s..e]);
+            let (bh_ret, bh_sh) = fold_perf(&bench[s..e]);
+            if lo_ret > bh_ret {
+                ret_wins += 1;
+            }
+            if lo_sh > bh_sh {
+                shrp_wins += 1;
+            }
+        }
+        let verdict = if ret_wins > n_folds / 2 && cagr > b_cagr {
+            "beats hold"
+        } else if sharpe > b_sharpe {
+            "better risk-adj only"
+        } else {
+            "no edge vs hold"
+        };
+        println!(
+            "  {:>8} {:>+7.0}% {:>7.2} {:>5.0}% | {:>7}/{} {:>8}/{} | {}",
+            format!("{:.0}%", frac * 100.0),
+            100.0 * cagr,
+            sharpe,
+            100.0 * dd,
+            ret_wins,
+            n_folds,
+            shrp_wins,
+            n_folds,
+            verdict
+        );
+    }
+
+    // ---- Market-neutral long-short: RAW vs VOL-TARGETED side by side ----
+    println!(
+        "\n  MARKET-NEUTRAL long-short (winners − losers, 1/σ-weighted) — RAW vs vol-target {:.0}% (cap {:.0}×):",
+        target_vol * 100.0,
+        max_lev
+    );
+    println!(
+        "  {:>8} | {:>7} {:>7} {:>6} | {:>7} {:>7} {:>6} | {:>6} {:>6}",
+        "leg_frac", "rawCAGR", "rawShrp", "rawDD", "vtCAGR", "vtShrp", "vtDD", "beta", "corr"
+    );
+    for frac in [0.1_f64, 0.2, 0.33] {
+        let ls: Vec<f64> = rebs
+            .iter()
+            .map(|r| {
+                let len = r.by_mom.len();
+                let k = ((len as f64 * frac).floor() as usize).max(1);
+                let top = leg(&r.by_mom[len - k..]);
+                let bot = leg(&r.by_mom[..k]);
+                0.5 * (top - bot) - taker_rt
+            })
+            .collect();
+        let (cagr, sharpe, dd) = stats(&ls);
+        let vt = vol_target(&ls);
+        let (vc, vs, vd) = stats(&vt);
+        let beta = {
+            let (mp, mm) = (mean(&ls), mean(&market_series));
+            let mut cov = 0.0;
+            let mut varm = 0.0;
+            for w in 0..ls.len() {
+                cov += (ls[w] - mp) * (market_series[w] - mm);
+                varm += (market_series[w] - mm) * (market_series[w] - mm);
+            }
+            if varm > 0.0 { cov / varm } else { 0.0 }
+        };
+        let corr = ic::pearson(&ls, &market_series);
+        println!(
+            "  {:>8} | {:>+6.0}% {:>7.2} {:>5.0}% | {:>+6.0}% {:>7.2} {:>5.0}% | {:>+6.2} {:>+6.2}",
+            format!("{:.0}%", frac * 100.0),
+            100.0 * cagr,
+            sharpe,
+            100.0 * dd,
+            100.0 * vc,
+            vs,
+            100.0 * vd,
+            beta,
+            corr
+        );
+    }
+    println!(
+        "\n  read: START with the 'WHERE IS THE EDGE?' block — it's the honest diagnostic.\n        \
+         If the long-short Sharpe is only positive at skip=0 and goes negative once you skip the\n        \
+         most recent period, the 'momentum' is really 1-WEEK SHORT-TERM CONTINUATION: the most\n        \
+         fragile, fee-sensitive, fastest-arbitraged signal class — and worth little if its Sharpe\n        \
+         merely matches BTC buy&hold. Robust momentum would survive the skip; this universe's does\n        \
+         not. The vol-target columns still validate the OVERLAY as a drawdown tool (vtDD < rawDD),\n        \
+         which is reusable on any signal. Bottom line: no robust cross-sectional momentum edge here;\n        \
+         the only positive cell is short-term continuation that doesn't beat hold risk-adjusted."
+    );
+    Ok(())
+}
+
 /// Cash-and-carry funding harvest: long spot / short perp, delta-neutral, to
 /// collect the funding the longs pay. Because the position is price-neutral, the
 /// per-settlement return ≈ the funding rate received (the short-perp leg), so we
@@ -3372,6 +4157,33 @@ fn ic_verdict(name: &str, s: &epochalquant::research::ic::IcSummary) -> &'static
         "<-- weak/marginal"
     } else {
         "noise"
+    }
+}
+
+/// Verdict for one feature under the permutation test. The p-value is the gate:
+/// it answers "could noise that preserves this market's autocorrelation have
+/// produced an IC this big?". We still require the IC to be *stable* across
+/// folds (a low p on a sign-flipping feature is a fluke of one regime), and we
+/// never promote a non-stationary level feature — clearing the floor on a trend
+/// drift is exactly the artifact the IC screen already warns about.
+fn perm_verdict(
+    name: &str,
+    s: &epochalquant::research::ic::IcSummary,
+    p: &epochalquant::research::ic::PermIc,
+) -> &'static str {
+    let significant = p.p_value < 0.05;
+    let stable = s.sign_stability >= 0.625;
+    if is_level_feature(name) {
+        return if significant { "level? (trend artifact, not edge)" } else { "level? (noise)" };
+    }
+    if significant && stable && p.p_value < 0.01 {
+        "<-- SURVIVES (p<0.01, stable)"
+    } else if significant && stable {
+        "<-- survives floor (p<0.05)"
+    } else if significant {
+        "significant but UNSTABLE (regime fluke)"
+    } else {
+        "noise (indistinguishable from null)"
     }
 }
 

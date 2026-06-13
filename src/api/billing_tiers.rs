@@ -10,6 +10,48 @@
 //! Anything user-facing (descriptions, JSON responses) should derive from
 //! these helpers rather than re-stating the rates inline.
 
+/// Master switch for the performance-fee monetization. When `false`, no user
+/// is charged a performance fee anywhere (trade accrual, options accrual, and
+/// on-chain swap quotes all resolve to 0 bps) and the advertised fee copy reads
+/// as disabled. The ladder below is preserved so re-enabling is a one-line flip
+/// back to `true`; per-user `users.performance_fee_bps` rows are untouched and
+/// resume automatically when this is re-enabled.
+pub const PERFORMANCE_FEES_ENABLED: bool = false;
+
+/// Effective performance fee (bps) actually charged to a user. Honors the
+/// [`PERFORMANCE_FEES_ENABLED`] master switch first, then the per-user override
+/// (`stored_bps`, set on the `users` row), then the tier default. This is the
+/// only function charge sites should call.
+pub fn effective_performance_fee_bps(stored_bps: i32, tier: i32) -> i32 {
+    if !PERFORMANCE_FEES_ENABLED {
+        return 0;
+    }
+    if stored_bps > 0 {
+        stored_bps
+    } else {
+        performance_fee_bps_for_tier(tier)
+    }
+}
+
+/// Advertised performance-fee percentage for the given tier, honoring the
+/// master switch. Reads "0%" while fees are disabled.
+pub fn effective_performance_fee_percent_for_tier(tier: i32) -> &'static str {
+    if !PERFORMANCE_FEES_ENABLED {
+        "0%"
+    } else {
+        performance_fee_percent_for_tier(tier)
+    }
+}
+
+/// Advertised fee summary, honoring the master switch.
+pub fn effective_tiered_performance_summary() -> &'static str {
+    if !PERFORMANCE_FEES_ENABLED {
+        "No performance fee — you keep 100% of realized profits."
+    } else {
+        tiered_performance_summary()
+    }
+}
+
 /// Inverted performance-fee ladder, in basis points.
 ///
 /// 1 bps = 0.01%. Tier 6+ is treated as enterprise/negotiated and resolves to
@@ -84,6 +126,21 @@ mod tests {
             let bps = performance_fee_bps_for_tier(tier);
             let expected = format!("{:.1}%", (bps as f64) / 100.0);
             assert_eq!(performance_fee_percent_for_tier(tier), expected.as_str());
+        }
+    }
+
+    #[test]
+    fn effective_fee_respects_master_switch() {
+        if PERFORMANCE_FEES_ENABLED {
+            // Ladder + per-user override apply when enabled.
+            assert_eq!(effective_performance_fee_bps(0, 2), performance_fee_bps_for_tier(2));
+            assert_eq!(effective_performance_fee_bps(750, 2), 750);
+            assert_eq!(effective_performance_fee_percent_for_tier(0), "19.9%");
+        } else {
+            // Disabled: nobody is charged regardless of tier or stored override.
+            assert_eq!(effective_performance_fee_bps(0, 0), 0);
+            assert_eq!(effective_performance_fee_bps(1990, 4), 0);
+            assert_eq!(effective_performance_fee_percent_for_tier(0), "0%");
         }
     }
 

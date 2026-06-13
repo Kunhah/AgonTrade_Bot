@@ -65,6 +65,61 @@ pub struct CredentialQuery {
     pub org_id: Option<Uuid>,
 }
 
+/// Reject a key that can withdraw funds — or, under `WITHDRAWAL_SCOPE_STRICT`,
+/// any key whose scope we can't positively verify as disabled. Shared by
+/// `create_credential` and `rotate_credential` so a rotation can't smuggle in a
+/// withdrawal-enabled key (the check used to run only on create). `Ok(())` means
+/// the key is safe to store; `Err(Response)` is the ready-to-return rejection.
+async fn enforce_withdrawal_scope(
+    broker: &str,
+    api_key: &str,
+    secret_key: &str,
+    passphrase: Option<&str>,
+    user_id: Uuid,
+) -> Result<(), Response> {
+    match key_scope::withdrawal_scope(broker, api_key, secret_key, passphrase).await {
+        key_scope::WithdrawalScope::Enabled => {
+            warn!(user = %user_id, broker = %broker, "withdrawal scope: key has withdrawal permission -> rejected (400)");
+            Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "withdrawal_permission_enabled",
+                    "message": "This API key can withdraw funds. For your security, \
+                                create a trade-only key with withdrawals disabled and try again."
+                })),
+            )
+                .into_response())
+        }
+        key_scope::WithdrawalScope::Disabled => {
+            info!(user = %user_id, broker = %broker, "withdrawal scope: key verified trade-only");
+            Ok(())
+        }
+        key_scope::WithdrawalScope::Unknown => {
+            let strict = std::env::var("WITHDRAWAL_SCOPE_STRICT")
+                .map(|v| {
+                    let v = v.trim();
+                    v.eq_ignore_ascii_case("true") || v == "1"
+                })
+                .unwrap_or(false);
+            if strict {
+                warn!(user = %user_id, broker = %broker, "withdrawal scope: unverifiable and strict mode on -> rejected (400)");
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "withdrawal_scope_unverifiable",
+                        "message": "We could not verify this key is withdrawal-disabled, \
+                                    and this platform only accepts keys verified as trade-only. \
+                                    Use a supported exchange with withdrawals disabled."
+                    })),
+                )
+                    .into_response());
+            }
+            warn!(user = %user_id, broker = %broker, "withdrawal scope: unverifiable (testnet/unsupported/transient); proceeding");
+            Ok(())
+        }
+    }
+}
+
 pub async fn create_credential(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -147,75 +202,16 @@ pub async fn create_credential(
 
     // Reject keys that can withdraw funds. A trade-only key is the difference
     // between "bad trades" and "funds drained off the exchange" if the key (or
-    // the platform master key) ever leaks. Verified against the exchange's
-    // permission API; an inconclusive result (testnet key, unsupported
-    // exchange, transient error) proceeds with a warning rather than blocking.
-    match key_scope::withdrawal_scope(
+    // the platform master key) ever leaks. Inconclusive results proceed with a
+    // warning unless WITHDRAWAL_SCOPE_STRICT is set (see the shared helper).
+    enforce_withdrawal_scope(
         &request.broker,
         &request.api_key,
         &request.secret_key,
         request.passphrase.as_deref(),
+        user_id,
     )
-    .await
-    {
-        key_scope::WithdrawalScope::Enabled => {
-            warn!(
-                user = %user_id,
-                broker = %request.broker,
-                "create_credential: API key has withdrawal permission -> rejected (400)"
-            );
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": "withdrawal_permission_enabled",
-                    "message": "This API key can withdraw funds. For your security, \
-                                create a trade-only key with withdrawals disabled and try again."
-                })),
-            )
-                .into_response());
-        }
-        key_scope::WithdrawalScope::Disabled => {
-            info!(
-                user = %user_id,
-                broker = %request.broker,
-                "create_credential: API key verified trade-only"
-            );
-        }
-        key_scope::WithdrawalScope::Unknown => {
-            // Strict mode (WITHDRAWAL_SCOPE_STRICT=true) rejects any key whose
-            // withdrawal scope we can't positively verify as disabled — for
-            // operators who only want keys on exchanges we can introspect
-            // (e.g. Binance). Default is permissive: proceed with a warning.
-            let strict = std::env::var("WITHDRAWAL_SCOPE_STRICT")
-                .map(|v| {
-                    let v = v.trim();
-                    v.eq_ignore_ascii_case("true") || v == "1"
-                })
-                .unwrap_or(false);
-            if strict {
-                warn!(
-                    user = %user_id,
-                    broker = %request.broker,
-                    "create_credential: withdrawal scope unverifiable and strict mode on -> rejected (400)"
-                );
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({
-                        "error": "withdrawal_scope_unverifiable",
-                        "message": "We could not verify this key is withdrawal-disabled, \
-                                    and this platform only accepts keys verified as trade-only. \
-                                    Use a supported exchange with withdrawals disabled."
-                    })),
-                )
-                    .into_response());
-            }
-            warn!(
-                user = %user_id,
-                broker = %request.broker,
-                "create_credential: could not verify withdrawal scope (testnet/unsupported/transient); proceeding"
-            );
-        }
-    }
+    .await?;
 
     let vault = VaultService::new();
     let credential_id = match vault
@@ -293,15 +289,38 @@ pub async fn rotate_credential(
     Extension(user): Extension<UserInfo>,
     Path(credential_id): Path<Uuid>,
     JsonBody(request): JsonBody<RotateCredentialRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+) -> Result<Json<serde_json::Value>, Response> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     let org_id = request.org_id;
     if let Some(org_id) = org_id {
         require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
             .await
-            .map_err(|_| StatusCode::FORBIDDEN)?;
+            .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
     }
+
     let vault = VaultService::new();
+
+    // Re-run the withdrawal-scope gate on the NEW key — a rotation must not be a
+    // backdoor to swap in a withdrawal-enabled key. The broker is taken from the
+    // stored credential (rotation doesn't change it).
+    let broker = vault
+        .list_credentials(user_id, org_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+        .into_iter()
+        .find(|(id, _, _, _)| *id == credential_id)
+        .map(|(_, broker, _, _)| broker)
+        .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+
+    enforce_withdrawal_scope(
+        &broker,
+        &request.api_key,
+        &request.secret_key,
+        request.passphrase.as_deref(),
+        user_id,
+    )
+    .await?;
+
     vault
         .rotate_credentials(
             user_id,
@@ -315,7 +334,7 @@ pub async fn rotate_credential(
             Some(user_id),
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
     Ok(Json(serde_json::json!({"success": true})))
 }

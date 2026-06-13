@@ -45,7 +45,11 @@ fn lookup_quote(quote_id: &str) -> Option<serde_json::Value> {
         .map(|(_, raw)| raw.clone())
 }
 
-pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
+pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
+    STARTER_PERFORMANCE_FEE_BPS
+} else {
+    0
+};
 
 #[derive(Debug, Deserialize)]
 pub struct SwapQuoteRequest {

@@ -9,12 +9,17 @@ use std::str::FromStr;
 
 use super::AppState;
 use super::billing_tiers::{
-    STARTER_PERFORMANCE_FEE_BPS, performance_fee_percent_for_tier, tiered_performance_summary,
+    STARTER_PERFORMANCE_FEE_BPS, effective_performance_fee_percent_for_tier,
+    effective_tiered_performance_summary,
 };
 
 /// Default fee surfaced by unauthenticated quote endpoints. Authenticated
 /// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
-pub const USER_PERFORMANCE_FEE_BPS: u16 = STARTER_PERFORMANCE_FEE_BPS;
+pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
+    STARTER_PERFORMANCE_FEE_BPS
+} else {
+    0
+};
 
 #[derive(Debug, Serialize)]
 pub struct FeeInfo {
@@ -93,12 +98,12 @@ static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> =
     Lazy::new(|| serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes"));
 
 pub async fn get_fee_info() -> Json<FeeInfo> {
-    let starter_pct = performance_fee_percent_for_tier(0);
+    let starter_pct = effective_performance_fee_percent_for_tier(0);
     Json(FeeInfo {
         fee_bps: USER_PERFORMANCE_FEE_BPS,
         fee_percent: starter_pct.to_string(),
-        description: "Performance fee collected on realized profits and settled on-chain / platform billing".to_string(),
-        authenticated_users: tiered_performance_summary().to_string(),
+        description: effective_tiered_performance_summary().to_string(),
+        authenticated_users: effective_tiered_performance_summary().to_string(),
         unauthenticated_users: format!("Public starter access uses {starter_pct} performance billing."),
     })
 }
@@ -194,11 +199,11 @@ pub async fn estimate_transaction_cost(
     Ok(Json(json!({
         "performance_fee": "0",
         "performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "performance_fee_percent": performance_fee_percent_for_tier(0),
+        "performance_fee_percent": effective_performance_fee_percent_for_tier(0),
         "estimated_gas_usd": gas_cost_usd.to_string(),
         "total_estimated_cost_usd": gas_cost_usd.to_string(),
         "breakdown": {
-            "performance_fee_description": tiered_performance_summary(),
+            "performance_fee_description": effective_tiered_performance_summary(),
             "gas_description": "Network gas fees (varies by congestion)"
         }
     })))

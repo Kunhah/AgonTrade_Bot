@@ -27,6 +27,18 @@ use serde::Serialize;
 use crate::models::trading_bot::IndicatorConfig;
 use crate::regime::RegimeFilterConfig;
 
+/// One labelled performance stat from the walk-forward tests, shown on the
+/// strategy card so users see how each strategy actually did before choosing.
+#[derive(Debug, Clone, Serialize)]
+pub struct StrategyStat {
+    pub label: &'static str,
+    pub value: &'static str,
+}
+
+const fn stat(label: &'static str, value: &'static str) -> StrategyStat {
+    StrategyStat { label, value }
+}
+
 /// Metadata for one curated strategy, plus the concrete validated config the
 /// frontend pre-fills / the deployer builds. `config` is the exact
 /// `IndicatorConfig` whose live behaviour matches what was validated.
@@ -44,6 +56,9 @@ pub struct StrategyTemplate {
     pub honest_caveat: &'static str,
     /// Validation status string for the badge.
     pub validation: &'static str,
+    /// Labelled performance stats from the walk-forward tests (shown on the
+    /// card so users see how it performed before choosing).
+    pub metrics: Vec<StrategyStat>,
     /// Whether a fund may deploy this onto client money (closed to the
     /// walk-forward-validated set; not-fully-guarded templates are bot-only).
     pub fund_deployable: bool,
@@ -72,6 +87,12 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             periods still draw down. It's a downside-managed strategy, \
                             not a beat-the-market one.",
             validation: "Validated — 28/35 alts profitable in ≥4/5 unseen walk-forward folds (Tier-1)",
+            metrics: vec![
+                stat("Tested on", "35 alts · 5-fold walk-forward · ≥25bps costs"),
+                stat("Profitable", "28 / 35 alts in ≥4 of 5 unseen folds"),
+                stat("Best in", "choppy & falling markets"),
+                stat("Trade-off", "lags in a strong bull run"),
+            ],
             fund_deployable: true,
             config: vol_gated_mean_reversion(&empty),
         },
@@ -90,6 +111,12 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             no strategy we tested beats holding when the asset only goes \
                             up. This earns its keep by exiting before the trend rolls over.",
             validation: "Validated mechanism — holder trend-overlay beat hold on return & DD on 18/35 (Tier-1)",
+            metrics: vec![
+                stat("Tested on", "35 alts · walk-forward"),
+                stat("Drawdown", "reduced on nearly all alts"),
+                stat("Beat buy & hold", "on return AND drawdown for 18 / 35"),
+                stat("Trade-off", "plain holding still wins a steady bull"),
+            ],
             fund_deployable: true,
             config: trend_participation(&empty),
         },
@@ -107,8 +134,79 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             honest_caveat: "Gives up upside by staying out of volatile pushes; will \
                             under-perform a pure long in a fast, volatile rally.",
             validation: "Validated defensive profile, confirmed 3 independent ways (Tier-1)",
+            metrics: vec![
+                stat("Tested on", "35 alts · multi-fold walk-forward"),
+                stat("Confirmed", "defensive edge, 3 independent ways"),
+                stat("In cash during", "bear trends + volatile chop"),
+                stat("Goal", "preserve capital across a full cycle"),
+            ],
             fund_deployable: true,
             config: regime_defensive(&empty),
+        },
+        StrategyTemplate {
+            id: "drawdown_shield",
+            name: "Drawdown Shield (hold the trend, cash the rest)",
+            category: "Capital preservation (lowest drawdown)",
+            summary: "What it does: holds the asset while it's above its long-term trend \
+                      (the 400-hour moving average), sized by volatility, and the moment \
+                      price drops below the trend it SELLS TO CASH — buying back only when \
+                      price reclaims the trend. It does nothing else; it just rides the \
+                      trend and steps aside in downturns. What it's trying to do: take the \
+                      deepest drawdowns out of simply holding crypto. In testing it cut the \
+                      typical worst drawdown from ~67% to ~39% and reduced drawdown on 94% \
+                      of 35 coins, net of fees.",
+            honest_caveat: "It is a drawdown tool, not a return engine: it does NOT improve \
+                            risk-adjusted return (Sharpe) on average — cash days and whipsaws \
+                            around the trend cost you — and it lags a clean bull market. Use \
+                            it to suffer less in crashes, not to out-earn holding.",
+            validation: "Walk-forward validated (35 assets): cuts max drawdown on ~95% of coins, median ~40-58% of buy&hold's drawdown. Live two-sided trend gate + the offline backtest both run the same pure-hold rule (verified end-to-end).",
+            metrics: vec![
+                stat("Tested on", "35 coins · 6 walk-forward folds · net of fees"),
+                stat("Max drawdown", "~67% → ~39% (median)"),
+                stat("Cut drawdown on", "~95% of coins"),
+                stat("Return kept (bull)", "~46% of buy & hold"),
+                stat("Trade-off", "biggest protection, gives up the most upside"),
+            ],
+            // Fully validated for client money: the LIVE two-sided gate (engine.rs
+            // trend_gate_action) and the offline backtest (research.rs pure-hold
+            // override) run the IDENTICAL rule — hold above the MA / cash below,
+            // vol-target sized — and a cross-asset backtest reproduced the
+            // drawdown cut (10/10 coins, median DD ratio 0.42). Honest caveat in
+            // the copy above: it reduces drawdown, it does NOT improve Sharpe and
+            // lags a clean bull.
+            fund_deployable: true,
+            config: drawdown_shield(&empty),
+        },
+        StrategyTemplate {
+            id: "balanced_shield",
+            name: "Balanced Shield (keep the upside, trim the crashes)",
+            category: "Lower drawdown, near-market return",
+            summary: "What it does: holds the asset fully while it's above its long-term \
+                      trend (the 800-hour ≈ 33-day moving average), and stays HALF-invested \
+                      (not all-cash) when it dips below — automatically re-investing when \
+                      the trend recovers. What it's trying to do: keep essentially all of \
+                      buy-and-hold's return while clipping the worst of the drawdowns. In \
+                      testing it kept ~100% of the market's return and cut max drawdown ~18% \
+                      on 97% of 35 coins, net of fees — the closest thing to a free lunch we \
+                      found (and there isn't one; see the heads-up).",
+            honest_caveat: "Milder protection than the full Drawdown Shield by design — it \
+                            stays partly invested in downturns, so it still takes real \
+                            drawdowns, just shallower ones. There's a genuine trade-off: more \
+                            drawdown protection always costs some upside.",
+            validation: "Walk-forward (35 assets × 6 folds): kept ~100% of bull-market return, cut drawdown ~18% on 97% of coins. Live rebalances to target exposure on trend crossings. Bot-only for now (offline-backtest parity for partial exposure pending → not fund-deployable yet).",
+            metrics: vec![
+                stat("Tested on", "35 coins · 6 walk-forward folds · net of fees"),
+                stat("Return kept", "~100% of buy & hold"),
+                stat("Drawdown cut", "~18% (median)"),
+                stat("Cut drawdown on", "97% of coins"),
+                stat("Trade-off", "milder protection; still takes real drawdowns"),
+            ],
+            // Live path validated (frontier search + live rebalancer). Bot-only:
+            // the offline backtest's pure-hold override is full/cash only; teaching
+            // it fractional target weights (so a manager's backtest matches this
+            // bot) is the remaining step before fund_deployable.
+            fund_deployable: false,
+            config: balanced_shield(&empty),
         },
         StrategyTemplate {
             id: "balanced_growth",
@@ -124,6 +222,11 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             as a tunable middle ground, not a walk-forward-proven edge. \
                             Trading volatile chop adds risk. Bot-only (not fund-deployable).",
             validation: "Promising in spot-checks; not fully guarded",
+            metrics: vec![
+                stat("Tested on", "spot-checks only — NOT the full guard"),
+                stat("Status", "experimental / not yet validated"),
+                stat("Trade-off", "trades volatile chop → more risk"),
+            ],
             fund_deployable: false,
             config: balanced_growth(&empty),
         },
@@ -142,6 +245,8 @@ pub fn build_config(id: &str, params: &serde_json::Value) -> Result<IndicatorCon
         "vol_gated_mean_reversion" => Ok(vol_gated_mean_reversion(params)),
         "regime_defensive" => Ok(regime_defensive(params)),
         "trend_participation" => Ok(trend_participation(params)),
+        "drawdown_shield" => Ok(drawdown_shield(params)),
+        "balanced_shield" => Ok(balanced_shield(params)),
         "balanced_growth" => Ok(balanced_growth(params)),
         other => Err(format!("strategy template '{other}' is not in the curated library")),
     }
@@ -183,6 +288,44 @@ fn trend_participation(params: &serde_json::Value) -> IndicatorConfig {
         params,
         RegimeToggles { bull: true, bear: false, calm_chop: false, volatile_chop: false },
     ));
+    // Vol-target sizing materially deepens the drawdown reduction on top of the
+    // trend gate (research 2026-06-11). Smaller in high vol, larger when calm.
+    cfg.target_annualized_vol = params
+        .get("target_annualized_vol")
+        .and_then(|v| v.as_f64())
+        .and_then(Decimal::from_f64)
+        .or_else(|| Decimal::from_f64(0.70));
+    cfg.vol_lookback_bars = params
+        .get("vol_lookback_bars")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .or(Some(168));
+    cfg
+}
+
+/// Drawdown Shield: hold while above the slow trend MA, EXIT TO CASH below it
+/// (the live `trend_filter_ma_bars` gate), sized by volatility target. The
+/// strongest drawdown reducer found (2026-06-11): cut max DD on 100% of 35 alts,
+/// fee-robust with daily rebalance. `strategy_mode = trend_follow` keeps it long
+/// in uptrends; the gate handles exits.
+fn drawdown_shield(params: &serde_json::Value) -> IndicatorConfig {
+    let mut cfg = IndicatorConfig::default();
+    cfg.strategy_mode = Some("trend_follow".to_string());
+    cfg.trend_filter_ma_bars = params
+        .get("trend_filter_ma_bars")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .or(Some(400));
+    cfg.target_annualized_vol = params
+        .get("target_annualized_vol")
+        .and_then(|v| v.as_f64())
+        .and_then(Decimal::from_f64)
+        .or_else(|| Decimal::from_f64(0.70));
+    cfg.vol_lookback_bars = params
+        .get("vol_lookback_bars")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .or(Some(168));
     cfg
 }
 
@@ -195,6 +338,25 @@ fn regime_defensive(params: &serde_json::Value) -> IndicatorConfig {
         params,
         RegimeToggles { bull: true, bear: false, calm_chop: true, volatile_chop: false },
     ));
+    cfg
+}
+
+/// Balanced Shield: hold above the slow trend (800h MA), and stay PARTIALLY
+/// invested below it (default 50%) instead of going all to cash. The live engine
+/// rebalances to the target exposure on trend crossings. Keeps ~all of the
+/// market's return while still cutting drawdown ~18% (frontier search 2026-06-11).
+fn balanced_shield(params: &serde_json::Value) -> IndicatorConfig {
+    let mut cfg = IndicatorConfig::default();
+    cfg.strategy_mode = Some("trend_follow".to_string()); // ignored — gate-driven
+    cfg.trend_filter_ma_bars = params
+        .get("trend_filter_ma_bars")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+        .or(Some(800));
+    cfg.trend_below_exposure = params
+        .get("trend_below_exposure")
+        .and_then(|v| v.as_f64())
+        .or(Some(0.5));
     cfg
 }
 
@@ -252,14 +414,32 @@ mod tests {
     }
 
     #[test]
-    fn fund_deployable_set_is_the_validated_three() {
+    fn fund_deployable_set_is_the_validated_ones() {
         let deployable: Vec<&str> =
             catalog().iter().filter(|t| t.fund_deployable).map(|t| t.id).collect();
         assert!(deployable.contains(&"vol_gated_mean_reversion"));
         assert!(deployable.contains(&"trend_participation"));
         assert!(deployable.contains(&"regime_defensive"));
+        // drawdown_shield is fund-deployable: live gate + backtest both run the
+        // identical pure-hold rule, drawdown cut verified end-to-end.
+        assert!(deployable.contains(&"drawdown_shield"));
         // balanced_growth is NOT fund-deployable (not fully guarded).
         assert!(!is_fund_deployable("balanced_growth"));
+    }
+
+    #[test]
+    fn balanced_shield_uses_partial_below_exposure() {
+        let cfg = balanced_shield(&serde_json::Value::Null);
+        assert_eq!(cfg.trend_filter_ma_bars, Some(800));
+        assert_eq!(cfg.trend_below_exposure, Some(0.5));
+    }
+
+    #[test]
+    fn drawdown_shield_uses_trend_gate_and_vol_target() {
+        let cfg = drawdown_shield(&serde_json::Value::Null);
+        assert_eq!(cfg.trend_filter_ma_bars, Some(400));
+        assert!(cfg.target_annualized_vol.is_some());
+        assert_eq!(cfg.strategy_mode.as_deref(), Some("trend_follow"));
     }
 
     #[test]

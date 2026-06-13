@@ -157,6 +157,11 @@ pub struct IndicatorConfig {
     /// `grid_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cash_carry_config: Option<crate::trading::funding_yield::CashCarryConfig>,
+    /// Funding-fade config, required when `bot_type == "funding_fade"`. The
+    /// validated contrarian funding-rate fade (directional perp). Rides on the
+    /// `indicator_config` JSON column (no schema change), same as `grid_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_fade_config: Option<crate::trading::funding_fade::FundingFadeConfig>,
     /// Adaptive market-regime filter. Lives inside `IndicatorConfig` so it
     /// rides on the `indicator_config` JSON column without a Cassandra schema
     /// change. `None` (legacy default) → no regime gating; the runtime config
@@ -191,6 +196,30 @@ pub struct IndicatorConfig {
     /// Rides on the `indicator_config` JSON column — no Cassandra schema change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizing_equity_cap_usd: Option<Decimal>,
+
+    /// Slow-trend exit-to-cash gate (the validated "Drawdown Shield" mechanism).
+    /// When set, it's the lookback in BARS (bot timeframe) of a simple moving
+    /// average of close. While `close < SMA(bars)` the asset is in a confirmed
+    /// downtrend: the LIVE engine SELLS any open long (exit to cash) and
+    /// suppresses new buys, re-entering only once price reclaims the average.
+    /// This mirrors the backtest's `BacktestRules.trend_filter_ma_bars` so live
+    /// behaviour matches what was walk-forward-validated (cuts crypto max
+    /// drawdown ~25–40% net of fees). Reactive risk management, NOT a forecast.
+    /// `None` (legacy default) → no gate. Rides on the `indicator_config` JSON
+    /// column — no Cassandra schema change. For a 400h filter on 1h bars: 400.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_filter_ma_bars: Option<usize>,
+
+    /// Below-trend exposure fraction for the trend gate (the "Balanced Shield"
+    /// generalization). Only meaningful with `trend_filter_ma_bars` set. While
+    /// price is BELOW the trend MA the bot holds this fraction of a full position
+    /// instead of going all the way to cash: `0.0` = the full Drawdown Shield
+    /// (cash below trend, the default when absent), `0.5` = stay half-invested
+    /// below trend (keeps ~all the market's return while still cutting drawdown),
+    /// `1.0` = no de-risk. Above the trend the bot is always fully invested.
+    /// Rides on the `indicator_config` JSON column. Range clamped to [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_below_exposure: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
