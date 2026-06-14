@@ -19,6 +19,7 @@ pub mod monte_carlo;
 pub mod walk_forward;
 pub mod options;
 pub mod orgs;
+pub mod performance;
 pub mod portfolio;
 pub mod product_api;
 pub mod qr_codes;
@@ -371,6 +372,16 @@ pub fn create_router(
         .route(
             "/api/bots/{id}/performance",
             get(trading_bots::get_bot_performance),
+        )
+        // Rich per-bot analytics (PnL, returns, Sharpe, drawdown, monthly/annual)
+        .route(
+            "/api/bots/{id}/metrics",
+            get(performance::get_bot_metrics),
+        )
+        // Account-wide performance aggregated across all of the caller's bots
+        .route(
+            "/api/account/performance",
+            get(performance::get_account_performance),
         )
         .route(
             "/api/bots/manual-order",

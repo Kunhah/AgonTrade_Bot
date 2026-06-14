@@ -1,4 +1,5 @@
 pub mod models;
+pub mod analytics;
 pub mod database;
 pub mod api;
 pub mod trading;

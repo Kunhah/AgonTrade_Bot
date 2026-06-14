@@ -398,7 +398,7 @@ async fn invalidate_usage_snapshot_cache(app_state: &AppState, user_id: Uuid) {
         .await;
 }
 
-async fn verify_bot_reader(
+pub(crate) async fn verify_bot_reader(
     app_state: &AppState,
     bot_id: Uuid,
     user_id: Uuid,
@@ -430,7 +430,7 @@ async fn verify_bot_reader(
     Err(StatusCode::FORBIDDEN)
 }
 
-async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
+pub(crate) async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
     let query = r#"
         SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,

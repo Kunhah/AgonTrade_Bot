@@ -15,6 +15,7 @@ pub mod copy_leaderboard_ingestor;
 pub mod order_reconciliation;
 pub mod alerting;
 pub mod subscription_expiry;
+pub mod analytics_rollup;
 
 use std::sync::Arc;
 
@@ -177,6 +178,14 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let alerting_context = context.clone();
     tokio::spawn(async move {
         alerting::run_alerting(alerting_context).await;
+    });
+
+    // Spawn the durable performance-rollup worker — folds trading_history into
+    // bot_daily_performance + user_monthly_analytics so monthly/annual PnL
+    // history survives the 90-day trading_history TTL.
+    let rollup_context = context.clone();
+    tokio::spawn(async move {
+        analytics_rollup::run_analytics_rollup(rollup_context).await;
     });
 
     tracing::info!("All background workers started");
