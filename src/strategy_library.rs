@@ -244,15 +244,18 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                       the market goes up or down. This is the 'diversify your information' \
                       lesson made concrete: a signal orthogonal to every price indicator.",
             honest_caveat: "Majors only (BTC/ETH) — the signal is noise on smaller alts. \
-                            It's a small, steady edge, not a moonshot, and a 'Live' bot runs \
-                            as PAPER until the operator enables live perpetual orders on the \
-                            server (FUNDING_FADE_LIVE_ENABLED).",
+                            It's a small, steady edge, NOT a market-beater: over a bull run plain \
+                            buy-and-hold still out-returns it. Its value is being direction-agnostic \
+                            (makes money up or down) and uncorrelated to holding. Includes the \
+                            recommended order-flow divergence filter (only fade when live flow \
+                            opposes the crowd). A 'Live' bot runs as PAPER until the operator \
+                            enables live perpetual orders (FUNDING_FADE_LIVE_ENABLED).",
             validation: "Validated NON-PRICE edge — pooled BTC+ETH walk-forward t≈3.36, net of 10bps taker (Tier-1)",
             metrics: vec![
                 stat("Tested on", "BTC + ETH · walk-forward · 10bps taker round-trip"),
                 stat("Net Sharpe", "≈1.15 (pooled majors, after costs)"),
-                stat("Signal", "fade top-50% |funding z|, 24h holds"),
-                stat("Trade-off", "small steady edge; majors only; paper until operator-enabled"),
+                stat("Signal", "fade top-50% |funding z|, 24h holds, order-flow divergence filter"),
+                stat("vs. buy & hold", "does NOT beat it in a bull; direction-agnostic + uncorrelated"),
             ],
             fund_deployable: false,
             config: funding_fade_majors(&empty),
@@ -387,9 +390,15 @@ fn funding_fade_majors(params: &serde_json::Value) -> IndicatorConfig {
         gate_quantile: None,       // → 0.50 top-half conviction gate (validated)
         hold_hours: None,          // → 24h non-overlapping holds (validated)
         quantity_scale: None,      // → 3dp (BTC/ETH USDT-perp lot size)
-        ofi_divergence_filter: params
-            .get("ofi_divergence_filter")
-            .and_then(|v| v.as_bool()),
+        // Default the recommended order-flow divergence filter ON (research
+        // `--ofilter`: only fade when live flow opposes the crowd — turned the
+        // worst year from ~−74% to ~−9%). Callers can override to false.
+        ofi_divergence_filter: Some(
+            params
+                .get("ofi_divergence_filter")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        ),
     });
     cfg
 }
