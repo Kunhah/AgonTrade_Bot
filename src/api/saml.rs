@@ -324,6 +324,53 @@ pub async fn saml_acs(
 
     let assertion = verify_response(&config, &form.saml_response)
         .map_err(handshake_error_response)?;
+
+    // Replay protection: a verified assertion is single-use. We key on
+    // (org, assertion id) in Valkey with SET NX EX. A duplicate (key
+    // already present) is a replay and is rejected. We FAIL CLOSED if
+    // Valkey is unreachable — for a money-moving SP, "can't check for
+    // replay" must not mean "allow the login".
+    let replay_key = format!("saml:assn:{}:{}", org_id, assertion.id);
+    let replay_ok = match app_state.auth_service.valkey.get_conn().await {
+        Ok(mut conn) => {
+            let set: redis::RedisResult<Option<String>> = redis::cmd("SET")
+                .arg(&replay_key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(600_i64)
+                // Deref the bb8 PooledConnection to the inner connection,
+                // which is what implements redis's ConnectionLike.
+                .query_async(&mut *conn)
+                .await;
+            match set {
+                Ok(Some(_)) => true,   // we set it — first use
+                Ok(None) => {
+                    warn!(org = %org_id, assertion = %assertion.id, "saml_acs: replayed assertion rejected");
+                    false
+                }
+                Err(err) => {
+                    error!(org = %org_id, error = ?err, "saml_acs: replay check failed (Valkey error) — failing closed");
+                    false
+                }
+            }
+        }
+        Err(err) => {
+            error!(org = %org_id, error = ?err, "saml_acs: replay check unavailable (Valkey down) — failing closed");
+            false
+        }
+    };
+    if !replay_ok {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": "saml_replay_rejected",
+                "message": "Authentication could not be completed. Please retry the login from the start.",
+            })),
+        )
+            .into_response());
+    }
+
     let profile = extract_profile(&config, &assertion).map_err(|err| {
         info!(org = %org_id, error = ?err, "saml_acs: missing email in assertion");
         (
@@ -336,7 +383,8 @@ pub async fn saml_acs(
             .into_response()
     })?;
 
-    let (user_id, username) = jit_provision_user(&app_state.pg_pool, org_id, &profile)
+    let jit_role = resolve_jit_role(&config, &profile);
+    let (user_id, username) = jit_provision_user(&app_state.pg_pool, org_id, &profile, jit_role)
         .await
         .map_err(|err| {
             error!(org = %org_id, error = ?err, "saml_acs: JIT provisioning failed");
@@ -397,13 +445,42 @@ pub async fn saml_acs(
     Ok(response)
 }
 
+/// Resolve the org role to grant a *newly* provisioned SAML member.
+/// Defaults to the least-privileged `viewer` (never auto-grant trading
+/// or admin). If the org maps an IdP attribute to a role
+/// (`attribute_mapping.role`), a recognized value upgrades the grant.
+/// Existing members never have their role changed by SAML login.
+fn resolve_jit_role(config: &IdpConfig, profile: &SamlProfile) -> &'static str {
+    if let Some(attr_name) = config
+        .attribute_mapping
+        .0
+        .get("role")
+        .and_then(|v| v.as_str())
+    {
+        if let Some(values) = profile.raw_attributes.get(attr_name) {
+            for value in values {
+                match value.trim().to_lowercase().as_str() {
+                    "admin" | "org_admin" | "administrator" | "owner" => return "admin",
+                    "trader" | "trade" | "execution" => return "trader",
+                    "viewer" | "read-only" | "readonly" | "read_only" => return "viewer",
+                    _ => {}
+                }
+            }
+        }
+    }
+    "viewer"
+}
+
 /// Find an existing user by email (case-insensitive) or create one.
 /// Always ensures an active org_memberships row for the SAML org so
 /// the user can access the dashboard immediately after the round-trip.
+/// New members are granted `jit_role`; the per-org `max_users` cap is
+/// enforced before adding a member that isn't already in the org.
 async fn jit_provision_user(
     pool: &PgPool,
     org_id: Uuid,
     profile: &SamlProfile,
+    jit_role: &str,
 ) -> Result<(Uuid, String), anyhow::Error> {
     let email = profile.email.trim().to_lowercase();
     if email.is_empty() {
@@ -434,10 +511,15 @@ async fn jit_provision_user(
             .map_err(|e| anyhow::anyhow!("password hash failed: {e}"))?;
         let new_id = Uuid::new_v4();
         let username = email.clone();
+        // ON CONFLICT DO NOTHING makes concurrent first-logins race-safe:
+        // whichever insert loses is a no-op, and the re-SELECT below
+        // resolves the canonical row. The unique LOWER(email) index
+        // (migration users_email_unique) is the hard backstop.
         sqlx::query(
             r#"
             INSERT INTO users (id, username, password_hash, email, tier)
             VALUES ($1, $2, $3, $4, 0)
+            ON CONFLICT DO NOTHING
             "#,
         )
         .bind(new_id)
@@ -446,21 +528,64 @@ async fn jit_provision_user(
         .bind(&email)
         .execute(pool)
         .await?;
-        (new_id, username)
+        let row: (Uuid, String) = sqlx::query_as(
+            "SELECT id, username FROM users WHERE LOWER(email) = $1 LIMIT 1",
+        )
+        .bind(&email)
+        .fetch_one(pool)
+        .await?;
+        row
     };
 
+    // Is the user already a member? If so we never re-grant a role and
+    // the cap doesn't apply (they already count toward it).
+    let already_member: Option<(i64,)> = sqlx::query_as(
+        "SELECT 1 FROM org_memberships WHERE org_id = $1 AND user_id = $2",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if already_member.is_none() {
+        // Enforce the per-org seat cap before adding a NEW member.
+        // NULL max_users means "no cap".
+        let cap: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT max_users FROM organizations WHERE org_id = $1")
+                .bind(org_id)
+                .fetch_optional(pool)
+                .await?;
+        if let Some((Some(max_users),)) = cap {
+            let active: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM org_memberships WHERE org_id = $1 AND status = 'active'",
+            )
+            .bind(org_id)
+            .fetch_one(pool)
+            .await?;
+            if active.0 >= max_users {
+                return Err(anyhow::anyhow!(
+                    "org seat cap reached ({}/{}); cannot provision new SAML member",
+                    active.0,
+                    max_users
+                ));
+            }
+        }
+    }
+
     // Idempotent org-membership upsert — re-runs of SAML login keep
-    // status=active and don't change the role of an existing member.
+    // status=active and never change the role of an existing member
+    // (privilege escalation must go through an org admin, not a re-login).
     sqlx::query(
         r#"
         INSERT INTO org_memberships (org_id, user_id, role, status, created_at, updated_at)
-        VALUES ($1, $2, 'trader', 'active', NOW(), NOW())
+        VALUES ($1, $2, $3, 'active', NOW(), NOW())
         ON CONFLICT (org_id, user_id) DO UPDATE
             SET status = 'active', updated_at = NOW()
         "#,
     )
     .bind(org_id)
     .bind(user_id)
+    .bind(jit_role)
     .execute(pool)
     .await?;
 
@@ -615,6 +740,66 @@ pub async fn saml_sls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn config_with_mapping(mapping: serde_json::Value) -> IdpConfig {
+        IdpConfig {
+            org_id: Uuid::nil(),
+            is_enabled: true,
+            idp_entity_id: "https://idp.example.com/saml".to_string(),
+            idp_sso_url: "https://idp.example.com/sso".to_string(),
+            idp_slo_url: None,
+            idp_x509_certificate: String::new(),
+            name_id_format: DEFAULT_NAME_ID_FORMAT.to_string(),
+            attribute_mapping: sqlx::types::Json(mapping),
+            created_by: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn profile_with_attr(attr: &str, values: &[&str]) -> SamlProfile {
+        let mut raw = HashMap::new();
+        raw.insert(
+            attr.to_string(),
+            values.iter().map(|s| s.to_string()).collect(),
+        );
+        SamlProfile {
+            email: "user@example.com".to_string(),
+            raw_attributes: raw,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_jit_role_defaults_to_least_privilege() {
+        // No mapping → viewer.
+        let config = config_with_mapping(serde_json::json!({}));
+        let profile = profile_with_attr("groups", &["whatever"]);
+        assert_eq!(resolve_jit_role(&config, &profile), "viewer");
+    }
+
+    #[test]
+    fn resolve_jit_role_maps_known_values() {
+        let config = config_with_mapping(serde_json::json!({ "role": "eq_role" }));
+        assert_eq!(
+            resolve_jit_role(&config, &profile_with_attr("eq_role", &["Trader"])),
+            "trader"
+        );
+        assert_eq!(
+            resolve_jit_role(&config, &profile_with_attr("eq_role", &["administrator"])),
+            "admin"
+        );
+        assert_eq!(
+            resolve_jit_role(&config, &profile_with_attr("eq_role", &["read-only"])),
+            "viewer"
+        );
+        // Unrecognized value falls back to least privilege.
+        assert_eq!(
+            resolve_jit_role(&config, &profile_with_attr("eq_role", &["wizard"])),
+            "viewer"
+        );
+    }
 
     #[test]
     fn safe_relay_state_only_accepts_same_origin_paths() {

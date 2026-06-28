@@ -569,7 +569,7 @@ async fn load_open_cost_basis_lots(
     "#;
     let rows: Vec<HistoricalTradeCostRow> = app_state
         .cassandra
-        .execute_typed(query, (bot_id, 5000_i64), Consistency::Quorum)
+        .execute_typed(query, (bot_id, 5000_i32), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
 

@@ -229,6 +229,14 @@ pub struct TierLimits {
     /// org-scoped credentials this is the *default* — an explicit
     /// `organizations.max_exchanges` value overrides it.
     pub max_exchanges: u32,
+
+    /// Maximum number of concurrent active arbitrage strategies/profiles the
+    /// tenant may run. NOTE: the arbitrage module is currently gated off for
+    /// all clients via the `ARBITRAGE_MODULE_LOCKED` env (contractual reasons),
+    /// and these per-tier limits are intentionally NOT surfaced in the pricing
+    /// page / `/api/tiers` yet — they exist so enforcement is ready the moment
+    /// the module is unlocked.
+    pub arbitrage_strategies: u32,
 }
 
 impl TierLimits {
@@ -263,6 +271,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 1,
+                arbitrage_strategies: 0,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 6,
@@ -288,6 +297,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 2,
+                arbitrage_strategies: 0,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 15,
@@ -313,6 +323,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 3,
+                arbitrage_strategies: 2,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 40,
@@ -338,6 +349,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 5,
+                arbitrage_strategies: 5,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 75,
@@ -363,6 +375,7 @@ impl TierLimits {
                 ml_predict: 400,
 
                 max_exchanges: 8,
+                arbitrage_strategies: 15,
             },
             UserTier::Fund => TierLimits {
                 // Pricing page advertises "Unlimited Bots" for Fund. Honor it so
@@ -390,6 +403,7 @@ impl TierLimits {
                 ml_predict: 2000,
 
                 max_exchanges: 15,
+                arbitrage_strategies: 50,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
@@ -415,6 +429,7 @@ impl TierLimits {
                 ml_predict: 999999,
 
                 max_exchanges: 999999,  // org-level override is the real cap
+                arbitrage_strategies: 999999,
             },
         }
     }
@@ -443,6 +458,7 @@ impl TierLimits {
             "ml_train" => self.ml_train,
             "ml_predict" => self.ml_predict,
             "max_exchanges" => self.max_exchanges,
+            "arbitrage_strategies" => self.arbitrage_strategies,
             _ => 0, // Unknown actions have no limit
         }
     }
@@ -480,6 +496,7 @@ impl TierLimits {
         if let Some(v) = parse_limit(get_value("ml_train")) { self.ml_train = v; }
         if let Some(v) = parse_limit(get_value("ml_predict")) { self.ml_predict = v; }
         if let Some(v) = parse_limit(get_value("max_exchanges")) { self.max_exchanges = v; }
+        if let Some(v) = parse_limit(get_value("arbitrage_strategies")) { self.arbitrage_strategies = v; }
     }
 }
 

@@ -105,6 +105,72 @@ pub async fn fetch_mark_price(symbol: &str) -> Result<f64> {
         .map_err(|e| anyhow!("binance price parse failed: {e}"))
 }
 
+const KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
+
+/// Current live order-flow z-score (`ofi_z`) for a USDT-perp `symbol`, computed
+/// from the same taker-buy-volume imbalance the research uses — so the live
+/// divergence filter matches `ml_test --ofilter` exactly. Fetches recent
+/// `interval` klines (the 12-column array carries `takerBuyBaseVolume`), drops
+/// the in-progress candle (closeTime > `now_ms`), and runs the research aligner
+/// (`align_taker_flow`, z_window 96 / cum_window 8). Returns the `ofi_z` of the
+/// most recently CLOSED bar. Errors if the endpoint fails or there isn't enough
+/// closed history to define the z-score (the caller then fails closed: no entry).
+pub async fn fetch_recent_ofi_z(symbol: &str, interval: &str, now_ms: i64) -> Result<f64> {
+    use crate::research::ic::{align_taker_flow, TakerFlowPoint};
+
+    let client = build_client()?;
+    // 130 bars comfortably covers the 96-bar z-window plus the dropped in-progress one.
+    let resp = client
+        .get(KLINES_URL)
+        .query(&[("symbol", symbol), ("interval", interval), ("limit", "130")])
+        .send()
+        .await
+        .context("binance klines request failed")?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("binance klines returned non-2xx: {}", resp.status()));
+    }
+    // Each kline is a heterogeneous JSON array: [0]=openTime(int), [5]=volume(str),
+    // [6]=closeTime(int), [9]=takerBuyBase(str), ...
+    let raw: Vec<Vec<serde_json::Value>> =
+        resp.json().await.context("binance klines parse failed")?;
+
+    let mut points: Vec<TakerFlowPoint> = Vec::with_capacity(raw.len());
+    let mut times: Vec<i64> = Vec::with_capacity(raw.len());
+    for k in &raw {
+        if k.len() < 10 {
+            continue;
+        }
+        let open_time = k[0].as_i64();
+        let close_time = k[6].as_i64();
+        let volume = k[5].as_str().and_then(|s| s.parse::<f64>().ok());
+        let taker_buy = k[9].as_str().and_then(|s| s.parse::<f64>().ok());
+        let (Some(open_time), Some(close_time), Some(volume), Some(taker_buy)) =
+            (open_time, close_time, volume, taker_buy)
+        else {
+            continue;
+        };
+        // Drop the in-progress candle so we only use closed-bar flow (causal).
+        if close_time > now_ms {
+            continue;
+        }
+        if !volume.is_finite() || !taker_buy.is_finite() {
+            continue;
+        }
+        times.push(open_time);
+        points.push(TakerFlowPoint { time_ms: open_time, taker_buy_base: taker_buy, total_base: volume });
+    }
+    if times.len() < 3 {
+        return Err(anyhow!("not enough closed klines for ofi_z ({})", times.len()));
+    }
+    let tf = align_taker_flow(&times, &points, 96, 8);
+    tf.ofi_z
+        .iter()
+        .rev()
+        .find(|z| z.is_finite())
+        .copied()
+        .ok_or_else(|| anyhow!("ofi_z undefined (insufficient flow history)"))
+}
+
 /// Fetch every funding settlement for `symbol` in `[start_ms, end_ms]`,
 /// paginating forward over Binance's 1000-event page cap. Binance funding
 /// history reaches back to contract inception, so this covers multi-year

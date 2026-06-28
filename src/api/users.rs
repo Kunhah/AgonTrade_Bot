@@ -42,6 +42,11 @@ pub struct AdminUpdateUserRequest {
     pub allowed_payment_methods: Option<Value>,
     pub performance_fee_bps: Option<i32>,
     pub enterprise_config: Option<Value>,
+    /// Subscription term end for negotiated/enterprise contracts. Accepts an
+    /// RFC3339 timestamp or a `YYYY-MM-DD` date; an empty string clears it
+    /// (permanent / no auto-downgrade). Absent = leave unchanged. The
+    /// subscription-expiry worker downgrades the user to Free once this passes.
+    pub tier_expires_at: Option<String>,
     pub is_active: Option<bool>,
     pub email_verified: Option<bool>,
     pub two_factor_enabled: Option<bool>,
@@ -112,6 +117,7 @@ pub struct AdminUserSummary {
     pub performance_net_realized_pnl: rust_decimal::Decimal,
     pub performance_fee_high_water_mark: rust_decimal::Decimal,
     pub enterprise_config: Option<Value>,
+    pub tier_expires_at: Option<DateTime<Utc>>,
     pub is_active: bool,
     pub email_verified: bool,
     pub two_factor_enabled: bool,
@@ -905,6 +911,7 @@ pub async fn admin_list_users(
             performance_net_realized_pnl,
             performance_fee_high_water_mark,
             enterprise_config,
+            tier_expires_at,
             is_active,
             email_verified,
             two_factor_enabled,
@@ -963,6 +970,7 @@ pub async fn admin_get_user(
             performance_net_realized_pnl,
             performance_fee_high_water_mark,
             enterprise_config,
+            tier_expires_at,
             is_active,
             email_verified,
             two_factor_enabled,
@@ -1293,6 +1301,31 @@ pub async fn admin_update_user(
             None
         };
 
+    // Subscription term (enterprise/negotiated annual contracts). Three-state:
+    // absent → leave the column untouched; empty string → clear (permanent);
+    // a date/timestamp → set the expiry the subscription-expiry worker enforces.
+    let (tier_expires_should_update, tier_expires_value): (bool, Option<DateTime<Utc>>) =
+        match payload.tier_expires_at.as_deref() {
+            None => (false, None),
+            Some(s) if s.trim().is_empty() => (true, None),
+            Some(s) => {
+                let s = s.trim();
+                let parsed = DateTime::parse_from_rfc3339(s)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .ok()
+                    .or_else(|| {
+                        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                            .ok()
+                            .and_then(|d| d.and_hms_opt(0, 0, 0))
+                            .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                    });
+                match parsed {
+                    Some(dt) => (true, Some(dt)),
+                    None => return Err(StatusCode::BAD_REQUEST),
+                }
+            }
+        };
+
     let affected = sqlx::query(
         r#"
         UPDATE users
@@ -1308,8 +1341,9 @@ pub async fn admin_update_user(
             payment_mode = COALESCE($10, payment_mode),
             default_payment_method = COALESCE($11, default_payment_method),
             allowed_payment_methods = COALESCE($12, allowed_payment_methods),
+            tier_expires_at = CASE WHEN $13 THEN $14 ELSE tier_expires_at END,
             updated_at = NOW()
-        WHERE id = $13
+        WHERE id = $15
         "#,
     )
     .bind(username_update)
@@ -1324,6 +1358,8 @@ pub async fn admin_update_user(
     .bind(persisted_payment_mode_update)
     .bind(persisted_default_payment_method_update)
     .bind(persisted_allowed_payment_methods_update)
+    .bind(tier_expires_should_update)
+    .bind(tier_expires_value)
     .bind(user_id)
     .execute(&app_state.pg_pool)
     .await

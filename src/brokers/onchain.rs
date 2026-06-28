@@ -44,6 +44,20 @@ pub struct OnChainConfig {
     pub gas_limit: u64,
     pub tokens: Vec<OnChainToken>,
     pub mev_protection: MevProtection,
+    /// Hard ceiling on the live `eth_gasPrice` (in gwei) the broker will submit
+    /// a swap at. `None` disables the ceiling. When the live gas price exceeds
+    /// this, `submit_swap` rejects the trade *before* broadcasting rather than
+    /// overpaying into a congestion spike. Set via `<PREFIX>_MAX_GAS_PRICE_GWEI`.
+    #[serde(default)]
+    pub max_gas_price_gwei: Option<u64>,
+    /// Reject a swap before broadcast when the live network (gas) cost, priced
+    /// in the quote currency, exceeds this many basis points of the trade
+    /// notional (`quantity × price`). This is the gas-aware net-profit gate:
+    /// gas that eats an outsized slice of the trade almost always means the
+    /// trade is unprofitable. `None` disables it; default ~10% (1000 bps) only
+    /// blocks egregiously gas-dominated fills. Set via `<PREFIX>_MAX_GAS_COST_BPS`.
+    #[serde(default)]
+    pub max_gas_cost_bps: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +419,62 @@ impl OnChainDexBroker {
             gas_limit_total = gas_limit_total.saturating_add(self.config.gas_limit as u128 / 2);
         }
 
+        // Gas-aware pre-trade gates. Both run BEFORE anything is broadcast so a
+        // gas spike can't push a gas-losing swap onto the chain (mirrors the
+        // arbitrage engine, which charges live gas against the edge before it
+        // decides to execute). The network cost is priced once here in the
+        // quote currency (live `gas_price × gas_limit_total` → native → quote)
+        // and reused for the fill report below, so no extra RPC round-trip.
+
+        // 1) Hard ceiling on the live gas price (gwei). Cheap, needs no token
+        //    pricing, so it still protects even when native-token pricing fails.
+        if let Some(max_gwei) = self.config.max_gas_price_gwei {
+            let max_wei = (max_gwei as u128).saturating_mul(1_000_000_000);
+            if gas_price > max_wei {
+                let live_gwei = gas_price as f64 / 1e9;
+                return Err(format!(
+                    "{} swap aborted: live gas price {live_gwei:.2} gwei exceeds the configured ceiling of {max_gwei} gwei",
+                    self.dex_name
+                )
+                .into());
+            }
+        }
+
+        // 2) Gas-vs-notional gate: reject when the gas cost would eat more than
+        //    `max_gas_cost_bps` of the trade notional. If native pricing is
+        //    unavailable the cost is `None` and we skip this gate (the gwei
+        //    ceiling above still applies), logging so the operator can see it.
+        let network_cost = self
+            .estimate_network_cost_in_quote(&quote_token, gas_price, gas_limit_total)
+            .await
+            .ok();
+        if let Some(max_bps) = self.config.max_gas_cost_bps {
+            let notional = quantity * limit_price;
+            match network_cost {
+                Some(cost) if notional > Decimal::ZERO => {
+                    let limit = notional * Decimal::from(max_bps) / Decimal::from(10_000u32);
+                    if cost > limit {
+                        let cost_bps = (cost / notional * Decimal::from(10_000u32))
+                            .round()
+                            .to_u64()
+                            .unwrap_or(u64::MAX);
+                        return Err(format!(
+                            "{} swap aborted: estimated gas cost {cost} quote (~{cost_bps} bps of {notional} notional) exceeds the configured {max_bps} bps limit",
+                            self.dex_name
+                        )
+                        .into());
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        dex = self.dex_name,
+                        "could not price native gas token; skipping gas-vs-notional gate (gwei ceiling still enforced)"
+                    );
+                }
+                _ => {}
+            }
+        }
+
         let raw_tx = sign_legacy_transaction(
             &self.wallet_secret_key,
             LegacyTransaction {
@@ -422,10 +492,7 @@ impl OnChainDexBroker {
         raw_txs.push(raw_tx);
         self.submit_protected_transactions(raw_txs).await?;
 
-        let network_cost = self
-            .estimate_network_cost_in_quote(&quote_token, gas_price, gas_limit_total)
-            .await
-            .ok();
+        // `network_cost` was already priced above for the pre-trade gas gate.
 
         // DEX semantics: once `submit_protected_transactions` returns Ok the
         // bundle/tx has been accepted by the relay/RPC, which is the
@@ -789,6 +856,20 @@ fn load_onchain_config_from_env(prefix: &str) -> BrokerResult<OnChainConfig> {
         gas_limit: env_u64(prefix, "GAS_LIMIT", "ONCHAIN_GAS_LIMIT", Some(350_000))?,
         tokens: load_tokens_from_env(prefix)?,
         mev_protection: load_mev_protection_from_env(prefix),
+        max_gas_price_gwei: env_optional(prefix, "MAX_GAS_PRICE_GWEI", "ONCHAIN_MAX_GAS_PRICE_GWEI")
+            .map(|v| v.parse::<u64>())
+            .transpose()
+            .map_err(|error| format!("invalid MAX_GAS_PRICE_GWEI: {error}"))?,
+        // Default 1000 bps (10% of notional): generous enough never to bite a
+        // healthy trade, tight enough to block a gas-dominated one. Set to 0 or
+        // a large value to widen; an explicit env value overrides the default.
+        max_gas_cost_bps: Some(
+            env_optional(prefix, "MAX_GAS_COST_BPS", "ONCHAIN_MAX_GAS_COST_BPS")
+                .map(|v| v.parse::<u32>())
+                .transpose()
+                .map_err(|error| format!("invalid MAX_GAS_COST_BPS: {error}"))?
+                .unwrap_or(1000),
+        ),
     })
 }
 

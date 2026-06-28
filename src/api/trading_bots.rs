@@ -1322,6 +1322,7 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> Result<PositionSizingMode, S
         "percent_of_equity" => Ok(PositionSizingMode::PercentOfEquity),
         "risk_per_trade" => Ok(PositionSizingMode::RiskPerTrade),
         "vol_targeted" => Ok(PositionSizingMode::VolTargeted),
+        "fixed_notional" => Ok(PositionSizingMode::FixedNotional),
         _ => Err(StatusCode::BAD_REQUEST),
     }
 }
@@ -1764,11 +1765,16 @@ async fn compute_live_indicators_fallback(
     })
     .ok()?;
 
+    // Canonicalize to the venue's symbol form (e.g. BTC/USDT → BTCUSDT for
+    // Binance). The engine's seed path does this; the fallback must too, or a
+    // stored separator symbol makes `get_klines` 400 and the dashboard shows
+    // empty indicators.
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker_type, symbol);
     let klines = broker_client
-        .get_klines(symbol, interval, Some(500))
+        .get_klines(&venue_symbol, interval, Some(500))
         .await
         .map_err(|e| {
-            tracing::warn!(bot_id = %bot_id, symbol = %symbol, interval = %interval, error = ?e, "technical_indicators: fallback get_klines failed");
+            tracing::warn!(bot_id = %bot_id, symbol = %venue_symbol, interval = %interval, error = ?e, "technical_indicators: fallback get_klines failed");
         })
         .ok()?;
     if klines.is_empty() {
@@ -2453,6 +2459,7 @@ pub async fn create_bot(
             PositionSizingMode::PercentOfEquity => "percent_of_equity",
             PositionSizingMode::RiskPerTrade => "risk_per_trade",
             PositionSizingMode::VolTargeted => "vol_targeted",
+            PositionSizingMode::FixedNotional => "fixed_notional",
         },
         balance_allocation_pct: balance_allocation_pct
             .as_ref()
@@ -2953,6 +2960,7 @@ pub async fn update_bot(
             PositionSizingMode::PercentOfEquity => "percent_of_equity".to_string(),
             PositionSizingMode::RiskPerTrade => "risk_per_trade".to_string(),
             PositionSizingMode::VolTargeted => "vol_targeted".to_string(),
+            PositionSizingMode::FixedNotional => "fixed_notional".to_string(),
         }),
         balance_allocation_pct: update
             .balance_allocation_pct
@@ -3437,6 +3445,100 @@ pub async fn get_bot_performance(
         "created_at": bot_info.created_at.0,
         "updated_at": bot_info.updated_at.0
     })))
+}
+
+/// One row of the per-bot decision journal (`bot_decision_log`). DeserializeRow
+/// matches SELECTed columns to fields by name.
+#[derive(Debug, DeserializeRow)]
+struct DecisionLogRow {
+    timestamp: CqlTimestamp,
+    action: Option<String>,
+    reason: Option<String>,
+    symbol: Option<String>,
+    price: Option<CqlDecimal>,
+    recommendation: Option<String>,
+    confidence: Option<CqlDecimal>,
+    rsi: Option<CqlDecimal>,
+    macd: Option<CqlDecimal>,
+    short_ema: Option<CqlDecimal>,
+    vwap: Option<CqlDecimal>,
+    trend_ma: Option<CqlDecimal>,
+    above_trend: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct DecisionsQuery {
+    /// Max rows to return, newest first. Defaults to 200, capped at 1000.
+    limit: Option<i32>,
+}
+
+/// GET /api/bots/{id}/decisions — the bot's activity feed.
+///
+/// Every evaluation the engine records what it decided and why (HOLD, WARMUP,
+/// ENTER/EXIT, REBALANCE, TRADE, SUPPRESSED, REGIME_HOLD…), with the indicators
+/// and trend context behind the call. This is what lets the UI show a bot
+/// "doing its work" even when it isn't trading — the fix for bots that looked
+/// silent because only executed orders were ever persisted.
+pub async fn get_bot_decisions(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+    Query(params): Query<DecisionsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
+    let limit = params.limit.unwrap_or(200).clamp(1, 1000);
+    let select_q = r#"
+        SELECT timestamp, action, reason, symbol, price, recommendation, confidence,
+               rsi, macd, short_ema, vwap, trend_ma, above_trend
+        FROM bot_decision_log
+        WHERE bot_id = ?
+        LIMIT ?
+    "#;
+    let rows: Vec<DecisionLogRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id, limit), Consistency::One)
+        .await
+        .map_err(|e| {
+            tracing::error!(bot_id = %bot_id, error = ?e, "decisions: cassandra query failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    // Best-effort decimal decode: a decode failure on one optional field must
+    // not blank the whole feed, so each falls back to null.
+    let dec = |v: Option<CqlDecimal>| -> Option<String> {
+        v.and_then(|d| from_cassandra_decimal(d).ok()).map(|d| d.to_string())
+    };
+
+    let items: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            // Emit RFC3339 so the frontend renders it the same way as trade
+            // history; fall back to the raw millis if the value is out of range.
+            let ts = chrono::DateTime::from_timestamp_millis(r.timestamp.0)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| r.timestamp.0.to_string());
+            json!({
+                "timestamp": ts,
+                "action": r.action.unwrap_or_default(),
+                "reason": r.reason.unwrap_or_default(),
+                "symbol": r.symbol.unwrap_or_default(),
+                "price": dec(r.price),
+                "recommendation": r.recommendation,
+                "confidence": dec(r.confidence),
+                "rsi": dec(r.rsi),
+                "macd": dec(r.macd),
+                "short_ema": dec(r.short_ema),
+                "vwap": dec(r.vwap),
+                "trend_ma": dec(r.trend_ma),
+                "above_trend": r.above_trend,
+            })
+        })
+        .collect();
+
+    Ok(Json(json!({ "bot_id": bot_id, "decisions": items })))
 }
 
 /// Read the live grid state for a grid bot — current levels, open orders, realized PnL.

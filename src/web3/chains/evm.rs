@@ -42,10 +42,10 @@ pub struct EvmChain {
 }
 
 impl EvmChain {
-    /// Build from env. Reads `REFERRAL_CHAIN_ID__<NAME>`, `REFERRAL_RPC_HTTP__<NAME>`,
-    /// `REFERRAL_OWNER_PRIVATE_KEY__<NAME>`, `ALLOWANCE_SPENDER_ADDRESS__<NAME>`,
-    /// `ALLOWANCE_TOKENS__<NAME>` and the optional `REFERRAL_PRIVATE_RPC_HTTP__<NAME>` /
-    /// `ONCHAIN_*__<NAME>` overrides.
+    /// Build a chain. Per-chain settings come from `config/chains.yaml`; the
+    /// operator key comes from `REFERRAL_OWNER_PRIVATE_KEY__<NAME>` (and the
+    /// optional `REFERRAL_PRIVATE_RPC_HTTP__<NAME>` override). See
+    /// [`ChainOnChainConfig::load`].
     pub async fn from_env(name: &str) -> Result<Self> {
         let config = ChainOnChainConfig::load(name)
             .with_context(|| format!("loading chain config for {name}"))?;
@@ -177,7 +177,7 @@ impl Chain for EvmChain {
 
         let result = self
             .swap_contract
-            .single_swap(swap, req.fee_bps)
+            .single_swap(swap)
             .await
             .with_context(|| format!("single_swap on {}", self.name))?;
 
@@ -186,10 +186,7 @@ impl Chain for EvmChain {
             amount_in: result.amount_in.to_string(),
             amount_out: result.amount_out.to_string(),
             gas_used: result.gas_used.to_string(),
-            // The on-chain fee is paid out of the contract's post-swap
-            // balance, not deducted from amount_out, so we don't have a
-            // reliable post-hoc figure here. Surface 0 and rely on the
-            // contract's PerformanceFeeSettled event for accounting.
+            // SwapNoFee charges no fee.
             fee_charged: "0".to_string(),
             status: if result.success { ReceiptStatus::Confirmed } else { ReceiptStatus::Failed },
         })
@@ -217,7 +214,7 @@ impl Chain for EvmChain {
         let user = swap.sender;
         let (to, data, gas_limit) = self
             .swap_contract
-            .encode_batch_swap_calldata(vec![swap], vec![req.fee_bps], user)
+            .encode_batch_swap_calldata(vec![swap], user)
             .await
             .with_context(|| format!("encode_batch_swap_calldata on {}", self.name))?;
 

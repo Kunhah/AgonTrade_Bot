@@ -1,3 +1,4 @@
+pub mod bandit_allocator;
 pub mod onchain_protocols;
 pub mod rebalance;
 

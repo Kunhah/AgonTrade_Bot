@@ -926,12 +926,13 @@ impl RiskService {
     /// < 0 for a bot, read from `trading_history` (newest-first). Best-effort:
     /// any read error yields 0 so a transient store hiccup never blocks a trade.
     async fn recent_loss_streak(&self, bot_id: Uuid) -> Result<i32> {
+        use crate::database::cassandra_helpers::from_cassandra_decimal;
+        use rust_decimal::prelude::ToPrimitive;
         use scylla::statement::Consistency;
-        use std::str::FromStr;
         #[derive(scylla::DeserializeRow)]
         struct Row {
             order_type: String,
-            profit_loss: Option<String>,
+            profit_loss: Option<scylla::value::CqlDecimal>,
             timestamp: scylla::value::CqlTimestamp,
             status: Option<String>,
         }
@@ -950,7 +951,11 @@ impl RiskService {
             if !row.order_type.eq_ignore_ascii_case("SELL") {
                 continue;
             }
-            let pnl = row.profit_loss.as_deref().and_then(|v| f64::from_str(v).ok()).unwrap_or(0.0);
+            let pnl = row
+                .profit_loss
+                .and_then(|v| from_cassandra_decimal(v).ok())
+                .and_then(|d| d.to_f64())
+                .unwrap_or(0.0);
             if pnl < 0.0 {
                 streak += 1;
             } else {

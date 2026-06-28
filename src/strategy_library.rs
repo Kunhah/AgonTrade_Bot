@@ -81,8 +81,8 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                       historically paid. In calm or trending markets it does nothing and \
                       holds cash. What it's trying to do: harvest the panic-and-rebound \
                       swings of a sideways, scary market while staying flat the rest of \
-                      the time. It made money through drawdowns where simply holding lost \
-                      50–80%.",
+                      the time. In our walk-forward tests it made money through drawdowns \
+                      where simply holding lost 50–80% — past results, not a promise.",
             honest_caveat: "Lags in a strong bull run and is not \"safe\" — individual \
                             periods still draw down. It's a downside-managed strategy, \
                             not a beat-the-market one.",
@@ -109,12 +109,12 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                       long, not a way to out-gain a clean bull market.",
             honest_caveat: "In a sustained bull market plain buy-and-hold still wins — \
                             no strategy we tested beats holding when the asset only goes \
-                            up. This earns its keep by exiting before the trend rolls over.",
-            validation: "Validated mechanism — holder trend-overlay beat hold on return & DD on 18/35 (Tier-1)",
+                            up. Its value comes from exiting before the trend rolls over.",
+            validation: "Validated drawdown overlay (Tier-1) — reduces drawdown on nearly all of 35 alts; does NOT reliably beat holding",
             metrics: vec![
                 stat("Tested on", "35 alts · walk-forward"),
                 stat("Drawdown", "reduced on nearly all alts"),
-                stat("Beat buy & hold", "on return AND drawdown for 18 / 35"),
+                stat("vs. buy & hold", "matched or beat on only ~half (18/35) — no reliable edge"),
                 stat("Trade-off", "plain holding still wins a steady bull"),
             ],
             fund_deployable: true,
@@ -158,7 +158,7 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             honest_caveat: "It is a drawdown tool, not a return engine: it does NOT improve \
                             risk-adjusted return (Sharpe) on average — cash days and whipsaws \
                             around the trend cost you — and it lags a clean bull market. Use \
-                            it to suffer less in crashes, not to out-earn holding.",
+                            it to reduce drawdown in crashes, not to exceed holding's returns.",
             validation: "Walk-forward validated (35 assets): cuts max drawdown on ~95% of coins, median ~40-58% of buy&hold's drawdown. Live two-sided trend gate + the offline backtest both run the same pure-hold rule (verified end-to-end).",
             metrics: vec![
                 stat("Tested on", "35 coins · 6 walk-forward folds · net of fees"),
@@ -230,6 +230,33 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             fund_deployable: false,
             config: balanced_growth(&empty),
         },
+        StrategyTemplate {
+            id: "funding_fade_majors",
+            name: "Funding Fade (BTC + ETH)",
+            category: "Market-neutral / non-price edge",
+            summary: "What it does: ignores price indicators entirely and trades the ONE \
+                      non-price edge that survived honest validation — crowded perpetual \
+                      funding. When the funding rate gets extreme (one side is paying a lot \
+                      to hold its position) it fades the crowd: shorts when longs are \
+                      over-crowded, longs when shorts are, on BTC and ETH only, holding \
+                      ~24h. What it's trying to do: harvest the small, repeatable reversion \
+                      that follows over-crowded positioning — an edge independent of whether \
+                      the market goes up or down. This is the 'diversify your information' \
+                      lesson made concrete: a signal orthogonal to every price indicator.",
+            honest_caveat: "Majors only (BTC/ETH) — the signal is noise on smaller alts. \
+                            It's a small, steady edge, not a moonshot, and a 'Live' bot runs \
+                            as PAPER until the operator enables live perpetual orders on the \
+                            server (FUNDING_FADE_LIVE_ENABLED).",
+            validation: "Validated NON-PRICE edge — pooled BTC+ETH walk-forward t≈3.36, net of 10bps taker (Tier-1)",
+            metrics: vec![
+                stat("Tested on", "BTC + ETH · walk-forward · 10bps taker round-trip"),
+                stat("Net Sharpe", "≈1.15 (pooled majors, after costs)"),
+                stat("Signal", "fade top-50% |funding z|, 24h holds"),
+                stat("Trade-off", "small steady edge; majors only; paper until operator-enabled"),
+            ],
+            fund_deployable: false,
+            config: funding_fade_majors(&empty),
+        },
     ]
 }
 
@@ -248,6 +275,7 @@ pub fn build_config(id: &str, params: &serde_json::Value) -> Result<IndicatorCon
         "drawdown_shield" => Ok(drawdown_shield(params)),
         "balanced_shield" => Ok(balanced_shield(params)),
         "balanced_growth" => Ok(balanced_growth(params)),
+        "funding_fade_majors" => Ok(funding_fade_majors(params)),
         other => Err(format!("strategy template '{other}' is not in the curated library")),
     }
 }
@@ -326,6 +354,43 @@ fn drawdown_shield(params: &serde_json::Value) -> IndicatorConfig {
         .and_then(|v| v.as_u64())
         .map(|v| v as usize)
         .or(Some(168));
+    cfg
+}
+
+/// Funding-Fade (majors): the single deployable NON-PRICE edge we found. Not an
+/// IndicatorConfig strategy — it rides the dedicated `funding_fade` bot type
+/// (own engine handler), so the config only carries `bot_type` plus a validated
+/// default `FundingFadeConfig`. Fade |funding_z| in the top half, 24h
+/// non-overlapping holds, pooled across BTC + ETH, net of 10bps taker
+/// (walk-forward t≈3.36, Sharpe≈1.15). Majors only — funding_z is noise on
+/// smaller alts. Live order placement additionally requires the operator flag
+/// `FUNDING_FADE_LIVE_ENABLED`; until then a "live" bot runs as paper.
+fn funding_fade_majors(params: &serde_json::Value) -> IndicatorConfig {
+    use crate::trading::funding_fade::FundingFadeConfig;
+    let total_quote = params
+        .get("total_quote")
+        .and_then(|v| v.as_f64())
+        .and_then(Decimal::from_f64)
+        .unwrap_or_else(|| Decimal::from(1000));
+    let symbols = params
+        .get("symbols")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect::<Vec<_>>())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["BTCUSDT".to_string(), "ETHUSDT".to_string()]);
+    let mut cfg = IndicatorConfig::default();
+    cfg.bot_type = Some("funding_fade".to_string());
+    cfg.funding_fade_config = Some(FundingFadeConfig {
+        symbols,
+        total_quote,
+        z_window: None,            // → 30 settlements (validated)
+        gate_quantile: None,       // → 0.50 top-half conviction gate (validated)
+        hold_hours: None,          // → 24h non-overlapping holds (validated)
+        quantity_scale: None,      // → 3dp (BTC/ETH USDT-perp lot size)
+        ofi_divergence_filter: params
+            .get("ofi_divergence_filter")
+            .and_then(|v| v.as_bool()),
+    });
     cfg
 }
 

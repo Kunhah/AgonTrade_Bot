@@ -274,6 +274,26 @@ pub struct SamlProfile {
 pub enum ProfileError {
     #[error("SAML assertion provided no resolvable email — set attribute_mapping.email or have the IdP send NameID with the emailAddress format")]
     MissingEmail,
+    #[error("SAML assertion resolved to a value that is not an email address — map attribute_mapping.email to an email-valued attribute, or set the IdP NameID format to emailAddress")]
+    InvalidEmail,
+}
+
+/// Cheap structural check that a resolved identity looks like an email.
+/// We deliberately keep this loose (one `@`, a `.` in the domain, no
+/// spaces) — the goal is to reject opaque/persistent NameIDs that would
+/// otherwise become a user's primary key, not to fully RFC-validate.
+fn looks_like_email(value: &str) -> bool {
+    let mut parts = value.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && !value.chars().any(char::is_whitespace)
+        }
+        _ => false,
+    }
 }
 
 /// Apply `attribute_mapping` to a validated assertion to produce a
@@ -293,8 +313,15 @@ pub fn extract_profile(
 
     let email = lookup("email")
         .or_else(|| assertion_name_id(assertion))
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or(ProfileError::MissingEmail)?;
+
+    // Reject opaque/persistent NameIDs (and any non-email value) before
+    // they become a freshly-provisioned user's primary key.
+    if !looks_like_email(&email) {
+        return Err(ProfileError::InvalidEmail);
+    }
 
     Ok(SamlProfile {
         email,
@@ -686,6 +713,31 @@ mod tests {
         assertion.subject = None;
         let err = extract_profile(&config, &assertion).unwrap_err();
         assert!(matches!(err, ProfileError::MissingEmail));
+    }
+
+    #[test]
+    fn extract_profile_rejects_opaque_non_email_name_id() {
+        // A persistent/opaque NameID (no '@') must not become a user's
+        // primary key — reject with InvalidEmail.
+        let config = fixture_config(true, serde_json::json!({}));
+        let assertion = assertion_with_email("0pAqUe-Persistent-Id-1234567890");
+        let err = extract_profile(&config, &assertion).unwrap_err();
+        assert!(matches!(err, ProfileError::InvalidEmail));
+    }
+
+    #[test]
+    fn looks_like_email_accepts_real_addresses_and_rejects_junk() {
+        assert!(looks_like_email("alice@example.com"));
+        assert!(looks_like_email("a.b+tag@sub.example.co.uk"));
+        // No domain dot
+        assert!(!looks_like_email("alice@localhost"));
+        // No '@'
+        assert!(!looks_like_email("opaque-name-id"));
+        // Empty local part / trailing dot / whitespace / double '@'
+        assert!(!looks_like_email("@example.com"));
+        assert!(!looks_like_email("alice@example."));
+        assert!(!looks_like_email("alice @example.com"));
+        assert!(!looks_like_email("a@b@example.com"));
     }
 
     fn enabled_with_slo(slo: Option<&str>) -> IdpConfig {

@@ -20,6 +20,7 @@
 //! 0.1 on real forward returns is almost certainly a bug or a look-ahead leak.
 
 use crate::data_sources::binance_funding::FundingPoint;
+use crate::data_sources::bybit_open_interest::OpenInterestPoint;
 
 /// Average ranks (1-based), assigning the mean rank to tied values.
 fn average_ranks(v: &[f64]) -> Vec<f64> {
@@ -413,6 +414,278 @@ pub fn align_funding(
     out
 }
 
+/// One bar's aggressive-taker flow, parsed straight from the standard Binance
+/// 12-column kline CSV (`taker_buy_base_volume` = col 10, total `volume` = col
+/// 5). This is genuine microstructure — who lifted the offer vs hit the bid —
+/// and it is already on disk for every symbol, so no new data source or live
+/// feed is required to vet it. `total_base` is the bar's full base volume.
+#[derive(Debug, Clone, Copy)]
+pub struct TakerFlowPoint {
+    pub time_ms: i64,
+    pub taker_buy_base: f64,
+    pub total_base: f64,
+}
+
+/// Order-flow-imbalance features aligned to candle timestamps. Each vector is
+/// the same length as the `times_ms` passed to [`align_taker_flow`]; bars with
+/// no matching/usable flow are `f64::NAN`.
+#[derive(Debug, Clone)]
+pub struct TakerFlowFeatures {
+    /// Per-bar aggressive-buy imbalance in [-1, 1]:
+    /// `2 * taker_buy_base / total_base - 1`. +1 = every taker lifted the
+    /// offer (all aggressive buying); -1 = all aggressive selling.
+    pub ofi: Vec<f64>,
+    /// Z-score of `ofi` over the trailing `z_window` bars — the
+    /// regime-normalised form (is this bar's flow unusually one-sided vs the
+    /// recent norm?), mirroring how `funding_z` normalises funding.
+    pub ofi_z: Vec<f64>,
+    /// Mean `ofi` over the trailing `cum_window` bars — smoothed, persistent
+    /// flow pressure rather than a single noisy bar.
+    pub ofi_cum: Vec<f64>,
+}
+
+/// Load per-bar taker flow from the on-disk kline CSVs and aggregate it to the
+/// target timeframe (sum of taker-buy and total base volume within each target
+/// bucket — exactly how `resample_klines` buckets price, so the emitted
+/// `time_ms` matches the resampled kline `open_time` 1:1). Reads the raw
+/// 12-column Binance format directly; the `Kline` struct drops these columns so
+/// we parse them here rather than threading them through the broker layer.
+pub fn load_taker_flow_csv(
+    data_dir: &str,
+    symbol: &str,
+    base_timeframe: &str,
+    target_ms: i64,
+) -> anyhow::Result<Vec<TakerFlowPoint>> {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    if target_ms <= 0 {
+        anyhow::bail!("invalid target_ms {target_ms}");
+    }
+    let dir = Path::new(data_dir).join(symbol).join(base_timeframe);
+    if !dir.exists() {
+        anyhow::bail!("no kline data at {}", dir.display());
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("csv"))
+        .collect();
+    files.sort();
+
+    // bucket-start-ms -> (taker_buy_base, total_base)
+    let mut buckets: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file)?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            // Standard Binance kline: 0=open_time, 5=volume, 10=taker_buy_base.
+            if cols.len() < 11 {
+                continue;
+            }
+            let (Ok(open_time_raw), Ok(volume), Ok(taker_buy)) = (
+                cols[0].trim().parse::<i64>(),
+                cols[5].trim().parse::<f64>(),
+                cols[10].trim().parse::<f64>(),
+            ) else {
+                continue; // header or malformed row, skipped silently
+            };
+            // Some monthly files switch ms (13-digit) -> microseconds (16-digit)
+            // -> nanoseconds (19-digit) mid-stream; normalise to ms so buckets
+            // line up with the kline loader (mirrors `parse_timestamp_value`).
+            let open_time = if open_time_raw.abs() >= 1_000_000_000_000_000_000 {
+                open_time_raw / 1_000_000
+            } else if open_time_raw.abs() >= 1_000_000_000_000_000 {
+                open_time_raw / 1_000
+            } else {
+                open_time_raw
+            };
+            if !volume.is_finite() || !taker_buy.is_finite() {
+                continue;
+            }
+            let bucket = open_time - open_time.rem_euclid(target_ms);
+            let entry = buckets.entry(bucket).or_insert((0.0, 0.0));
+            entry.0 += taker_buy;
+            entry.1 += volume;
+        }
+    }
+
+    if buckets.is_empty() {
+        anyhow::bail!("no taker-flow rows parsed for {symbol}");
+    }
+    Ok(buckets
+        .into_iter()
+        .map(|(time_ms, (taker_buy_base, total_base))| TakerFlowPoint {
+            time_ms,
+            taker_buy_base,
+            total_base,
+        })
+        .collect())
+}
+
+/// Attach causal order-flow-imbalance features to ascending candle timestamps.
+///
+/// `ofi` is the contemporaneous per-bar imbalance (known at bar close, before
+/// the forward return it is screened against, so no look-ahead). `ofi_z` and
+/// `ofi_cum` use only the trailing window up to and including the current bar.
+/// `times_ms` must be sorted ascending; `points` is sorted internally.
+pub fn align_taker_flow(
+    times_ms: &[i64],
+    points: &[TakerFlowPoint],
+    z_window: usize,
+    cum_window: usize,
+) -> TakerFlowFeatures {
+    let n = times_ms.len();
+    let mut out = TakerFlowFeatures {
+        ofi: vec![f64::NAN; n],
+        ofi_z: vec![f64::NAN; n],
+        ofi_cum: vec![f64::NAN; n],
+    };
+    if points.is_empty() {
+        return out;
+    }
+    let z_window = z_window.max(2);
+    let cum_window = cum_window.max(1);
+
+    let mut pts = points.to_vec();
+    pts.sort_by_key(|p| p.time_ms);
+
+    // Exact join on bar open_time (loader buckets to the same grid as the
+    // resampled klines). Two-pointer sweep over the ascending timestamps.
+    let mut j = 0usize;
+    for (ti, &t) in times_ms.iter().enumerate() {
+        while j < pts.len() && pts[j].time_ms < t {
+            j += 1;
+        }
+        if j < pts.len() && pts[j].time_ms == t {
+            let p = &pts[j];
+            if p.total_base > 0.0 {
+                out.ofi[ti] = 2.0 * p.taker_buy_base / p.total_base - 1.0;
+            }
+        }
+    }
+
+    // Trailing z-score and mean over the aligned `ofi` series, skipping the NaN
+    // (unmatched) bars inside each window so warm-up holes don't poison them.
+    for i in 0..n {
+        let lo = (i + 1).saturating_sub(z_window);
+        let win: Vec<f64> = out.ofi[lo..=i].iter().copied().filter(|x| x.is_finite()).collect();
+        if win.len() >= 2 && out.ofi[i].is_finite() {
+            let mean = win.iter().sum::<f64>() / win.len() as f64;
+            let var = win.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()
+                / (win.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            out.ofi_z[i] = if sd > 0.0 { (out.ofi[i] - mean) / sd } else { 0.0 };
+        }
+        let clo = (i + 1).saturating_sub(cum_window);
+        let cwin: Vec<f64> = out.ofi[clo..=i].iter().copied().filter(|x| x.is_finite()).collect();
+        if !cwin.is_empty() {
+            out.ofi_cum[i] = cwin.iter().sum::<f64>() / cwin.len() as f64;
+        }
+    }
+
+    out
+}
+
+/// Open-interest features aligned to candle timestamps. Same length as the
+/// `times_ms` passed to [`align_open_interest`]; bars before the first OI
+/// observation (or with too little history for a z-score) are `f64::NAN`.
+///
+/// OI is the "forced-deleveraging" axis: a sharp DROP in open interest while
+/// price also falls is the free, multi-year-obtainable proxy for a long
+/// liquidation cascade (the actual force-order tape is not available free past a
+/// ~30-day window). We screen the *change* and its regime-normalised z-score —
+/// never the absolute level, which is a non-stationary trend artifact like price.
+#[derive(Debug, Clone)]
+pub struct OpenInterestFeatures {
+    /// Last observed OI level, forward-filled. Diagnostic only — a level
+    /// artifact (drifts with market size), not expected to carry forward-return
+    /// information on its own.
+    pub level: Vec<f64>,
+    /// Fractional change between consecutive OI observations
+    /// `(oi[j] - oi[j-1]) / oi[j-1]`, forward-filled. Positive = positions being
+    /// opened (new risk on), negative = positions closing/deleveraging.
+    pub change: Vec<f64>,
+    /// Z-score of `change` over the trailing `z_window` observations — the
+    /// regime-normalised form (is this an unusually large OI move vs the recent
+    /// norm?), mirroring how `funding_z` normalises funding.
+    pub change_z: Vec<f64>,
+}
+
+/// Attach causal open-interest features to ascending candle timestamps.
+///
+/// For each `t` in `times_ms` we take the most recent OI observation that was
+/// already published (`obs.time_ms <= t`) and read off its level, the fractional
+/// change versus the previous observation, and the z-score of that change over
+/// the trailing `z_window` observations. Only already-published observations are
+/// ever used, so there is no look-ahead. OI here is DAILY (Bybit), so many 5m
+/// candles map to the same observation — exactly the forward-fill behaviour of
+/// [`align_funding`]. `times_ms` must be sorted ascending; `oi` is sorted
+/// internally.
+pub fn align_open_interest(
+    times_ms: &[i64],
+    oi: &[OpenInterestPoint],
+    z_window: usize,
+) -> OpenInterestFeatures {
+    let n = times_ms.len();
+    let mut out = OpenInterestFeatures {
+        level: vec![f64::NAN; n],
+        change: vec![f64::NAN; n],
+        change_z: vec![f64::NAN; n],
+    };
+    if oi.is_empty() {
+        return out;
+    }
+    let mut obs = oi.to_vec();
+    obs.sort_by_key(|p| p.time_ms);
+    obs.dedup_by_key(|p| p.time_ms);
+
+    // Precompute per-observation change and its trailing z-score once; many
+    // candles map to the same observation, so we don't recompute per timestamp.
+    let m = obs.len();
+    let z_window = z_window.max(2);
+    let mut ev_change = vec![f64::NAN; m];
+    for j in 1..m {
+        let prev = obs[j - 1].oi;
+        if prev != 0.0 && prev.is_finite() {
+            ev_change[j] = (obs[j].oi - prev) / prev;
+        }
+    }
+    let mut ev_z = vec![f64::NAN; m];
+    for j in 0..m {
+        let lo = (j + 1).saturating_sub(z_window);
+        let win: Vec<f64> = ev_change[lo..=j].iter().copied().filter(|x| x.is_finite()).collect();
+        if win.len() >= 2 && ev_change[j].is_finite() {
+            let mean = win.iter().sum::<f64>() / win.len() as f64;
+            let var = win.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()
+                / (win.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            ev_z[j] = if sd > 0.0 { (ev_change[j] - mean) / sd } else { 0.0 };
+        }
+    }
+
+    // Two-pointer sweep: for each ascending timestamp, advance to the latest
+    // already-published observation.
+    let mut last = -1i64;
+    let mut j = 0usize;
+    for (ti, &t) in times_ms.iter().enumerate() {
+        while j < m && obs[j].time_ms <= t {
+            last = j as i64;
+            j += 1;
+        }
+        if last >= 0 {
+            let l = last as usize;
+            out.level[ti] = obs[l].oi;
+            out.change[ti] = ev_change[l];
+            out.change_z[ti] = ev_z[l];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +799,47 @@ mod tests {
         assert!((f.rate[2] - 0.003).abs() < 1e-12);
         // Cumulative at t=250 sums both settled rates.
         assert!((f.cumulative[2] - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn align_taker_flow_computes_imbalance_and_skips_unmatched_bars() {
+        // bar @100: 75% taker-buy → ofi = 2*0.75-1 = +0.5
+        // bar @200: 25% taker-buy → ofi = 2*0.25-1 = -0.5
+        // bar @300: zero volume → undefined (NaN)
+        let points = vec![
+            TakerFlowPoint { time_ms: 100, taker_buy_base: 75.0, total_base: 100.0 },
+            TakerFlowPoint { time_ms: 200, taker_buy_base: 25.0, total_base: 100.0 },
+            TakerFlowPoint { time_ms: 300, taker_buy_base: 0.0, total_base: 0.0 },
+        ];
+        // t=50 has no matching bar → NaN; 100/200 match; 300 has zero volume → NaN.
+        let times = [50, 100, 200, 300];
+        let f = align_taker_flow(&times, &points, 8, 8);
+        assert!(f.ofi[0].is_nan());
+        assert!((f.ofi[1] - 0.5).abs() < 1e-12);
+        assert!((f.ofi[2] + 0.5).abs() < 1e-12);
+        assert!(f.ofi[3].is_nan());
+        // cum (trailing mean of finite ofi) at t=200 averages +0.5 and -0.5 → 0.
+        assert!((f.ofi_cum[2]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn align_open_interest_is_causal_and_uses_fractional_change() {
+        let oi = vec![
+            OpenInterestPoint { time_ms: 100, oi: 1000.0 },
+            OpenInterestPoint { time_ms: 200, oi: 1100.0 }, // +10%
+            OpenInterestPoint { time_ms: 300, oi: 990.0 },  // -10%
+        ];
+        // t=50 precedes any observation → NaN level/change.
+        let times = [50, 150, 250, 350];
+        let f = align_open_interest(&times, &oi, 8);
+        assert!(f.level[0].is_nan());
+        // t=150 sees only the first obs: level known, but no prior → change NaN.
+        assert!((f.level[1] - 1000.0).abs() < 1e-9);
+        assert!(f.change[1].is_nan());
+        // t=250 sees the second obs: +10% change vs the first.
+        assert!((f.level[2] - 1100.0).abs() < 1e-9);
+        assert!((f.change[2] - 0.10).abs() < 1e-9);
+        // t=350 sees the third obs: -10% change vs the second.
+        assert!((f.change[3] + 0.10).abs() < 1e-9);
     }
 }

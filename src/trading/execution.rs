@@ -121,6 +121,10 @@ struct BotExecRow {
     pub bot_id: Uuid,
     pub broker: String,
     pub symbol: String,
+    /// Extra pairs this bot may trade beyond `symbol`. Drives the automatic risk
+    /// distributor (per-pair capital weighting) when
+    /// `indicator_config.risk_distribution.enabled`. Nullable for legacy rows.
+    pub watchlist: Option<Vec<String>>,
     pub simulation_mode: bool,
     pub is_active: bool,
     pub quantity: Option<CqlDecimal>,
@@ -169,16 +173,20 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
     }
 }
 
+/// Returns `(api_key, secret_key, passphrase, is_testnet)`. `is_testnet` is
+/// carried on the credential (its natural home: a key is either testnet or
+/// mainnet) and drives whether the authenticated broker is built against the
+/// venue's testnet endpoints. Inline-key and no-key paths default to mainnet.
 async fn load_credentials(
     _cassandra: &CassandraClient,
     user_id: Uuid,
     bot: &BotExecRow,
-) -> Result<(String, String, Option<String>)> {
+) -> Result<(String, String, Option<String>, bool)> {
     if matches!(
         broker_type_from_str(&bot.broker),
         Some(BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain)
     ) {
-        return Ok((String::new(), String::new(), None));
+        return Ok((String::new(), String::new(), None, false));
     }
 
     // Simulation bots never reach an authenticated broker call — `place_market_order`
@@ -186,7 +194,7 @@ async fn load_credentials(
     // endpoints. Skip credential loading entirely so preset/demo bots without keys
     // don't spam "Missing API key" on every kline tick.
     if bot.simulation_mode && bot.credential_id.is_none() && bot.api_key_encrypted.is_none() {
-        return Ok((String::new(), String::new(), None));
+        return Ok((String::new(), String::new(), None, false));
     }
 
     if let Some(credential_id) = bot.credential_id {
@@ -194,7 +202,7 @@ async fn load_credentials(
         let creds = vault
             .load_credentials(user_id, bot.org_id, credential_id, None)
             .await?;
-        return Ok((creds.api_key, creds.secret_key, creds.passphrase));
+        return Ok((creds.api_key, creds.secret_key, creds.passphrase, creds.is_testnet));
     }
 
     // Inline keys: decrypt under the owner's per-tenant DEK (legacy blobs fall
@@ -213,7 +221,8 @@ async fn load_credentials(
         None => None,
     };
 
-    Ok((api_key, secret_key, passphrase))
+    // Inline-key bots have no credential record to carry a testnet flag → mainnet.
+    Ok((api_key, secret_key, passphrase, false))
 }
 
 fn parse_position_sizing_mode(raw: Option<&str>) -> PositionSizingMode {
@@ -221,6 +230,7 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> PositionSizingMode {
         "percent_of_equity" => PositionSizingMode::PercentOfEquity,
         "risk_per_trade" => PositionSizingMode::RiskPerTrade,
         "vol_targeted" => PositionSizingMode::VolTargeted,
+        "fixed_notional" => PositionSizingMode::FixedNotional,
         _ => PositionSizingMode::FixedQuantity,
     }
 }
@@ -439,6 +449,130 @@ async fn vol_targeted_size(
     Ok(quantity)
 }
 
+/// Fixed quote-currency (USD/USDT) notional sizing: convert the configured
+/// `order_notional_usd` to a base-asset quantity at the current price
+/// (`notional / price`). Unlike the equity-relative modes this needs no wallet
+/// balance to compute the size — but on spot SELLS we still cap the quantity at
+/// the free base balance so the bot never tries to sell more than it holds.
+/// The notional rides on the `indicator_config` JSON blob, mirroring how the
+/// vol-target params are stored.
+fn fixed_notional_size(
+    bot: &BotExecRow,
+    broker_type: BrokerType,
+    side: OrderSide,
+    price: Decimal,
+    balances: &[AccountBalance],
+    base_asset: Option<&str>,
+) -> Result<Decimal> {
+    if price <= Decimal::ZERO {
+        return Err(anyhow!("fixed_notional sizing requires a positive price"));
+    }
+    let cfg: Option<IndicatorConfig> = bot
+        .indicator_config
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let notional = cfg
+        .as_ref()
+        .and_then(|c| c.order_notional_usd)
+        .filter(|v| *v > Decimal::ZERO)
+        .ok_or_else(|| anyhow!(
+            "fixed_notional sizing requires indicator_config.order_notional_usd > 0"
+        ))?;
+    let quantity = notional / price;
+
+    // Spot sells: never order more than the free base balance.
+    if is_spot_broker(broker_type) && matches!(side, OrderSide::Sell) {
+        if let Some(base_asset) = base_asset {
+            if let Some(base_balance) = balance_free_for_asset(balances, base_asset) {
+                return Ok(quantity.min(base_balance));
+            }
+        }
+    }
+    Ok(quantity)
+}
+
+/// The automatic risk distributor's capital weight for `bot.symbol` among the
+/// bot's full watchlist, in `(0, 1]`. Returns `None` (no scaling) unless the
+/// distributor is enabled, the order is a BUY/entry, and the watchlist holds at
+/// least two distinct pairs — exits and single-pair bots always use the full
+/// allocation. Fetches recent closes for every watchlist pair and delegates the
+/// math to [`crate::trading::risk_distributor::compute_weights`].
+///
+/// Only entries (BUY) are weighted: sells close the full position (no dust), and
+/// short-side weighting is deferred. A broker fetch failure for one pair simply
+/// omits it (it falls back to the mean vol inside the weighter); a total failure
+/// degrades to equal weight, never to a zero-size order.
+async fn risk_distribution_weight(
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    broker_type: BrokerType,
+    side: OrderSide,
+) -> Option<Decimal> {
+    use crate::trading::risk_distributor::{compute_weights, RiskDistributionConfig};
+
+    if !matches!(side, OrderSide::Buy) {
+        return None;
+    }
+    let cfg: RiskDistributionConfig = bot
+        .indicator_config
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<IndicatorConfig>(s).ok())
+        .and_then(|c| c.risk_distribution)?;
+    if !cfg.enabled {
+        return None;
+    }
+
+    // Active pairs = primary symbol + watchlist, de-duplicated (case-sensitive,
+    // matching how the engine keys symbols).
+    let mut symbols: Vec<String> = vec![bot.symbol.clone()];
+    if let Some(list) = &bot.watchlist {
+        for s in list {
+            let s = s.trim();
+            if !s.is_empty() && !symbols.iter().any(|u| u.eq_ignore_ascii_case(s)) {
+                symbols.push(s.to_string());
+            }
+        }
+    }
+    if symbols.len() < 2 {
+        return None;
+    }
+
+    let timeframe = bot
+        .timeframe
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1h");
+    let limit = (cfg.lookback_bars() as u32).saturating_add(1);
+
+    let mut closes_by_symbol: std::collections::HashMap<String, Vec<f64>> =
+        std::collections::HashMap::new();
+    for sym in &symbols {
+        let venue = crate::brokers::canonical_broker_symbol(broker_type, sym);
+        match broker.get_klines(&venue, timeframe, Some(limit)).await {
+            Ok(klines) => {
+                let closes: Vec<f64> = klines
+                    .iter()
+                    .filter_map(|k| k.close.to_string().parse::<f64>().ok())
+                    .collect();
+                if !closes.is_empty() {
+                    closes_by_symbol.insert(sym.clone(), closes);
+                }
+            }
+            Err(e) => {
+                tracing::debug!(symbol = %sym, error = %e, "risk distributor: kline fetch failed; pair uses fallback vol");
+            }
+        }
+    }
+
+    let weights = compute_weights(&symbols, &closes_by_symbol, timeframe, &cfg);
+    let w = weights.weight_for(&bot.symbol);
+    if !w.is_finite() || w <= 0.0 {
+        return None;
+    }
+    Decimal::try_from(w).ok()
+}
+
 async fn compute_bot_order_quantity(
     bot: &BotExecRow,
     broker: &Arc<dyn Broker>,
@@ -517,6 +651,27 @@ async fn compute_bot_order_quantity(
         PositionSizingMode::VolTargeted => {
             vol_targeted_size(bot, broker, broker_type, side, price, &balances, quote_asset.as_deref(), base_asset.as_deref(), leverage).await?
         }
+        PositionSizingMode::FixedNotional => {
+            fixed_notional_size(bot, broker_type, side, price, &balances, base_asset.as_deref())?
+        }
+    };
+
+    // Automatic risk distributor: scale this BUY/entry down to the pair's share
+    // of the bot's allocation across its watchlist. No-op (weight = None) for
+    // single-pair bots, exits, or when the distributor is disabled.
+    let computed = match risk_distribution_weight(bot, broker, broker_type, side).await {
+        Some(weight) => {
+            let scaled = computed * weight;
+            tracing::debug!(
+                symbol = %bot.symbol,
+                base_qty = %computed,
+                pair_weight = %weight,
+                scaled_qty = %scaled,
+                "risk distributor: scaled order to pair's capital share"
+            );
+            scaled
+        }
+        None => computed,
     };
 
     if computed <= Decimal::ZERO {
@@ -1343,7 +1498,7 @@ async fn load_bot_and_broker(
     bot_id: Uuid,
 ) -> Result<(BotExecRow, BrokerType, Arc<dyn Broker>)> {
     let query = r#"
-        SELECT user_id, bot_id, broker, symbol, simulation_mode, is_active, quantity,
+        SELECT user_id, bot_id, broker, symbol, watchlist, simulation_mode, is_active, quantity,
                position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
                stop_loss_partial, stop_loss_lower_half_average, stop_loss_last,
                api_key_encrypted, secret_key_encrypted, passphrase_encrypted, leverage, margin_type, strategy_id, credential_id, org_id, chain,
@@ -1369,13 +1524,14 @@ async fn load_bot_and_broker(
         return Ok((bot, broker_type, broker));
     }
 
-    let (api_key, secret_key, passphrase) = load_credentials(cassandra, user_id, &bot).await?;
+    let (api_key, secret_key, passphrase, is_testnet) =
+        load_credentials(cassandra, user_id, &bot).await?;
     let broker = BrokerFactory::create_broker(BrokerConfig {
         broker_type: broker_type.clone(),
         api_key,
         secret_key,
         passphrase,
-        is_testnet: false,
+        is_testnet,
         onchain: None,
         gmx_chain_id: None,
     })
@@ -1466,7 +1622,33 @@ pub async fn execute_market_order_for_bot(
     bot_id: Uuid,
     side: OrderSide,
 ) -> Result<OrderResponse> {
-    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    execute_market_order_for_bot_symbol(cassandra, user_id, bot_id, None, side).await
+}
+
+/// Place a market order for a bot, optionally targeting a specific watchlist
+/// `symbol_override` instead of the bot's primary `symbol`. Multi-pair bots (the
+/// automatic risk distributor) use this to trade whichever pair fired the
+/// signal; `None` preserves the legacy "trade the primary symbol" behavior.
+///
+/// The override is applied by swapping `bot.symbol`, so every downstream step —
+/// market data, position sizing (incl. the per-pair risk weight), pre-trade risk
+/// checks, order placement and trade recording — operates on the chosen pair
+/// uniformly. The full watchlist is retained on the row so the risk distributor
+/// can still compute weights across all pairs.
+pub async fn execute_market_order_for_bot_symbol(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    symbol_override: Option<String>,
+    side: OrderSide,
+) -> Result<OrderResponse> {
+    let (mut bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    if let Some(sym) = symbol_override {
+        let sym = sym.trim();
+        if !sym.is_empty() && !sym.eq_ignore_ascii_case(&bot.symbol) {
+            bot.symbol = sym.to_string();
+        }
+    }
     let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
     let market_data = broker
         .get_market_data(&venue_symbol)
@@ -1532,6 +1714,76 @@ pub async fn trend_gate_is_holding(
     }
 }
 
+/// The subset of a bot's pairs (primary `symbol` + `watchlist`) that currently
+/// hold a live position (perp: `size > 0`) or a non-dust base balance (spot:
+/// worth more than \$1). Used by the risk distributor's `max_concurrent_pairs`
+/// gate to decide whether a *new* pair may be opened. Returns the symbols in the
+/// bot's own symbol form (matching the engine's keys), de-duplicated.
+///
+/// One broker round-trip for perps (a single `get_positions`); for spot it reads
+/// balances once and then values each candidate symbol with a single market-data
+/// call only for the assets that actually carry a balance, so dust doesn't
+/// over-count. Errors propagate so the caller can fail closed.
+pub async fn held_watchlist_pairs(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Result<Vec<String>> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+
+    let mut symbols: Vec<String> = vec![bot.symbol.clone()];
+    if let Some(list) = &bot.watchlist {
+        for s in list {
+            let s = s.trim();
+            if !s.is_empty() && !symbols.iter().any(|u| u.eq_ignore_ascii_case(s)) {
+                symbols.push(s.to_string());
+            }
+        }
+    }
+
+    let mut held: Vec<String> = Vec::new();
+    if is_spot_broker(broker_type) {
+        let balances = broker
+            .get_balances()
+            .await
+            .map_err(|e| anyhow!("held-pairs check: failed to load balances: {e}"))?;
+        for sym in &symbols {
+            let (base_asset, _quote) = split_symbol_assets(sym);
+            let Some(base_asset) = base_asset else { continue };
+            let base_free = balance_free_for_asset(&balances, &base_asset).unwrap_or(Decimal::ZERO);
+            if base_free <= Decimal::ZERO {
+                continue;
+            }
+            // Value the balance to apply the same $1 dust floor as the trend gate.
+            let venue = crate::brokers::canonical_broker_symbol(broker_type, sym);
+            match broker.get_market_data(&venue).await {
+                Ok(md) if base_free * md.price > Decimal::ONE => held.push(sym.clone()),
+                Ok(_) => {}
+                Err(e) => {
+                    // Can't value it — count it as held (conservative for a cap).
+                    tracing::debug!(symbol = %sym, error = %e, "held-pairs: price fetch failed; counting balance as held");
+                    held.push(sym.clone());
+                }
+            }
+        }
+    } else {
+        let positions = broker
+            .get_positions()
+            .await
+            .map_err(|e| anyhow!("held-pairs check: failed to load positions: {e}"))?;
+        for sym in &symbols {
+            let venue = crate::brokers::canonical_broker_symbol(broker_type, sym);
+            if positions
+                .iter()
+                .any(|p| p.symbol == venue && p.size > Decimal::ZERO)
+            {
+                held.push(sym.clone());
+            }
+        }
+    }
+    Ok(held)
+}
+
 /// Exit to cash: market-SELL the entire free base balance (spot) or flatten the
 /// open perp position (leveraged/margin) for the bot's symbol. Used by the
 /// slow-trend gate (`indicator_config.trend_filter_ma_bars`) when price closes
@@ -1578,6 +1830,55 @@ pub async fn execute_full_exit_for_bot(
 /// deltas inside a 2%-of-equity (min $5) band to avoid fee churn / min-notional
 /// rejects. Spot-only; returns `Ok(None)` when no trade is needed. Called only on
 /// trend crossings, so turnover stays low.
+///
+/// Starting paper cash for a SIMULATION trend-gate bot. Real bots read their
+/// venue balance; paper bots have no account, so they rebalance against this
+/// fixed virtual bankroll (and the position they've built up in their own
+/// recorded synthetic fills).
+const PAPER_BANKROLL_USD: f64 = 10_000.0;
+
+/// Reconstruct a paper bot's spot holdings — `(base_free, quote_free)` — from
+/// its recorded synthetic fills in `trading_history`, starting from a fixed
+/// quote bankroll. FAILED rows are skipped (they never filled). This lets the
+/// equity-driven rebalance produce real (paper) trades for simulation Drawdown /
+/// Balanced Shield bots instead of bailing on a zero balance.
+async fn simulated_spot_holdings(
+    cassandra: &Arc<CassandraClient>,
+    bot_id: Uuid,
+) -> Result<(f64, f64)> {
+    #[derive(DeserializeRow)]
+    struct SimFillRow {
+        order_type: String,
+        quantity: CqlDecimal,
+        total_amount: CqlDecimal,
+        status: Option<String>,
+    }
+    let query = "SELECT order_type, quantity, total_amount, status \
+                 FROM trading_history WHERE bot_id = ? LIMIT ?";
+    let rows: Vec<SimFillRow> = cassandra
+        .execute_typed(query, (bot_id, 5000_i32), Consistency::Quorum)
+        .await
+        .map_err(|e| anyhow!("simulated holdings: {e}"))?;
+    let to_f = |d: CqlDecimal| from_cassandra_decimal(d).map(|v| v.to_string().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+    let mut base = 0.0_f64;
+    let mut quote = PAPER_BANKROLL_USD;
+    for r in rows {
+        if crate::trading::trade_recording::is_failed_status(r.status.as_deref()) {
+            continue;
+        }
+        let qty = to_f(r.quantity);
+        let amt = to_f(r.total_amount);
+        if r.order_type.eq_ignore_ascii_case("BUY") {
+            base += qty;
+            quote -= amt;
+        } else if r.order_type.eq_ignore_ascii_case("SELL") {
+            base -= qty;
+            quote += amt;
+        }
+    }
+    Ok((base.max(0.0), quote.max(0.0)))
+}
+
 pub async fn rebalance_to_target_weight_for_bot(
     cassandra: &Arc<CassandraClient>,
     user_id: Uuid,
@@ -1601,13 +1902,26 @@ pub async fn rebalance_to_target_weight_for_bot(
     if !(price_f > 0.0) {
         return Ok(None);
     }
-    let balances = broker
-        .get_balances()
-        .await
-        .map_err(|e| anyhow!("rebalance: balances failed: {e}"))?;
-    let to_f = |d: Option<Decimal>| d.map(|v| v.to_string().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
-    let base_free = to_f(balance_free_for_asset(&balances, &base_asset));
-    let quote_free = to_f(quote_asset.as_deref().and_then(|q| balance_free_for_asset(&balances, q)));
+    // Spot exposure (base) + cash (quote). In SIMULATION there's no real account
+    // to read, so a paper bot would compute equity = 0 and never trade (the
+    // exact "no history" symptom for paper Drawdown/Balanced Shield bots).
+    // Reconstruct a virtual portfolio from the bot's own recorded synthetic
+    // fills against a fixed paper bankroll instead. LIVE bots (incl. testnet)
+    // read the real venue balances.
+    let (base_free, quote_free) = if bot.simulation_mode {
+        simulated_spot_holdings(cassandra, bot_id).await?
+    } else {
+        let balances = broker
+            .get_balances()
+            .await
+            .map_err(|e| anyhow!("rebalance: balances failed: {e}"))?;
+        let to_f =
+            |d: Option<Decimal>| d.map(|v| v.to_string().parse::<f64>().unwrap_or(0.0)).unwrap_or(0.0);
+        let base_free = to_f(balance_free_for_asset(&balances, &base_asset));
+        let quote_free =
+            to_f(quote_asset.as_deref().and_then(|q| balance_free_for_asset(&balances, q)));
+        (base_free, quote_free)
+    };
     let base_val = base_free * price_f;
     let equity = base_val + quote_free;
     if equity <= 0.0 {

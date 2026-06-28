@@ -36,6 +36,9 @@ pub struct VaultCredentials {
     pub api_key: String,
     pub secret_key: String,
     pub passphrase: Option<String>,
+    /// True when these keys are for the venue's testnet/sandbox (e.g. Binance
+    /// testnet). Drives whether the broker is built against testnet endpoints.
+    pub is_testnet: bool,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -46,6 +49,7 @@ struct VaultRow {
     pub secret_key_encrypted: String,
     pub passphrase_encrypted: Option<String>,
     pub is_active: bool,
+    pub is_testnet: bool,
 }
 
 pub struct VaultService {
@@ -203,8 +207,8 @@ impl VaultService {
                 INSERT INTO org_credential_vault (
                     org_id, credential_id, broker, label,
                     api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-                    is_active, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NOW(), NOW())
+                    is_active, is_testnet, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, NOW(), NOW())
                 "#,
             )
             .bind(org_id)
@@ -214,6 +218,7 @@ impl VaultService {
             .bind(api_key_encrypted)
             .bind(secret_key_encrypted)
             .bind(passphrase_encrypted)
+            .bind(credentials.is_testnet)
             .execute(&self.pg_pool)
             .await
             {
@@ -260,8 +265,8 @@ impl VaultService {
                 INSERT INTO credential_vault (
                     user_id, credential_id, broker, label,
                     api_key_encrypted, secret_key_encrypted, passphrase_encrypted,
-                    is_active, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, NOW(), NOW())
+                    is_active, is_testnet, created_at, updated_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, TRUE, $8, NOW(), NOW())
                 "#,
             )
             .bind(user_id)
@@ -271,6 +276,7 @@ impl VaultService {
             .bind(api_key_encrypted)
             .bind(secret_key_encrypted)
             .bind(passphrase_encrypted)
+            .bind(credentials.is_testnet)
             .execute(&self.pg_pool)
             .await
             {
@@ -363,7 +369,7 @@ impl VaultService {
         let rows: Vec<VaultRow> = if let Some(org_id) = org_id {
             sqlx::query_as::<_, VaultRow>(
                 r#"
-                SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active
+                SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active, is_testnet
                 FROM org_credential_vault
                 WHERE org_id = $1 AND credential_id = $2
                 "#,
@@ -375,7 +381,7 @@ impl VaultService {
         } else {
             sqlx::query_as::<_, VaultRow>(
                 r#"
-                SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active
+                SELECT broker, label, api_key_encrypted, secret_key_encrypted, passphrase_encrypted, is_active, is_testnet
                 FROM credential_vault
                 WHERE user_id = $1 AND credential_id = $2
                 "#,
@@ -411,6 +417,7 @@ impl VaultService {
             api_key,
             secret_key,
             passphrase,
+            is_testnet: row.is_testnet,
         })
     }
 

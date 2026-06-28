@@ -8,10 +8,6 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::api::billing_tiers::{
-    STARTER_PERFORMANCE_FEE_BPS, effective_performance_fee_percent_for_tier,
-    effective_tiered_performance_summary,
-};
 use crate::security::auth::UserInfo;
 use crate::web3::chains::{ChainRegistry, ExecuteRequest, QuoteRequest};
 use std::sync::{Mutex, OnceLock};
@@ -158,13 +154,8 @@ pub struct BuildTxResponse {
     pub fee_amount: String,
 }
 
-/// Default fee surfaced by unauthenticated quote endpoints. Authenticated
-/// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
-pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
-    STARTER_PERFORMANCE_FEE_BPS
-} else {
-    0
-};
+// The EVM on-chain path uses the fee-less `SwapNoFee` contract, so there is no
+// performance fee to surface here. Swap `fee_bps` is always 0 on EVM.
 
 /// Map an `EvmChain` enum to the lowercase chain name `ChainRegistry` is
 /// keyed by.
@@ -238,7 +229,7 @@ pub async fn get_swap_quote(
         amount_out: chain_quote.amount_out,
         price_impact: chain_quote.price_impact,
         route,
-        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_bps: chain_quote.fee_bps,
         fee_amount: chain_quote.fee_amount,
         gas_estimate: "200000".to_string(),
         quote_id,
@@ -346,7 +337,8 @@ pub async fn build_transaction(
             amount_in: request.amount_in.clone(),
             min_amount_out: "0".to_string(),
             user_address: request.wallet_address.clone(),
-            fee_bps: USER_PERFORMANCE_FEE_BPS,
+            // SwapNoFee takes no fee on EVM.
+            fee_bps: 0,
             raw,
         })
         .await
@@ -361,10 +353,7 @@ pub async fn build_transaction(
         value: unsigned.value,
         gas_limit: unsigned.gas_limit,
         chain_id: unsigned.chain_id,
-        fee_bps: USER_PERFORMANCE_FEE_BPS,
-        // The protocol fee is taken on-chain from post-swap output, so we
-        // don't know the exact figure until the tx confirms. Surface 0
-        // here and let the receipt path report the realised fee.
+        fee_bps: 0,
         fee_amount: "0".to_string(),
     }))
 }
@@ -409,10 +398,8 @@ pub async fn execute_swap(
                 amount_in: request.amount_in.clone(),
                 min_amount_out: "0".to_string(),
                 user_address: request.wallet_address.clone(),
-                // Unauthenticated callers get the Starter rate as a default;
-                // authenticated trade flows resolve the user's tier and call
-                // ChainRegistry directly with the matched bps.
-                fee_bps: USER_PERFORMANCE_FEE_BPS,
+                // SwapNoFee takes no fee on EVM.
+                fee_bps: 0,
                 raw,
             })
             .await
@@ -490,9 +477,6 @@ pub async fn get_supported_chains() -> Json<Value> {
             { "name": "Base", "chain_id": 8453, "symbol": "ETH" },
             { "name": "Avalanche", "chain_id": 43114, "symbol": "AVAX" }
         ],
-        "user_performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "user_performance_fee_percent": effective_performance_fee_percent_for_tier(0),
-        "fee_description": effective_tiered_performance_summary(),
     }))
 }
 

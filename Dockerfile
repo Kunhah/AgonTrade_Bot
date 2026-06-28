@@ -67,6 +67,7 @@ RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registr
 FROM chef as planner
 COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml rustfmt.toml ./
 COPY src ./src
+COPY config ./config
 COPY proto ./proto
 COPY migrations ./migrations
 RUN cargo chef prepare --recipe-path recipe.json
@@ -83,6 +84,9 @@ FROM cacher as builder
 # Copy only the sources needed to build the main binary.
 COPY Cargo.toml Cargo.lock build.rs rust-toolchain.toml rustfmt.toml ./
 COPY src ./src
+# `src/web3/chain_config.rs` embeds `config/chains.yaml` via include_str!, so it
+# must be present in the build context.
+COPY config ./config
 COPY proto ./proto
 COPY migrations ./migrations
 
@@ -97,8 +101,9 @@ COPY migrations ./migrations
 RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=backend-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=backend-target,target=/app/target,sharing=locked \
-    cargo build --release --bin main \
- && cp /app/target/release/main /app/epochalquant
+    cargo build --release --bin main --bin live_collector \
+ && cp /app/target/release/main /app/epochalquant \
+ && cp /app/target/release/live_collector /app/live_collector
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -126,6 +131,10 @@ WORKDIR /app
 
 # Copy binary from builder stage
 COPY --from=builder --chown=epochalquant:epochalquant /app/epochalquant /app/epochalquant
+
+# Forward OI + liquidation collector (run as a separate compose service that
+# writes into the shared past_data volume; see docker-compose.dokploy.yml).
+COPY --from=builder --chown=epochalquant:epochalquant /app/live_collector /app/live_collector
 
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations

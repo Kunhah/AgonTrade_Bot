@@ -209,13 +209,9 @@ impl Broker for OnChainBroker {
         self.check_balance_and_allowance(token_in, swap.amount).await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         
-        // Execute the swap. The legacy `OnChainBroker` doesn't carry per-user
-        // tier context, so we pass fee_bps=0 here. The new `Chain` trait
-        // (web3/chains/) is the path that resolves the user's tier and
-        // applies the inverted ladder; OnChainBroker is left in place only
-        // to keep the older Broker-trait callers working during the
-        // transition.
-        let result = self.swap_contract.single_swap(swap, 0).await
+        // Execute the swap. SwapNoFee takes no fee, so there's no per-user tier
+        // context to resolve here.
+        let result = self.swap_contract.single_swap(swap).await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         
         // Update price cache

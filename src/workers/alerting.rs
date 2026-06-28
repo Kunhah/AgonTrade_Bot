@@ -131,7 +131,7 @@ pub async fn run_alerting(_context: Arc<WorkerContext>) {
         let failures: i64 = sqlx::query(
             "SELECT COUNT(*) AS c FROM order_lifecycle_events \
              WHERE status IN ('rejected','unknown') \
-               AND created_at > NOW() - make_interval(mins => $1)",
+               AND created_at > NOW() - ($1 * INTERVAL '1 minute')",
         )
         .bind(failure_window_mins as f64)
         .fetch_one(&pool)

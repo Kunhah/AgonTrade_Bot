@@ -5,32 +5,46 @@ use axum::{
 };
 use scylla::DeserializeRow;
 use scylla::statement::Consistency;
+use scylla::value::{CqlDecimal, CqlTimestamp};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::AppState;
+use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+
+/// CQL `decimal` → its plain decimal string (empty on decode failure).
+fn dec_str(d: &CqlDecimal) -> String {
+    from_cassandra_decimal(d.clone())
+        .map(|x| x.normalize().to_string())
+        .unwrap_or_default()
+}
+
+/// Optional CQL `decimal` → `Option<String>`, preserving SQL NULL as `None`.
+fn opt_dec_str(d: &Option<CqlDecimal>) -> Option<String> {
+    d.as_ref().map(dec_str)
+}
 
 #[derive(Debug, Deserialize)]
 pub struct TradeReportQuery {
     pub bot_id: Uuid,
-    pub limit: Option<i64>,
+    pub limit: Option<i32>,
     pub org_id: Option<Uuid>,
 }
 
 #[derive(Debug, DeserializeRow)]
 struct HistoryRow {
     bot_id: Uuid,
-    timestamp: i64,
+    timestamp: CqlTimestamp,
     trade_id: Uuid,
     order_type: String,
-    quantity: String,
-    price: String,
-    total_amount: String,
-    profit_loss: String,
-    quoted_price: Option<String>,
-    execution_fee_cost: Option<String>,
-    network_cost: Option<String>,
+    quantity: CqlDecimal,
+    price: CqlDecimal,
+    total_amount: CqlDecimal,
+    profit_loss: CqlDecimal,
+    quoted_price: Option<CqlDecimal>,
+    execution_fee_cost: Option<CqlDecimal>,
+    network_cost: Option<CqlDecimal>,
     status: Option<String>,
     error_message: Option<String>,
 }
@@ -61,16 +75,16 @@ pub async fn export_trades_json(
                 "bot_id": row.bot_id,
                 "trade_id": row.trade_id,
                 "order_type": row.order_type,
-                "quantity": row.quantity,
-                "price": row.price,
-                "total_amount": row.total_amount,
-                "profit_loss": row.profit_loss,
-                "quoted_price": row.quoted_price,
-                "execution_fee_cost": row.execution_fee_cost,
-                "network_cost": row.network_cost,
+                "quantity": dec_str(&row.quantity),
+                "price": dec_str(&row.price),
+                "total_amount": dec_str(&row.total_amount),
+                "profit_loss": dec_str(&row.profit_loss),
+                "quoted_price": opt_dec_str(&row.quoted_price),
+                "execution_fee_cost": opt_dec_str(&row.execution_fee_cost),
+                "network_cost": opt_dec_str(&row.network_cost),
                 "status": row.status.clone().unwrap_or_else(|| "FILLED".to_string()),
                 "error_message": row.error_message,
-                "timestamp": row.timestamp
+                "timestamp": row.timestamp.0
             })
         })
         .collect();
@@ -110,16 +124,16 @@ pub async fn export_trades_csv(
             row.bot_id,
             row.trade_id,
             row.order_type,
-            row.quantity,
-            row.price,
-            row.total_amount,
-            row.profit_loss,
-            row.quoted_price.unwrap_or_default(),
-            row.execution_fee_cost.unwrap_or_default(),
-            row.network_cost.unwrap_or_default(),
+            dec_str(&row.quantity),
+            dec_str(&row.price),
+            dec_str(&row.total_amount),
+            dec_str(&row.profit_loss),
+            opt_dec_str(&row.quoted_price).unwrap_or_default(),
+            opt_dec_str(&row.execution_fee_cost).unwrap_or_default(),
+            opt_dec_str(&row.network_cost).unwrap_or_default(),
             row.status.unwrap_or_else(|| "FILLED".to_string()),
             error_message_csv,
-            row.timestamp
+            row.timestamp.0
         ));
     }
 

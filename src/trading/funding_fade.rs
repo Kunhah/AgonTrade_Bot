@@ -69,6 +69,17 @@ pub struct FundingFadeConfig {
     /// (live execution only). `None` → 3 (fits BTC/ETH USDT-perp 0.001 lot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity_scale: Option<u32>,
+    /// Order-flow DIVERGENCE filter (research `ml_test --ofilter`): when `true`,
+    /// only open a fade if the live order flow is turning AGAINST the crowded
+    /// funding side — i.e. `sign(ofi_z) != sign(funding_z)`. This skips the
+    /// "fade into momentum" entries (flow still confirming the crowd) that caused
+    /// the funding fade's 2025 loss year. Validated to cut that year from ~−74%
+    /// to ~−9% (1d hold) while keeping the bull years. `None`/`false` → off
+    /// (baseline behaviour, fully backward-compatible). When on but the live OFI
+    /// is unavailable for a symbol, that symbol does NOT open (fail-closed:
+    /// require confirmation to enter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ofi_divergence_filter: Option<bool>,
 }
 
 impl FundingFadeConfig {
@@ -89,6 +100,10 @@ impl FundingFadeConfig {
     /// Decimal places for live order-quantity rounding (venue lot precision).
     pub fn quantity_scale(&self) -> u32 {
         self.quantity_scale.unwrap_or(3)
+    }
+    /// Whether the order-flow divergence filter is enabled (default off).
+    pub fn ofi_divergence_filter(&self) -> bool {
+        self.ofi_divergence_filter.unwrap_or(false)
     }
     /// Equal-weight notional per sleeve, in quote units (f64 for the paper
     /// ledger). Empty pool → 0.
@@ -141,6 +156,10 @@ pub struct SymbolObs {
     pub gate: f64,
     /// Current mark/last price (quote per base).
     pub price: f64,
+    /// Current live order-flow z-score (`ofi_z` from `align_taker_flow`), used by
+    /// the divergence filter. `None` when the filter is off or live flow is
+    /// unavailable for this symbol.
+    pub ofi_z: Option<f64>,
 }
 
 /// What `decide` intends this tick. `decide` is a pure state-machine: it opens
@@ -263,7 +282,17 @@ pub fn decide(
             && obs.gate.is_finite()
             && obs.z != 0.0
             && obs.z.abs() >= obs.gate;
-        if flat && gated && obs.price > 0.0 && sleeve > 0.0 {
+        // Order-flow divergence filter: only enter when live flow OPPOSES the
+        // crowded funding side. Off → always passes. On but flow missing →
+        // fail-closed (don't enter; we can't confirm divergence).
+        let flow_ok = if cfg.ofi_divergence_filter() {
+            obs.ofi_z
+                .filter(|o| o.is_finite() && *o != 0.0)
+                .map_or(false, |o| o.signum() != obs.z.signum())
+        } else {
+            true
+        };
+        if flat && gated && flow_ok && obs.price > 0.0 && sleeve > 0.0 {
             let dir = -obs.z.signum();
             state.positions.push(FadePosition {
                 symbol: obs.symbol.clone(),
@@ -296,7 +325,13 @@ mod tests {
             gate_quantile: None,
             hold_hours: None,
             quantity_scale: None,
+            ofi_divergence_filter: None,
         }
+    }
+
+    /// Test helper: a SymbolObs with no live order flow (filter-off default).
+    fn obs(symbol: &str, z: f64, gate: f64, price: f64) -> SymbolObs {
+        SymbolObs { symbol: symbol.into(), z, gate, price, ofi_z: None }
     }
 
     #[test]
@@ -313,13 +348,8 @@ mod tests {
     #[test]
     fn fades_the_crowd_short_on_positive_z() {
         let mut st = FundingFadeState::default();
-        let obs = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 2.0,
-            gate: 1.0,
-            price: 100.0,
-        }];
-        let acts = decide(&mut st, &cfg(), &obs, 0);
+        let o = vec![obs("BTCUSDT", 2.0, 1.0, 100.0)];
+        let acts = decide(&mut st, &cfg(), &o, 0);
         assert_eq!(acts.len(), 1);
         assert_eq!(st.positions.len(), 1);
         // Positive z (longs crowded) → SHORT.
@@ -330,26 +360,16 @@ mod tests {
     #[test]
     fn goes_long_on_negative_z() {
         let mut st = FundingFadeState::default();
-        let obs = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: -1.5,
-            gate: 1.0,
-            price: 100.0,
-        }];
-        decide(&mut st, &cfg(), &obs, 0);
+        let o = vec![obs("BTCUSDT", -1.5, 1.0, 100.0)];
+        decide(&mut st, &cfg(), &o, 0);
         assert_eq!(st.positions[0].dir, 1.0);
     }
 
     #[test]
     fn below_gate_does_not_trade() {
         let mut st = FundingFadeState::default();
-        let obs = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 0.5,
-            gate: 1.0,
-            price: 100.0,
-        }];
-        let acts = decide(&mut st, &cfg(), &obs, 0);
+        let o = vec![obs("BTCUSDT", 0.5, 1.0, 100.0)];
+        let acts = decide(&mut st, &cfg(), &o, 0);
         assert!(acts.is_empty());
         assert!(st.positions.is_empty());
     }
@@ -359,29 +379,14 @@ mod tests {
         let mut st = FundingFadeState::default();
         let c = cfg();
         // Open short at 100.
-        decide(
-            &mut st,
-            &c,
-            &[SymbolObs { symbol: "BTCUSDT".into(), z: 2.0, gate: 1.0, price: 100.0 }],
-            0,
-        );
+        decide(&mut st, &c, &[obs("BTCUSDT", 2.0, 1.0, 100.0)], 0);
         // Before 24h: still holding, no action even if price moved.
-        let acts = decide(
-            &mut st,
-            &c,
-            &[SymbolObs { symbol: "BTCUSDT".into(), z: 2.0, gate: 1.0, price: 90.0 }],
-            3_600_000,
-        );
+        let acts = decide(&mut st, &c, &[obs("BTCUSDT", 2.0, 1.0, 90.0)], 3_600_000);
         assert!(acts.is_empty());
         assert_eq!(st.positions.len(), 1);
         // At 24h with price down to 90: short profits. The paper caller books it.
         // gross = (-1)*(90/100-1)*5000 = +500; net = 500 - 0.0010*5000 = 495.
-        let acts = decide(
-            &mut st,
-            &c,
-            &[SymbolObs { symbol: "BTCUSDT".into(), z: 2.0, gate: 1.0, price: 90.0 }],
-            c.hold_ms(),
-        );
+        let acts = decide(&mut st, &c, &[obs("BTCUSDT", 2.0, 1.0, 90.0)], c.hold_ms());
         let closed = acts
             .iter()
             .find(|a| matches!(a, FadeAction::Closed { .. }))
@@ -392,6 +397,76 @@ mod tests {
         // Non-overlapping re-entry at the new price.
         assert_eq!(st.positions.len(), 1);
         assert_eq!(st.positions[0].entry_price, 90.0);
+    }
+
+    fn cfg_filtered() -> FundingFadeConfig {
+        let mut c = cfg();
+        c.ofi_divergence_filter = Some(true);
+        c
+    }
+
+    #[test]
+    fn divergence_filter_opens_when_flow_opposes_the_crowd() {
+        // z=+2 (longs crowded → fade SHORT). Flow z negative (aggressive selling,
+        // opposite sign) → DIVERGENCE → the entry is allowed.
+        let mut st = FundingFadeState::default();
+        let o = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: Some(-1.5),
+        }];
+        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
+        assert_eq!(acts.len(), 1);
+        assert_eq!(st.positions[0].dir, -1.0);
+    }
+
+    #[test]
+    fn divergence_filter_blocks_when_flow_confirms_the_crowd() {
+        // z=+2 and flow z ALSO positive (still aggressive buying = fading into
+        // momentum, the 2025 failure mode) → AGREE → entry suppressed.
+        let mut st = FundingFadeState::default();
+        let o = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: Some(1.2),
+        }];
+        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
+        assert!(acts.is_empty());
+        assert!(st.positions.is_empty());
+    }
+
+    #[test]
+    fn divergence_filter_fails_closed_when_flow_unavailable() {
+        // Filter on but no live OFI → can't confirm divergence → don't enter.
+        let mut st = FundingFadeState::default();
+        let o = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: None,
+        }];
+        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
+        assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn filter_off_ignores_flow_entirely() {
+        // Same agreeing flow that would block above, but filter off → still trades.
+        let mut st = FundingFadeState::default();
+        let o = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: Some(1.2),
+        }];
+        let acts = decide(&mut st, &cfg(), &o, 0);
+        assert_eq!(acts.len(), 1);
     }
 
     #[test]

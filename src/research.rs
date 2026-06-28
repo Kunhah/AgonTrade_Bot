@@ -2126,6 +2126,7 @@ pub fn build_trading_bot(config: &HistoricalRunnerConfig) -> Result<TradingBot> 
             "percent_of_equity" => PositionSizingMode::PercentOfEquity,
             "risk_per_trade" => PositionSizingMode::RiskPerTrade,
             "vol_targeted" => PositionSizingMode::VolTargeted,
+            "fixed_notional" => PositionSizingMode::FixedNotional,
             _ => PositionSizingMode::FixedQuantity,
         },
         balance_allocation_pct: bot.balance_allocation_pct.map(dec).transpose()?,
@@ -2468,6 +2469,16 @@ fn run_strategy_backtest_on_klines_inner(
         .filter(|n| *n >= 3)
         .unwrap_or(crate::trading::vol_targeting::DEFAULT_LOOKBACK_BARS);
     let vol_bars_per_year = crate::trading::vol_targeting::bars_per_year(timeframe);
+    // Fixed-notional sizing input (quote-currency amount per order), from the
+    // same JSON blob. 0.0 (unset) → the FixedNotional arm falls back to the
+    // 10%-of-cash default so the backtest still trades and shows signals.
+    let notional_usd = bot
+        .indicator_config
+        .as_ref()
+        .and_then(|c| c.order_notional_usd)
+        .map(to_f)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(0.0);
     // Asymmetric exponent caps. The position-aware add-on terms scale as
     // `(ratio)^exponent`, and at exponent ≥ 5 a 5% gap from basis already
     // produces a ~17000× signal multiplier — single bars dominate the
@@ -2855,6 +2866,16 @@ fn run_strategy_backtest_on_klines_inner(
                             }
                             PositionSizingMode::PercentOfEquity => {
                                 ((cash * alloc_pct) / fill_price).min(max_affordable)
+                            }
+                            PositionSizingMode::FixedNotional => {
+                                if notional_usd > 0.0 {
+                                    (notional_usd / fill_price).min(max_affordable)
+                                } else {
+                                    // No notional configured → same fallback as
+                                    // an unconfigured FixedQuantity: 10% of cash
+                                    // per lot so previews still trade.
+                                    (cash * 0.10) / fill_price
+                                }
                             }
                             PositionSizingMode::RiskPerTrade => {
                                 let sl = sl_partial.max(0.005); // floor at 0.5% to avoid blow-up
@@ -3368,6 +3389,11 @@ impl HistoricalIndicatorConfig {
             // the backtest's pure-hold override is full/cash. Carry None until the
             // backtest learns fractional target weights.
             trend_below_exposure: None,
+            // Fixed-notional sizing is a live-bot concern; the research config
+            // doesn't expose it (the backtest reads it from the live bot's
+            // IndicatorConfig blob directly — see `notional_usd` above).
+            order_notional_usd: None,
+            risk_distribution: None,
         })
     }
 }

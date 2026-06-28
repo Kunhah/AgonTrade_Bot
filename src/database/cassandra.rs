@@ -322,6 +322,46 @@ impl CassandraClient {
               AND comment = 'Time-series technical indicators for trading analysis'
               AND default_time_to_live = 7776000
             "#,
+            // Decision journal — a per-evaluation record of what the engine
+            // decided each bar and WHY, for EVERY bot type (not just trades).
+            // This is what makes a bot "show its work": a bot that is holding,
+            // warming up, or being gated still writes a row here, so the user
+            // never sees a silent, empty bot. Trades go to Postgres
+            // `trading_history`; this table is the human-readable activity feed.
+            // Long HOLD/WARMUP runs are collapsed to a heartbeat by the engine
+            // (see `record_decision`) so volume stays bounded; 90-day TTL caps
+            // it like technical_indicators.
+            r#"
+            CREATE TABLE IF NOT EXISTS bot_decision_log (
+                bot_id uuid,
+                timestamp timestamp,
+
+                -- What the engine did this bar and why.
+                action text,        -- WARMUP | HOLD | ENTER | EXIT | REBALANCE | TRADE | SUPPRESSED | REGIME_HOLD | NO_SIGNAL | ERROR
+                reason text,        -- plain-language explanation shown to the user
+                symbol text,
+                price decimal,
+
+                -- Strategy signal context (null for pure gate-driven bots).
+                recommendation text,
+                confidence decimal,
+
+                -- Indicator snapshot at decision time (null when not computed,
+                -- e.g. gate-driven bots that never run the indicator strategy).
+                rsi decimal,
+                macd decimal,
+                short_ema decimal,
+                vwap decimal,
+
+                -- Trend-gate context (null for non-gated bots).
+                trend_ma decimal,
+                above_trend boolean,
+
+                PRIMARY KEY (bot_id, timestamp)
+            ) WITH CLUSTERING ORDER BY (timestamp DESC)
+              AND comment = 'Per-evaluation decision journal — every bot shows its work'
+              AND default_time_to_live = 7776000
+            "#,
             // Monte Carlo simulation results - partitioned by user_id
             r#"
             CREATE TABLE IF NOT EXISTS monte_carlo_simulations (

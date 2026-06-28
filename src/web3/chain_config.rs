@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use ethers::types::{Address, U256};
+use once_cell::sync::Lazy;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -8,14 +9,15 @@ use std::str::FromStr;
 
 use crate::web3::types::{DEX, OnChainConfig, OnChainTradingPair};
 
-/// Per-chain on-chain trading configuration assembled from env vars.
+/// Per-chain on-chain trading configuration.
 ///
-/// All values are sourced from the `*__<CHAIN>` environment variables documented in `.env`:
-///   * `REFERRAL_CHAIN_ID__<CHAIN>` - numeric EVM chain id
-///   * `REFERRAL_RPC_HTTP__<CHAIN>` - HTTPS JSON-RPC endpoint
-///   * `REFERRAL_OWNER_PRIVATE_KEY__<CHAIN>` - bot wallet that owns Swap.sol
-///   * `ALLOWANCE_SPENDER_ADDRESS__<CHAIN>` - deployed Swap.sol address
-///   * `ALLOWANCE_TOKENS__<CHAIN>` - JSON `[{"symbol":"USDC","address":"0x...","decimals":6}, ...]`
+/// Non-secret per-chain settings (contract address, chain id, RPC, tokens, gas
+/// cap, slippage) live in `config/chains.yaml`, compiled in via `include_str!`.
+/// The only secret — the operator wallet that signs and pays for `BatchSwap` —
+/// is read from the environment per chain:
+///   * `REFERRAL_OWNER_PRIVATE_KEY__<CHAIN>` - operator/owner of SwapNoFee.sol
+///   * `REFERRAL_PRIVATE_RPC_HTTP__<CHAIN>`  - optional; overrides the YAML
+///     `private_rpc_http` (used when the URL embeds an API key).
 pub struct ChainOnChainConfig {
     pub chain: String,
     pub config: OnChainConfig,
@@ -30,49 +32,86 @@ pub struct TokenInfo {
     pub decimals: u8,
 }
 
+/// Root of `config/chains.yaml`.
+#[derive(Debug, Clone, Deserialize)]
+struct ChainsFile {
+    chains: HashMap<String, ChainEntry>,
+}
+
+/// One chain's non-secret settings as declared in `config/chains.yaml`.
+#[derive(Debug, Clone, Deserialize)]
+struct ChainEntry {
+    chain_id: u64,
+    rpc_http: String,
+    #[serde(default)]
+    private_rpc_http: Option<String>,
+    /// Deployed SwapNoFee address.
+    swap_contract: String,
+    #[serde(default = "default_max_gas_price_gwei")]
+    max_gas_price_gwei: u64,
+    #[serde(default = "default_slippage_str")]
+    slippage_tolerance: String,
+    #[serde(default)]
+    tokens: Vec<TokenInfo>,
+}
+
+fn default_max_gas_price_gwei() -> u64 {
+    50
+}
+
+fn default_slippage_str() -> String {
+    "0.005".to_string()
+}
+
+/// The chain registry, parsed once from the compiled-in `config/chains.yaml`.
+static CHAINS: Lazy<ChainsFile> = Lazy::new(|| {
+    let raw = include_str!("../../config/chains.yaml");
+    serde_yaml::from_str(raw).expect("config/chains.yaml is not valid YAML")
+});
+
 impl ChainOnChainConfig {
     pub fn load(chain: &str) -> Result<Self> {
         let chain = normalize_chain(chain);
-        let chain_id: u64 = env_chain_value("REFERRAL_CHAIN_ID", &chain)
-            .ok_or_else(|| anyhow!("REFERRAL_CHAIN_ID__{} not set", suffix(&chain)))?
-            .parse()
-            .with_context(|| format!("invalid REFERRAL_CHAIN_ID for {chain}"))?;
-        let rpc_url = env_chain_value("REFERRAL_RPC_HTTP", &chain).ok_or_else(|| {
-            anyhow!("REFERRAL_RPC_HTTP__{} not set", suffix(&chain))
-        })?;
+        let entry = CHAINS
+            .chains
+            .get(&chain)
+            .ok_or_else(|| anyhow!("chain '{chain}' is not defined in config/chains.yaml"))?;
+
+        // The operator private key is the only value still sourced from env.
         let owner_private_key = env_chain_value("REFERRAL_OWNER_PRIVATE_KEY", &chain)
-            .ok_or_else(|| {
-                anyhow!("REFERRAL_OWNER_PRIVATE_KEY__{} not set", suffix(&chain))
-            })?;
-        let swap_contract_address_raw = env_chain_value("ALLOWANCE_SPENDER_ADDRESS", &chain)
-            .ok_or_else(|| {
-                anyhow!("ALLOWANCE_SPENDER_ADDRESS__{} not set", suffix(&chain))
-            })?;
-        let swap_contract_address = Address::from_str(swap_contract_address_raw.trim())
-            .with_context(|| format!("invalid ALLOWANCE_SPENDER_ADDRESS for {chain}"))?;
-        let tokens = load_tokens(&chain)?;
+            .ok_or_else(|| anyhow!("REFERRAL_OWNER_PRIVATE_KEY__{} not set", suffix(&chain)))?;
+
+        let swap_contract_address = Address::from_str(entry.swap_contract.trim())
+            .with_context(|| format!("invalid swap_contract for {chain} in chains.yaml"))?;
+        if swap_contract_address.is_zero() {
+            return Err(anyhow!(
+                "swap_contract for {chain} is the zero address in chains.yaml (deploy SwapNoFee and fill it in)"
+            ));
+        }
+
+        let slippage_tolerance = Decimal::from_str(entry.slippage_tolerance.trim())
+            .with_context(|| format!("invalid slippage_tolerance for {chain} in chains.yaml"))?;
+
+        // A private RPC may carry an API key, so allow an env override of the
+        // YAML value; otherwise fall back to whatever the YAML declares.
+        let private_rpc_url = env_chain_value("REFERRAL_PRIVATE_RPC_HTTP", &chain)
+            .or_else(|| entry.private_rpc_http.clone());
 
         let config = OnChainConfig {
             swap_contract_address,
-            rpc_url,
-            private_rpc_url: env_chain_value("REFERRAL_PRIVATE_RPC_HTTP", &chain),
-            chain_id,
+            rpc_url: entry.rpc_http.clone(),
+            private_rpc_url,
+            chain_id: entry.chain_id,
             gas_limit: U256::from(500_000u64),
-            // Default 50 gwei cap; can be tuned per chain later via ONCHAIN_MAX_GAS_PRICE_GWEI__<CHAIN>.
-            max_gas_price: env_chain_value("ONCHAIN_MAX_GAS_PRICE_GWEI", &chain)
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(|gwei| U256::from(gwei) * U256::exp10(9))
-                .unwrap_or_else(|| U256::from(50u64) * U256::exp10(9)),
-            slippage_tolerance: env_chain_value("ONCHAIN_SLIPPAGE_TOLERANCE", &chain)
-                .and_then(|v| Decimal::from_str(v.trim()).ok())
-                .unwrap_or(Decimal::new(5, 3)), // 0.005 = 0.5%
+            max_gas_price: U256::from(entry.max_gas_price_gwei) * U256::exp10(9),
+            slippage_tolerance,
         };
 
         Ok(Self {
             chain,
             config,
             owner_private_key,
-            tokens,
+            tokens: entry.tokens.clone(),
         })
     }
 
@@ -132,6 +171,9 @@ fn suffix(chain: &str) -> String {
         .collect()
 }
 
+/// Read a per-chain secret from `<PREFIX>__<CHAIN>`. Used only for the operator
+/// private key and the optional private-RPC override now; all other per-chain
+/// settings live in `config/chains.yaml`.
 fn env_chain_value(prefix: &str, chain: &str) -> Option<String> {
     let key = format!("{prefix}__{}", suffix(chain));
     env::var(key).ok().and_then(|v| {
@@ -146,36 +188,26 @@ fn env_chain_value(prefix: &str, chain: &str) -> Option<String> {
     })
 }
 
-fn load_tokens(chain: &str) -> Result<Vec<TokenInfo>> {
-    let raw = env_chain_value("ALLOWANCE_TOKENS", chain)
-        .ok_or_else(|| anyhow!("ALLOWANCE_TOKENS__{} not set", suffix(chain)))?;
-    let trimmed = raw.trim();
-    if !trimmed.starts_with('[') {
-        return Err(anyhow!(
-            "ALLOWANCE_TOKENS__{} must be a JSON array",
-            suffix(chain)
-        ));
-    }
-    let parsed: Vec<serde_json::Value> = serde_json::from_str(trimmed)
-        .with_context(|| format!("ALLOWANCE_TOKENS__{} is not valid JSON", suffix(chain)))?;
-    let mut tokens = Vec::with_capacity(parsed.len());
-    for value in parsed {
-        match value {
-            serde_json::Value::Object(_) => {
-                let token: TokenInfo = serde_json::from_value(value).with_context(|| {
-                    format!("ALLOWANCE_TOKENS__{} entry missing symbol/address/decimals", suffix(chain))
-                })?;
-                tokens.push(token);
-            }
-            // Bare address strings are accepted by the frontend, but the bot needs symbol+decimals.
-            other => {
-                return Err(anyhow!(
-                    "ALLOWANCE_TOKENS__{} entry must be an object with symbol/address/decimals (got {})",
-                    suffix(chain),
-                    other
-                ));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The compiled-in YAML must parse and expose the expected chains/fields.
+    #[test]
+    fn chains_yaml_parses() {
+        let amoy = CHAINS.chains.get("amoy").expect("amoy chain present");
+        assert_eq!(amoy.chain_id, 80002);
+        let polygon = CHAINS.chains.get("polygon").expect("polygon chain present");
+        assert_eq!(polygon.chain_id, 137);
+        // Every declared token must be a parseable address with a non-empty symbol.
+        for (name, entry) in &CHAINS.chains {
+            Decimal::from_str(entry.slippage_tolerance.trim())
+                .unwrap_or_else(|_| panic!("bad slippage for {name}"));
+            for t in &entry.tokens {
+                assert!(!t.symbol.is_empty(), "empty token symbol on {name}");
+                Address::from_str(t.address.trim())
+                    .unwrap_or_else(|_| panic!("bad token address {} on {name}", t.address));
             }
         }
     }
-    Ok(tokens)
 }

@@ -288,6 +288,12 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(email) WHERE email IS NOT NULL")
         .execute(pool)
         .await?;
+    // Case-insensitive email uniqueness — backs SAML JIT provisioning,
+    // which keys accounts by LOWER(email). Mirrors migration
+    // 20260626000016_add_users_email_unique.sql.
+    sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email)) WHERE email IS NOT NULL")
+        .execute(pool)
+        .await?;
     sqlx::query("ALTER TABLE users ALTER COLUMN password_hash TYPE TEXT")
         .execute(pool)
         .await?;
@@ -903,11 +909,18 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             secret_key_encrypted TEXT NOT NULL,
             passphrase_encrypted TEXT,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            is_testnet BOOLEAN NOT NULL DEFAULT FALSE,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             rotated_at TIMESTAMPTZ
         )
         "#,
+    )
+    .execute(pool)
+    .await?;
+    // Backfill column for vaults created before testnet support.
+    sqlx::query(
+        "ALTER TABLE credential_vault ADD COLUMN IF NOT EXISTS is_testnet BOOLEAN NOT NULL DEFAULT FALSE",
     )
     .execute(pool)
     .await?;
@@ -950,11 +963,18 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             secret_key_encrypted TEXT NOT NULL,
             passphrase_encrypted TEXT,
             is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            is_testnet BOOLEAN NOT NULL DEFAULT FALSE,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             rotated_at TIMESTAMPTZ
         )
         "#,
+    )
+    .execute(pool)
+    .await?;
+    // Backfill column for vaults created before testnet support.
+    sqlx::query(
+        "ALTER TABLE org_credential_vault ADD COLUMN IF NOT EXISTS is_testnet BOOLEAN NOT NULL DEFAULT FALSE",
     )
     .execute(pool)
     .await?;

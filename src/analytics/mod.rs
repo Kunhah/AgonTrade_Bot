@@ -9,3 +9,4 @@
 //! unit-tested in isolation.
 
 pub mod performance;
+pub mod timeseries;

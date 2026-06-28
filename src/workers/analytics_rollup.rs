@@ -22,20 +22,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, TimeZone, Utc};
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
-use scylla::value::{CqlDate, CqlTimestamp};
+use scylla::value::{CqlDate, CqlDecimal, CqlTimestamp};
 use scylla::DeserializeRow;
 use uuid::Uuid;
 
 use crate::database::cassandra::CassandraClient;
-use crate::database::cassandra_helpers::to_cassandra_decimal;
+use crate::database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal};
 use crate::trading::trade_recording::is_failed_status;
 use crate::workers::WorkerContext;
 
 const ROLLUP_INTERVAL: Duration = Duration::from_secs(3600); // hourly
 const STARTUP_DELAY: Duration = Duration::from_secs(90);
-const PER_BOT_HISTORY_LIMIT: i64 = 10_000;
+const PER_BOT_HISTORY_LIMIT: i32 = 10_000;
 
 #[derive(Debug, DeserializeRow)]
 struct BotIdRow {
@@ -45,12 +46,12 @@ struct BotIdRow {
 
 #[derive(Debug, DeserializeRow)]
 struct HistoryRow {
-    timestamp: i64,
+    timestamp: CqlTimestamp,
     order_type: String,
-    total_amount: String,
-    profit_loss: String,
-    execution_fee_cost: Option<String>,
-    network_cost: Option<String>,
+    total_amount: CqlDecimal,
+    profit_loss: CqlDecimal,
+    execution_fee_cost: Option<CqlDecimal>,
+    network_cost: Option<CqlDecimal>,
     status: Option<String>,
 }
 
@@ -94,8 +95,11 @@ impl Bucket {
     }
 }
 
-fn parse_f64(s: &str) -> f64 {
-    s.trim().parse::<f64>().unwrap_or(0.0)
+fn dec_to_f64(d: &CqlDecimal) -> f64 {
+    from_cassandra_decimal(d.clone())
+        .ok()
+        .and_then(|x| x.to_f64())
+        .unwrap_or(0.0)
 }
 
 fn dec(x: f64) -> Decimal {
@@ -169,15 +173,15 @@ pub async fn rollup_once(cassandra: Arc<CassandraClient>) -> anyhow::Result<usiz
                 continue;
             }
             had_trades = true;
-            let ts = match Utc.timestamp_millis_opt(r.timestamp).single() {
+            let ts = match Utc.timestamp_millis_opt(r.timestamp.0).single() {
                 Some(t) => t,
                 None => continue,
             };
-            let notional = parse_f64(&r.total_amount);
-            let fees = r.execution_fee_cost.as_deref().map(parse_f64).unwrap_or(0.0)
-                + r.network_cost.as_deref().map(parse_f64).unwrap_or(0.0);
+            let notional = dec_to_f64(&r.total_amount);
+            let fees = r.execution_fee_cost.as_ref().map(dec_to_f64).unwrap_or(0.0)
+                + r.network_cost.as_ref().map(dec_to_f64).unwrap_or(0.0);
             let is_sell = r.order_type.eq_ignore_ascii_case("SELL");
-            let pnl = parse_f64(&r.profit_loss);
+            let pnl = dec_to_f64(&r.profit_loss);
 
             let day = ts.date_naive();
             let db = day_buckets.entry(day).or_default();

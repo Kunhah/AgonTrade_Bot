@@ -42,7 +42,7 @@ fn require_fund_tier(user: &UserInfo) -> Result<(), Response> {
             StatusCode::FORBIDDEN,
             Json(json!({
                 "error": "tier_required",
-                "message": "Creating and operating a fund requires the Fund (asset-manager) tier.",
+                "message": "Creating and operating a fund requires the Fund tier.",
             })),
         )
             .into_response())
@@ -185,7 +185,7 @@ pub async fn grant_consent(
                         StatusCode::BAD_REQUEST,
                         Json(json!({
                             "error": "withdrawal_permission_enabled",
-                            "message": "This API key can withdraw funds. For managed accounts you must \
+                            "message": "This API key can withdraw funds. For linked client accounts you must \
                                         use a trade-only key with withdrawals disabled."
                         })),
                     )

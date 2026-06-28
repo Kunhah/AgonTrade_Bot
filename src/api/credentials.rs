@@ -37,6 +37,9 @@ pub struct CreateCredentialRequest {
     pub api_key: String,
     pub secret_key: String,
     pub passphrase: Option<String>,
+    /// Keys are for the venue's testnet/sandbox. Defaults to false (mainnet).
+    #[serde(default)]
+    pub is_testnet: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +48,8 @@ pub struct RotateCredentialRequest {
     pub api_key: String,
     pub secret_key: String,
     pub passphrase: Option<String>,
+    #[serde(default)]
+    pub is_testnet: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -224,6 +229,7 @@ pub async fn create_credential(
                 api_key: request.api_key,
                 secret_key: request.secret_key,
                 passphrase: request.passphrase,
+                is_testnet: request.is_testnet.unwrap_or(false),
             },
             Some(user_id),
         )
@@ -330,6 +336,9 @@ pub async fn rotate_credential(
                 api_key: request.api_key,
                 secret_key: request.secret_key,
                 passphrase: request.passphrase,
+                // Ignored by rotate_credentials (it only re-encrypts keys); the
+                // stored is_testnet flag is preserved across a rotation.
+                is_testnet: request.is_testnet.unwrap_or(false),
             },
             Some(user_id),
         )

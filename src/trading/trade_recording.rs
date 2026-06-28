@@ -85,7 +85,7 @@ async fn load_open_cost_basis_lots(
         WHERE bot_id = ? LIMIT ?
     "#;
     let rows: Vec<HistoricalTradeCostRow> = cassandra
-        .execute_typed(query, (bot_id, 5000_i64), Consistency::Quorum)
+        .execute_typed(query, (bot_id, 5000_i32), Consistency::Quorum)
         .await
         .map_err(|e| anyhow!("load cost basis lots: {e}"))?;
     build_open_cost_basis_lots(rows).map_err(|e| anyhow!(e))

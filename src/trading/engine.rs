@@ -10,6 +10,7 @@ use scylla::statement::Consistency;
 use scylla::value::CqlTimestamp;
 
 use crate::database::cassandra_helpers::to_cassandra_decimal;
+use crate::trading::decision_log::{self, DecisionRecord};
 
 #[derive(Debug, scylla::DeserializeRow)]
 struct EngineMlModelRow {
@@ -183,6 +184,14 @@ pub struct TradingEngine {
     /// only on above→below transitions (one liquidation, then suppress) instead
     /// of fetching balances / re-selling every bar.
     pub trend_gate_cash: Arc<dashmap::DashMap<Uuid, bool>>,
+    /// Heartbeat throttle for the decision journal. Maps bot_id → (instant of
+    /// the last journal row we wrote, the action it recorded). Lets
+    /// `record_decision` collapse long runs of an unchanged "resting" decision
+    /// (HOLD / WARMUP / REGIME_HOLD / SUPPRESSED) into a periodic heartbeat:
+    /// always write on a state CHANGE, otherwise only once per
+    /// `DECISION_HEARTBEAT_SECS`. Keeps the journal honest ("still alive,
+    /// still holding, here's why") without one row per candle.
+    pub decision_last: Arc<dashmap::DashMap<Uuid, (std::time::Instant, &'static str)>>,
 }
 
 /// What the two-sided slow-trend gate should do this bar.
@@ -257,6 +266,7 @@ impl TradingEngine {
             regime_states: Arc::new(dashmap::DashMap::new()),
             execution_lease_checked: Arc::new(dashmap::DashMap::new()),
             trend_gate_cash: Arc::new(dashmap::DashMap::new()),
+            decision_last: Arc::new(dashmap::DashMap::new()),
         })
     }
 
@@ -616,11 +626,47 @@ impl TradingEngine {
                     }
                 }
             } else {
-                tracing::debug!(
-                    bot_id = %bot.id,
-                    %symbol,
-                    "add_bot_internal: stream calculator already seeded by a prior bot — reusing"
-                );
+                // The stream was seeded by a prior bot. If THIS bot needs a
+                // longer lookback than the existing buffer currently holds, the
+                // shared calculator would leave this bot stuck in WARMUP (or
+                // computing indicators on too little data) even though it's
+                // "reusing" a populated buffer. Re-seed (with a fetch sized for
+                // this bot) when the buffer is too short — fresh klines include
+                // the latest bars, so nothing is lost.
+                let need = Self::required_history_bars(&bot);
+                let have = self
+                    .calculators
+                    .get(&stream_key)
+                    .map(|c| c.prices.len())
+                    .unwrap_or(0);
+                if need > have {
+                    match self.initialize_calculator_for_bot(&bot, &symbol, &timeframe).await {
+                        Ok(calculator) => {
+                            self.calculators.insert(stream_key, calculator);
+                            tracing::info!(
+                                bot_id = %bot.id,
+                                %symbol,
+                                need,
+                                have,
+                                "add_bot_internal: re-seeded shared calculator with deeper history for this bot's trend MA"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                bot_id = %bot.id,
+                                %symbol,
+                                error = %err,
+                                "add_bot_internal: failed to re-seed shared calculator with deeper history — bot will warm up from live bars"
+                            );
+                        }
+                    }
+                } else {
+                    tracing::debug!(
+                        bot_id = %bot.id,
+                        %symbol,
+                        "add_bot_internal: stream calculator already seeded by a prior bot — reusing"
+                    );
+                }
             }
         }
         
@@ -793,9 +839,25 @@ impl TradingEngine {
         Ok(())
     }
 
+    /// The bot's enabled risk-distributor config, or `None` when absent/disabled.
+    /// Both the multi-pair symbol fan-out and the concurrent-trading gate key off
+    /// this.
+    fn risk_distribution_cfg(
+        bot: &TradingBot,
+    ) -> Option<&crate::trading::risk_distributor::RiskDistributionConfig> {
+        bot.indicator_config
+            .as_ref()
+            .and_then(|c| c.risk_distribution.as_ref())
+            .filter(|rd| rd.enabled)
+    }
+
     fn symbols_for_bot(&self, bot: &TradingBot) -> Vec<String> {
         let mut symbols: Vec<String> = Vec::new();
-        if bot.only_best_signal {
+        // Fan out to the whole watchlist when the bot is in a multi-pair mode:
+        // legacy `only_best_signal` (pick the single best) OR the automatic risk
+        // distributor (trade several pairs concurrently, capital-weighted).
+        let multi_pair = bot.only_best_signal || Self::risk_distribution_cfg(bot).is_some();
+        if multi_pair {
             if let Some(list) = bot.watchlist.clone() {
                 for symbol in list {
                     if !symbols.contains(&symbol) {
@@ -814,12 +876,57 @@ impl TradingEngine {
         symbols
     }
 
+    /// How many historical bars the calculator must hold so EVERY lookback in
+    /// this bot's config can be evaluated on the first live bar. Used to size the
+    /// seed fetch — too small a seed leaves trend-gated bots stuck in WARMUP
+    /// (the original "no indicators, empty history" bug) and other indicators
+    /// running on too little data.
+    ///
+    /// Two families of fields:
+    ///   * Pure bar-count windows (trend MA, vol lookback, regime window) need
+    ///     exactly that many bars → used verbatim.
+    ///   * Period-style indicators need a warm-up margin: Wilder ADX/ATR want
+    ///     ~2*period+1 and Ichimoku wants span_b + displacement, so periods get
+    ///     a `2*p + 5` margin which dominates all of these.
+    ///
+    /// The caller clamps the result into [200, 1000].
+    fn required_history_bars(bot: &TradingBot) -> usize {
+        required_history_bars_for(
+            bot.indicator_config.as_ref(),
+            bot.ema_long_period,
+            bot.senkou_span_b_period,
+            bot.bollinger_period,
+        )
+    }
+
     async fn initialize_calculator_for_bot(&self, bot: &TradingBot, symbol: &str, timeframe: &str) -> Result<TechnicalIndicatorCalculator> {
         let broker = self.create_broker_for_bot(bot)?;
         let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), symbol);
 
-        let klines = broker.get_klines(&venue_symbol, timeframe, Some(200)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
-        
+        // Seed enough history to satisfy the bot's LONGEST lookback so every
+        // indicator can compute on the first live bar. The dangerous case is the
+        // trend-filter MA: trend-gated presets (Drawdown Shield = 400, Balanced
+        // Shield = 800, Trend Participation) are driven ENTIRELY by
+        // `calculate_sma(trend_filter_ma_bars)`, which HARD-returns `None` below
+        // that many bars — so with the old fixed 200-bar seed they sat in WARMUP
+        // (no indicators, no trades) for the hours/days it took live bars to
+        // accumulate. Other lookbacks (vol target, regime window, a long EMA,
+        // donchian, etc.) degrade more gracefully but still misbehave when they
+        // exceed the seed. `required_history_bars` takes the max over all of
+        // them. Clamp to 1000 (the common single-request klines cap on Binance
+        // et al.); curated presets top out at an 800-bar MA so one request fits.
+        let warmup_bars = Self::required_history_bars(bot);
+        let limit = warmup_bars.saturating_add(5).clamp(200, 1000) as u32;
+        if warmup_bars > 1000 {
+            tracing::warn!(
+                bot_id = %bot.id,
+                warmup_bars,
+                "initialize_calculator_for_bot: longest lookback exceeds the 1000-bar seed cap — bot will still need live bars to warm up fully"
+            );
+        }
+
+        let klines = broker.get_klines(&venue_symbol, timeframe, Some(limit)).await.map_err(|e| anyhow::anyhow!("{}", e))?;
+
         let mut calculator = TechnicalIndicatorCalculator::default();
         for kline in klines {
             calculator.add_price_data(kline.open, kline.close, kline.volume, kline.high, kline.low);
@@ -830,7 +937,8 @@ impl TradingEngine {
 
     fn parse_broker_type(&self, broker: &str) -> BrokerType {
         match broker {
-            "binance_spot" => BrokerType::BinanceSpot,
+            // "binance" is an accepted alias (validate_broker allows it) → spot.
+            "binance" | "binance_spot" => BrokerType::BinanceSpot,
             "binance_futures" => BrokerType::BinanceFutures,
             "coinbase" => BrokerType::Coinbase,
             "kraken" => BrokerType::Kraken,
@@ -853,7 +961,7 @@ impl TradingEngine {
         if self.use_predefined {
             // Simple engine with predefined demo credentials
             let broker: Box<dyn Broker> = match bot.broker.as_str() {
-                "binance_spot" => Box::new(BinanceSpotBroker::new("demo_key".to_string(), "demo_secret".to_string())),
+                "binance" | "binance_spot" => Box::new(BinanceSpotBroker::new("demo_key".to_string(), "demo_secret".to_string())),
                 "binance_futures" => Box::new(BinanceFuturesBroker::new("demo_key".to_string(), "demo_secret".to_string())),
                 "coinbase" => Box::new(CoinbaseBroker::new("demo_key".to_string(), "demo_secret".to_string(), "demo_passphrase".to_string())),
                 "kraken" => Box::new(KrakenBroker::new("demo_key".to_string(), "demo_secret".to_string())),
@@ -870,7 +978,7 @@ impl TradingEngine {
         } else {
             // Advanced engine with custom credentials
             let broker: Box<dyn Broker> = match bot.broker.as_str() {
-                "binance_spot" => Box::new(BinanceSpotBroker::new(api_key, secret_key)),
+                "binance" | "binance_spot" => Box::new(BinanceSpotBroker::new(api_key, secret_key)),
                 "binance_futures" => Box::new(BinanceFuturesBroker::new(api_key, secret_key)),
                 "coinbase" => Box::new(CoinbaseBroker::new(api_key, secret_key, passphrase)),
                 "kraken" => Box::new(KrakenBroker::new(api_key, secret_key)),
@@ -1282,7 +1390,24 @@ impl TradingEngine {
                 .get(&stream_key)
                 .and_then(|c| c.calculate_sma(n));
             match sma {
-                None => return Ok(()), // warmup: not enough history → stay flat, no trade
+                None => {
+                    // warmup: not enough history → stay flat, no trade. Record it
+                    // so the bot isn't silent while it accumulates the trend MA.
+                    self.record_decision(
+                        bot_id,
+                        true,
+                        DecisionRecord::new(
+                            decision_log::action::WARMUP,
+                            format!(
+                                "Warming up — collecting price history for the {n}-bar trend MA before this bot can trade"
+                            ),
+                            &signal.symbol,
+                            signal.kline.close,
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
                 Some(sma) => {
                     let above = signal.kline.close >= sma;
 
@@ -1301,10 +1426,16 @@ impl TradingEngine {
                         .clamp(0.0, 1.0);
                     if k > 0.0 {
                         let now_below = !above;
+                        let pct = (k * 100.0).round() as i64;
                         if self.trend_gate_cash.get(&bot_id).map(|v| *v) != Some(now_below) {
                             let target = if above { 1.0 } else { k };
                             tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n, target,
                                 "balanced shield: trend crossing — rebalancing to target exposure");
+                            let reason = if above {
+                                format!("Price reclaimed the {n}-bar trend MA — rebalancing to a FULL position")
+                            } else {
+                                format!("Price fell below the {n}-bar trend MA — de-risking to {pct}% exposure")
+                            };
                             match crate::trading::execution::rebalance_to_target_weight_for_bot(
                                 &self.cassandra,
                                 bot.user_id,
@@ -1315,11 +1446,46 @@ impl TradingEngine {
                             {
                                 Ok(_) => {
                                     self.trend_gate_cash.insert(bot_id, now_below);
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(decision_log::action::REBALANCE, reason, &signal.symbol, signal.kline.close)
+                                            .with_trend(sma, above),
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     tracing::error!(%bot_id, error = ?err, "balanced shield: rebalance failed — will retry next crossing eval");
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(
+                                            decision_log::action::ERROR,
+                                            format!("Rebalance to target exposure failed ({err}); will retry on the next crossing"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, above),
+                                    )
+                                    .await;
                                 }
                             }
+                        } else {
+                            // Already at the target exposure for this side of the
+                            // trend — the resting state. Heartbeat so the user sees
+                            // the bot is alive and why it's holding.
+                            let reason = if above {
+                                format!("Holding a full position — price is above the {n}-bar trend MA")
+                            } else {
+                                format!("Holding {pct}% exposure — price is below the {n}-bar trend MA")
+                            };
+                            self.record_decision(
+                                bot_id,
+                                true,
+                                DecisionRecord::new(decision_log::action::HOLD, reason, &signal.symbol, signal.kline.close)
+                                    .with_trend(sma, above),
+                            )
+                            .await;
                         }
                         return Ok(()); // gate-driven bot: indicator strategy never runs
                     }
@@ -1369,9 +1535,33 @@ impl TradingEngine {
                             {
                                 Ok(_) => {
                                     self.trend_gate_cash.insert(bot_id, false);
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(
+                                            decision_log::action::ENTER,
+                                            format!("Price rose above the {n}-bar trend MA — entering a full position"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, true),
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     tracing::error!(%bot_id, error = ?err, "trend gate: entry buy failed — staying flat, will retry");
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(
+                                            decision_log::action::ERROR,
+                                            format!("Entry buy failed ({err}); staying flat and will retry next bar"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, true),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1391,13 +1581,52 @@ impl TradingEngine {
                             {
                                 Ok(_) => {
                                     self.trend_gate_cash.insert(bot_id, true);
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(
+                                            decision_log::action::EXIT,
+                                            format!("Price dropped below the {n}-bar trend MA — exiting to cash to protect capital"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, false),
+                                    )
+                                    .await;
                                 }
                                 Err(err) => {
                                     tracing::error!(%bot_id, error = ?err, "trend gate: exit-to-cash failed — staying in position, will retry");
+                                    self.record_decision(
+                                        bot_id,
+                                        false,
+                                        DecisionRecord::new(
+                                            decision_log::action::ERROR,
+                                            format!("Exit-to-cash failed ({err}); still holding and will retry next bar"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, false),
+                                    )
+                                    .await;
                                 }
                             }
                         }
-                        TrendGateAction::Hold => {}
+                        TrendGateAction::Hold => {
+                            // Resting state — heartbeat so the bot isn't silent
+                            // between crossings (which can be weeks apart).
+                            let reason = if in_cash {
+                                format!("Holding cash — price is below the {n}-bar trend MA")
+                            } else {
+                                format!("Holding the position — price is above the {n}-bar trend MA")
+                            };
+                            self.record_decision(
+                                bot_id,
+                                true,
+                                DecisionRecord::new(decision_log::action::HOLD, reason, &signal.symbol, signal.kline.close)
+                                    .with_trend(sma, above),
+                            )
+                            .await;
+                        }
                     }
                     // Gate-driven bot: the indicator strategy never runs.
                     return Ok(());
@@ -1433,6 +1662,20 @@ impl TradingEngine {
                                 regime = regime.as_str(),
                                 "process_signal_for_bot: regime is non-trading — holding cash"
                             );
+                            self.record_decision(
+                                bot_id,
+                                true,
+                                DecisionRecord::new(
+                                    decision_log::action::REGIME_HOLD,
+                                    format!(
+                                        "Market regime is '{}', which this bot treats as non-trading — holding cash",
+                                        regime.as_str()
+                                    ),
+                                    &signal.symbol,
+                                    signal.kline.close,
+                                ),
+                            )
+                            .await;
                             return Ok(());
                         }
                     }
@@ -1477,6 +1720,15 @@ impl TradingEngine {
                 "process_signal_for_bot: strategy emitted signal"
             );
         }
+
+        // Capture the strategy-path outcome so we can journal it ONCE below,
+        // after the indicator snapshot is extracted — that way the row carries
+        // the indicator values the decision was actually based on. Gate-driven
+        // bots already returned above and never reach here.
+        let mut strat_action = decision_log::action::NO_SIGNAL;
+        let mut strat_reason =
+            "No signal this bar — the strategy or market-data stream isn't ready yet".to_string();
+        let mut strat_signal: Option<(String, Decimal)> = None;
 
         // Execute trade if signal is strong enough
         if let Some(trading_signal) = trading_signal.as_ref() {
@@ -1533,8 +1785,38 @@ impl TradingEngine {
                 "process_signal_for_bot: trade decision — will_trade=true means execute_trade is invoked; false means the signal was generated but suppressed (recommendation HOLD, confidence too low, or only_best_signal gate)"
             );
 
+            // Record the signal + a plain-language verdict for the journal.
+            strat_signal = Some((
+                trading_signal.recommendation.clone(),
+                trading_signal.confidence,
+            ));
+            let detail = trading_signal.reasons.first().cloned().unwrap_or_default();
             if symbol_gate_ok {
-                self.execute_trade(&bot, &trading_signal, signal.kline.close).await?;
+                strat_action = decision_log::action::TRADE;
+                strat_reason =
+                    format!("{} signal cleared all gates — placing order", trading_signal.recommendation);
+            } else {
+                strat_action = decision_log::action::SUPPRESSED;
+                strat_reason = if trading_signal.recommendation.eq_ignore_ascii_case("HOLD") {
+                    "Strategy recommends HOLD — no trade this bar".to_string()
+                } else if !strategy_says_execute {
+                    format!(
+                        "{} signal too weak to act on (below the strategy's execution threshold)",
+                        trading_signal.recommendation
+                    )
+                } else {
+                    format!(
+                        "{} signal generated but suppressed by the best-signal / symbol gate",
+                        trading_signal.recommendation
+                    )
+                };
+                if !detail.is_empty() {
+                    strat_reason.push_str(&format!(" — {detail}"));
+                }
+            }
+
+            if symbol_gate_ok {
+                self.execute_trade(&bot, &signal.symbol, &trading_signal, signal.kline.close).await?;
             }
         }
 
@@ -1568,6 +1850,23 @@ impl TradingEngine {
                 "process_signal_for_bot: no calculator → no indicator snapshot to broadcast (frontend will see empty values)"
             ),
         }
+        // Journal the strategy-path decision with the indicators it was based
+        // on. TRADE is always written; HOLD/SUPPRESSED/NO_SIGNAL are collapsed
+        // to a heartbeat so an idle indicator bot shows "still evaluating, here
+        // is the latest read" without a row every candle.
+        {
+            let mut rec =
+                DecisionRecord::new(strat_action, strat_reason, &signal.symbol, signal.kline.close);
+            if let Some((recommendation, confidence)) = strat_signal {
+                rec = rec.with_signal(recommendation, confidence);
+            }
+            if let Some(snap) = snapshot.as_ref() {
+                rec = rec.with_indicators(snap.rsi, snap.macd_line, snap.short_ema, snap.vwap);
+            }
+            let collapsible = strat_action != decision_log::action::TRADE;
+            self.record_decision(bot_id, collapsible, rec).await;
+        }
+
         if let Some(snapshot) = snapshot {
             self.broadcast_technical_indicators(
                 &bot,
@@ -1582,7 +1881,7 @@ impl TradingEngine {
         Ok(())
     }
 
-    async fn execute_trade(&self, bot: &TradingBot, signal: &crate::trading::strategies::TradingSignal, current_price: Decimal) -> Result<()> {
+    async fn execute_trade(&self, bot: &TradingBot, symbol: &str, signal: &crate::trading::strategies::TradingSignal, current_price: Decimal) -> Result<()> {
         let side = match signal.recommendation.as_str() {
             "BUY" | "STRONG_BUY" => "BUY",
             "SELL" | "STRONG_SELL" => "SELL",
@@ -1595,6 +1894,7 @@ impl TradingEngine {
         tracing::info!(
             bot_id = %bot.id,
             bot_name = %bot.name,
+            symbol = %symbol,
             side,
             price = %current_price,
             "executing trade"
@@ -1604,10 +1904,15 @@ impl TradingEngine {
             "SELL" => crate::brokers::traits::OrderSide::Sell,
             _ => return Ok(()),
         };
-        match crate::trading::execute_market_order_for_bot(
+        // Target the pair that fired the signal. For single-pair / legacy bots
+        // this equals `bot.symbol`; for multi-pair (risk-distributor) bots it
+        // routes the order to the active watchlist pair.
+        let symbol_override = (!symbol.eq_ignore_ascii_case(&bot.symbol)).then(|| symbol.to_string());
+        match crate::trading::execute_market_order_for_bot_symbol(
             &self.cassandra,
             bot.user_id,
             bot.id,
+            symbol_override,
             order_side,
         )
         .await
@@ -1643,6 +1948,51 @@ impl TradingEngine {
         symbol: &str,
         signal: &crate::trading::strategies::TradingSignal,
     ) -> bool {
+        // Automatic risk distributor: trade EVERY watchlist pair concurrently
+        // (each order is sized to that pair's capital weight), rather than the
+        // `only_best_signal` winner-take-all gate. Optionally cap how many pairs
+        // may hold a position at once via `max_concurrent_pairs`.
+        if let Some(rd) = Self::risk_distribution_cfg(bot) {
+            let is_buy = matches!(
+                signal.recommendation.as_str(),
+                "BUY" | "STRONG_BUY" | "WEAK_BUY"
+            );
+            // Exits are never gated — always allow a pair to close.
+            if !is_buy {
+                return true;
+            }
+            if let Some(max) = rd.max_concurrent_pairs.filter(|m| *m >= 1) {
+                match crate::trading::execution::held_watchlist_pairs(
+                    &self.cassandra,
+                    bot.user_id,
+                    bot.id,
+                )
+                .await
+                {
+                    Ok(held) => {
+                        let already_here = held.iter().any(|s| s.eq_ignore_ascii_case(symbol));
+                        if !already_here && held.len() >= max {
+                            tracing::info!(
+                                bot_id = %bot.id, symbol = %symbol, held = held.len(), max,
+                                "risk distributor: max_concurrent_pairs reached — suppressing new pair entry"
+                            );
+                            return false;
+                        }
+                    }
+                    Err(err) => {
+                        // Fail closed: if we can't confirm how many pairs are
+                        // open, don't risk exceeding the cap with a new entry.
+                        tracing::warn!(
+                            bot_id = %bot.id, symbol = %symbol, error = ?err,
+                            "risk distributor: could not count held pairs — suppressing new entry (fail-closed)"
+                        );
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
         if !bot.only_best_signal {
             return true;
         }
@@ -1707,6 +2057,67 @@ impl TradingEngine {
             volume,
             rsi,
             short_ema,
+        }
+    }
+
+    /// Heartbeat interval (seconds) for collapsing repeated resting decisions
+    /// in the journal. Override with `DECISION_HEARTBEAT_SECS`; default 15 min.
+    fn decision_heartbeat_secs() -> u64 {
+        static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *V.get_or_init(|| {
+            std::env::var("DECISION_HEARTBEAT_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .unwrap_or(900)
+        })
+    }
+
+    /// Whether a *collapsible* decision should be written this bar. Always true
+    /// on the first sighting of a bot or when the action differs from the last
+    /// one we logged (a state change); otherwise only once the heartbeat
+    /// interval has elapsed. Non-collapsible actions bypass this entirely.
+    fn decision_due(&self, bot_id: Uuid, action: &'static str) -> bool {
+        match self.decision_last.get(&bot_id) {
+            None => true,
+            Some(entry) => {
+                let (last_instant, last_action) = *entry;
+                last_action != action
+                    || last_instant.elapsed()
+                        >= std::time::Duration::from_secs(Self::decision_heartbeat_secs())
+            }
+        }
+    }
+
+    /// Record one decision to the journal (`bot_decision_log`). When
+    /// `collapsible` is true the write is throttled by [`Self::decision_due`]
+    /// so long unchanged HOLD/WARMUP/SUPPRESSED runs become a periodic
+    /// heartbeat instead of one row per candle. State-changing actions
+    /// (ENTER/EXIT/REBALANCE/TRADE/ERROR) pass `collapsible = false` and are
+    /// always written. A failed write is logged, never propagated — the
+    /// journal must never affect a trading decision.
+    async fn record_decision(
+        &self,
+        bot_id: Uuid,
+        collapsible: bool,
+        rec: crate::trading::decision_log::DecisionRecord,
+    ) {
+        if collapsible && !self.decision_due(bot_id, rec.action) {
+            return;
+        }
+        // Update the heartbeat timer for every write (collapsible or not) so a
+        // resting decision that follows a trade re-starts its interval cleanly.
+        self.decision_last
+            .insert(bot_id, (std::time::Instant::now(), rec.action));
+        if let Err(e) =
+            crate::trading::decision_log::write_decision(&self.cassandra, bot_id, &rec).await
+        {
+            tracing::warn!(
+                %bot_id,
+                action = rec.action,
+                error = ?e,
+                "decision_log: write failed — the activity feed will miss this bar"
+            );
         }
     }
 
@@ -1869,6 +2280,17 @@ impl TradingEngine {
             .unwrap_or_default();
 
         if state.halted {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    "Grid is halted (price left its configured bounds) — holding until you reset it",
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
             return Ok(());
         }
 
@@ -1884,11 +2306,26 @@ impl TradingEngine {
                 cfg.stop_lower,
                 cfg.stop_upper
             );
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::EXIT,
+                    format!(
+                        "Price {current_price} left the grid bounds [{:?}, {:?}] — cancelled all orders and halted",
+                        cfg.stop_lower, cfg.stop_upper
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
             return Ok(());
         }
 
         if !state.initialized {
             let actions = grid::bootstrap(&mut state, &cfg, current_price);
+            let placed = actions.len();
             self.bot_cache.set_grid_state(&bot.id, &state).await?;
             self.apply_grid_actions(
                 bot,
@@ -1899,11 +2336,23 @@ impl TradingEngine {
             )
             .await;
             self.bot_cache.set_grid_state(&bot.id, &state).await?;
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::ENTER,
+                    format!("Starting the grid — placing the initial ladder of {placed} order(s) around {current_price}"),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
             return Ok(());
         }
 
         // Poll every Open order; treat status == Filled as a fill event.
         let pending_followups = self.poll_and_record_fills(bot, &mut state).await;
+        let followups = pending_followups.len();
         if !pending_followups.is_empty() {
             self.apply_grid_actions(
                 bot,
@@ -1915,6 +2364,38 @@ impl TradingEngine {
             .await;
         }
         self.bot_cache.set_grid_state(&bot.id, &state).await?;
+        if followups > 0 {
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::TRADE,
+                    format!(
+                        "Grid order(s) filled at {current_price} — placed {followups} follow-up order(s); realized P&L {}",
+                        state.realized_quote_pnl
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        } else {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    format!(
+                        "Grid active with {} level(s) — waiting for the next fill; realized P&L {}",
+                        state.levels.len(),
+                        state.realized_quote_pnl
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -1943,6 +2424,17 @@ impl TradingEngine {
                 "cash_carry bot {} is LIVE but live dual-leg execution is gated — no orders placed",
                 bot.id
             );
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    "Cash-and-carry live execution is gated for safety — running as paper only; no real orders placed",
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
             return Ok(());
         }
         let _ = current_price; // sim accrual is funding-driven, not price-driven
@@ -1961,6 +2453,7 @@ impl TradingEngine {
             .unwrap_or_default();
 
         let needs_refresh = !state.initialized || now - state.last_fetch_ms >= 3_600_000;
+        let mut reselected = false;
         if needs_refresh {
             let mut rates: Vec<(String, Decimal)> = Vec::new();
             for sym in &cfg.symbols {
@@ -1983,6 +2476,7 @@ impl TradingEngine {
                 state.legs = funding_yield::select_notional_legs(&cfg, &rates);
                 state.last_fetch_ms = now;
                 state.initialized = true;
+                reselected = true;
             }
         }
 
@@ -1997,6 +2491,37 @@ impl TradingEngine {
             state.legs.len(),
             state.accrued_pnl
         );
+        if reselected {
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::event(
+                    decision_log::action::REBALANCE,
+                    format!(
+                        "Refreshed funding rates — re-selected {} delta-neutral leg(s); simulated P&L {}",
+                        state.legs.len(),
+                        state.accrued_pnl
+                    ),
+                    &bot.symbol,
+                ),
+            )
+            .await;
+        } else {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::event(
+                    decision_log::action::HOLD,
+                    format!(
+                        "Collecting funding on {} delta-neutral leg(s) — simulated P&L {}",
+                        state.legs.len(),
+                        state.accrued_pnl
+                    ),
+                    &bot.symbol,
+                ),
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -2037,6 +2562,19 @@ impl TradingEngine {
         // and rate-limit-prone. A position closes within an hour of its 24h mark.
         let needs_refresh = !state.initialized || now - state.last_fetch_ms >= 3_600_000;
         if !needs_refresh {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::event(
+                    decision_log::action::HOLD,
+                    format!(
+                        "Holding between hourly funding checks — {} open position(s)",
+                        state.positions.len()
+                    ),
+                    &bot.symbol,
+                ),
+            )
+            .await;
             return Ok(());
         }
         // Recompute the per-symbol conviction gate from the historical |z|
@@ -2081,14 +2619,37 @@ impl TradingEngine {
                 }
             };
 
+            // Live order-flow z for the divergence filter — only fetched when the
+            // filter is on (an extra klines call per symbol). On failure leave it
+            // None; `decide` then fail-closes that symbol's entry (no fade without
+            // flow confirmation). The 1h timeframe matches the validated research.
+            let ofi_z = if cfg.ofi_divergence_filter() {
+                match crate::data_sources::binance_funding::fetch_recent_ofi_z(sym, "1h", now).await {
+                    Ok(v) if v.is_finite() => Some(v),
+                    other => {
+                        if let Err(e) = other {
+                            tracing::debug!("funding_fade ofi_z fetch failed for {sym}: {e}");
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
             observations.push(SymbolObs {
                 symbol: sym.clone(),
                 z,
                 gate,
                 price,
+                ofi_z,
             });
         }
 
+        // How many positions we opened/closed this cycle, plus a one-line summary
+        // for the journal — captured across both the live and paper branches.
+        let acted;
+        let summary;
         if go_live {
             // LIVE: plan intent on a clone so nothing is committed until orders
             // fill. Real `state` is the source of truth for what we hold;
@@ -2108,6 +2669,8 @@ impl TradingEngine {
                     state.positions.len()
                 );
             }
+            acted = actions.len();
+            summary = format!("{} open position(s) (live)", state.positions.len());
         } else {
             // PAPER: decide() runs the state machine; book net paper P&L per close.
             let actions = funding_fade::decide(&mut state, &cfg, &observations, now);
@@ -2123,6 +2686,36 @@ impl TradingEngine {
                     state.realized_pnl
                 );
             }
+            acted = actions.len();
+            summary = format!(
+                "{} open position(s), realized P&L {:.2} (paper)",
+                state.positions.len(),
+                state.realized_pnl
+            );
+        }
+
+        if acted > 0 {
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::event(
+                    decision_log::action::TRADE,
+                    format!("Funding-fade acted on {acted} position(s) this cycle — {summary}"),
+                    &bot.symbol,
+                ),
+            )
+            .await;
+        } else {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::event(
+                    decision_log::action::HOLD,
+                    format!("Re-evaluated funding z-scores — no trade this cycle; {summary}"),
+                    &bot.symbol,
+                ),
+            )
+            .await;
         }
 
         if recompute_gate {
@@ -2493,6 +3086,66 @@ fn bot_type_of(bot: &TradingBot) -> Option<&str> {
         .and_then(|c| c.bot_type.as_deref())
 }
 
+/// Pure core of [`TradingEngine::required_history_bars`] — split out so it can be
+/// unit-tested against the real strategy presets without constructing a full
+/// `TradingBot`. See the method's doc comment for the semantics of the two field
+/// families (verbatim bar-count windows vs. period-style lookbacks with a
+/// `2*p + 5` warm-up margin).
+fn required_history_bars_for(
+    cfg: Option<&crate::models::trading_bot::IndicatorConfig>,
+    ema_long_period: i32,
+    senkou_span_b_period: i32,
+    bollinger_period: i32,
+) -> usize {
+    // Bar-count windows: needed verbatim.
+    let mut windows: Vec<usize> = Vec::new();
+    // Period-style lookbacks: the warm-up margin is applied below.
+    let mut periods: Vec<usize> = vec![
+        ema_long_period.max(0) as usize,
+        senkou_span_b_period.max(0) as usize,
+        bollinger_period.max(0) as usize,
+    ];
+
+    if let Some(c) = cfg {
+        windows.extend(c.trend_filter_ma_bars);
+        windows.extend(c.vol_lookback_bars);
+        if let Some(f) = c.regime_filter.as_ref() {
+            if f.enabled {
+                windows.push(f.classification_window_bars as usize);
+            }
+        }
+        periods.extend(
+            [
+                c.adx_period,
+                c.atr_period,
+                c.donchian_period,
+                c.support_resistance_lookback,
+                c.momentum_period,
+                c.roc_period,
+                c.cci_period,
+                c.mfi_period,
+                c.stoch_rsi_period,
+                c.supertrend_period,
+                c.volume_osc_long,
+                c.cmf_period,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        if let (Some(slow), Some(sig)) = (c.macd_slow, c.macd_signal) {
+            periods.push(slow.saturating_add(sig));
+        }
+    }
+
+    let from_windows = windows.into_iter().max().unwrap_or(0);
+    let from_periods = periods
+        .into_iter()
+        .map(|p| p.saturating_mul(2).saturating_add(5))
+        .max()
+        .unwrap_or(0);
+    from_windows.max(from_periods)
+}
+
 impl Clone for TradingEngine {
     fn clone(&self) -> Self {
         Self {
@@ -2516,6 +3169,7 @@ impl Clone for TradingEngine {
             regime_states: Arc::clone(&self.regime_states),
             execution_lease_checked: Arc::clone(&self.execution_lease_checked),
             trend_gate_cash: Arc::clone(&self.trend_gate_cash),
+            decision_last: Arc::clone(&self.decision_last),
         }
     }
 }
@@ -2570,5 +3224,71 @@ mod trend_gate_tests {
         let holding = false;
         let in_cash = !holding; // = true
         assert_eq!(trend_gate_action(true, in_cash), TrendGateAction::Enter);
+    }
+}
+
+#[cfg(test)]
+mod warmup_seed_tests {
+    use super::required_history_bars_for;
+    use crate::models::trading_bot::IndicatorConfig;
+
+    /// Mirror the clamp the engine applies in `initialize_calculator_for_bot`.
+    fn seed_limit(need: usize) -> usize {
+        need.saturating_add(5).clamp(200, 1000)
+    }
+
+    fn cfg(id: &str) -> IndicatorConfig {
+        crate::strategy_library::build_config(id, &serde_json::Value::Null)
+            .unwrap_or_else(|e| panic!("preset {id} should build: {e}"))
+    }
+
+    /// The reported bug: Balanced Shield needs an 800-bar SMA; the seed must
+    /// cover it so the bot never starts life stuck in WARMUP.
+    #[test]
+    fn balanced_shield_seed_covers_800_bar_trend_ma() {
+        let need = required_history_bars_for(Some(&cfg("balanced_shield")), 0, 0, 0);
+        assert!(need >= 800, "balanced_shield needs >= 800 bars, got {need}");
+        assert!(seed_limit(need) >= 800, "seed must fetch >= 800 bars");
+    }
+
+    /// The other hard-gated trend preset: Drawdown Shield (400-bar SMA).
+    #[test]
+    fn drawdown_shield_seed_covers_400_bar_trend_ma() {
+        let dd = required_history_bars_for(Some(&cfg("drawdown_shield")), 0, 0, 0);
+        assert!(dd >= 400, "drawdown_shield needs >= 400 bars, got {dd}");
+        assert!(seed_limit(dd) >= 400, "seed must fetch >= 400 bars");
+    }
+
+    /// Trend Participation is regime-based (not a trend_filter_ma_bars gate); its
+    /// binding lookback is the 168-bar vol window, comfortably under the floor.
+    #[test]
+    fn trend_participation_seed_honors_vol_window() {
+        let tp = required_history_bars_for(Some(&cfg("trend_participation")), 0, 0, 0);
+        assert!(tp >= 168, "trend_participation vol window should require >= 168, got {tp}");
+        assert_eq!(seed_limit(tp), 200, "still clamps up to the 200-bar floor");
+    }
+
+    /// A non-trend preset (regime-gated) and the no-config case still seed at
+    /// least the 200-bar floor for the standard indicator strategies.
+    #[test]
+    fn regime_and_default_seed_at_least_floor() {
+        let rg = required_history_bars_for(Some(&cfg("regime_defensive")), 0, 0, 0);
+        assert!(seed_limit(rg) >= 200);
+        let none = required_history_bars_for(None, 0, 0, 0);
+        assert_eq!(seed_limit(none), 200, "a bare bot still seeds the 200 floor");
+    }
+
+    /// The generalization: a large NON-trend lookback (e.g. a user-tuned long
+    /// EMA or vol window) must also drive the seed, not just trend_filter_ma_bars.
+    #[test]
+    fn large_custom_lookbacks_drive_the_seed() {
+        let mut c = IndicatorConfig::default();
+        c.vol_lookback_bars = Some(600);
+        let need = required_history_bars_for(Some(&c), 0, 0, 0);
+        assert!(need >= 600, "vol_lookback_bars=600 should require >= 600, got {need}");
+
+        // A long EMA carried on the bot itself (period-style → 2*p margin).
+        let need_ema = required_history_bars_for(None, 300, 0, 0);
+        assert!(need_ema >= 300, "ema_long_period=300 should require >= 300, got {need_ema}");
     }
 }

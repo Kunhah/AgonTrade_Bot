@@ -1918,8 +1918,8 @@ fn summarize_monte_carlo(
         format!("would lose about ${:.2}/month on average", monthly_usd_on_10k.abs())
     };
     format!(
-        "Across {iterations} forward simulations over a {months:.1}-month horizon, a $10,000 investment {phrase_dollar} ({monthly_pct:+.2}% monthly). \
-         Profit probability {:.1}%, loss probability {:.1}%, worst drawdown {:.1}%.",
+        "Across {iterations} forward simulations over a {months:.1}-month horizon, a $10,000 starting balance {phrase_dollar} ({monthly_pct:+.2}% monthly). \
+         Share of simulated paths ending positive {:.1}%, ending negative {:.1}%, worst drawdown {:.1}%.",
         win_rate * 100.0,
         loss_rate * 100.0,
         max_drawdown * 100.0

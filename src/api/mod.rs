@@ -359,6 +359,10 @@ pub fn create_router(
             get(trading_bots::get_latest_technical_indicators),
         )
         .route(
+            "/api/bots/{id}/decisions",
+            get(trading_bots::get_bot_decisions),
+        )
+        .route(
             "/api/bots/{id}",
             delete(trading_bots::delete_bot).route_layer(middleware::from_fn_with_state(
                 auth_service.clone(),
@@ -382,6 +386,15 @@ pub fn create_router(
         .route(
             "/api/account/performance",
             get(performance::get_account_performance),
+        )
+        // Time-based analytics (equity curve, daily volume, hour/day buckets)
+        .route(
+            "/api/bots/{id}/analytics",
+            get(performance::get_bot_analytics),
+        )
+        .route(
+            "/api/account/analytics",
+            get(performance::get_account_analytics),
         )
         .route(
             "/api/bots/manual-order",

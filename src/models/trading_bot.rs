@@ -27,6 +27,14 @@ pub enum PositionSizingMode {
     /// `(target_vol / realized_vol) * equity / price`. See
     /// [`crate::trading::vol_targeting`] for the math + clamps.
     VolTargeted,
+    /// Fixed quote-currency (e.g. USD/USDT) notional per order. The user sets a
+    /// dollar amount and the sizer converts to base-asset quantity at fill time:
+    /// `quantity = order_notional_usd / price`. The notional rides on the
+    /// `indicator_config` JSON blob (`order_notional_usd`) like the other sizing
+    /// extras, so there is no Cassandra schema change. On spot sells the quantity
+    /// is capped at the free base balance. This is the "fixed amount" option that
+    /// sits next to FixedQuantity (a fixed number of base-asset units).
+    FixedNotional,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -220,6 +228,27 @@ pub struct IndicatorConfig {
     /// Rides on the `indicator_config` JSON column. Range clamped to [0, 1].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend_below_exposure: Option<f64>,
+
+    /// Fixed quote-currency (USD/USDT) notional per order, used when
+    /// `position_sizing_mode = "fixed_notional"`. The live sizer and the
+    /// backtest both convert it to a base-asset quantity at fill time
+    /// (`order_notional_usd / price`). Rides on the `indicator_config` JSON
+    /// column — no Cassandra schema change. `None` (or ≤ 0) with the
+    /// `fixed_notional` mode is rejected at order time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_notional_usd: Option<Decimal>,
+
+    /// Automatic risk distributor for multi-pair (watchlist) bots. When
+    /// `enabled`, the bot spreads its allocated capital across the active
+    /// watchlist pairs (inverse-vol / correlation-adjusted / equal weighting)
+    /// instead of putting the full allocation behind every order, and the engine
+    /// may hold positions in several pairs concurrently (up to
+    /// `max_concurrent_pairs`). `None` (legacy default) → single-allocation,
+    /// single-best-signal behavior. Rides on the `indicator_config` JSON column
+    /// — no Cassandra schema change. See
+    /// [`crate::trading::risk_distributor::RiskDistributionConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_distribution: Option<crate::trading::risk_distributor::RiskDistributionConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

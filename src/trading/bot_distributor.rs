@@ -255,6 +255,7 @@ fn row_to_bot(row: TradingBotRow) -> Result<TradingBot> {
             "percent_of_equity" => PositionSizingMode::PercentOfEquity,
             "risk_per_trade" => PositionSizingMode::RiskPerTrade,
             "vol_targeted" => PositionSizingMode::VolTargeted,
+            "fixed_notional" => PositionSizingMode::FixedNotional,
             _ => PositionSizingMode::FixedQuantity,
         },
         balance_allocation_pct: row.balance_allocation_pct.map(dec).transpose()?,

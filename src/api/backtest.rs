@@ -1696,7 +1696,7 @@ fn summarize_backtest(
     // so users see both the standardised \"per $10k\" projection and the
     // raw P&L on whatever balance the simulation used.
     format!(
-        "On a $10,000 investment this strategy {phrase_dollar} ({monthly_pct:+.2}% monthly, {return_pct:+.2}% total over {months:.1} months). \
+        "On a $10,000 starting balance this strategy {phrase_dollar} ({monthly_pct:+.2}% monthly, {return_pct:+.2}% total over {months:.1} months). \
          Realised P&L on the ${initial_balance:.0} simulated balance: ${profit_loss:+.2}. \
          Win rate {:.1}%, worst drawdown {:.1}%.",
         win_rate * 100.0,

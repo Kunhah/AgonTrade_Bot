@@ -588,6 +588,7 @@ impl BotService for BotGrpcService {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
             "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
             "DELETE" => reqwest::Method::DELETE,
             _ => return Err(Status::invalid_argument("unsupported method")),
         };

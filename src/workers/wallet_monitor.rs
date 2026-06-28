@@ -13,7 +13,7 @@ use crate::event_bus::EventBus;
 
 #[derive(scylla::DeserializeRow)]
 struct BotTradeRow {
-    timestamp: i64,
+    timestamp: scylla::value::CqlTimestamp,
     trade_id: Uuid,
     order_type: String,
     quantity: scylla::value::CqlDecimal,
@@ -163,7 +163,7 @@ async fn enqueue_source_bot_trades(
     let mut newest_seen = last_seen;
 
     for trade in trades.into_iter().rev() {
-        if trade.timestamp <= last_seen {
+        if trade.timestamp.0 <= last_seen {
             continue;
         }
         let original_quantity = match from_cassandra_decimal(trade.quantity) {
@@ -198,7 +198,7 @@ async fn enqueue_source_bot_trades(
             copied_quantity,
         )
         .await?;
-        newest_seen = newest_seen.max(trade.timestamp);
+        newest_seen = newest_seen.max(trade.timestamp.0);
     }
 
     if newest_seen > last_seen {

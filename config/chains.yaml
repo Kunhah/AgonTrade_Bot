@@ -1,0 +1,41 @@
+# On-chain trading: per-chain configuration.
+#
+# This file holds every NON-SECRET per-chain setting for the on-chain swap path
+# (contract address, chain id, RPC, tradeable tokens, gas cap, slippage). It is
+# compiled into the binary via `include_str!` in `src/web3/chain_config.rs`, so
+# editing it requires a rebuild (the bot is shipped as a Docker image anyway).
+#
+# The ONE secret — the operator wallet that signs and pays for `BatchSwap` — is
+# NOT stored here. It is read from the environment per chain:
+#     REFERRAL_OWNER_PRIVATE_KEY__<CHAIN>   (e.g. REFERRAL_OWNER_PRIVATE_KEY__POLYGON)
+# A private RPC URL that embeds an API key is also a secret and may be supplied
+# via REFERRAL_PRIVATE_RPC_HTTP__<CHAIN>, which overrides `private_rpc_http` here.
+#
+# `swap_contract` is the deployed SwapNoFee address (the contract the bot calls
+# and that users grant their ERC20 allowance to).
+
+chains:
+  amoy:
+    chain_id: 80002
+    rpc_http: "https://rpc-amoy.polygon.technology"
+    # SwapNoFee deployed on Amoy 2026-06-25 (PRE-onlyOwner build; redeploy the
+    # current onlyOwner build before relying on operator-gating here).
+    swap_contract: "0x15C194ba439ce57DE8D8CB45424e7b4182C6eb1E"
+    max_gas_price_gwei: 50
+    slippage_tolerance: "0.005"   # 0.5%
+    tokens: []
+
+  polygon:
+    chain_id: 137
+    rpc_http: "https://polygon-bor-rpc.publicnode.com"
+    # SwapNoFee deployed on Polygon 2026-06-26 (tx 0xab1f2696…68fdc).
+    swap_contract: "0x186E9ca5Aedd72af3e64aCCe57482fF3F623a755"
+    max_gas_price_gwei: 300
+    slippage_tolerance: "0.005"   # 0.5%
+    tokens:
+      - { symbol: "USDC",   address: "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", decimals: 6 }
+      - { symbol: "USDT",   address: "0xc2132D05D31c914a87C6611C10748AaCBdE6Ff31", decimals: 6 }
+      - { symbol: "WETH",   address: "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", decimals: 18 }
+      - { symbol: "WBTC",   address: "0x1BFD67037B42Cf73acF2047067bd4F2C47D9BfD6", decimals: 8 }
+      - { symbol: "WPOL",   address: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", decimals: 18 }
+      - { symbol: "WMATIC", address: "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", decimals: 18 }
