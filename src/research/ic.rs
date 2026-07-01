@@ -686,6 +686,289 @@ pub fn align_open_interest(
     out
 }
 
+/// One perp bar's close, for computing the spot–perp basis. Parsed from the
+/// `perp_5m` kline CSVs (perp mark/close), keyed to the same time grid as the
+/// spot klines so `basis = perp/spot − 1` lines up bar-for-bar.
+#[derive(Debug, Clone, Copy)]
+pub struct BasisPoint {
+    pub time_ms: i64,
+    pub perp_close: f64,
+}
+
+/// Spot–perp basis features aligned to candle timestamps. The basis is the raw,
+/// UNCLAMPED, every-bar form of the crowding that funding only settles (and
+/// clamps) every 8h — so it can carry faster/richer signal than `funding_z`.
+#[derive(Debug, Clone)]
+pub struct BasisFeatures {
+    /// `perp_close / spot_close − 1` (perp premium; typically a few bps, signed).
+    pub basis: Vec<f64>,
+    /// Z-score of `basis` over the trailing `z_window` bars — the regime-
+    /// normalised crowding proxy, directly comparable to `funding_z`.
+    pub basis_z: Vec<f64>,
+    /// Change in `basis` over `mom_window` bars — is the premium expanding
+    /// (crowd piling in) or collapsing (squeeze underway)?
+    pub basis_mom: Vec<f64>,
+}
+
+/// Load perp closes from the on-disk `perp_5m` CSVs and aggregate to the target
+/// timeframe (close = the last 5m close in each target bucket, keyed by bucket
+/// open_time so it matches the resampled spot klines 1:1). Same 12-column
+/// Binance format (close = col 4); skips the header/malformed rows. Applies the
+/// ms→µs→ns timestamp normalisation (some monthly files switch units mid-stream).
+pub fn load_perp_close_csv(
+    data_dir: &str,
+    symbol: &str,
+    base_timeframe: &str,
+    target_ms: i64,
+) -> anyhow::Result<Vec<BasisPoint>> {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    if target_ms <= 0 {
+        anyhow::bail!("invalid target_ms {target_ms}");
+    }
+    let dir = Path::new(data_dir).join(symbol).join(base_timeframe);
+    if !dir.exists() {
+        anyhow::bail!("no perp data at {}", dir.display());
+    }
+    let mut files: Vec<_> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("csv"))
+        .collect();
+    files.sort();
+
+    // bucket-start-ms -> (last_close, last_open_time_seen) so we keep the latest close.
+    let mut buckets: BTreeMap<i64, (f64, i64)> = BTreeMap::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file)?;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split(',').collect();
+            if cols.len() < 5 {
+                continue;
+            }
+            let (Ok(open_time_raw), Ok(close)) =
+                (cols[0].trim().parse::<i64>(), cols[4].trim().parse::<f64>())
+            else {
+                continue; // header or malformed
+            };
+            if !close.is_finite() || close <= 0.0 {
+                continue;
+            }
+            let open_time = if open_time_raw.abs() >= 1_000_000_000_000_000_000 {
+                open_time_raw / 1_000_000
+            } else if open_time_raw.abs() >= 1_000_000_000_000_000 {
+                open_time_raw / 1_000
+            } else {
+                open_time_raw
+            };
+            let bucket = open_time - open_time.rem_euclid(target_ms);
+            let entry = buckets.entry(bucket).or_insert((close, open_time));
+            if open_time >= entry.1 {
+                *entry = (close, open_time);
+            }
+        }
+    }
+    if buckets.is_empty() {
+        anyhow::bail!("no perp rows parsed for {symbol}");
+    }
+    Ok(buckets
+        .into_iter()
+        .map(|(time_ms, (perp_close, _))| BasisPoint { time_ms, perp_close })
+        .collect())
+}
+
+/// Attach causal spot–perp basis features to ascending candle timestamps.
+/// `spot_close[i]` is the spot close at `times_ms[i]` (same length). The basis is
+/// contemporaneous (known at bar close, before the forward return it's screened
+/// against); `basis_z`/`basis_mom` use only the trailing window.
+pub fn align_basis(
+    times_ms: &[i64],
+    spot_close: &[f64],
+    perp: &[BasisPoint],
+    z_window: usize,
+    mom_window: usize,
+) -> BasisFeatures {
+    let n = times_ms.len();
+    let mut out = BasisFeatures {
+        basis: vec![f64::NAN; n],
+        basis_z: vec![f64::NAN; n],
+        basis_mom: vec![f64::NAN; n],
+    };
+    if perp.is_empty() || spot_close.len() != n {
+        return out;
+    }
+    let z_window = z_window.max(2);
+    let mom_window = mom_window.max(1);
+
+    let mut pts = perp.to_vec();
+    pts.sort_by_key(|p| p.time_ms);
+
+    // Exact join on bar open_time (perp bucketed to the same grid as spot).
+    let mut j = 0usize;
+    for (ti, &t) in times_ms.iter().enumerate() {
+        while j < pts.len() && pts[j].time_ms < t {
+            j += 1;
+        }
+        if j < pts.len() && pts[j].time_ms == t && spot_close[ti] > 0.0 {
+            out.basis[ti] = pts[j].perp_close / spot_close[ti] - 1.0;
+        }
+    }
+
+    // Trailing z-score and momentum over the aligned basis series (NaN-skipping).
+    for i in 0..n {
+        let lo = (i + 1).saturating_sub(z_window);
+        let win: Vec<f64> = out.basis[lo..=i].iter().copied().filter(|x| x.is_finite()).collect();
+        if win.len() >= 2 && out.basis[i].is_finite() {
+            let mean = win.iter().sum::<f64>() / win.len() as f64;
+            let var = win.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()
+                / (win.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            out.basis_z[i] = if sd > 0.0 { (out.basis[i] - mean) / sd } else { 0.0 };
+        }
+        if i >= mom_window && out.basis[i].is_finite() && out.basis[i - mom_window].is_finite() {
+            out.basis_mom[i] = out.basis[i] - out.basis[i - mom_window];
+        }
+    }
+
+    out
+}
+
+/// One daily macro observation (S&P 500, VIX, DXY, a Treasury yield, …). Parsed
+/// from the FRED CSV (`observation_date,VALUE`). `date_ms` is timestamped at the
+/// observation date PLUS ONE DAY (00:00 UTC) so a US-market close (~21:00 UTC) is
+/// only visible to crypto bars on the following day — no look-ahead into a close
+/// that hadn't happened yet.
+#[derive(Debug, Clone, Copy)]
+pub struct MacroPoint {
+    pub date_ms: i64,
+    pub value: f64,
+}
+
+/// Cross-market macro features aligned to crypto candle timestamps.
+#[derive(Debug, Clone)]
+pub struct MacroFeatures {
+    /// `change_days`-trading-day return of the macro series, as known BEFORE the
+    /// crypto bar (the "what did stocks/dollar/rates do recently" predictor).
+    pub chg: Vec<f64>,
+    /// Z-score of `chg` over the trailing `z_window` macro observations.
+    pub chg_z: Vec<f64>,
+    /// Z-score of the LEVEL over the trailing `z_window` observations — the
+    /// "is this series unusually high/low vs its recent norm" form (e.g. extreme
+    /// fear/greed, or stablecoin supply above/below trend).
+    pub level_z: Vec<f64>,
+}
+
+/// Load a daily macro series from `{data_dir}/macro/{series}.csv` (FRED format).
+/// Skips the header and missing values (`.`). Returns ascending points stamped
+/// at date+1day 00:00 UTC for causal alignment.
+pub fn load_macro_csv(data_dir: &str, series: &str) -> anyhow::Result<Vec<MacroPoint>> {
+    use chrono::NaiveDate;
+    use std::path::Path;
+
+    let path = Path::new(data_dir).join("macro").join(format!("{series}.csv"));
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("reading macro csv {}: {e}", path.display()))?;
+    let mut points: Vec<MacroPoint> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut cols = line.split(',');
+        let (Some(date_s), Some(val_s)) = (cols.next(), cols.next()) else {
+            continue;
+        };
+        let Ok(value) = val_s.trim().parse::<f64>() else {
+            continue; // header or "." missing value
+        };
+        let Ok(nd) = NaiveDate::parse_from_str(date_s.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let Some(next) = nd.succ_opt() else { continue };
+        let Some(ndt) = next.and_hms_opt(0, 0, 0) else { continue };
+        if value.is_finite() && value > 0.0 {
+            points.push(MacroPoint { date_ms: ndt.and_utc().timestamp_millis(), value });
+        }
+    }
+    points.sort_by_key(|p| p.date_ms);
+    if points.is_empty() {
+        anyhow::bail!("no macro rows parsed for {series}");
+    }
+    Ok(points)
+}
+
+/// Attach causal macro features to ascending crypto candle timestamps. For each
+/// `t` we take the most recent macro observation that was already available
+/// (`date_ms <= t`), and read off its trailing `change_days`-obs return and the
+/// z-score of that return. Only past macro closes are ever used.
+pub fn align_macro(
+    times_ms: &[i64],
+    points: &[MacroPoint],
+    change_days: usize,
+    z_window: usize,
+) -> MacroFeatures {
+    let n = times_ms.len();
+    let mut out = MacroFeatures {
+        chg: vec![f64::NAN; n],
+        chg_z: vec![f64::NAN; n],
+        level_z: vec![f64::NAN; n],
+    };
+    if points.is_empty() {
+        return out;
+    }
+    let cd = change_days.max(1);
+    let z_window = z_window.max(2);
+    let m = points.len();
+
+    // Per-observation trailing return + z of the return + z of the level.
+    let mut chg = vec![f64::NAN; m];
+    let mut chg_z = vec![f64::NAN; m];
+    let mut lvl_z = vec![f64::NAN; m];
+    for i in 0..m {
+        if i >= cd && points[i - cd].value > 0.0 {
+            chg[i] = points[i].value / points[i - cd].value - 1.0;
+        }
+        let lo = (i + 1).saturating_sub(z_window);
+        let win: Vec<f64> = chg[lo..=i].iter().copied().filter(|x| x.is_finite()).collect();
+        if win.len() >= 2 && chg[i].is_finite() {
+            let mean = win.iter().sum::<f64>() / win.len() as f64;
+            let var =
+                win.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (win.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            chg_z[i] = if sd > 0.0 { (chg[i] - mean) / sd } else { 0.0 };
+        }
+        let lvals: Vec<f64> = points[lo..=i].iter().map(|p| p.value).collect();
+        if lvals.len() >= 2 {
+            let mean = lvals.iter().sum::<f64>() / lvals.len() as f64;
+            let var = lvals.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>()
+                / (lvals.len() as f64 - 1.0);
+            let sd = var.sqrt();
+            lvl_z[i] = if sd > 0.0 { (points[i].value - mean) / sd } else { 0.0 };
+        }
+    }
+
+    // Two-pointer causal join: most recent available observation per timestamp.
+    let mut last = -1i64;
+    let mut j = 0usize;
+    for (ti, &t) in times_ms.iter().enumerate() {
+        while j < m && points[j].date_ms <= t {
+            last = j as i64;
+            j += 1;
+        }
+        if last >= 0 {
+            let l = last as usize;
+            out.chg[ti] = chg[l];
+            out.chg_z[ti] = chg_z[l];
+            out.level_z[ti] = lvl_z[l];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

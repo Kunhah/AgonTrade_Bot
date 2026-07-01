@@ -209,6 +209,8 @@ fn main() -> Result<()> {
     let mut bandit = false;
     let mut osweep = false;
     let mut ofilter = false;
+    let mut fregime = false;
+    let mut book = false;
     // Preset walk-forward: run the curated strategy-library presets
     // (trend_participation / regime_defensive / vol_gated_mean_reversion) through
     // the real regime-filtered engine over sequential OOS windows vs buy&hold.
@@ -280,6 +282,8 @@ fn main() -> Result<()> {
             "--bandit" => bandit = true,
             "--osweep" => osweep = true,
             "--ofilter" => ofilter = true,
+            "--fregime" => fregime = true,
+            "--book" => book = true,
             "--presetwf" => presetwf = true,
             "--validate" => validate = true,
             "--trend-bars" => {
@@ -569,6 +573,63 @@ fn main() -> Result<()> {
         match run_osweep(&configs) {
             Ok(()) => {}
             Err(err) => println!("OSWEEP SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if book {
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            ["BTCUSDT", "ETHUSDT"].iter().map(|s| s.to_string()).collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_book(&configs) {
+            Ok(()) => {}
+            Err(err) => println!("BOOK SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if fregime {
+        // Full universe so the alt-basket dominance proxy is meaningful; the fade
+        // itself still only trades BTC+ETH funding.
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            [
+                "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_fregime(&configs) {
+            Ok(()) => {}
+            Err(err) => println!("FREGIME SKIPPED: {err:#}"),
         }
         return Ok(());
     }
@@ -1032,6 +1093,522 @@ fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Res
 /// It is NOT expected to beat hold on raw return — the honest cost is lagging in
 /// rips. The selling point is survivability: turning a −75% hold into something
 /// an actual human will keep holding.
+/// The honest MULTI-SLEEVE BOOK: allocate one capital pool across the strategies
+/// that actually survived validation — the funding fade, cash-and-carry yield,
+/// and the drawdown shield — using the bandit allocator, and ask whether adaptive
+/// allocation beats equal-weight and each sleeve alone. This is productisation of
+/// the "diversify + risk layer" thesis (NOT new alpha): the sellable pitch is a
+/// smoother, uncorrelated book, not a market-beater.
+///
+/// Daily BTC+ETH-pooled return streams, causal:
+///   * fade   — top-50% |funding_z| fade, 1-day hold (daily proxy of the validated
+///     bot), cash when ungated. Direction-agnostic.
+///   * carry  — cash-and-carry: short-perp collects each day's funding, minus an
+///     op-drag haircut. Delta-neutral. HONEST CAVEAT: gross of basis mark-to-market
+///     risk, so its backtested vol is UNREALISTICALLY low → a naive Sharpe
+///     allocator will over-weight it. Flagged, not hidden.
+///   * shield — hold above the 200d MA, cash below, vol-targeted (the validated DD
+///     reducer). This is the long-exposure / "beta" sleeve.
+fn run_book(configs: &[HistoricalRunnerConfig]) -> Result<()> {
+    use epochalquant::data_sources::binance_funding::load_funding_csv;
+    use epochalquant::portfolio::bandit_allocator::{allocate, AllocPolicy};
+    use epochalquant::research::ic;
+    use epochalquant::trading::vol_targeting;
+    use rust_decimal::prelude::ToPrimitive;
+    use std::collections::HashMap;
+
+    let ann = 365.0_f64;
+    let taker = 0.0010;
+    let carry_cost_daily = 3.0e-4 / 365.0 * 3.0; // ~0.3%/mo op drag on the carry leg
+    let bpd = (infer_bars_per_year(&configs[0].timeframe) / 365.0).round().max(1.0) as usize;
+
+    // Reference daily grid = BTCUSDT; ETH looked up on the same timestamps.
+    let mut btc_dc: Vec<f64> = Vec::new();
+    let mut dts: Vec<i64> = Vec::new();
+    let mut eth_map: HashMap<i64, f64> = HashMap::new();
+    let mut fund: HashMap<String, Vec<epochalquant::data_sources::binance_funding::FundingPoint>> =
+        HashMap::new();
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        if let Ok(p) = load_funding_csv(&config.data_dir, &config.symbol) {
+            fund.insert(config.symbol.clone(), p);
+        }
+        if config.symbol == "BTCUSDT" {
+            let mut i = 0;
+            while i < klines.len() {
+                let c = klines[i].close.to_f64().unwrap_or(0.0);
+                if c > 0.0 {
+                    btc_dc.push(c);
+                    dts.push(klines[i].open_time);
+                }
+                i += bpd;
+            }
+        } else if config.symbol == "ETHUSDT" {
+            eth_map = klines.iter().map(|k| (k.open_time, k.close.to_f64().unwrap_or(0.0))).collect();
+        }
+    }
+    if btc_dc.is_empty() || eth_map.is_empty() {
+        anyhow::bail!("need BTCUSDT + ETHUSDT klines for the book");
+    }
+    let d = btc_dc.len();
+    let eth_dc: Vec<f64> = dts.iter().map(|t| eth_map.get(t).copied().unwrap_or(f64::NAN)).collect();
+
+    // Funding z + per-day funding sum, per symbol, on the daily grid.
+    let fz = |sym: &str| -> Vec<f64> {
+        match fund.get(sym) {
+            Some(p) if !p.is_empty() => ic::align_funding(&dts, p, 30, 8).zscore,
+            _ => vec![f64::NAN; d],
+        }
+    };
+    let fz_btc = fz("BTCUSDT");
+    let fz_eth = fz("ETHUSDT");
+    // Sum of funding settlements within each day (carry income for a short perp).
+    let day_funding = |sym: &str| -> Vec<f64> {
+        let mut out = vec![0.0; d];
+        if let Some(p) = fund.get(sym) {
+            let mut j = 0usize;
+            let day_ms = 86_400_000i64;
+            for t in 0..d {
+                let (lo, hi) = (dts[t], dts[t] + day_ms);
+                while j < p.len() && p[j].time_ms < lo {
+                    j += 1;
+                }
+                let mut k = j;
+                let mut s = 0.0;
+                while k < p.len() && p[k].time_ms < hi {
+                    s += p[k].rate;
+                    k += 1;
+                }
+                out[t] = s;
+            }
+        }
+        out
+    };
+    let cf_btc = day_funding("BTCUSDT");
+    let cf_eth = day_funding("ETHUSDT");
+
+    let ma_days = 200usize;
+    let vol_days = 30usize;
+    let target_vol = 0.50;
+    let cap = 1.0;
+    let warmup = ma_days.max(vol_days).max(60);
+    if d < warmup + 120 {
+        anyhow::bail!("not enough daily history ({d})");
+    }
+
+    // Per-symbol trailing top-50 |funding_z| gate + fade day return.
+    let mut fade = Vec::new();
+    let mut carry = Vec::new();
+    let mut shield = Vec::new();
+    let (mut prev_exp_b, mut prev_exp_e) = (0.0_f64, 0.0_f64);
+    let (mut zabs_b, mut zabs_e): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    for t in warmup..d - 1 {
+        // FADE (pooled, cash when ungated).
+        let fade_leg = |z: f64, hist: &[f64], c0: f64, c1: f64| -> f64 {
+            if hist.len() < 30 || !(c0 > 0.0 && c1 > 0.0) || !z.is_finite() {
+                return 0.0;
+            }
+            let mut w = hist.to_vec();
+            w.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let gate = quantile(&w, 0.50);
+            if z.abs() >= gate && z != 0.0 {
+                -z.signum() * (c1 / c0 - 1.0) - taker
+            } else {
+                0.0
+            }
+        };
+        let fb = fade_leg(fz_btc[t], &zabs_b, btc_dc[t], btc_dc[t + 1]);
+        let fe = fade_leg(fz_eth[t], &zabs_e, eth_dc[t], eth_dc[t + 1]);
+        fade.push(0.5 * fb + 0.5 * fe);
+        if fz_btc[t].is_finite() {
+            zabs_b.push(fz_btc[t].abs());
+        }
+        if fz_eth[t].is_finite() {
+            zabs_e.push(fz_eth[t].abs());
+        }
+
+        // CARRY (short perp earns the day's funding; delta-neutral).
+        carry.push(0.5 * cf_btc[t] + 0.5 * cf_eth[t] - carry_cost_daily);
+
+        // SHIELD (pooled hold-above-MA + vol-target).
+        let shield_leg = |dc: &[f64], prev: &mut f64| -> f64 {
+            if dc[t].is_nan() || dc[t + 1].is_nan() {
+                return 0.0;
+            }
+            let ma = dc[t + 1 - ma_days..=t].iter().filter(|x| x.is_finite()).sum::<f64>() / ma_days as f64;
+            let rv = vol_targeting::realized_annualized_vol(&dc[t + 1 - vol_days..=t], ann);
+            let vs = rv.filter(|v| *v > 0.0).map(|v| (target_vol / v).min(cap)).unwrap_or(cap);
+            let exp = if dc[t] > ma { vs } else { 0.0 };
+            let r = exp * (dc[t + 1] / dc[t] - 1.0) - taker * (exp - *prev).abs();
+            *prev = exp;
+            r
+        };
+        let sb = shield_leg(&btc_dc, &mut prev_exp_b);
+        let se = shield_leg(&eth_dc, &mut prev_exp_e);
+        shield.push(0.5 * sb + 0.5 * se);
+    }
+
+    let arms: Vec<(&str, &Vec<f64>)> = vec![("fade", &fade), ("carry", &carry), ("shield", &shield)];
+    let series: Vec<&Vec<f64>> = arms.iter().map(|(_, s)| *s).collect();
+    let m = fade.len();
+    let k = series.len();
+
+    let stats = |r: &[f64]| -> (f64, f64, f64) {
+        let (mut eq, mut peak, mut dd) = (1.0_f64, 1.0_f64, 0.0_f64);
+        for &x in r {
+            eq *= 1.0 + x;
+            peak = peak.max(eq);
+            if peak > 0.0 {
+                dd = dd.max((peak - eq) / peak);
+            }
+        }
+        let yrs = r.len() as f64 / ann;
+        let cagr = if yrs > 0.0 && eq > 0.0 { eq.powf(1.0 / yrs) - 1.0 } else { -1.0 };
+        let sd = stdev(r);
+        let sh = if sd > 0.0 { (mean(r) / sd) * ann.sqrt() } else { 0.0 };
+        (cagr, sh, dd)
+    };
+
+    println!("=== MULTI-SLEEVE BOOK [BTC+ETH, {m} daily obs] ===");
+    println!("  sleeves standalone:");
+    for (n, s) in &arms {
+        let (c, sh, dd) = stats(s);
+        println!("    {:<7} CAGR {:+6.0}%  maxDD {:3.0}%  Sharpe {:6.2}", n, 100.0 * c, 100.0 * dd, sh);
+    }
+    // Correlations (diversification check).
+    let corr = |a: &[f64], b: &[f64]| ic::pearson(a, b);
+    println!(
+        "  pairwise corr: fade/carry {:+.2}  fade/shield {:+.2}  carry/shield {:+.2}",
+        corr(&fade, &carry),
+        corr(&fade, &shield),
+        corr(&carry, &shield)
+    );
+
+    let alloc_warmup = 30usize;
+    let run_policy = |policy: AllocPolicy| -> Vec<f64> {
+        let mut port = Vec::with_capacity(m);
+        let mut prev_w = vec![1.0 / k as f64; k];
+        for t in 0..m {
+            let w = if t < alloc_warmup {
+                vec![1.0 / k as f64; k]
+            } else {
+                let hist: Vec<&[f64]> = series.iter().map(|s| &s[..t]).collect();
+                allocate(policy, &hist, ann, t as u64)
+            };
+            let mut r = 0.0;
+            let mut turn = 0.0;
+            for ai in 0..k {
+                r += w[ai] * series[ai][t];
+                turn += (w[ai] - prev_w[ai]).abs();
+            }
+            r -= taker * turn;
+            prev_w = w;
+            port.push(r);
+        }
+        port
+    };
+
+    let policies: Vec<(&str, AllocPolicy)> = vec![
+        ("equal-weight", AllocPolicy::EqualWeight),
+        ("softmax t=3", AllocPolicy::SoftmaxSharpe { temperature: 3.0, half_life: 30.0, floor: 0.10 }),
+        ("thompson", AllocPolicy::ThompsonGaussian { half_life: 30.0, floor: 0.10, seed: 0xB00C }),
+    ];
+    let eqw = run_policy(AllocPolicy::EqualWeight);
+    let n_folds = 5usize;
+    let fw = m / n_folds;
+    let fold = |r: &[f64], f: usize| -> (f64, f64, f64) {
+        let hi = if f + 1 == n_folds { r.len() } else { (f + 1) * fw };
+        stats(&r[f * fw..hi])
+    };
+    println!(
+        "\n  allocation policies (bar to clear = equal-weight OOS):\n  {:<14} {:>7} {:>6} {:>6} | {:>10} {:>10}",
+        "policy", "CAGR", "maxDD", "Shrp", "WF Sh>=eqw", "WF C>=eqw"
+    );
+    for (pn, pol) in &policies {
+        let port = run_policy(*pol);
+        let (c, sh, dd) = stats(&port);
+        let (mut sw, mut cw) = (0, 0);
+        for f in 0..n_folds {
+            let (pc, psh, _) = fold(&port, f);
+            let (ec, esh, _) = fold(&eqw, f);
+            if psh >= esh {
+                sw += 1;
+            }
+            if pc >= ec {
+                cw += 1;
+            }
+        }
+        println!(
+            "  {:<14} {:+6.0}% {:5.0}% {:6.2} | {:>8}/{} {:>8}/{}",
+            pn, 100.0 * c, 100.0 * dd, sh, sw, n_folds, cw, n_folds
+        );
+    }
+    let mut best = (f64::NEG_INFINITY, "");
+    for (n, s) in &arms {
+        let (_, sh, _) = stats(s);
+        if sh > best.0 {
+            best = (sh, n);
+        }
+    }
+    println!(
+        "\n  reference: best SINGLE sleeve = {} (Sharpe {:.2}).",
+        best.1, best.0
+    );
+    println!(
+        "  read: the honest product is the SMOOTHER, uncorrelated book (higher Sharpe / lower DD than\n        \
+         the fade alone), NOT a market-beater. CAVEAT: carry's backtested Sharpe is inflated (gross of\n        \
+         basis mark-to-market risk) so any Sharpe-chasing allocator over-weights it — the equal-weight\n        \
+         book is the honest headline; treat carry's weight as a ceiling, not a target."
+    );
+    Ok(())
+}
+
+/// CROSS-SECTIONAL REGIME conditioning of the funding fade — does its edge depend
+/// on the BTC-dominance / ETH-BTC regime (the axis the original advice flagged)?
+/// Two regime conditioners, both causal, measured at each fade ENTRY:
+///   * `ethbtc_mom` — trailing return of the ETH/BTC ratio (the canonical
+///     alt-vs-BTC / "dominance" proxy; falling = BTC dominance rising).
+///   * `dom_mom` — BTC's trailing return MINUS an equal-weight alt-basket's
+///     (BTC outperforming the field = dominance rising) — a broader dominance
+///     proxy built from the whole universe.
+/// We bucket the validated fade's per-trade net returns into terciles of each
+/// regime and compare net/trade + t + cadence-honest Sharpe + per-fold
+/// sign-stability. A regime is only worth gating on if one tercile is clearly
+/// better AND sign-stable (the multiple-testing guard — we're eyeballing buckets).
+fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+    use std::collections::HashMap;
+
+    // Load every universe symbol as time->close, plus BTC/ETH funding_z.
+    let mut close_by_sym: HashMap<String, HashMap<i64, f64>> = HashMap::new();
+    let mut btc_times: Vec<i64> = Vec::new();
+    let mut fz_btc: Vec<f64> = Vec::new();
+    let mut fz_eth: Vec<f64> = Vec::new();
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        let sym = config.symbol.clone();
+        let map: HashMap<i64, f64> = klines
+            .iter()
+            .map(|k| (k.open_time, k.close.to_f64().unwrap_or(0.0)))
+            .collect();
+        if sym == "BTCUSDT" {
+            btc_times = klines.iter().map(|k| k.open_time).collect();
+            let f = epochalquant::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym);
+            if let Ok(p) = f {
+                fz_btc = ic::align_funding(&btc_times, &p, 30, 8).zscore;
+            }
+        }
+        if sym == "ETHUSDT" {
+            let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+            if let Ok(p) = epochalquant::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym) {
+                // aligned to BTC grid later; keep the ETH-grid z for now, realign below
+                fz_eth = ic::align_funding(&times, &p, 30, 8).zscore;
+                let _ = fz_eth; // placeholder; realigned to BTC grid below
+            }
+        }
+        close_by_sym.insert(sym, map);
+    }
+    if btc_times.is_empty() {
+        anyhow::bail!("no BTCUSDT klines (needed as the reference grid)");
+    }
+    let n = btc_times.len();
+
+    // Realign everything to the BTC timestamp grid.
+    let at = |sym: &str, i: usize| -> Option<f64> {
+        close_by_sym.get(sym).and_then(|m| m.get(&btc_times[i]).copied()).filter(|c| *c > 0.0)
+    };
+    let btc: Vec<f64> = (0..n).map(|i| at("BTCUSDT", i).unwrap_or(f64::NAN)).collect();
+    let eth: Vec<f64> = (0..n).map(|i| at("ETHUSDT", i).unwrap_or(f64::NAN)).collect();
+    // Re-derive ETH funding_z on the BTC grid so it lines up with the trades.
+    let fz_eth_grid: Vec<f64> = {
+        if let Some(cfg) = configs.iter().find(|c| c.symbol == "ETHUSDT") {
+            match epochalquant::data_sources::binance_funding::load_funding_csv(&cfg.data_dir, "ETHUSDT") {
+                Ok(p) if !p.is_empty() => ic::align_funding(&btc_times, &p, 30, 8).zscore,
+                _ => vec![f64::NAN; n],
+            }
+        } else {
+            vec![f64::NAN; n]
+        }
+    };
+    let _ = &fz_eth; // ETH-grid version unused; the BTC-grid one is fz_eth_grid
+
+    // Equal-weight alt-basket index (all non-BTC symbols; per-bar mean of the
+    // available symbols' returns, compounded). BTC dominance proxy = BTC's
+    // trailing return minus the basket's.
+    let alt_syms: Vec<String> = close_by_sym.keys().filter(|s| *s != "BTCUSDT").cloned().collect();
+    let mut alt_index = vec![f64::NAN; n];
+    let mut acc = 1.0_f64;
+    alt_index[0] = acc;
+    for i in 1..n {
+        let mut rets = Vec::new();
+        for s in &alt_syms {
+            if let (Some(c1), Some(c0)) = (at(s, i), at(s, i - 1)) {
+                rets.push(c1 / c0 - 1.0);
+            }
+        }
+        if !rets.is_empty() {
+            acc *= 1.0 + rets.iter().sum::<f64>() / rets.len() as f64;
+        }
+        alt_index[i] = acc;
+    }
+
+    let w = (1440 / infer_bar_minutes(&configs[0].timeframe) as usize).max(1) * 5; // ~5-day window
+    let ethbtc: Vec<f64> = (0..n)
+        .map(|i| if btc[i] > 0.0 && eth[i].is_finite() { eth[i] / btc[i] } else { f64::NAN })
+        .collect();
+    let ethbtc_mom = |i: usize| -> f64 {
+        if i >= w && ethbtc[i].is_finite() && ethbtc[i - w].is_finite() && ethbtc[i - w] > 0.0 {
+            ethbtc[i] / ethbtc[i - w] - 1.0
+        } else {
+            f64::NAN
+        }
+    };
+    let dom_mom = |i: usize| -> f64 {
+        if i >= w && btc[i].is_finite() && btc[i - w] > 0.0 && alt_index[i].is_finite() && alt_index[i - w] > 0.0 {
+            (btc[i] / btc[i - w] - 1.0) - (alt_index[i] / alt_index[i - w] - 1.0)
+        } else {
+            f64::NAN
+        }
+    };
+
+    // Walk the validated fade (top50 |funding_z|, -sign, hold h) for BTC + ETH,
+    // recording each trade's net return, fold, and the two regime values at entry.
+    let taker_rt = 0.0010;
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    let legs: [(&str, &[f64], &[f64]); 2] =
+        [("BTC", &btc, &fz_btc), ("ETH", &eth, &fz_eth_grid)];
+    struct Trade {
+        net: f64,
+        fold: usize,
+        ethbtc_mom: f64,
+        dom_mom: f64,
+    }
+
+    for &hm in &[1440.0_f64, 2880.0] {
+        let h = (hm / bar_min).round() as usize;
+        if h == 0 {
+            continue;
+        }
+        let mut trades: Vec<Trade> = Vec::new();
+        let mut test_bars = 0usize;
+        for (_, price, fz) in &legs {
+            if price.len() < n || fz.len() < n {
+                continue;
+            }
+            let last = n.saturating_sub(h);
+            for (fi, &(lo, hi)) in ic::equal_folds(n, 8).iter().enumerate() {
+                if lo < 5_000 {
+                    continue;
+                }
+                let mut tr: Vec<f64> =
+                    (0..lo).filter(|&i| fz[i].is_finite()).map(|i| fz[i].abs()).collect();
+                if tr.len() < 100 {
+                    continue;
+                }
+                tr.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let gate = quantile(&tr, 0.50);
+                let test_hi = hi.min(last);
+                if test_hi > lo {
+                    test_bars += test_hi - lo;
+                }
+                let mut i = lo;
+                while i < test_hi {
+                    let z = fz[i];
+                    if z.is_finite() && z.abs() >= gate && z != 0.0 {
+                        let (c0, c1) = (price[i], price[i + h]);
+                        if c0 > 0.0 && c1 > 0.0 {
+                            trades.push(Trade {
+                                net: -z.signum() * (c1 / c0 - 1.0) - taker_rt,
+                                fold: fi,
+                                ethbtc_mom: ethbtc_mom(i),
+                                dom_mom: dom_mom(i),
+                            });
+                        }
+                    }
+                    i += h;
+                }
+            }
+        }
+        let test_years = (test_bars as f64 * bar_min) / minutes_per_year / 2.0; // 2 legs share the window
+        let hold_label = fmt_hold(hm);
+
+        println!("=== funding-fade REGIME conditioning [pooled BTC+ETH, hold={hold_label}] ===");
+        println!(
+            "  {} trades. Each bucketed into terciles of a regime measured at entry.",
+            trades.len()
+        );
+        println!(
+            "  {:>10} {:>8} {:>7} {:>10} {:>7} {:>9} {:>7}",
+            "regime", "bucket", "trades", "net/trade", "t_stat", "netShrp10", "folds+"
+        );
+
+        let report = |name: &str, key: &dyn Fn(&Trade) -> f64| {
+            let vals: Vec<f64> = trades.iter().map(key).filter(|x| x.is_finite()).collect();
+            if vals.len() < 90 {
+                println!("  {name:>10}  (too few defined-regime trades: {})", vals.len());
+                return;
+            }
+            let mut sorted = vals.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let lo_th = quantile(&sorted, 1.0 / 3.0);
+            let hi_th = quantile(&sorted, 2.0 / 3.0);
+            for (blabel, lo_b, hi_b) in
+                [("low", f64::NEG_INFINITY, lo_th), ("mid", lo_th, hi_th), ("high", hi_th, f64::INFINITY)]
+            {
+                let mut nets: Vec<f64> = Vec::new();
+                let mut fold_nets: Vec<Vec<f64>> = vec![Vec::new(); 8];
+                for t in &trades {
+                    let r = key(t);
+                    if r.is_finite() && r >= lo_b && r < hi_b {
+                        nets.push(t.net);
+                        fold_nets[t.fold.min(7)].push(t.net);
+                    }
+                }
+                if nets.len() < 30 {
+                    println!("  {name:>10} {blabel:>8} {:>7}  (too few)", nets.len());
+                    continue;
+                }
+                let m = mean(&nets);
+                let sd = stdev(&nets);
+                let t = if sd > 0.0 { m / (sd / (nets.len() as f64).sqrt()) } else { 0.0 };
+                let tpy = if test_years > 0.0 { nets.len() as f64 / test_years } else { 0.0 };
+                let nsh = if sd > 0.0 { (m / sd) * tpy.sqrt() } else { 0.0 };
+                let fm: Vec<f64> = fold_nets.iter().filter(|f| f.len() >= 10).map(|f| mean(f)).collect();
+                let pos = fm.iter().filter(|x| **x > 0.0).count();
+                let real = t.abs() >= 2.0 && !fm.is_empty() && pos as f64 / fm.len() as f64 >= 0.75;
+                println!(
+                    "  {name:>10} {blabel:>8} {:>7} {:>+9.4}% {:>+7.2} {:>9.2} {:>4}/{}{}",
+                    nets.len(),
+                    100.0 * m,
+                    t,
+                    nsh,
+                    pos,
+                    fm.len(),
+                    if real { "  <-- real" } else { "" },
+                );
+            }
+        };
+
+        report("ethbtc_mom", &|t| t.ethbtc_mom);
+        report("dom_mom", &|t| t.dom_mom);
+        println!();
+    }
+    println!(
+        "  read: a regime is worth gating/sizing on only if one tercile is clearly better on\n        \
+         net/trade AND netShrp AND is sign-stable (folds+ >=75%). ethbtc_mom low = ETH/BTC falling\n        \
+         (BTC dominance rising / risk-off); dom_mom high = BTC outperforming the alt field."
+    );
+    Ok(())
+}
+
 /// OFI-as-a-FILTER on the funding fade — the honest use of a real-but-sub-cost
 /// signal (`--osweep` showed OFI can't pay fees as a standalone taker trade, but
 /// it carries orthogonal information). Question: does requiring the live order
@@ -2800,6 +3377,75 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool
         Err(e) => format!("open-interest: load failed ({e}) — OI features skipped (run oi_backfill)"),
     };
 
+    // …then spot–perp basis features (perp_5m close vs spot close). A genuinely
+    // different microstructure axis: the unclamped, every-bar form of the
+    // crowding that funding only settles every 8h. Best-effort.
+    use rust_decimal::prelude::ToPrimitive as _;
+    let spot_close: Vec<f64> = kept_idx
+        .iter()
+        .map(|&i| klines[i].close.to_f64().unwrap_or(0.0))
+        .collect();
+    let basis_note = match ic::load_perp_close_csv(
+        &config.data_dir,
+        &config.symbol,
+        "perp_5m",
+        of_target_ms,
+    ) {
+        Ok(points) if !points.is_empty() => {
+            let bf = ic::align_basis(&times_ms, &spot_close, &points, 96, 24);
+            let defined = bf.basis.iter().filter(|x| x.is_finite()).count();
+            columns.push(("basis".to_string(), bf.basis));
+            columns.push(("basis_z".to_string(), bf.basis_z));
+            columns.push(("basis_mom".to_string(), bf.basis_mom));
+            format!("spot-perp basis: {} perp bars, defined on {defined}/{n} samples", points.len())
+        }
+        Ok(_) => "basis: no perp rows — basis features skipped".to_string(),
+        Err(e) => format!("basis: load failed ({e}) — basis features skipped"),
+    };
+
+    // …then CROSS-MARKET MACRO (genuinely external, orthogonal to all crypto-
+    // internal signals): does yesterday's move in stocks / the dollar / rates /
+    // fear predict today's crypto return? Daily FRED series in past_data/macro/;
+    // causal (only macro closes available before each crypto bar). Best-effort:
+    // missing files just drop those columns. Meaningful only at a DAILY timeframe
+    // (`--timeframe 1d --horizon 1`) — at 1h it's a piecewise-constant step.
+    // Traditional macro (change form) + crypto-native sentiment/flow (FNG, stablecoin
+    // supply) where the LEVEL also matters (extreme fear/greed; supply above/below trend).
+    let macro_series: [(&str, &str, bool); 8] = [
+        ("SP500", "spx", false),
+        ("NASDAQCOM", "ndx", false),
+        ("VIXCLS", "vix", false),
+        ("DTWEXBGS", "dxy", false),
+        ("DGS10", "y10", false),
+        ("DGS2", "y2", false),
+        ("FNG", "fng", true),      // crypto Fear & Greed (contrarian sentiment)
+        ("SSUPPLY", "ssup", true), // total stablecoin supply (money entering crypto)
+    ];
+    let mut macro_defined = 0usize;
+    let mut macro_loaded = 0usize;
+    for (series, tag, want_level) in macro_series {
+        if let Ok(points) = ic::load_macro_csv(&config.data_dir, series) {
+            if points.is_empty() {
+                continue;
+            }
+            macro_loaded += 1;
+            let mf = ic::align_macro(&times_ms, &points, 1, 60);
+            macro_defined = macro_defined.max(mf.chg.iter().filter(|x| x.is_finite()).count());
+            columns.push((format!("{tag}_chg"), mf.chg));
+            columns.push((format!("{tag}_chgz"), mf.chg_z));
+            if want_level {
+                columns.push((format!("{tag}_lvl"), mf.level_z));
+            }
+        }
+    }
+    let macro_note = if macro_loaded == 0 {
+        "macro: no series in past_data/macro/ — cross-market features skipped".to_string()
+    } else {
+        format!(
+            "cross-market macro: {macro_loaded}/6 series, defined on up to {macro_defined}/{n} samples (run at --timeframe 1d)"
+        )
+    };
+
     let folds = ic::equal_folds(n, 8);
     let min_per_fold = 30;
 
@@ -2811,6 +3457,8 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool
     println!("  {funding_note}");
     println!("  {ofi_note}");
     println!("  {oi_note}");
+    println!("  {basis_note}");
+    println!("  {macro_note}");
 
     // Number of circular-shift permutations per feature. 500 gives a p-value
     // resolution of ~0.002 (1/501), which is plenty to separate "noise" from

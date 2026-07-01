@@ -267,6 +267,20 @@ fn cap_collateral(collateral: Decimal, cap: Option<Decimal>) -> Decimal {
     }
 }
 
+/// True when a (broker, leverage) pair describes a long-only **spot** account:
+/// a SELL can only *close* an existing long — it can never open a short. The
+/// signal engine uses this to gate spot bots so they don't place a phantom
+/// market SELL on every bearish bar while holding nothing. Futures/perp venues
+/// or any leverage > 1 may legitimately short, so the gate doesn't apply there.
+/// An unparseable broker string is treated as spot (the safe, gated default).
+pub fn is_long_only_spot(broker: &str, leverage: Option<i32>) -> bool {
+    let leveraged = leverage.unwrap_or(0) > 1;
+    let spot_venue = crate::brokers::fee_schedules::parse_broker_type(broker)
+        .map(is_spot_broker)
+        .unwrap_or(true);
+    spot_venue && !leveraged
+}
+
 fn is_spot_broker(broker_type: BrokerType) -> bool {
     matches!(
         broker_type,
@@ -1622,7 +1636,7 @@ pub async fn execute_market_order_for_bot(
     bot_id: Uuid,
     side: OrderSide,
 ) -> Result<OrderResponse> {
-    execute_market_order_for_bot_symbol(cassandra, user_id, bot_id, None, side).await
+    execute_market_order_for_bot_symbol(cassandra, user_id, bot_id, None, side, None).await
 }
 
 /// Place a market order for a bot, optionally targeting a specific watchlist
@@ -1641,6 +1655,7 @@ pub async fn execute_market_order_for_bot_symbol(
     bot_id: Uuid,
     symbol_override: Option<String>,
     side: OrderSide,
+    quantity_override: Option<Decimal>,
 ) -> Result<OrderResponse> {
     let (mut bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
     if let Some(sym) = symbol_override {
@@ -1654,7 +1669,13 @@ pub async fn execute_market_order_for_bot_symbol(
         .get_market_data(&venue_symbol)
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
-    let quantity = compute_bot_order_quantity(&bot, &broker, broker_type, side, market_data.price).await?;
+    // A caller-supplied quantity (the spot signal gate sizes a closing SELL to
+    // the exact held position) takes precedence over the risk-based sizing so
+    // the round-trip closes cleanly. Falls back to the normal sizing otherwise.
+    let quantity = match quantity_override {
+        Some(q) if q > Decimal::ZERO => q,
+        _ => compute_bot_order_quantity(&bot, &broker, broker_type, side, market_data.price).await?,
+    };
     tracing::info!(
         %bot_id,
         %user_id,
@@ -2277,6 +2298,33 @@ mod sizing_cap_tests {
         let wallet = Decimal::new(5_000, 0);
         let alloc = Decimal::new(20_000, 0);
         assert_eq!(cap_collateral(wallet, Some(alloc)), wallet);
+    }
+
+    #[test]
+    fn spot_unleveraged_is_long_only() {
+        use super::is_long_only_spot;
+        // A plain spot bot (no leverage, or leverage 1) is long-only: the SELL
+        // gate must apply so it can't sell what it doesn't hold.
+        assert!(is_long_only_spot("binance_spot", None));
+        assert!(is_long_only_spot("binance_spot", Some(1)));
+        assert!(is_long_only_spot("coinbase", Some(0)));
+    }
+
+    #[test]
+    fn futures_or_leverage_can_short() {
+        use super::is_long_only_spot;
+        // Derivatives venues, or any leverage > 1, may open a short — the gate
+        // must NOT suppress their SELLs.
+        assert!(!is_long_only_spot("binance_futures", None));
+        assert!(!is_long_only_spot("binance_spot", Some(3)));
+    }
+
+    #[test]
+    fn unknown_venue_defaults_to_gated() {
+        use super::is_long_only_spot;
+        // Fail safe: an unparseable broker string is treated as spot so the
+        // position gate still applies rather than letting an unbacked SELL through.
+        assert!(is_long_only_spot("totally_unknown_venue", None));
     }
 }
 

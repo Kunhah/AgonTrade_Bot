@@ -137,6 +137,22 @@ pub struct IndicatorSnapshot {
     pub short_ema: Decimal,
 }
 
+/// What the spot position-aware gate decided for a single signal, so the caller
+/// can journal an accurate verdict (the decision row is written *after* the
+/// trade attempt). `Placed`/`Failed` keep the TRADE verdict; the `Suppressed*`
+/// variants downgrade it to SUPPRESSED with a precise reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TradeOutcome {
+    /// Order was submitted to the broker (fill recorded on success).
+    Placed,
+    /// Order was submitted but the broker/risk layer rejected it.
+    Failed,
+    /// Spot SELL vetoed: the bot holds no position to close.
+    SuppressedFlat,
+    /// Spot BUY vetoed: the bot is already in position.
+    SuppressedInPosition,
+}
+
 pub struct TradingEngine {
     pub broadcast_tx: broadcast::Sender<String>,
     pub cassandra: Arc<CassandraClient>,
@@ -935,6 +951,52 @@ impl TradingEngine {
         Ok(calculator)
     }
 
+    /// Runtime self-heal for the "not enough history" stall. A bot whose stream
+    /// calculator holds fewer bars than its longest lookback can't leave WARMUP
+    /// from live bars alone for hours/days. Rather than wait, fetch the missing
+    /// history from the exchange's past klines and re-seed the shared stream
+    /// calculator (fresh klines include the latest closed bars, so the live bar
+    /// just appended by `process_websocket_signal` is not lost). This is the
+    /// per-bar guarantee behind "if the data isn't there, pull it from the past"
+    /// — the startup seed in `initialize_calculator_for_bot` is only best-effort
+    /// (it silently no-ops on a failed fetch, and never runs for a stream whose
+    /// buffer was lost on restart or a bot created before seeding existed). Cheap
+    /// (one length check) and a no-op once the buffer is deep enough, so it only
+    /// pays for a fetch while genuinely short.
+    async fn backfill_stream_history_if_short(
+        &self,
+        bot: &TradingBot,
+        stream_key: &StreamKey,
+        symbol: &str,
+        timeframe: &str,
+    ) {
+        let need = Self::required_history_bars(bot);
+        let have = self
+            .calculators
+            .get(stream_key)
+            .map(|c| c.prices.len())
+            .unwrap_or(0);
+        if have >= need {
+            return;
+        }
+        match self.initialize_calculator_for_bot(bot, symbol, timeframe).await {
+            Ok(calculator) => {
+                let filled = calculator.prices.len();
+                self.calculators.insert(stream_key.clone(), calculator);
+                tracing::info!(
+                    bot_id = %bot.id, %symbol, need, have, filled,
+                    "backfill_stream_history_if_short: pulled past klines to fill the warmup gap (runtime self-heal)"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot.id, %symbol, need, have, error = %err,
+                    "backfill_stream_history_if_short: could not pull past klines — bot stays in warmup until the next bar"
+                );
+            }
+        }
+    }
+
     fn parse_broker_type(&self, broker: &str) -> BrokerType {
         match broker {
             // "binance" is an accepted alias (validate_broker allows it) → spot.
@@ -1367,6 +1429,18 @@ impl TradingEngine {
             symbol: signal.symbol.clone(),
             timeframe: signal.timeframe.clone(),
         };
+
+        // Runtime self-heal: if this stream's calculator holds fewer bars than
+        // the bot's longest lookback needs, pull the missing history from the
+        // exchange's PAST klines now instead of leaving the bot stuck in WARMUP
+        // for hours/days while live bars trickle in (the trend-gated 400/800-bar
+        // shields are the worst case — they trade NOTHING until the MA exists).
+        // This is the per-bar counterpart to the best-effort startup seed; it
+        // covers bots created before seeding existed, a failed startup fetch, or
+        // a buffer lost on restart. A no-op (one length check) once the buffer is
+        // full, so it only costs a fetch while genuinely short.
+        self.backfill_stream_history_if_short(&bot, &stream_key, &signal.symbol, &signal.timeframe)
+            .await;
 
         // Two-sided slow-trend gate (the validated "Drawdown Shield"). When
         // `indicator_config.trend_filter_ma_bars` is set, the bot is driven
@@ -1816,7 +1890,31 @@ impl TradingEngine {
             }
 
             if symbol_gate_ok {
-                self.execute_trade(&bot, &signal.symbol, &trading_signal, signal.kline.close).await?;
+                match self
+                    .execute_trade(&bot, &signal.symbol, &trading_signal, signal.kline.close)
+                    .await?
+                {
+                    // Order was placed (or failed at the broker) — keep the TRADE
+                    // verdict the gate already recorded.
+                    TradeOutcome::Placed | TradeOutcome::Failed => {}
+                    // The spot position gate vetoed the order after the fact, so
+                    // correct the journal verdict from TRADE to a precise reason
+                    // instead of claiming an order was placed.
+                    TradeOutcome::SuppressedFlat => {
+                        strat_action = decision_log::action::SUPPRESSED;
+                        strat_reason = format!(
+                            "{} signal but the bot holds no position to close — a spot bot can't sell what it doesn't own",
+                            trading_signal.recommendation
+                        );
+                    }
+                    TradeOutcome::SuppressedInPosition => {
+                        strat_action = decision_log::action::SUPPRESSED;
+                        strat_reason = format!(
+                            "{} signal but the bot is already in position — holding rather than stacking another buy",
+                            trading_signal.recommendation
+                        );
+                    }
+                }
             }
         }
 
@@ -1881,12 +1979,69 @@ impl TradingEngine {
         Ok(())
     }
 
-    async fn execute_trade(&self, bot: &TradingBot, symbol: &str, signal: &crate::trading::strategies::TradingSignal, current_price: Decimal) -> Result<()> {
+    async fn execute_trade(&self, bot: &TradingBot, symbol: &str, signal: &crate::trading::strategies::TradingSignal, current_price: Decimal) -> Result<TradeOutcome> {
         let side = match signal.recommendation.as_str() {
             "BUY" | "STRONG_BUY" => "BUY",
             "SELL" | "STRONG_SELL" => "SELL",
-            _ => return Ok(()),
+            _ => return Ok(TradeOutcome::Placed),
         };
+
+        let order_side = match side {
+            "BUY" => crate::brokers::traits::OrderSide::Buy,
+            "SELL" => crate::brokers::traits::OrderSide::Sell,
+            _ => return Ok(TradeOutcome::Placed),
+        };
+
+        // Position-aware gate for long-only SPOT bots. Without it the engine
+        // fired a market order on every signal regardless of what the bot held,
+        // so a trend-follower stuck in a downtrend (MACD < 0 → SELL every bar)
+        // placed an endless stream of SELLs — in sim mode each one was recorded
+        // as a FILLED trade with $0 realized PnL (no BUY cost basis to match),
+        // which is exactly the "60 SELLs, all +$0.00" history on the dashboard.
+        // The fix: a spot SELL may only *close* a held long (sized to the held
+        // quantity so the round-trip realizes real PnL), and a spot BUY is
+        // suppressed while already in position so buys don't stack. Futures/perp
+        // bots are exempt — there a SELL legitimately opens a short.
+        let mut quantity_override: Option<Decimal> = None;
+        if crate::trading::execution::is_long_only_spot(&bot.broker, bot.leverage) {
+            let held = crate::trading::trade_recording::net_open_position_quantity(
+                &self.cassandra,
+                bot.id,
+            )
+            .await
+            .unwrap_or_else(|err| {
+                // Fail closed on a position-read error: treat the bot as flat so
+                // we never place an unbacked SELL we can't verify.
+                tracing::warn!(
+                    bot_id = %bot.id, error = ?err,
+                    "execute_trade: could not read net position — treating bot as flat (fail-closed)"
+                );
+                Decimal::ZERO
+            });
+            // Dust floor: a sub-$1 residual must not count as "holding".
+            let holding = held * current_price > Decimal::ONE;
+            match order_side {
+                crate::brokers::traits::OrderSide::Sell if !holding => {
+                    tracing::info!(
+                        bot_id = %bot.id, symbol = %symbol, %held,
+                        "execute_trade: SELL suppressed — spot bot holds no position to close"
+                    );
+                    return Ok(TradeOutcome::SuppressedFlat);
+                }
+                crate::brokers::traits::OrderSide::Sell => {
+                    // Close the full held position so PnL realizes cleanly.
+                    quantity_override = Some(held);
+                }
+                crate::brokers::traits::OrderSide::Buy if holding => {
+                    tracing::info!(
+                        bot_id = %bot.id, symbol = %symbol, %held,
+                        "execute_trade: BUY suppressed — spot bot already in position (not stacking)"
+                    );
+                    return Ok(TradeOutcome::SuppressedInPosition);
+                }
+                _ => {}
+            }
+        }
 
         // Use tracing (async-friendly via the subscriber's background flush)
         // rather than println! (synchronous OS write that blocks the executor
@@ -1897,13 +2052,9 @@ impl TradingEngine {
             symbol = %symbol,
             side,
             price = %current_price,
+            close_quantity = ?quantity_override,
             "executing trade"
         );
-        let order_side = match side {
-            "BUY" => crate::brokers::traits::OrderSide::Buy,
-            "SELL" => crate::brokers::traits::OrderSide::Sell,
-            _ => return Ok(()),
-        };
         // Target the pair that fired the signal. For single-pair / legacy bots
         // this equals `bot.symbol`; for multi-pair (risk-distributor) bots it
         // routes the order to the active watchlist pair.
@@ -1914,6 +2065,7 @@ impl TradingEngine {
             bot.id,
             symbol_override,
             order_side,
+            quantity_override,
         )
         .await
         {
@@ -1926,6 +2078,7 @@ impl TradingEngine {
                     status = ?resp.status,
                     "execute_trade: order completed — see record_bot_trade log for trading_history write"
                 );
+                Ok(TradeOutcome::Placed)
             }
             Err(err) => {
                 // Don't abort the signal loop on a single failed trade; log it
@@ -1937,9 +2090,9 @@ impl TradingEngine {
                     error = ?err,
                     "execute_trade: order FAILED — no trading_history row written for this signal"
                 );
+                Ok(TradeOutcome::Failed)
             }
         }
-        Ok(())
     }
 
     async fn should_execute_for_symbol(

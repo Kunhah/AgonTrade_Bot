@@ -558,6 +558,29 @@ pub(crate) fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRo
     Ok(lots)
 }
 
+/// Net open base-asset quantity a bot currently holds, implied by its recorded
+/// fills: Σ(BUY qty) − Σ(SELL qty), clamped at zero (a spot account can't hold a
+/// short, so an over-sold history reads as flat). FAILED rows are skipped — they
+/// never filled. Used by the spot signal-execution gate so a long-only bot never
+/// sells what it doesn't own and never stacks redundant buys. Unlike
+/// `build_open_cost_basis_lots`, this never errors on an over-sell — it is a
+/// position read, not a cost-basis match.
+pub(crate) fn net_open_position_from_rows(rows: &[HistoricalTradeCostRow]) -> Decimal {
+    let mut net = Decimal::ZERO;
+    for row in rows {
+        if crate::trading::trade_recording::is_failed_status(row.status.as_deref()) {
+            continue;
+        }
+        let qty = from_cassandra_decimal(row.quantity.clone()).unwrap_or(Decimal::ZERO);
+        if row.order_type.eq_ignore_ascii_case("BUY") {
+            net += qty;
+        } else if row.order_type.eq_ignore_ascii_case("SELL") {
+            net -= qty;
+        }
+    }
+    net.max(Decimal::ZERO)
+}
+
 async fn load_open_cost_basis_lots(
     app_state: &AppState,
     bot_id: Uuid,
@@ -2659,6 +2682,51 @@ mod tests {
             remaining_quantity: Decimal::new(qty, 0),
             remaining_cost: Decimal::new(cost, 0),
         }
+    }
+
+    fn hist_row(order_type: &str, qty: i64, status: Option<&str>) -> HistoricalTradeCostRow {
+        let q = Decimal::new(qty, 0);
+        HistoricalTradeCostRow {
+            order_type: order_type.to_string(),
+            quantity: to_cassandra_decimal(&q).unwrap(),
+            total_amount: to_cassandra_decimal(&(q * Decimal::new(100, 0))).unwrap(),
+            execution_fee_cost: None,
+            network_cost: None,
+            status: status.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn net_position_buys_minus_sells() {
+        // 3 bought, 1 sold → net long 2.
+        let rows = vec![
+            hist_row("BUY", 2, Some("FILLED")),
+            hist_row("BUY", 1, None),
+            hist_row("SELL", 1, Some("FILLED")),
+        ];
+        assert_eq!(net_open_position_from_rows(&rows), Decimal::new(2, 0));
+    }
+
+    #[test]
+    fn net_position_clamps_oversell_to_zero() {
+        // The broken DOGE bot's shape: nothing but SELLs and no BUYs. A spot
+        // account can't be short, so the net read is flat (0), never negative —
+        // which is what suppresses any further phantom SELL.
+        let rows = vec![
+            hist_row("SELL", 1000, Some("FILLED")),
+            hist_row("SELL", 1000, Some("FILLED")),
+        ];
+        assert_eq!(net_open_position_from_rows(&rows), Decimal::ZERO);
+    }
+
+    #[test]
+    fn net_position_skips_failed_rows() {
+        // A FAILED BUY never filled, so it must not count toward the held qty.
+        let rows = vec![
+            hist_row("BUY", 5, Some("FAILED")),
+            hist_row("BUY", 2, Some("FILLED")),
+        ];
+        assert_eq!(net_open_position_from_rows(&rows), Decimal::new(2, 0));
     }
 
     #[test]

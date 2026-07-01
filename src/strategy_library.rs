@@ -260,6 +260,39 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             fund_deployable: false,
             config: funding_fade_majors(&empty),
         },
+        StrategyTemplate {
+            id: "diversified_book",
+            name: "Diversified Book (Fade + Yield + Shield)",
+            category: "Diversified / risk-managed book",
+            summary: "What it is: NOT one bot but the recommended COMBINATION of three \
+                      validated strategies run together at roughly equal capital — the \
+                      Funding Fade (direction-agnostic), the Funding-Yield cash-and-carry \
+                      (market-neutral), and the Drawdown Shield (risk-managed long). In \
+                      testing these three were essentially UNCORRELATED with each other, so \
+                      combining them produced a much smoother book (Sharpe ≈1, max drawdown \
+                      ~22%) than any of them alone — a better RIDE, from diversification and \
+                      risk management rather than from prediction. How to use it: clicking \
+                      below sets up sleeve 1 of 3 (the Funding Fade). Then create a \
+                      'Funding Yield — cash & carry' bot and a 'Drawdown Shield' bot with \
+                      similar capital for the full book.",
+            honest_caveat: "This is the most honest, SELLABLE product here — but it is NOT a \
+                            market-beater: over a sustained bull run, simply holding still \
+                            out-returns it (book ~+14%/yr vs BTC-hold ~+34% over the test \
+                            window). Its value is a far smoother ride (drawdown ~22% vs \
+                            holding's ~75%) and returns uncorrelated with the market. Equal \
+                            weight is the recommended allocation; don't over-weight the \
+                            cash-and-carry sleeve (its backtested smoothness understates real \
+                            basis risk).",
+            validation: "Validated combination — 3 uncorrelated validated sleeves; equal-weight book Sharpe ≈1, maxDD ~22% (Tier-1 components)",
+            metrics: vec![
+                stat("Sleeves", "Funding Fade + Cash-and-Carry + Drawdown Shield (equal weight)"),
+                stat("Diversification", "the three are ~uncorrelated (|corr| ≤ 0.10)"),
+                stat("Book Sharpe / maxDD", "≈1.0 / ~22% (smoother than any sleeve alone)"),
+                stat("vs. buy & hold", "does NOT beat it; far lower drawdown + uncorrelated"),
+            ],
+            fund_deployable: false,
+            config: funding_fade_majors(&empty),
+        },
     ]
 }
 
@@ -279,6 +312,9 @@ pub fn build_config(id: &str, params: &serde_json::Value) -> Result<IndicatorCon
         "balanced_shield" => Ok(balanced_shield(params)),
         "balanced_growth" => Ok(balanced_growth(params)),
         "funding_fade_majors" => Ok(funding_fade_majors(params)),
+        // The diversified book's "Use" applies its anchor sleeve (the funding fade);
+        // the card copy explains the other two sleeves to deploy alongside it.
+        "diversified_book" => Ok(funding_fade_majors(params)),
         other => Err(format!("strategy template '{other}' is not in the curated library")),
     }
 }

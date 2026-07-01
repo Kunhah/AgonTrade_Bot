@@ -206,3 +206,30 @@ Code added this round:
 ---
 
 _Discipline note: of the four things investigated this round, one was already a real edge (funding), one was redundant (throttle), one was real-but-sub-cost (OFI), and one was sound-but-premature (bandit). Three "no/not-yet" verdicts out of four is the system working — each avoided ship would have cost money or added risk in production for no gain._
+
+---
+
+## 6. Follow-up research (2026-06-28)
+
+### 6.1 New data sources — basis (redundant), macro (no lead-lag)
+- **Spot–perp basis** (`ml_test --ic` now screens `basis`/`basis_z`/`basis_mom`): survives on BTC but *weaker* than funding/OFI, noise on SOL where funding is also noise — a redundant, noisier funding proxy (basis *is* what funding is derived from). Not new alpha.
+- **Cross-market macro** (`--ic --timeframe 1d`; FRED S&P/Nasdaq/VIX/DXY/10Y/2Y in `past_data/macro/`): **no significant next-day predictive edge** (all p>0.05). A suggestive contrarian-to-equities tilt, but the stock–crypto link is *contemporaneous* (both risk assets), not a tradeable lead-lag. Underpowered at daily frequency.
+
+### 6.2 Regime conditioning of the funding fade (`--fregime`) — suggestive, not deployable
+Does the fade's edge depend on the BTC-dominance / ETH-BTC regime? Bucketing fade trades into terciles of ETH/BTC momentum and a BTC-vs-alt-basket dominance proxy: the fade does **better when ETH/BTC is falling** (risk-off / BTC dominance rising — 2d `low` bucket +0.39%/trade) and worse when rising, **monotone at both horizons** — intuitive (crowded positions unwind in risk-off). But **no bucket clears |t|≥2 or the sign-stability bar** (best t≈1.5), the tercile split is underpowered, and it's **dominated by the OFI divergence filter** (t=2.75) we already have. Not worth a regime gate.
+
+### 6.3 The honest multi-sleeve book (`--book`) — diversification is real; equal-weight wins
+Allocate one pool across the three validated strategies — **fade + carry + shield** (BTC+ETH daily):
+
+| | fade | carry | shield | **equal-weight book** |
+|---|---|---|---|---|
+| Sharpe | 0.24* | 13.85† | 0.85 | **0.96** |
+| maxDD | 53% | 1%† | 32% | **22%** |
+
+- **The sleeves are genuinely uncorrelated** (all pairwise \|corr\| ≤ 0.10), and the **equal-weight book is smoother** (Sharpe ~1, DD 22%) than any directional sleeve alone — the "diversify + risk layer" thesis delivering a real, sellable product.
+- **The bandit allocator still does NOT beat equal-weight**, even with three *real* uncorrelated sleeves (softmax tilts into carry for lower DD but doesn't robustly beat equal-weight OOS; Thompson over-explores). **Verdict: ship equal-weight allocation; the bandit stays shelved.**
+- \*The daily fade proxy here is weak (Sharpe 0.24) vs the real hourly+OFI-filter fade (~1) — so the real book is if anything *better* than shown. †Carry's Sharpe/DD are **inflated** (gross of basis mark-to-market risk) — any Sharpe-chaser over-weights it, so **cap carry's weight**.
+- **Honest pitch:** an equal-weight, carry-capped fade+carry+shield book = smoother, uncorrelated crypto exposure (Sharpe ~1, DD ~22% vs BTC-hold's ~75%) — **not a market-beater** (BTC-hold +34% CAGR vs book +14%), but the most sellable *honest* product.
+
+### 6.4 New tooling
+`ml_test --osweep --ofilter --bandit --fregime --book` (+ basis/macro columns in `--ic`); `src/bin/l2_collector.rs` (order-book collector); `live_collector` heartbeat. Data: `past_data/macro/`.

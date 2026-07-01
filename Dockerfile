@@ -101,9 +101,10 @@ COPY migrations ./migrations
 RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=backend-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=backend-target,target=/app/target,sharing=locked \
-    cargo build --release --bin main --bin live_collector \
+    cargo build --release --bin main --bin live_collector --bin l2_collector \
  && cp /app/target/release/main /app/epochalquant \
- && cp /app/target/release/live_collector /app/live_collector
+ && cp /app/target/release/live_collector /app/live_collector \
+ && cp /app/target/release/l2_collector /app/l2_collector
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -135,6 +136,10 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/epochalquant /app/epo
 # Forward OI + liquidation collector (run as a separate compose service that
 # writes into the shared past_data volume; see docker-compose.dokploy.yml).
 COPY --from=builder --chown=epochalquant:epochalquant /app/live_collector /app/live_collector
+
+# L2 order-book + trade collector (maker-side research dataset; separate compose
+# service, same shared volume; self-bounding via gzip + distill-then-expire).
+COPY --from=builder --chown=epochalquant:epochalquant /app/l2_collector /app/l2_collector
 
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations

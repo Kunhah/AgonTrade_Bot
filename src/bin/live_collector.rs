@@ -247,26 +247,52 @@ async fn run_liquidation_stream(symbols: &HashSet<String>, data_dir: &str) -> Re
         .await
         .context("liquidation ws subscribe failed")?;
     println!("liquidation ws connected + subscribed ({} symbols watched)", symbols.len());
-    while let Some(msg) = read.next().await {
-        match msg.context("ws read error")? {
-            Message::Text(text) => {
-                if let Some((sym, line)) = parse_force_order(&text, symbols) {
-                    if let Err(e) = append_line(&liq_path(data_dir, &sym), &line) {
-                        eprintln!("liq append failed for {sym}: {e:#}");
+
+    // Heartbeat so an operator can tell "working" from "silently broken" from the
+    // logs — the exact ambiguity that left this writing header-only with no clue
+    // why. Every 60s: how many all-market force-orders the stream delivered, and
+    // how many matched our watched symbols. ZERO received = the stream is being
+    // blocked/throttled upstream (e.g. some sandboxes drop this high-rate stream
+    // while a plain connect still succeeds) — NOT a parsing problem.
+    let (mut received, mut written) = (0u64, 0u64);
+    let mut hb = tokio::time::interval(Duration::from_secs(60));
+    hb.tick().await; // drop the immediate first tick
+    loop {
+        tokio::select! {
+            _ = hb.tick() => {
+                println!(
+                    "liq heartbeat: {received} all-market force-orders seen, {written} written for watched symbols (last 60s)"
+                );
+                if received == 0 {
+                    eprintln!(
+                        "liq WARNING: connected but received ZERO force-order frames in 60s — \
+                         the stream is being blocked/throttled on this network, not a code fault"
+                    );
+                }
+                received = 0;
+                written = 0;
+            }
+            msg = read.next() => {
+                let Some(msg) = msg else { return Ok(()) };
+                match msg.context("ws read error")? {
+                    Message::Text(text) => {
+                        received += 1;
+                        if let Some((sym, line)) = parse_force_order(&text, symbols) {
+                            written += 1;
+                            if let Err(e) = append_line(&liq_path(data_dir, &sym), &line) {
+                                eprintln!("liq append failed for {sym}: {e:#}");
+                            }
+                        }
                     }
+                    Message::Ping(payload) => {
+                        write.send(Message::Pong(payload)).await.context("ws pong failed")?;
+                    }
+                    Message::Close(_) => return Ok(()),
+                    _ => {}
                 }
             }
-            Message::Ping(payload) => {
-                write
-                    .send(Message::Pong(payload))
-                    .await
-                    .context("ws pong failed")?;
-            }
-            Message::Close(_) => return Ok(()),
-            _ => {}
         }
     }
-    Ok(())
 }
 
 /// Parse a Binance `forceOrder` message; return `(symbol, csv_line)` if it's for

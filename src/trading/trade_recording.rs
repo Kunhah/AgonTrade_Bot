@@ -91,6 +91,29 @@ async fn load_open_cost_basis_lots(
     build_open_cost_basis_lots(rows).map_err(|e| anyhow!(e))
 }
 
+/// Net open base-asset quantity the bot currently holds, derived from its
+/// recorded fills (Σ BUY − Σ SELL, clamped at zero). Reads the same
+/// `trading_history` rows as the cost-basis loader. Used by the spot
+/// signal-execution gate in the engine so a long-only bot only ever *closes*
+/// what it holds instead of placing an endless one-sided stream of market
+/// SELLs (which is how a downtrending sim bot filled its history with phantom
+/// sells at $0 realized PnL).
+pub async fn net_open_position_quantity(
+    cassandra: &CassandraClient,
+    bot_id: Uuid,
+) -> Result<Decimal> {
+    let query = r#"
+        SELECT order_type, quantity, total_amount, execution_fee_cost, network_cost, status
+        FROM trading_history
+        WHERE bot_id = ? LIMIT ?
+    "#;
+    let rows: Vec<HistoricalTradeCostRow> = cassandra
+        .execute_typed(query, (bot_id, 5000_i32), Consistency::Quorum)
+        .await
+        .map_err(|e| anyhow!("load net open position: {e}"))?;
+    Ok(crate::api::trading::net_open_position_from_rows(&rows))
+}
+
 /// Record a confirmed bot fill: insert it into `trading_history`, increment
 /// `bot_performance_counters`, and (on sells) roll up realized PnL into
 /// `bot_performance_metrics`. Mirrors the manual `buy_order`/`sell_order`
