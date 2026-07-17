@@ -779,6 +779,15 @@ fn build_brokers() -> Vec<BrokerInfo> {
                         "passphrase".to_string(),
                     ],
                 ),
+                BrokerType::BloFin => (
+                    "BloFin (USDT-M perps)".to_string(),
+                    "blofin".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
                 BrokerType::GmxV2 => (
                     "GMX V2 (on-chain perps)".to_string(),
                     "gmx_v2".to_string(),

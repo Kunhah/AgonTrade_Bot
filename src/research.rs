@@ -19,6 +19,7 @@ use crate::brokers::traits::{BrokerType, ContractType};
 use crate::models::{IndicatorConfig, MlConfig, PositionSizingMode, TradingBot};
 use crate::trading::strategies::{EnhancedTradingStrategy, IndicatorParams};
 
+pub mod gbrt;
 pub mod ic;
 
 #[derive(Debug, Clone)]
@@ -100,6 +101,27 @@ pub struct BacktestReport {
     pub liquidations: u32,
     /// Effective bars-per-year used for Sharpe annualization (informational).
     pub bars_per_year: f64,
+    // ── Derived risk/quality metrics (institutional report set). All are
+    // Option so an engine path that cannot compute one honestly reports
+    // `null` instead of a fabricated number. ──
+    /// Compound annual growth rate implied by this window. `None` when the
+    /// window is shorter than ~1 month — annualizing a days-long result is an
+    /// extrapolation, not a measurement.
+    pub cagr_pct: Option<f64>,
+    /// CAGR ÷ max drawdown (both as fractions): return earned per unit of
+    /// worst-case pain. `None` when CAGR is unavailable or the run never drew
+    /// down (ratio undefined).
+    pub calmar_ratio: Option<f64>,
+    /// Annualized Sortino ratio (mean bar return / downside deviation).
+    /// `None` when no equity curve is available or no bar ever lost money.
+    pub sortino_ratio: Option<f64>,
+    /// Gross profit ÷ gross loss across closed trades. `None` when the engine
+    /// path doesn't track per-trade realized P&L or there were no losers.
+    pub profit_factor: Option<f64>,
+    /// Mean net realized P&L per CLOSED trade (quote currency). Buys are not
+    /// closures, so the denominator is winning + losing trades, not
+    /// total_trades. `None` when no trade was closed.
+    pub expectancy: Option<f64>,
     /// Per-bar portfolio value (cash + mark-to-market of open lots). Same
     /// length as the input klines. Used by portfolio_backtest to combine
     /// multiple bots into a single equity curve.
@@ -126,7 +148,7 @@ pub struct MonteCarloConfig {
     pub days_per_step: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MonteCarloReport {
     pub symbol: String,
     pub timeframe: String,
@@ -153,6 +175,12 @@ pub struct MonteCarloReport {
     /// Historical buy-and-hold return % over the calibration window — the hold
     /// reference for this projection.
     pub buy_hold_return_pct: f64,
+    // ── Tail risk across simulated paths (positive loss fractions of the
+    // initial balance; 0.20 = a 20% loss). `None` when not computable. ──
+    pub var_95: Option<f64>,
+    pub var_99: Option<f64>,
+    pub cvar_95: Option<f64>,
+    pub cvar_99: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +415,11 @@ pub struct HistoricalMlConfig {
     pub activation: Option<String>,
     pub walk_forward_folds: Option<usize>,
     pub feature_importance: Option<bool>,
+    /// Unified-data-layer specs backing `ext:<column>` feature keys. Must
+    /// mirror `models::MlConfig.feature_specs` — a saved ext-ML bot's config
+    /// round-trips through this struct on the backtest path, and dropping
+    /// the specs here would fail ext validation downstream.
+    pub feature_specs: Option<Vec<crate::data::FeatureSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +650,7 @@ impl Default for HistoricalMlConfig {
             activation: Some("relu".to_string()),
             walk_forward_folds: Some(4),
             feature_importance: Some(true),
+            feature_specs: None,
         }
     }
 }
@@ -1073,6 +1107,9 @@ pub fn run_backtest_on_klines(
     let buy_hold_return_pct = buy_hold_return_pct_for_klines(klines);
     let buy_hold_final_balance = config.initial_balance * (1.0 + buy_hold_return_pct / 100.0);
     let alpha_vs_hold_pct = return_pct - buy_hold_return_pct;
+    let bars_per_year = bars_per_year_for_timeframe(timeframe);
+    let cagr_pct =
+        cagr_pct_for_window(config.initial_balance, final_balance, klines.len(), bars_per_year);
 
     Ok(BacktestReport {
         symbol: symbol.to_string(),
@@ -1097,7 +1134,15 @@ pub fn run_backtest_on_klines(
         stop_loss_hits: 0,
         take_profit_hits: 0,
         liquidations: 0,
-        bars_per_year: bars_per_year_for_timeframe(timeframe),
+        bars_per_year,
+        // The MA-crossover engine returns aggregates only — no equity curve or
+        // per-trade P&L — so Sortino / profit factor / expectancy would be
+        // guesses. CAGR/Calmar only need balances + window length.
+        cagr_pct,
+        calmar_ratio: calmar_ratio_from(cagr_pct, max_drawdown),
+        sortino_ratio: None,
+        profit_factor: None,
+        expectancy: None,
         equity_curve: Vec::new(),
     })
 }
@@ -1565,6 +1610,8 @@ pub fn run_monte_carlo_on_klines(
         .ok_or_else(|| anyhow!("Monte Carlo simulation failed due to invalid inputs"))?;
     let sorted_finals = sorted_values(&finals);
     let histogram = histogram(&sorted_finals, 10);
+    let (var_95, cvar_95) = var_cvar_on_finals(&finals, config.initial_balance, 0.95);
+    let (var_99, cvar_99) = var_cvar_on_finals(&finals, config.initial_balance, 0.99);
 
     Ok(MonteCarloReport {
         symbol: symbol.to_string(),
@@ -1590,6 +1637,10 @@ pub fn run_monte_carlo_on_klines(
         sharpe_ratio,
         outcome_histogram: histogram,
         buy_hold_return_pct,
+        var_95,
+        var_99,
+        cvar_95,
+        cvar_99,
     })
 }
 
@@ -2087,7 +2138,7 @@ fn timeframe_to_millis(timeframe: &str) -> i64 {
     multiplier.saturating_mul(unit_millis)
 }
 
-fn limit_klines(mut klines: Vec<Kline>, max_candles: Option<usize>) -> Vec<Kline> {
+pub fn limit_klines(mut klines: Vec<Kline>, max_candles: Option<usize>) -> Vec<Kline> {
     if let Some(limit) = max_candles {
         if klines.len() > limit {
             let split_at = klines.len() - limit;
@@ -2302,7 +2353,27 @@ fn run_strategy_backtest_on_klines_inner(
     }
 
     let mut strategy = EnhancedTradingStrategy::with_params(bot_indicator_params(bot));
+    // ext:-keyed models replay against the same disk-resolved columns they
+    // trained on, keyed by bar open_time. Built once here, applied per bar in
+    // the loop below. Strict: a model that needs external data the run can't
+    // resolve is an honest error, not a silently-degraded backtest.
+    let mut ext_features: Option<crate::trading::ml::ExtFeatures> = None;
     if let Some(model) = ml_model {
+        if model.has_ext_keys() {
+            let ml_config = bot
+                .indicator_config
+                .as_ref()
+                .and_then(|c| c.ml_config.clone())
+                .ok_or_else(|| anyhow!("ext-keyed ML model without ml_config"))?;
+            let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+            let closes: Vec<f64> = klines
+                .iter()
+                .map(|k| k.close.to_f64().unwrap_or(0.0))
+                .collect();
+            ext_features = Some(crate::trading::ml::build_ext_features_for_times(
+                bot, &ml_config, &times, &closes,
+            )?);
+        }
         strategy.set_ml_model(model);
     }
     // Bound the strategy's price-history window to match the legacy CLI's
@@ -2518,6 +2589,12 @@ fn run_strategy_backtest_on_klines_inner(
     let mut total_trades = 0_u32;
     let mut winning_trades = 0_u32;
     let mut losing_trades = 0_u32;
+    // Per-trade realized P&L split into gross win/loss sums, feeding
+    // profit_factor and expectancy. Leverage liquidations contribute the whole
+    // lost cost basis to gross_loss (the position is wiped, cash never comes
+    // back), so levered runs can't flatter their profit factor.
+    let mut gross_profit = 0.0_f64;
+    let mut gross_loss = 0.0_f64;
     let mut peak = initial_balance;
     let mut max_drawdown = 0.0_f64;
     let mut portfolio_values = Vec::with_capacity(klines.len());
@@ -2554,6 +2631,8 @@ fn run_strategy_backtest_on_klines_inner(
                             total_trades: &mut u32,
                             winning_trades: &mut u32,
                             losing_trades: &mut u32,
+                            gross_profit: &mut f64,
+                            gross_loss: &mut f64,
                             current_price: f64,
                             is_take_profit: bool|
      -> () {
@@ -2571,8 +2650,10 @@ fn run_strategy_backtest_on_klines_inner(
         *total_trades = total_trades.saturating_add(1);
         if real > 0.0 {
             *winning_trades = winning_trades.saturating_add(1);
+            *gross_profit += real;
         } else {
             *losing_trades = losing_trades.saturating_add(1);
+            *gross_loss += -real;
         }
         let _ = is_take_profit;
     };
@@ -2598,6 +2679,9 @@ fn run_strategy_backtest_on_klines_inner(
             let total_basis = lots.iter().map(|l| l.amount * l.price).sum::<f64>();
             let avg_entry = if total_amt > 0.0 { total_basis / total_amt } else { 0.0 };
             if avg_entry > 0.0 && is_liquidated(leverage, avg_entry, bar_low) {
+                // The whole cost basis is lost — no cash returns from a
+                // liquidation, so the realized loss is what was paid in.
+                gross_loss += total_basis;
                 lots.clear();
                 last_lot = None;
                 total_trades = total_trades.saturating_add(1);
@@ -2653,7 +2737,7 @@ fn run_strategy_backtest_on_klines_inner(
                     &mut realized_pnl,
                     &mut total_trades,
                     &mut winning_trades,
-                    &mut losing_trades,
+                    &mut losing_trades, &mut gross_profit, &mut gross_loss,
                     price,
                     tp_last_hit,
                 );
@@ -2675,8 +2759,10 @@ fn run_strategy_backtest_on_klines_inner(
                     total_trades = total_trades.saturating_add(1);
                     if real > 0.0 {
                         winning_trades = winning_trades.saturating_add(1);
+                        gross_profit += real;
                     } else {
                         losing_trades = losing_trades.saturating_add(1);
+                        gross_loss += -real;
                     }
                     if sl_partial_hit {
                         stop_loss_hits = stop_loss_hits.saturating_add(1);
@@ -2705,7 +2791,7 @@ fn run_strategy_backtest_on_klines_inner(
                         &mut realized_pnl,
                         &mut total_trades,
                         &mut winning_trades,
-                        &mut losing_trades,
+                        &mut losing_trades, &mut gross_profit, &mut gross_loss,
                         price,
                         false,
                     );
@@ -2719,7 +2805,7 @@ fn run_strategy_backtest_on_klines_inner(
                         &mut realized_pnl,
                         &mut total_trades,
                         &mut winning_trades,
-                        &mut losing_trades,
+                        &mut losing_trades, &mut gross_profit, &mut gross_loss,
                         price,
                         true,
                     );
@@ -2745,7 +2831,7 @@ fn run_strategy_backtest_on_klines_inner(
                 &mut realized_pnl,
                 &mut total_trades,
                 &mut winning_trades,
-                &mut losing_trades,
+                &mut losing_trades, &mut gross_profit, &mut gross_loss,
                 price,
                 false,
             );
@@ -2765,6 +2851,12 @@ fn run_strategy_backtest_on_klines_inner(
             // because analyze() no longer calls add_price_data itself.
             let mut calc = std::mem::take(&mut strategy.calculator);
             calc.add_price_data(candle.open, current_price, volume, high, low);
+            // Same-bar external columns for ext:-keyed ML models (None when
+            // the bar has no defined ext values → ML term silent, fail-closed
+            // — identical to how training dropped that row).
+            if let Some(ext) = ext_features.as_ref() {
+                strategy.set_ext_values(ext.values_at(candle.open_time));
+            }
             let s = strategy.analyze(bot, &mut calc, candle.open, current_price, volume, high, low);
             strategy.calculator = calc;
             Some(s)
@@ -2943,8 +3035,10 @@ fn run_strategy_backtest_on_klines_inner(
                         }
                         if real > 0.0 {
                             winning_trades = winning_trades.saturating_add(1);
+                            gross_profit += real;
                         } else {
                             losing_trades = losing_trades.saturating_add(1);
+                            gross_loss += -real;
                         }
                         if lots.is_empty() {
                             last_lot = None;
@@ -3004,7 +3098,7 @@ fn run_strategy_backtest_on_klines_inner(
                             &mut realized_pnl,
                             &mut total_trades,
                             &mut winning_trades,
-                            &mut losing_trades,
+                            &mut losing_trades, &mut gross_profit, &mut gross_loss,
                             price,
                             false,
                         );
@@ -3055,6 +3149,21 @@ fn run_strategy_backtest_on_klines_inner(
     let buy_hold_final_balance = initial_balance * (1.0 + buy_hold_return_pct / 100.0);
     let alpha_vs_hold_pct = return_pct - buy_hold_return_pct;
 
+    let closed_trades = winning_trades.saturating_add(losing_trades);
+    let profit_factor = if gross_loss > 0.0 {
+        Some(gross_profit / gross_loss)
+    } else {
+        None
+    };
+    let expectancy = if closed_trades > 0 {
+        Some((gross_profit - gross_loss) / closed_trades as f64)
+    } else {
+        None
+    };
+    let cagr_pct = cagr_pct_for_window(initial_balance, final_balance, klines.len(), bars_per_year);
+    let calmar_ratio = calmar_ratio_from(cagr_pct, max_drawdown);
+    let sortino_ratio = sortino_from_portfolio_values(&portfolio_values, bars_per_year);
+
     Ok(BacktestReport {
         symbol: symbol.to_string(),
         timeframe: timeframe.to_string(),
@@ -3079,6 +3188,11 @@ fn run_strategy_backtest_on_klines_inner(
         take_profit_hits,
         liquidations,
         bars_per_year,
+        cagr_pct,
+        calmar_ratio,
+        sortino_ratio,
+        profit_factor,
+        expectancy,
         equity_curve: portfolio_values,
     })
 }
@@ -3160,6 +3274,68 @@ fn sharpe_from_portfolio_values(values: &[f64], bars_per_year: f64) -> Option<f6
         Some((mean / std) * bars_per_year.max(1.0).sqrt())
     } else {
         None
+    }
+}
+
+/// Annualized Sortino from an equity curve: mean per-bar return over the
+/// downside deviation (root-mean-square of negative returns, full-sample
+/// denominator), scaled by √bars_per_year. `None` when the curve is too short
+/// or no bar ever lost money (downside deviation of zero says "undefined",
+/// not "infinitely good").
+pub fn sortino_from_portfolio_values(values: &[f64], bars_per_year: f64) -> Option<f64> {
+    if values.len() < 3 {
+        return None;
+    }
+    let mut returns = Vec::with_capacity(values.len() - 1);
+    for i in 1..values.len() {
+        let prev = values[i - 1];
+        if prev > 0.0 {
+            returns.push(values[i] / prev - 1.0);
+        }
+    }
+    if returns.len() < 2 {
+        return None;
+    }
+    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+    let downside_sq = returns
+        .iter()
+        .map(|r| r.min(0.0).powi(2))
+        .sum::<f64>()
+        / returns.len() as f64;
+    let downside_dev = downside_sq.sqrt();
+    if downside_dev > 0.0 {
+        Some((mean / downside_dev) * bars_per_year.max(1.0).sqrt())
+    } else {
+        None
+    }
+}
+
+/// CAGR (%) implied by initial→final balance over `candles` bars of the given
+/// timeframe. `None` when the window is under ~1 month of data: annualizing a
+/// days-long backtest multiplies noise into a headline number, so we decline
+/// to report one rather than mislead.
+pub fn cagr_pct_for_window(
+    initial_balance: f64,
+    final_balance: f64,
+    candles: usize,
+    bars_per_year: f64,
+) -> Option<f64> {
+    if initial_balance <= 0.0 || final_balance < 0.0 || bars_per_year <= 0.0 {
+        return None;
+    }
+    let years = candles as f64 / bars_per_year;
+    if years < 1.0 / 12.0 {
+        return None;
+    }
+    Some(((final_balance / initial_balance).powf(1.0 / years) - 1.0) * 100.0)
+}
+
+/// Calmar ratio: CAGR over max drawdown, both as fractions. `None` when CAGR
+/// is unavailable or the run never drew down.
+pub fn calmar_ratio_from(cagr_pct: Option<f64>, max_drawdown: f64) -> Option<f64> {
+    match cagr_pct {
+        Some(c) if max_drawdown > 0.0 => Some((c / 100.0) / max_drawdown),
+        _ => None,
     }
 }
 
@@ -3368,6 +3544,8 @@ impl HistoricalIndicatorConfig {
             // `HistoricalIndicatorConfig`, so it isn't carried by this
             // research → persisted-model conversion.
             regime_filter: None,
+            // Live-only protective exit; not part of backtest config.
+            protective_exit: None,
             // Vol-target params live on the live bot's `IndicatorConfig`. The
             // historical/research config never exposes them, so we leave them
             // unset here — backtests run from `HistoricalIndicatorConfig` fall
@@ -3380,6 +3558,12 @@ impl HistoricalIndicatorConfig {
             // Funding-fade strategy is a live-bot concern the research config
             // doesn't expose (same rationale as regime_filter).
             funding_fade_config: None,
+            // Market-making is a live resting-order strategy the research
+            // backtest doesn't model (same rationale as funding_fade_config).
+            market_making_config: None,
+            // Donchian breakout is a live bot_type; the research backtest builds
+            // signal configs, not bot_type configs (same rationale as above).
+            donchian_config: None,
             // Carry the slow-trend drawdown gate through so a Drawdown-Shield
             // backtest actually honors it (the live engine + research.rs backtest
             // both read IndicatorConfig::trend_filter_ma_bars). Without this the
@@ -3394,12 +3578,15 @@ impl HistoricalIndicatorConfig {
             // IndicatorConfig blob directly — see `notional_usd` above).
             order_notional_usd: None,
             risk_distribution: None,
+            // External data requirements are a live-bot declaration; research
+            // runs resolve FeatureSpecs directly from the run parameters.
+            data_requirements: None,
         })
     }
 }
 
 impl HistoricalMlConfig {
-    fn to_model(&self) -> Result<MlConfig> {
+    pub(crate) fn to_model(&self) -> Result<MlConfig> {
         Ok(MlConfig {
             enabled: self.enabled,
             target: None,
@@ -3422,6 +3609,7 @@ impl HistoricalMlConfig {
             activation: self.activation.clone(),
             walk_forward_folds: self.walk_forward_folds,
             feature_importance: self.feature_importance,
+            feature_specs: self.feature_specs.clone(),
         })
     }
 }
@@ -4130,6 +4318,60 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cagr_doubles_in_one_year_of_daily_bars() {
+        // 365 daily bars = exactly one year; 10k → 20k must be +100% CAGR.
+        let cagr = cagr_pct_for_window(10_000.0, 20_000.0, 365, 365.0).unwrap();
+        assert!((cagr - 100.0).abs() < 1e-9);
+        // Two years of doubling compounds to ~41.42%/yr.
+        let cagr2 = cagr_pct_for_window(10_000.0, 20_000.0, 730, 365.0).unwrap();
+        assert!((cagr2 - (2f64.sqrt() - 1.0) * 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cagr_declines_to_annualize_windows_under_a_month() {
+        // 10 daily bars (~1/36 of a year): annualizing would be extrapolation.
+        assert!(cagr_pct_for_window(10_000.0, 11_000.0, 10, 365.0).is_none());
+        // Degenerate inputs.
+        assert!(cagr_pct_for_window(0.0, 11_000.0, 365, 365.0).is_none());
+        assert!(cagr_pct_for_window(10_000.0, 11_000.0, 365, 0.0).is_none());
+    }
+
+    #[test]
+    fn calmar_is_cagr_over_drawdown_and_undefined_without_drawdown() {
+        // 20% CAGR with a 10% max drawdown → Calmar 2.0.
+        let calmar = calmar_ratio_from(Some(20.0), 0.10).unwrap();
+        assert!((calmar - 2.0).abs() < 1e-9);
+        assert!(calmar_ratio_from(Some(20.0), 0.0).is_none());
+        assert!(calmar_ratio_from(None, 0.10).is_none());
+    }
+
+    #[test]
+    fn sortino_none_without_downside_positive_with_losses_and_gains() {
+        // Strictly rising curve: no losing bar, denominator zero → None.
+        let up: Vec<f64> = (0..50).map(|i| 10_000.0 + 100.0 * i as f64).collect();
+        assert!(sortino_from_portfolio_values(&up, 365.0).is_none());
+        // Net-positive but with losing bars: finite positive Sortino.
+        let mut mixed = vec![10_000.0];
+        for i in 1..200 {
+            let last = *mixed.last().unwrap();
+            // +1% two bars out of three, −0.5% the third.
+            let step = if i % 3 == 0 { -0.005 } else { 0.01 };
+            mixed.push(last * (1.0 + step));
+        }
+        let sortino = sortino_from_portfolio_values(&mixed, 365.0).unwrap();
+        assert!(sortino > 0.0, "expected positive Sortino, got {sortino}");
+        // And the mirror-image losing curve scores negative.
+        let mut losing = vec![10_000.0];
+        for i in 1..200 {
+            let last = *losing.last().unwrap();
+            let step = if i % 3 == 0 { 0.005 } else { -0.01 };
+            losing.push(last * (1.0 + step));
+        }
+        let s_neg = sortino_from_portfolio_values(&losing, 365.0).unwrap();
+        assert!(s_neg < 0.0, "expected negative Sortino, got {s_neg}");
+    }
 
     #[test]
     fn unleveraged_position_equity_matches_units_times_price() {

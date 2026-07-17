@@ -110,7 +110,11 @@ pub fn classify(features: &RegimeFeatures, thr: &RegimeThresholds) -> Regime {
 /// Compute the three regime features over a contiguous window of klines.
 /// Returns None if there isn't enough data for a stable ADX (we require
 /// at least 2× period + a few bars).
-pub fn compute_features(window: &[Kline], adx_period: usize) -> Option<RegimeFeatures> {
+pub fn compute_features(
+    window: &[Kline],
+    adx_period: usize,
+    bars_per_year: f64,
+) -> Option<RegimeFeatures> {
     if window.len() < adx_period * 2 + 4 {
         return None;
     }
@@ -141,8 +145,12 @@ pub fn compute_features(window: &[Kline], adx_period: usize) -> Option<RegimeFea
         .sum::<f64>()
         / log_returns.len() as f64;
     let per_bar_vol = var.sqrt();
-    // Annualize assuming 1h candles: 24 × 365 = 8760.
-    let realized_vol_annual = per_bar_vol * (8760.0_f64).sqrt();
+    // Annualize with the stream's ACTUAL bars-per-year, not a hardcoded 8760
+    // (1h). On 4h that overstated vol √4×; on 5m it understated ~7×, so the
+    // annualized-vol thresholds (vol_high, etc.) misclassified every non-1h
+    // stream. `bars_per_year` comes from `vol_targeting::bars_per_year(tf)`.
+    let bpy = if bars_per_year > 0.0 { bars_per_year } else { 8760.0 };
+    let realized_vol_annual = per_bar_vol * bpy.sqrt();
 
     Some(RegimeFeatures { adx, price_change_pct, realized_vol_annual })
 }
@@ -233,6 +241,7 @@ pub fn classify_history(
     step: usize,
     adx_period: usize,
     thresholds: &RegimeThresholds,
+    bars_per_year: f64,
 ) -> Vec<RegimePoint> {
     let mut out = Vec::new();
     if klines.len() < window {
@@ -241,7 +250,7 @@ pub fn classify_history(
     let mut i = window;
     while i <= klines.len() {
         let slice = &klines[i - window..i];
-        if let Some(features) = compute_features(slice, adx_period) {
+        if let Some(features) = compute_features(slice, adx_period, bars_per_year) {
             let regime = classify(&features, thresholds);
             out.push(RegimePoint {
                 view_time_ms: klines[i - 1].close_time,
@@ -692,8 +701,9 @@ pub fn classify_current(
     window: &[Kline],
     adx_period: usize,
     thresholds: &RegimeThresholds,
+    bars_per_year: f64,
 ) -> Option<Regime> {
-    let features = compute_features(window, adx_period)?;
+    let features = compute_features(window, adx_period, bars_per_year)?;
     Some(classify(&features, thresholds))
 }
 
@@ -725,10 +735,14 @@ pub fn run_regime_filtered_backtest_from_config(
 
     let thresholds = filter.thresholds();
     let window = filter.classification_window_bars as usize;
-    let step = 24usize; // one classification per day; the daily resolution
-                       // matches the hysteresis-in-days framing.
+    // Reclassify once per day and annualize vol — both derived from the config's
+    // ACTUAL timeframe, not a hardcoded 1h (step=24, √8760). On 4h, step was
+    // reclassifying every 4 days (so hysteresis_days meant 4× as long) and vol
+    // was 2× overstated.
+    let bars_per_year = crate::trading::vol_targeting::bars_per_year(&config.timeframe);
+    let step = (bars_per_day_for_timeframe(&config.timeframe) as usize).max(1);
     let adx_period = 14usize;
-    let raw = classify_history(klines, window, step, adx_period, &thresholds);
+    let raw = classify_history(klines, window, step, adx_period, &thresholds, bars_per_year);
     let stable = apply_hysteresis(&raw, filter.hysteresis_days as usize);
     let segments = build_meta_segments(klines, &stable);
     if segments.is_empty() {
@@ -771,6 +785,12 @@ pub fn run_regime_filtered_backtest_from_config(
     let buy_hold_return_pct = crate::research::buy_hold_return_pct_for_klines(klines);
     let buy_hold_final_balance = meta.initial_balance * (1.0 + buy_hold_return_pct / 100.0);
     let alpha_vs_hold_pct = meta.return_pct - buy_hold_return_pct;
+    let cagr_pct = crate::research::cagr_pct_for_window(
+        meta.initial_balance,
+        meta.final_balance,
+        klines.len(),
+        8760.0,
+    );
     Ok(crate::research::BacktestReport {
         symbol: meta.symbol,
         timeframe: meta.timeframe,
@@ -795,6 +815,13 @@ pub fn run_regime_filtered_backtest_from_config(
         take_profit_hits: 0,
         liquidations: 0,
         bars_per_year: 8760.0,
+        cagr_pct,
+        calmar_ratio: crate::research::calmar_ratio_from(cagr_pct, meta.max_drawdown),
+        sortino_ratio: crate::research::sortino_from_portfolio_values(&meta.equity_curve, 8760.0),
+        // The meta-backtest aggregates sub-runs without per-trade P&L, so
+        // profit factor / expectancy would be fabrications here.
+        profit_factor: None,
+        expectancy: None,
         equity_curve: meta.equity_curve,
     })
 }
@@ -825,7 +852,7 @@ mod tests {
                 k(i as i64 * 3_600_000, p, p + 1.0, p - 0.2, p + 1.0)
             })
             .collect();
-        let features = compute_features(&bars, 14).expect("features");
+        let features = compute_features(&bars, 14, 8760.0).expect("features");
         assert!(features.price_change_pct > 50.0);
         assert!(features.adx > 20.0, "adx={}", features.adx);
         let regime = classify(&features, &RegimeThresholds::default());
@@ -841,7 +868,7 @@ mod tests {
                 k(i as i64 * 3_600_000, p, p + 0.05, p - 0.05, p + 0.05)
             })
             .collect();
-        let features = compute_features(&bars, 14).expect("features");
+        let features = compute_features(&bars, 14, 8760.0).expect("features");
         let regime = classify(&features, &RegimeThresholds::default());
         // Either chop regime is acceptable here; we mostly care that we
         // didn't misclassify as trending.

@@ -1,6 +1,7 @@
 pub mod strategies;
 pub mod indicators;
 pub mod engine;
+pub mod data_service;
 pub mod market_data;
 pub mod bot_distributor;
 pub mod execution;
@@ -8,6 +9,9 @@ pub mod decision_log;
 pub mod order_errors;
 pub mod trade_recording;
 pub mod grid;
+pub mod market_making;
+pub mod donchian;
+pub mod protective_exit;
 pub mod funding_yield;
 pub mod funding_fade;
 pub mod ml;

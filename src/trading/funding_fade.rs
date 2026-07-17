@@ -34,14 +34,22 @@ pub const TAKER_RT: f64 = 0.0010;
 
 /// Default trailing window (in funding settlement events) for the z-score. 30
 /// settlements ≈ 10 days at Binance's 8h funding cadence — the validated value.
+/// NOTE: settlement-count-based, deliberately NOT `data::spec::DEFAULT_Z_WINDOW`
+/// (which is bar-based, used for flow/OFI series).
 pub const DEFAULT_Z_WINDOW: usize = 30;
 /// Default cumulative-pressure window passed to `align_funding` (unused by the
 /// fade decision but part of the shared feature call).
-pub const DEFAULT_CUM_WINDOW: usize = 8;
+pub const DEFAULT_CUM_WINDOW: usize = crate::data::spec::DEFAULT_CUM_WINDOW;
 /// Default conviction gate: trade only the top 50% of |z| (0.50 quantile).
 pub const DEFAULT_GATE_QUANTILE: f64 = 0.50;
 /// Default non-overlapping hold, in hours.
 pub const DEFAULT_HOLD_HOURS: u32 = 24;
+/// Cumulative-funding window (in settlements) for the PERSISTENCE filter — ~7d at
+/// Binance's 8h cadence (the validated `--fpersist`/`--fstack` value).
+pub const DEFAULT_PERSIST_CUM_WINDOW: usize = 21;
+/// Default persistence gate: skip when crowded-direction cumulative funding is in
+/// the top 25% of its historical magnitude (0.75 quantile).
+pub const DEFAULT_PERSIST_QUANTILE: f64 = 0.75;
 
 /// User-facing configuration for a funding-fade bot. Rides on the
 /// `indicator_config` JSON column (like `GridConfig`/`CashCarryConfig`) so it
@@ -80,6 +88,16 @@ pub struct FundingFadeConfig {
     /// require confirmation to enter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ofi_divergence_filter: Option<bool>,
+    /// Funding PERSISTENCE filter (research `ml_test --fstack`/`--fpersist`): when
+    /// `true`, skip the fade when the trailing ~7-day CUMULATIVE funding is still
+    /// piled up in the crowded direction beyond its typical magnitude — i.e.
+    /// structural, sustained crowding (a trend) rather than a fresh transient
+    /// spike (which reverts). Stacks with the OFI divergence filter: lifts the
+    /// per-trade edge and the worst-year return further, at the cost of fewer
+    /// trades. `None`/`false` → off. Needs the live cumulative funding + its
+    /// historical gate; when unavailable it FAILS OPEN (does not block the fade).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_filter: Option<bool>,
 }
 
 impl FundingFadeConfig {
@@ -104,6 +122,10 @@ impl FundingFadeConfig {
     /// Whether the order-flow divergence filter is enabled (default off).
     pub fn ofi_divergence_filter(&self) -> bool {
         self.ofi_divergence_filter.unwrap_or(false)
+    }
+    /// Whether the funding persistence filter is enabled (default off).
+    pub fn persistence_filter(&self) -> bool {
+        self.persistence_filter.unwrap_or(false)
     }
     /// Equal-weight notional per sleeve, in quote units (f64 for the paper
     /// ledger). Empty pool → 0.
@@ -135,6 +157,10 @@ pub struct FundingFadeState {
     /// historical |z| distribution.
     #[serde(default)]
     pub gate: HashMap<String, f64>,
+    /// Per-symbol PERSISTENCE gate (crowded-direction cumulative-funding quantile),
+    /// recomputed alongside `gate`. Empty when the persistence filter is off.
+    #[serde(default)]
+    pub persist_gate: HashMap<String, f64>,
     /// Cumulative realized P&L of the paper ledger, in quote units.
     #[serde(default)]
     pub realized_pnl: f64,
@@ -160,6 +186,13 @@ pub struct SymbolObs {
     /// the divergence filter. `None` when the filter is off or live flow is
     /// unavailable for this symbol.
     pub ofi_z: Option<f64>,
+    /// Current trailing ~7d cumulative funding (from `align_funding`), for the
+    /// persistence filter. `None` when the filter is off / unavailable.
+    pub cum: Option<f64>,
+    /// Persistence gate: the typical magnitude of crowded-direction cumulative
+    /// funding (historical quantile). Sustained crowding beyond it → skip.
+    /// `None` when the filter is off / unavailable.
+    pub persist_gate: Option<f64>,
 }
 
 /// What `decide` intends this tick. `decide` is a pure state-machine: it opens
@@ -242,6 +275,31 @@ pub fn gate_threshold(zscores: &[f64], q: f64) -> f64 {
     quantile_unsorted(&abs)(q)
 }
 
+/// Persistence gate = `q`-quantile of the historical CROWDED-DIRECTION cumulative
+/// funding (`cum · sign(z)`, positive side only). The `decide` filter skips a fade
+/// when the current crowded-direction cumulative exceeds this — sustained crowding
+/// (a trend) rather than a fresh spike. Returns `+inf` with < 100 samples so the
+/// filter is INACTIVE (fails open) until enough history accumulates. `cumulative`
+/// and `zscores` are the paired outputs of `align_funding`.
+pub fn persist_gate_threshold(cumulative: &[f64], zscores: &[f64], q: f64) -> f64 {
+    let crowded: Vec<f64> = cumulative
+        .iter()
+        .zip(zscores.iter())
+        .filter_map(|(c, z)| {
+            if c.is_finite() && z.is_finite() && *z != 0.0 {
+                Some(c * z.signum())
+            } else {
+                None
+            }
+        })
+        .filter(|v| *v > 0.0)
+        .collect();
+    if crowded.len() < 100 {
+        return f64::INFINITY;
+    }
+    quantile_unsorted(&crowded)(q)
+}
+
 /// Advance the 24h non-overlapping state machine for the whole pool. Pure: no
 /// IO, no broker calls, and it does NOT book P&L — it only opens/closes
 /// positions in `state` and returns the intended actions. The caller books the
@@ -263,7 +321,10 @@ pub fn decide(
         if let Some(idx) = state.positions.iter().position(|p| p.symbol == obs.symbol) {
             let expired = now_ms - state.positions[idx].entry_ms >= hold_ms;
             if expired && obs.price > 0.0 {
-                let pos = state.positions.remove(idx);
+                // `positions` is only ever located by symbol (`.position()` /
+                // `.any()`), never by index-order, so an O(1) swap_remove is
+                // correct here and avoids shifting the tail on every close.
+                let pos = state.positions.swap_remove(idx);
                 actions.push(FadeAction::Closed {
                     symbol: pos.symbol,
                     dir: pos.dir,
@@ -292,7 +353,21 @@ pub fn decide(
         } else {
             true
         };
-        if flat && gated && flow_ok && obs.price > 0.0 && sleeve > 0.0 {
+        // Persistence filter: skip when trailing cumulative funding is still piled
+        // up in the crowded direction beyond its typical magnitude (sustained
+        // crowding / trend). Off → always passes. On but data missing → fail-open
+        // (we can't identify sustained crowding, so we don't block).
+        let persist_ok = if cfg.persistence_filter() {
+            match (obs.cum, obs.persist_gate) {
+                (Some(cum), Some(g)) if cum.is_finite() && g.is_finite() => {
+                    cum * obs.z.signum() < g
+                }
+                _ => true,
+            }
+        } else {
+            true
+        };
+        if flat && gated && flow_ok && persist_ok && obs.price > 0.0 && sleeve > 0.0 {
             let dir = -obs.z.signum();
             state.positions.push(FadePosition {
                 symbol: obs.symbol.clone(),
@@ -326,12 +401,13 @@ mod tests {
             hold_hours: None,
             quantity_scale: None,
             ofi_divergence_filter: None,
+            persistence_filter: None,
         }
     }
 
     /// Test helper: a SymbolObs with no live order flow (filter-off default).
     fn obs(symbol: &str, z: f64, gate: f64, price: f64) -> SymbolObs {
-        SymbolObs { symbol: symbol.into(), z, gate, price, ofi_z: None }
+        SymbolObs { symbol: symbol.into(), z, gate, price, ofi_z: None, cum: None, persist_gate: None }
     }
 
     #[test]
@@ -416,6 +492,8 @@ mod tests {
             gate: 1.0,
             price: 100.0,
             ofi_z: Some(-1.5),
+            cum: None,
+            persist_gate: None,
         }];
         let acts = decide(&mut st, &cfg_filtered(), &o, 0);
         assert_eq!(acts.len(), 1);
@@ -433,6 +511,8 @@ mod tests {
             gate: 1.0,
             price: 100.0,
             ofi_z: Some(1.2),
+            cum: None,
+            persist_gate: None,
         }];
         let acts = decide(&mut st, &cfg_filtered(), &o, 0);
         assert!(acts.is_empty());
@@ -449,9 +529,43 @@ mod tests {
             gate: 1.0,
             price: 100.0,
             ofi_z: None,
+            cum: None,
+            persist_gate: None,
         }];
         let acts = decide(&mut st, &cfg_filtered(), &o, 0);
         assert!(acts.is_empty());
+    }
+
+    #[test]
+    fn persistence_filter_skips_sustained_crowding_but_allows_fresh_spike() {
+        // z=+2 (longs crowded → fade SHORT). Persistence gate = 0.01.
+        let mut cfg_p = cfg();
+        cfg_p.persistence_filter = Some(true);
+        // Sustained: cumulative funding piled up in the crowded (+) direction past
+        // the gate → skip (structural trend, the fade gets run over).
+        let mut st = FundingFadeState::default();
+        let o = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: None,
+            cum: Some(0.02),
+            persist_gate: Some(0.01),
+        }];
+        assert!(decide(&mut st, &cfg_p, &o, 0).is_empty());
+        // Fresh transient spike: small/opposite cumulative → below the gate → fade allowed.
+        let mut st2 = FundingFadeState::default();
+        let o2 = vec![SymbolObs {
+            symbol: "BTCUSDT".into(),
+            z: 2.0,
+            gate: 1.0,
+            price: 100.0,
+            ofi_z: None,
+            cum: Some(0.001),
+            persist_gate: Some(0.01),
+        }];
+        assert_eq!(decide(&mut st2, &cfg_p, &o2, 0).len(), 1);
     }
 
     #[test]
@@ -464,6 +578,8 @@ mod tests {
             gate: 1.0,
             price: 100.0,
             ofi_z: Some(1.2),
+            cum: None,
+            persist_gate: None,
         }];
         let acts = decide(&mut st, &cfg(), &o, 0);
         assert_eq!(acts.len(), 1);

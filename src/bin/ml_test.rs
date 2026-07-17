@@ -16,6 +16,8 @@
 //! Research modes (pick one; default = the ML-help backtest comparison):
 //!   --ic            per-feature walk-forward Information Coefficient screen
 //!   --permtest      --ic + circular-shift permutation p-value (noise floor)
+//!   --xgb           gradient-boosted-tree OOS signal search across 36 coins
+//!                   (nonlinear model; real vs shuffled IC + feature importance)
 //!   --study         can the net learn direction / volatility / variance?
 //!   --volsize       vol-forecast position-sizing overlay comparison
 //!   --wf            rolling walk-forward of the vol forecaster
@@ -59,6 +61,8 @@ USAGE:\n\
 RESEARCH MODES (pick one):\n\
   --ic         per-feature walk-forward Information Coefficient screen\n\
   --permtest   --ic + circular-shift permutation p-value (hard noise floor)\n\
+  --xgb        gradient-boosted-tree (XGBoost-style) OOS signal search across\n\
+               the 36-coin universe: real vs shuffled IC + feature importance\n\
   --study      can the net learn direction / volatility / variance?\n\
   --volsize    vol-forecast position-sizing overlay comparison\n\
   --wf         rolling walk-forward of the vol forecaster\n\
@@ -187,6 +191,12 @@ fn main() -> Result<()> {
     // honest yardstick — with rolling walk-forward fold stability so a single
     // bull-run artifact can't masquerade as an edge.
     let mut xmom = false;
+    // XGBoost-style gradient-boosted-tree mode: the "can a NONLINEAR model find
+    // signal the linear IC screen and the neural net miss?" probe. Trains a
+    // from-scratch histogram GBRT walk-forward per coin, reports out-of-sample IC
+    // vs a shuffled-target noise floor + feature importance, aggregated across the
+    // whole 36-coin universe. The honest "have we exhausted the ML?" test.
+    let mut xgb = false;
     // Cash-and-carry funding harvest: long spot / short perp (delta-neutral) to
     // COLLECT the funding longs pay. Prediction-free, market-neutral by
     // construction, not survivorship-prone — the genuinely sellable uncorrelated
@@ -211,6 +221,7 @@ fn main() -> Result<()> {
     let mut ofilter = false;
     let mut fregime = false;
     let mut book = false;
+    let mut fstack = false;
     // Preset walk-forward: run the curated strategy-library presets
     // (trend_participation / regime_defensive / vol_gated_mean_reversion) through
     // the real regime-filtered engine over sequential OOS windows vs buy&hold.
@@ -284,6 +295,7 @@ fn main() -> Result<()> {
             "--ofilter" => ofilter = true,
             "--fregime" => fregime = true,
             "--book" => book = true,
+            "--fstack" => fstack = true,
             "--presetwf" => presetwf = true,
             "--validate" => validate = true,
             "--trend-bars" => {
@@ -308,6 +320,7 @@ fn main() -> Result<()> {
             "--fpersist" => fpersist = true,
             "--xfund" => xfund = true,
             "--xmom" => xmom = true,
+            "--xgb" => xgb = true,
             "--carry" => carry = true,
             "--year" => {
                 diag_year = args
@@ -519,6 +532,41 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if xgb {
+        // Full 36-coin universe on disk — the point is breadth, so default to
+        // everything under past_data unless the user named their own symbols.
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            all_past_data_symbols(&base_config.data_dir).unwrap_or_else(|_| {
+                [
+                    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+                    "AVAXUSDT", "LINKUSDT", "DOTUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "NEARUSDT",
+                    "UNIUSDT", "FILUSDT", "ETCUSDT", "XLMUSDT",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+            })
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                c.max_candles = Some(max_candles);
+                c
+            })
+            .collect();
+        match run_xgb(&configs, &overrides) {
+            Ok(()) => {}
+            Err(err) => println!("XGB SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
     if ddwf {
         // Broad universe so the DD claim is tested across many alts, not just BTC.
         let universe: Vec<String> = if user_syms {
@@ -577,7 +625,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if book {
+    if book || fstack {
         let universe: Vec<String> = if user_syms {
             symbols.clone()
         } else {
@@ -594,9 +642,9 @@ fn main() -> Result<()> {
                 c
             })
             .collect();
-        match run_book(&configs) {
-            Ok(()) => {}
-            Err(err) => println!("BOOK SKIPPED: {err:#}"),
+        let r = if fstack { run_fstack(&configs) } else { run_book(&configs) };
+        if let Err(err) = r {
+            println!("{} SKIPPED: {err:#}", if fstack { "FSTACK" } else { "BOOK" });
         }
         return Ok(());
     }
@@ -1093,6 +1141,208 @@ fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Res
 /// It is NOT expected to beat hold on raw return — the honest cost is lagging in
 /// rips. The selling point is survivability: turning a −75% hold into something
 /// an actual human will keep holding.
+/// HARDEN the funding fade: do its two independent filters STACK? The persistence
+/// filter (skip when trailing cumulative funding is sustained in the crowded
+/// direction = structural trend) and the OFI divergence filter (only fade when
+/// live flow OPPOSES the crowd) attack the same 2025 failure mode from different
+/// angles. Test baseline / persistence-only / ofi-only / BOTH, pooled BTC+ETH,
+/// with per-fold sign-stability and the per-year 2025 rescue.
+fn run_fstack(configs: &[HistoricalRunnerConfig]) -> Result<()> {
+    use chrono::{DateTime, Datelike, Utc};
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+    use std::collections::BTreeMap;
+
+    struct Sym {
+        name: String,
+        close: Vec<f64>,
+        times: Vec<i64>,
+        fz: Vec<f64>,
+        cum: Vec<f64>, // 7d cumulative funding (persistence)
+        ofi_z: Vec<f64>,
+    }
+    let mut syms: Vec<Sym> = Vec::new();
+    for config in configs {
+        let klines = match load_klines_from_runner_config(config) {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        if klines.len() < 6_000 {
+            continue;
+        }
+        let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        ) {
+            Ok(p) if !p.is_empty() => p,
+            _ => continue,
+        };
+        let fz = ic::align_funding(&times, &funding, 30, 8).zscore;
+        let cum = ic::align_funding(&times, &funding, 30, 21).cumulative; // ~7d at 8h
+        let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe).to_string();
+        let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
+        let ofi_z = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
+            Ok(p) if !p.is_empty() => ic::align_taker_flow(&times, &p, 96, 8).ofi_z,
+            _ => continue,
+        };
+        syms.push(Sym {
+            name: config.symbol.trim_end_matches("USDT").to_string(),
+            close,
+            times,
+            fz,
+            cum,
+            ofi_z,
+        });
+    }
+    if syms.is_empty() {
+        anyhow::bail!("need BTC/ETH funding + taker-flow");
+    }
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+
+    let taker_rt = 0.0010;
+    let bar_min = infer_bar_minutes(&configs[0].timeframe);
+    let minutes_per_year = 365.0 * 24.0 * 60.0;
+    const NF: usize = 8;
+    // Variants: (label, use_persistence, use_ofi_divergence).
+    let variants: [(&str, bool, bool); 4] =
+        [("baseline", false, false), ("persist", true, false), ("ofi-div", false, true), ("BOTH", true, true)];
+
+    println!("=== funding-fade FILTER STACKING [pooled {}] ===", names.join("+"));
+    println!(
+        "  baseline = top50 |funding_z| fade. persist = skip sustained-crowding (7d cum > train p75).\n  \
+         ofi-div = only fade when sign(ofi_z) != sign(funding_z). BOTH = stack them."
+    );
+    println!(
+        "  {:>5} {:>9} {:>7} {:>10} {:>7} {:>9} {:>6} {:>7}",
+        "hold", "variant", "trades", "net/trade", "t_stat", "netShrp10", "%kept", "folds+"
+    );
+
+    for &hm in &[1440.0_f64, 2880.0] {
+        let h = (hm / bar_min).round() as usize;
+        if h == 0 {
+            continue;
+        }
+        // Accumulate per-variant: per-fold nets + per-year nets.
+        let mut fold_nets: Vec<Vec<Vec<f64>>> = vec![vec![Vec::new(); NF]; variants.len()];
+        let mut yr_nets: Vec<BTreeMap<i32, (f64, usize)>> = vec![BTreeMap::new(); variants.len()];
+        let mut base_count = 0usize;
+        let mut test_bars = 0usize;
+        for s in &syms {
+            let n = s.close.len();
+            let last = n.saturating_sub(h);
+            if last <= 5_000 {
+                continue;
+            }
+            for (fi, &(lo, hi)) in ic::equal_folds(n, NF).iter().enumerate() {
+                if lo < 5_000 || fi >= NF {
+                    continue;
+                }
+                let mut tz: Vec<f64> = (0..lo).filter(|&i| s.fz[i].is_finite()).map(|i| s.fz[i].abs()).collect();
+                let mut tc: Vec<f64> = (0..lo)
+                    .filter(|&i| s.cum[i].is_finite())
+                    .map(|i| (s.cum[i] * s.fz[i].signum()).max(0.0))
+                    .collect();
+                if tz.len() < 100 || tc.len() < 100 {
+                    continue;
+                }
+                tz.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                tc.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let gate = quantile(&tz, 0.50);
+                let pthr = quantile(&tc, 0.75);
+                let test_hi = hi.min(last);
+                if test_hi > lo {
+                    test_bars += test_hi - lo;
+                }
+                let mut i = lo;
+                while i < test_hi {
+                    let z = s.fz[i];
+                    if z.is_finite() && z.abs() >= gate && z != 0.0 {
+                        let (c0, c1) = (s.close[i], s.close[i + h]);
+                        if c0 > 0.0 && c1 > 0.0 {
+                            let net = -z.signum() * (c1 / c0 - 1.0) - taker_rt;
+                            let yr = DateTime::<Utc>::from_timestamp_millis(s.times[i])
+                                .map(|d| d.year())
+                                .unwrap_or(0);
+                            // Persistence skip: sustained crowding in the crowded direction.
+                            let persist_skip = s.cum[i].is_finite() && s.cum[i] * z.signum() >= pthr;
+                            // OFI divergence: keep only if flow opposes the crowd.
+                            let o = s.ofi_z[i];
+                            let ofi_keep = o.is_finite() && o != 0.0 && o.signum() != z.signum();
+                            for (vi, (_, use_p, use_o)) in variants.iter().enumerate() {
+                                if *use_p && persist_skip {
+                                    continue;
+                                }
+                                if *use_o && !ofi_keep {
+                                    continue;
+                                }
+                                fold_nets[vi][fi].push(net);
+                                let e = yr_nets[vi].entry(yr).or_insert((0.0, 0));
+                                e.0 += net;
+                                e.1 += 1;
+                                if vi == 0 {
+                                    base_count += 1;
+                                }
+                            }
+                        }
+                    }
+                    i += h;
+                }
+            }
+        }
+        let test_years = (test_bars as f64 * bar_min) / minutes_per_year / syms.len().max(1) as f64;
+        for (vi, (label, _, _)) in variants.iter().enumerate() {
+            let pooled: Vec<f64> = fold_nets[vi].iter().flatten().copied().collect();
+            if pooled.len() < 30 {
+                println!("  {:>5} {label:>9} {:>7}  (too few)", fmt_hold(hm), pooled.len());
+                continue;
+            }
+            let m = mean(&pooled);
+            let sd = stdev(&pooled);
+            let t = if sd > 0.0 { m / (sd / (pooled.len() as f64).sqrt()) } else { 0.0 };
+            let tpy = if test_years > 0.0 { pooled.len() as f64 / test_years } else { 0.0 };
+            let nsh = if sd > 0.0 { (m / sd) * tpy.sqrt() } else { 0.0 };
+            let fm: Vec<f64> = fold_nets[vi].iter().filter(|f| f.len() >= 10).map(|f| mean(f)).collect();
+            let pos = fm.iter().filter(|x| **x > 0.0).count();
+            let real = t.abs() >= 2.0 && !fm.is_empty() && pos as f64 / fm.len() as f64 >= 0.75;
+            println!(
+                "  {:>5} {label:>9} {:>7} {:>+9.4}% {:>+7.2} {:>9.2} {:>5.0}% {:>4}/{}{}",
+                fmt_hold(hm),
+                pooled.len(),
+                100.0 * m,
+                t,
+                nsh,
+                100.0 * pooled.len() as f64 / base_count.max(1) as f64,
+                pos,
+                fm.len(),
+                if real { "  <-- real" } else { "" },
+            );
+        }
+        // Per-year (net-return sum) for the 2025 story.
+        let years: [i32; 5] = [2022, 2023, 2024, 2025, 2026];
+        print!("    per-year net (hold={}):  {:>9}", fmt_hold(hm), "");
+        for y in years {
+            print!(" {y:>7}");
+        }
+        println!();
+        for (vi, (label, _, _)) in variants.iter().enumerate() {
+            print!("    {:>9}", label);
+            for y in years {
+                let (s, _) = yr_nets[vi].get(&y).copied().unwrap_or((0.0, 0));
+                print!(" {:>+6.0}%", 100.0 * s);
+            }
+            println!();
+        }
+        println!();
+    }
+    println!(
+        "  read: filters STACK usefully only if BOTH lifts net/trade + netShrp over each filter alone\n        \
+         AND keeps the 2025 rescue — without cutting so many trades that idle capital sinks the Sharpe."
+    );
+    Ok(())
+}
+
 /// The honest MULTI-SLEEVE BOOK: allocate one capital pool across the strategies
 /// that actually survived validation — the funding fade, cash-and-carry yield,
 /// and the drawdown shield — using the bandit allocator, and ask whether adaptive
@@ -1663,7 +1913,13 @@ fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe).to_string();
         let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
         let ofi_z = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
-            Ok(p) if !p.is_empty() => ic::align_taker_flow(&times, &p, 96, 8).ofi_z,
+            Ok(p) if !p.is_empty() => ic::align_taker_flow(
+                &times,
+                &p,
+                epochalquant::data::spec::DEFAULT_Z_WINDOW,
+                epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+            )
+            .ofi_z,
             _ => {
                 println!("  {}: no taker-flow, skipped", config.symbol);
                 continue;
@@ -1891,7 +2147,12 @@ fn run_osweep(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
         let (ofi, ofi_z) = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
             Ok(p) if !p.is_empty() => {
-                let f = ic::align_taker_flow(&times, &p, 96, 8);
+                let f = ic::align_taker_flow(
+                    &times,
+                    &p,
+                    epochalquant::data::spec::DEFAULT_Z_WINDOW,
+                    epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+                );
                 (f.ofi_cum, f.ofi_z)
             }
             _ => {
@@ -3229,6 +3490,331 @@ fn run_walk_forward(config: &HistoricalRunnerConfig, overrides: &Overrides) -> R
 /// train on features that are pure noise. Funding-rate features (level, z-score,
 /// cumulative) are joined in by timestamp so derivatives signal is screened on
 /// the same footing as the price indicators.
+/// Every `*USDT` coin directory under `data_dir`, sorted — the on-disk universe.
+fn all_past_data_symbols(data_dir: &str) -> Result<Vec<String>> {
+    let mut out: Vec<String> = std::fs::read_dir(data_dir)
+        .with_context(|| format!("reading data dir {data_dir}"))?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with("USDT"))
+        .collect();
+    out.sort();
+    if out.is_empty() {
+        anyhow::bail!("no *USDT coin dirs under {data_dir}");
+    }
+    Ok(out)
+}
+
+/// Build the feature matrix (row-major) + forward-return target for one coin, the
+/// SAME price-indicator set the `--ic` screen uses, plus funding features when a
+/// funding CSV is on disk. Returns (feature_names, X, y). Rows align 1:1.
+fn xgb_dataset(
+    config: &HistoricalRunnerConfig,
+    horizon: usize,
+) -> Result<(Vec<String>, Vec<Vec<f64>>, Vec<f64>)> {
+    use epochalquant::trading::ml;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let bot = build_trading_bot(config)?;
+    let klines = load_klines_from_runner_config(config)?;
+    let indicator_cfg = bot.indicator_config.clone().context("bot has no indicator_config")?;
+
+    // STATIONARY features only. The non-stationary price-LEVEL features
+    // (ema_short/ema_long/vwap) are deliberately EXCLUDED: a tree keys on "price
+    // was in this range during this era", which correlates with forward returns
+    // purely through the era's trend — the `is_level_feature` artifact the IC
+    // screen already flags. With levels IN, --xgb reported a fake +0.07 OOS IC
+    // whose importance was 75% those columns. Everything kept here is scale-free
+    // (oscillators / returns / flow / funding), so a positive OOS IC would be a
+    // real tradeable relationship, not a level-as-time-proxy.
+    let feature_keys: Vec<String> = [
+        "rsi", "macd_hist", "bollinger_pct", "atr", "momentum", "roc", "adx", "return", "volume",
+        "volume_osc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+
+    let ml_config: MlConfig = indicator_cfg.ml_config.clone().unwrap_or_default();
+    let label_clip = ml_config.label_clip.unwrap_or(0.2);
+
+    let candles: Vec<ml::MlCandleInput> = klines
+        .iter()
+        .map(|k| ml::MlCandleInput::from_ohlcv(k.open, k.high, k.low, k.close, k.volume))
+        .collect();
+    let (mut features, fwd_ret, kept_idx) = ml::build_dataset_from_candles_indexed(
+        &candles,
+        &bot,
+        &indicator_cfg,
+        &feature_keys,
+        horizon,
+        label_clip,
+    );
+    if features.len() < 2_000 {
+        anyhow::bail!("insufficient samples ({})", features.len());
+    }
+    let mut names = feature_keys;
+
+    // Attach the FULL external axis stack through the unified data layer — the
+    // same one `run_ic` uses — so the tree sees EVERYTHING on disk, not just
+    // price: funding, taker-flow (OFI), open interest, spot-perp basis,
+    // liquidations, AND the cross-asset / macro series (S&P, Nasdaq, VIX, dollar
+    // index, 2y/10y yields, Fear&Greed, stablecoin supply, Deribit implied vol).
+    // A nonlinear tree can exploit interactions among these that a per-feature
+    // linear IC screen cannot — this is the honest "throw all the data at the
+    // strongest model" test. Missing files just drop their columns.
+    // Caveat: macro/OI are daily/coarse, so at 5m they enter as slow step
+    // features — usable as regime inputs, not fine-grained predictors.
+    let times_ms: Vec<i64> = kept_idx.iter().map(|&i| klines[i].open_time).collect();
+    {
+        use epochalquant::data::{self as dl, FeatureSpec, SeriesKind};
+        let spot_close: Vec<f64> = kept_idx
+            .iter()
+            .map(|&i| klines[i].close.to_f64().unwrap_or(0.0))
+            .collect();
+        let ctx = dl::FrameContext {
+            registry: dl::DataRegistry::new(config.data_dir.clone()),
+            symbol: config.symbol.clone(),
+            base_timeframe_dir: config
+                .data_timeframe
+                .clone()
+                .unwrap_or_else(|| config.timeframe.clone()),
+            timeframe: config.timeframe.clone(),
+        };
+        let mut specs: Vec<FeatureSpec> = vec![
+            FeatureSpec::new(SeriesKind::Funding),
+            FeatureSpec::new(SeriesKind::TakerFlow),
+            FeatureSpec::new(SeriesKind::OpenInterest),
+            FeatureSpec::new(SeriesKind::Basis),
+            FeatureSpec::new(SeriesKind::Liquidations),
+        ];
+        for series in [
+            "SP500", "NASDAQCOM", "VIXCLS", "DTWEXBGS", "DGS10", "DGS2", "FNG", "SSUPPLY",
+            "DVOL_BTC", "DVOL_ETH",
+        ] {
+            specs.push(FeatureSpec {
+                dataset: Some(series.to_string()),
+                ..FeatureSpec::new(SeriesKind::Macro)
+            });
+        }
+        if let Ok((ext_columns, _notes)) =
+            dl::attach_columns_disk(&ctx, &times_ms, Some(&spot_close), &specs, false)
+        {
+            for (name, col) in ext_columns {
+                for (row, v) in features.iter_mut().zip(col.iter()) {
+                    row.push(*v);
+                }
+                names.push(name);
+            }
+        }
+    }
+    Ok((names, features, fwd_ret))
+}
+
+/// Expanding-window walk-forward out-of-sample evaluation of a GBRT on (x, y).
+/// Returns (mean per-fold Spearman IC, sign stability, directional accuracy,
+/// n out-of-sample rows). An `embargo` of `horizon` rows is dropped from the tail
+/// of each train slice so the (overlapping) forward-return labels can't leak into
+/// the test window. Accumulates split-gain feature importance into `imp` when Some.
+fn xgb_wf_oos(
+    x: &[Vec<f64>],
+    y: &[f64],
+    folds: usize,
+    horizon: usize,
+    params: &epochalquant::research::gbrt::GbrtParams,
+    mut imp: Option<&mut [f64]>,
+) -> (f64, f64, f64, usize) {
+    use epochalquant::research::{gbrt::Gbrt, ic};
+    let n = x.len().min(y.len());
+    let chunk = n / folds;
+    if chunk == 0 {
+        return (0.0, 0.0, 0.0, 0);
+    }
+    let mut fold_ics: Vec<f64> = Vec::new();
+    let (mut dir_hit, mut dir_tot) = (0usize, 0usize);
+    for f in 1..folds {
+        let test_lo = f * chunk;
+        let test_hi = if f + 1 == folds { n } else { (f + 1) * chunk };
+        let train_hi = test_lo.saturating_sub(horizon); // embargo
+        if train_hi < 2 * params.min_leaf || test_hi <= test_lo {
+            continue;
+        }
+        let xtr: Vec<Vec<f64>> = x[..train_hi].to_vec();
+        let ytr = &y[..train_hi];
+        let Some(model) = Gbrt::train(&xtr, ytr, params) else { continue };
+        if let Some(acc) = imp.as_deref_mut() {
+            for (a, v) in acc.iter_mut().zip(model.feature_importance()) {
+                *a += v;
+            }
+        }
+        let mut preds = Vec::with_capacity(test_hi - test_lo);
+        let mut acts = Vec::with_capacity(test_hi - test_lo);
+        for i in test_lo..test_hi {
+            if y[i].is_finite() {
+                preds.push(model.predict(&x[i]));
+                acts.push(y[i]);
+            }
+        }
+        if preds.len() < 20 {
+            continue;
+        }
+        fold_ics.push(ic::spearman(&preds, &acts));
+        // Directional accuracy: center predictions by their own median (the model's
+        // "up vs down" call) and check the sign against the realized return.
+        let mut sp = preds.clone();
+        sp.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = sp[sp.len() / 2];
+        for (p, a) in preds.iter().zip(&acts) {
+            if *a != 0.0 {
+                dir_tot += 1;
+                if ((p - med) >= 0.0) == (*a > 0.0) {
+                    dir_hit += 1;
+                }
+            }
+        }
+    }
+    let k = fold_ics.len();
+    if k == 0 {
+        return (0.0, 0.0, 0.0, 0);
+    }
+    let mean = fold_ics.iter().sum::<f64>() / k as f64;
+    let same = fold_ics.iter().filter(|v| v.signum() == mean.signum() && **v != 0.0).count();
+    let dir_acc = if dir_tot > 0 { dir_hit as f64 / dir_tot as f64 } else { 0.0 };
+    (mean, same as f64 / k as f64, dir_acc, dir_tot)
+}
+
+/// XGBoost-style gradient-boosted-tree probe across the universe. For each coin it
+/// trains a from-scratch histogram GBRT walk-forward and reports the out-of-sample
+/// Information Coefficient of its predictions, next to a **shuffled-target** run
+/// (circular shift → same data, no real relationship) that is the noise floor. If
+/// the tree's real OOS IC is not consistently above the shuffled IC — across many
+/// coins — then a nonlinear model finds no more usable signal than the linear
+/// screen did, and the "just use a bigger model" hope is closed off honestly.
+fn run_xgb(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
+    use epochalquant::research::gbrt::GbrtParams;
+
+    let horizon = overrides.horizon.unwrap_or(288).max(1); // 24h at 5m by default
+    let folds = 5usize;
+    let max_rows = 40_000usize; // cap per coin so 36× walk-forward stays tractable
+    let params = GbrtParams {
+        n_trees: overrides.epochs.unwrap_or(80).max(1),
+        ..GbrtParams::default()
+    };
+
+    println!(
+        "=== XGBOOST-STYLE GBRT probe [horizon={horizon} bars] — nonlinear OOS signal search ===\n  \
+         trees={}, depth={}, {folds}-fold expanding WF, FULL axis stack: price + funding + OFI + OI + basis + liq + macro/cross-asset\n  \
+         real_IC = out-of-sample Spearman(pred, fwd_ret); shuf_IC = same on a circular-shifted target (noise floor)\n",
+        params.n_trees, params.max_depth
+    );
+    println!(
+        "  {:<8} {:>8} {:>8} {:>8} {:>8} {:>7}",
+        "coin", "real_IC", "shuf_IC", "sign_st", "dir_acc", "n_oos"
+    );
+
+    let mut names_ref: Vec<String> = Vec::new();
+    let mut imp_sum: Vec<f64> = Vec::new();
+    let mut real_ics: Vec<f64> = Vec::new();
+    let mut shuf_ics: Vec<f64> = Vec::new();
+    let mut dir_accs: Vec<f64> = Vec::new();
+    let mut n_coins = 0usize;
+
+    for config in configs {
+        let (names, mut x, mut y) = match xgb_dataset(config, horizon) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        // Keep the most recent rows so the per-coin walk-forward stays affordable.
+        if x.len() > max_rows {
+            let s = x.len() - max_rows;
+            x = x[s..].to_vec();
+            y = y[s..].to_vec();
+        }
+        if x.len() < 3_000 {
+            continue;
+        }
+        if names_ref.is_empty() {
+            names_ref = names.clone();
+            imp_sum = vec![0.0; names.len()];
+        }
+        // Real target.
+        let mut imp = vec![0.0_f64; names.len()];
+        let (ic_real, stab, dir, noos) =
+            xgb_wf_oos(&x, &y, folds, horizon, &params, Some(&mut imp));
+        // Shuffled target: circular shift breaks the (row → forward-return) link
+        // while preserving the target's own distribution/autocorrelation.
+        let shift = y.len() / 2 + 37;
+        let yshift: Vec<f64> = (0..y.len()).map(|i| y[(i + shift) % y.len()]).collect();
+        let (ic_shuf, _, _, _) = xgb_wf_oos(&x, &yshift, folds, horizon, &params, None);
+
+        if noos == 0 {
+            continue;
+        }
+        n_coins += 1;
+        real_ics.push(ic_real);
+        shuf_ics.push(ic_shuf);
+        dir_accs.push(dir);
+        if imp_sum.len() == imp.len() {
+            for (a, v) in imp_sum.iter_mut().zip(&imp) {
+                *a += v;
+            }
+        }
+        println!(
+            "  {:<8} {:>+8.4} {:>+8.4} {:>7.0}% {:>7.1}% {:>7}",
+            config.symbol.trim_end_matches("USDT"),
+            ic_real,
+            ic_shuf,
+            stab * 100.0,
+            dir * 100.0,
+            noos,
+        );
+    }
+
+    if n_coins == 0 {
+        anyhow::bail!("no coins produced a usable dataset");
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let real_pos = real_ics.iter().filter(|v| **v > 0.0).count();
+    let beats_shuf = real_ics.iter().zip(&shuf_ics).filter(|(r, s)| *r > *s).count();
+    println!(
+        "\n  AGGREGATE over {n_coins} coins:\n  \
+         mean real_IC {:+.4}   vs   mean shuf_IC {:+.4}   (real beats shuffled on {}/{} coins)\n  \
+         real_IC positive on {}/{} coins   |   mean directional accuracy {:.1}%",
+        mean(&real_ics),
+        mean(&shuf_ics),
+        beats_shuf,
+        n_coins,
+        real_pos,
+        n_coins,
+        100.0 * mean(&dir_accs),
+    );
+
+    // Feature importance (which inputs the trees leaned on), top 8.
+    if !names_ref.is_empty() {
+        let total: f64 = imp_sum.iter().sum();
+        let mut ranked: Vec<(String, f64)> = names_ref
+            .iter()
+            .cloned()
+            .zip(imp_sum.iter().map(|g| if total > 0.0 { g / total } else { 0.0 }))
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        print!("  feature importance (total split gain, top 8): ");
+        for (name, share) in ranked.iter().take(8) {
+            print!("{name} {:.0}%  ", share * 100.0);
+        }
+        println!();
+    }
+    println!(
+        "\n  read: if mean real_IC ≈ mean shuf_IC and real barely beats shuffled across coins, a\n        \
+         NONLINEAR tree finds no more tradeable signal than the linear screen — the 'bigger model'\n        \
+         hope is closed. A real edge would show real_IC clearly > shuf_IC on a large MAJORITY of\n        \
+         coins with directional accuracy convincingly above 50%. Feature importance is still useful\n        \
+         even when IC≈0: it says which inputs the model *tried* to use (funding usually leads)."
+    );
+    Ok(())
+}
+
 fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool) -> Result<()> {
     use epochalquant::research::ic;
     use epochalquant::trading::ml;
@@ -3283,168 +3869,129 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool
         .map(|(j, key)| (key.clone(), features.iter().map(|row| row[j]).collect()))
         .collect();
 
-    // …then funding features (best-effort: a fetch failure or offline run just
-    // drops these and screens the price features alone). Prefer the full on-disk
-    // history (spans the whole candle range so funding is defined in every fold);
-    // fall back to the live endpoint's ~1000-event tail only when there's no CSV.
-    let funding_source;
-    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
-        &config.data_dir,
-        &config.symbol,
-    ) {
-        Ok(points) if !points.is_empty() => {
-            funding_source = "on-disk csv";
-            Ok(points)
-        }
-        _ => {
-            funding_source = "live binance (~1000-event tail)";
-            fetch_funding_blocking(&config.symbol)
-        }
-    };
-    let funding_note = match funding {
-        Ok(points) if !points.is_empty() => {
-            let z_window = 30; // ~10 days at 8h settlements — the regime-normalised form
-            let cum_window = 8; // recent cumulative funding pressure (~2.6 days)
-            let ff = ic::align_funding(&times_ms, &points, z_window, cum_window);
-            let defined = ff.rate.iter().filter(|x| x.is_finite()).count();
-            columns.push(("funding".to_string(), ff.rate));
-            columns.push(("funding_z".to_string(), ff.zscore));
-            columns.push(("funding_cum".to_string(), ff.cumulative));
-            format!(
-                "funding [{funding_source}]: {} settlements, defined on {defined}/{n} samples",
-                points.len()
-            )
-        }
-        Ok(_) => "funding: endpoint returned no settlements — price features only".to_string(),
-        Err(e) => format!("funding: fetch failed ({e}) — price features only"),
-    };
-
-    // …then order-flow-imbalance (taker-flow) features, derived from the
-    // taker-buy volume column already in the on-disk kline CSVs. Best-effort:
-    // a missing/unreadable file just drops these and screens the rest.
-    let of_base_tf = config
-        .data_timeframe
-        .as_deref()
-        .unwrap_or(&config.timeframe)
-        .to_string();
-    let of_target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
-    let ofi_note = match ic::load_taker_flow_csv(
-        &config.data_dir,
-        &config.symbol,
-        &of_base_tf,
-        of_target_ms,
-    ) {
-        Ok(points) if !points.is_empty() => {
-            let z_window = 96; // trailing bars for the flow z-score
-            let cum_window = 8; // smoothed recent flow pressure
-            let tf = ic::align_taker_flow(&times_ms, &points, z_window, cum_window);
-            let defined = tf.ofi.iter().filter(|x| x.is_finite()).count();
-            columns.push(("ofi".to_string(), tf.ofi));
-            columns.push(("ofi_z".to_string(), tf.ofi_z));
-            columns.push(("ofi_cum".to_string(), tf.ofi_cum));
-            format!(
-                "taker-flow: {} bars, OFI defined on {defined}/{n} samples",
-                points.len()
-            )
-        }
-        Ok(_) => "taker-flow: no rows — order-flow features skipped".to_string(),
-        Err(e) => format!("taker-flow: load failed ({e}) — order-flow features skipped"),
-    };
-
-    // …then open-interest features (the forced-deleveraging axis). Daily Bybit OI
-    // from the on-disk CSV written by the `oi_backfill` binary; a missing file
-    // just drops these and screens the rest. NOTE: Bybit's OI endpoint only serves
-    // a recent window (empirically ~6 months), so OI is typically defined on only
-    // the final fold(s) — read the "defined on N/n samples" count before trusting
-    // any OI IC, and run `oi_backfill` to refresh.
-    let oi_note = match epochalquant::data_sources::bybit_open_interest::load_oi_csv(
-        &config.data_dir,
-        &config.symbol,
-    ) {
-        Ok(points) if !points.is_empty() => {
-            let z_window = 14; // ~2 weeks of daily OI for the change z-score
-            let oif = ic::align_open_interest(&times_ms, &points, z_window);
-            let defined = oif.change.iter().filter(|x| x.is_finite()).count();
-            columns.push(("oi_level".to_string(), oif.level));
-            columns.push(("oi_change".to_string(), oif.change));
-            columns.push(("oi_change_z".to_string(), oif.change_z));
-            format!(
-                "open-interest: {} daily obs, change defined on {defined}/{n} samples",
-                points.len()
-            )
-        }
-        Ok(_) => "open-interest: no rows — OI features skipped (run oi_backfill)".to_string(),
-        Err(e) => format!("open-interest: load failed ({e}) — OI features skipped (run oi_backfill)"),
-    };
-
-    // …then spot–perp basis features (perp_5m close vs spot close). A genuinely
-    // different microstructure axis: the unclamped, every-bar form of the
-    // crowding that funding only settles every 8h. Best-effort.
+    // …then every external axis through the unified data layer: one attach
+    // call replaces the per-source ad-hoc joins that used to live here
+    // (funding, taker-flow, open interest, spot–perp basis, FRED macro), and
+    // adds the liquidation tape where the collector has captured it.
+    // Best-effort: a missing file just drops those columns and screens the
+    // rest. Alignment params come from FeatureSpec::effective_params — the
+    // exact values the live engine uses (train/live parity).
+    //
+    // Interpretation caveats that still apply: Bybit OI only reaches back ~6
+    // months unless `oi_backfill` refreshed it, so OI is typically defined on
+    // only the final fold(s) — read the coverage lines before trusting an OI
+    // IC. Macro is meaningful only at a DAILY timeframe (`--timeframe 1d
+    // --horizon 1`); at 1h it's a piecewise-constant step.
+    use epochalquant::data::{self as dl, FeatureSpec, SeriesKind};
     use rust_decimal::prelude::ToPrimitive as _;
     let spot_close: Vec<f64> = kept_idx
         .iter()
         .map(|&i| klines[i].close.to_f64().unwrap_or(0.0))
         .collect();
-    let basis_note = match ic::load_perp_close_csv(
-        &config.data_dir,
-        &config.symbol,
-        "perp_5m",
-        of_target_ms,
-    ) {
-        Ok(points) if !points.is_empty() => {
-            let bf = ic::align_basis(&times_ms, &spot_close, &points, 96, 24);
-            let defined = bf.basis.iter().filter(|x| x.is_finite()).count();
-            columns.push(("basis".to_string(), bf.basis));
-            columns.push(("basis_z".to_string(), bf.basis_z));
-            columns.push(("basis_mom".to_string(), bf.basis_mom));
-            format!("spot-perp basis: {} perp bars, defined on {defined}/{n} samples", points.len())
-        }
-        Ok(_) => "basis: no perp rows — basis features skipped".to_string(),
-        Err(e) => format!("basis: load failed ({e}) — basis features skipped"),
+    let ctx = dl::FrameContext {
+        registry: dl::DataRegistry::new(config.data_dir.clone()),
+        symbol: config.symbol.clone(),
+        base_timeframe_dir: config
+            .data_timeframe
+            .clone()
+            .unwrap_or_else(|| config.timeframe.clone()),
+        timeframe: config.timeframe.clone(),
     };
-
-    // …then CROSS-MARKET MACRO (genuinely external, orthogonal to all crypto-
-    // internal signals): does yesterday's move in stocks / the dollar / rates /
-    // fear predict today's crypto return? Daily FRED series in past_data/macro/;
-    // causal (only macro closes available before each crypto bar). Best-effort:
-    // missing files just drop those columns. Meaningful only at a DAILY timeframe
-    // (`--timeframe 1d --horizon 1`) — at 1h it's a piecewise-constant step.
-    // Traditional macro (change form) + crypto-native sentiment/flow (FNG, stablecoin
-    // supply) where the LEVEL also matters (extreme fear/greed; supply above/below trend).
-    let macro_series: [(&str, &str, bool); 8] = [
-        ("SP500", "spx", false),
-        ("NASDAQCOM", "ndx", false),
-        ("VIXCLS", "vix", false),
-        ("DTWEXBGS", "dxy", false),
-        ("DGS10", "y10", false),
-        ("DGS2", "y2", false),
-        ("FNG", "fng", true),      // crypto Fear & Greed (contrarian sentiment)
-        ("SSUPPLY", "ssup", true), // total stablecoin supply (money entering crypto)
+    let mut specs: Vec<FeatureSpec> = vec![
+        FeatureSpec::new(SeriesKind::Funding),
+        FeatureSpec::new(SeriesKind::TakerFlow),
+        FeatureSpec::new(SeriesKind::OpenInterest),
+        FeatureSpec::new(SeriesKind::Basis),
+        FeatureSpec::new(SeriesKind::Liquidations),
     ];
-    let mut macro_defined = 0usize;
-    let mut macro_loaded = 0usize;
-    for (series, tag, want_level) in macro_series {
-        if let Ok(points) = ic::load_macro_csv(&config.data_dir, series) {
-            if points.is_empty() {
-                continue;
-            }
-            macro_loaded += 1;
-            let mf = ic::align_macro(&times_ms, &points, 1, 60);
-            macro_defined = macro_defined.max(mf.chg.iter().filter(|x| x.is_finite()).count());
-            columns.push((format!("{tag}_chg"), mf.chg));
-            columns.push((format!("{tag}_chgz"), mf.chg_z));
-            if want_level {
-                columns.push((format!("{tag}_lvl"), mf.level_z));
+    for series in [
+        "SP500", "NASDAQCOM", "VIXCLS", "DTWEXBGS", "DGS10", "DGS2", "FNG", "SSUPPLY",
+        "DVOL_BTC", "DVOL_ETH", // Deribit implied-vol index (crypto VIX, options-implied)
+    ] {
+        specs.push(FeatureSpec {
+            dataset: Some(series.to_string()),
+            ..FeatureSpec::new(SeriesKind::Macro)
+        });
+    }
+    let (ext_columns, mut data_notes) =
+        dl::attach_columns_disk(&ctx, &times_ms, Some(&spot_close), &specs, false)?;
+    let mut have_funding = ext_columns.iter().any(|(name, _)| name == "funding");
+    columns.extend(ext_columns);
+
+    // Live funding fallback (~1000-event tail) when there is no on-disk CSV —
+    // through the same pure column builder, so the numbers stay comparable.
+    if !have_funding {
+        if let Ok(points) = fetch_funding_blocking(&config.symbol) {
+            if !points.is_empty() {
+                if let Ok(cols) = dl::columns_for_spec(
+                    &FeatureSpec::new(SeriesKind::Funding),
+                    &times_ms,
+                    ctx.bar_ms(),
+                    Some(&spot_close),
+                    &dl::SeriesData::Funding(points),
+                ) {
+                    data_notes
+                        .push("funding: using live binance ~1000-event tail (no CSV)".to_string());
+                    columns.extend(cols);
+                    have_funding = true;
+                }
             }
         }
     }
-    let macro_note = if macro_loaded == 0 {
-        "macro: no series in past_data/macro/ — cross-market features skipped".to_string()
-    } else {
-        format!(
-            "cross-market macro: {macro_loaded}/6 series, defined on up to {macro_defined}/{n} samples (run at --timeframe 1d)"
-        )
-    };
+    if !have_funding {
+        data_notes.push("funding: unavailable — price features only".to_string());
+    }
+
+    // Coinbase premium (US institutional demand): coinbase_close / binance_close − 1
+    // per day, from past_data/macro/CB_{BASE}.csv. Same-day closes (both ~00:00 UTC),
+    // known at the anchor bar → causal vs the forward return. Meaningful at 1d.
+    {
+        use chrono::{DateTime, Utc};
+        let base = config.symbol.trim_end_matches("USDT");
+        let path = std::path::Path::new(&config.data_dir)
+            .join("macro")
+            .join(format!("CB_{base}.csv"));
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            let mut cb: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+            for line in text.lines() {
+                let mut c = line.split(',');
+                if let (Some(d), Some(v)) = (c.next(), c.next()) {
+                    if let Ok(val) = v.trim().parse::<f64>() {
+                        cb.insert(d.trim().to_string(), val);
+                    }
+                }
+            }
+            let mut prem = vec![f64::NAN; n];
+            for i in 0..n {
+                if let Some(ds) = DateTime::<Utc>::from_timestamp_millis(times_ms[i])
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                {
+                    if let (Some(&cbc), sc) = (cb.get(&ds), spot_close[i]) {
+                        if sc > 0.0 {
+                            prem[i] = cbc / sc - 1.0;
+                        }
+                    }
+                }
+            }
+            let mut prem_z = vec![f64::NAN; n];
+            for i in 0..n {
+                let lo = (i + 1).saturating_sub(60);
+                let w: Vec<f64> = prem[lo..=i].iter().copied().filter(|x| x.is_finite()).collect();
+                if w.len() >= 2 && prem[i].is_finite() {
+                    let m = w.iter().sum::<f64>() / w.len() as f64;
+                    let var = w.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (w.len() as f64 - 1.0);
+                    let sd = var.sqrt();
+                    prem_z[i] = if sd > 0.0 { (prem[i] - m) / sd } else { 0.0 };
+                }
+            }
+            let defined = prem.iter().filter(|x| x.is_finite()).count();
+            columns.push(("cbp".to_string(), prem));
+            columns.push(("cbp_z".to_string(), prem_z));
+            data_notes.push(format!("coinbase premium: defined on {defined}/{n} samples"));
+        }
+    }
+
+    let n_ext = columns.len() - feature_keys.len();
 
     let folds = ic::equal_folds(n, 8);
     let min_per_fold = 30;
@@ -3454,11 +4001,14 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool
         config.symbol, config.timeframe
     );
     println!("  samples={n}, walk-forward folds={}", folds.len());
-    println!("  {funding_note}");
-    println!("  {ofi_note}");
-    println!("  {oi_note}");
-    println!("  {basis_note}");
-    println!("  {macro_note}");
+    println!("  external columns via unified data layer ({n_ext}):");
+    for (name, col) in columns.iter().skip(feature_keys.len()) {
+        let defined = col.iter().filter(|x| x.is_finite()).count();
+        println!("    {name}: defined on {defined}/{n} samples");
+    }
+    for note in &data_notes {
+        println!("  note: {note}");
+    }
 
     // Number of circular-shift permutations per feature. 500 gives a p-value
     // resolution of ~0.002 (1/501), which is plenty to separate "noise" from

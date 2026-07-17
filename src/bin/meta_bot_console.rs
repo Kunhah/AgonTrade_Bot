@@ -143,7 +143,9 @@ fn main() -> Result<()> {
         let timeframe = base.timeframe.clone();
 
         // Phase 1: classify
-        let raw: Vec<RegimePoint> = classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr);
+        let bars_per_year = epochalquant::trading::vol_targeting::bars_per_year(&timeframe);
+        let raw: Vec<RegimePoint> =
+            classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr, bars_per_year);
         let stable: Vec<RegimePoint> = apply_hysteresis(&raw, hysteresis);
         let segments: Vec<MetaSegment> = build_meta_segments(&klines, &stable);
 

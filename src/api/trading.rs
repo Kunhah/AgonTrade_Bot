@@ -168,6 +168,7 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "okx" => Some(BrokerType::OKX),
         "bybit" => Some(BrokerType::Bybit),
         "bitget" => Some(BrokerType::Bitget),
+        "blofin" => Some(BrokerType::BloFin),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
@@ -698,6 +699,7 @@ fn build_order_request(
         contract_type,
         margin_mode,
         collateral: request.collateral,
+        client_order_id: None,
     })
 }
 
@@ -2503,6 +2505,7 @@ pub async fn gmx_prepare_order(
         contract_type,
         margin_mode: Some(MarginMode::Isolated),
         collateral: Some(request.collateral),
+        client_order_id: None,
     };
 
     let broker_config = BrokerConfig {

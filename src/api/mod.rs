@@ -16,9 +16,15 @@ pub mod free_tier;
 pub mod lead_scoring;
 pub mod limit_orders;
 pub mod monte_carlo;
+pub mod research_data;
+pub mod research_report;
 pub mod walk_forward;
 pub mod options;
 pub mod orgs;
+pub mod org_research;
+pub mod governance;
+pub mod report_export;
+pub mod scim;
 pub mod performance;
 pub mod portfolio;
 pub mod product_api;
@@ -29,6 +35,7 @@ pub mod reports;
 pub mod risk;
 pub mod sniper;
 pub mod solana_swaps;
+pub mod strategies;
 pub mod strategy_library;
 pub mod strategy_verification;
 pub mod trading;
@@ -252,6 +259,13 @@ pub fn create_router(
             "/api/internal/strategy-verification",
             post(strategy_verification::verify_strategy),
         )
+        // Re-run the research battery for catalog templates and persist the
+        // reports; the public catalog derives its badges from these runs.
+        // Same INTERNAL_SYNC_SECRET gate as the other internal endpoints.
+        .route(
+            "/api/internal/strategy-library/revalidate",
+            post(strategy_library::revalidate_catalog),
+        )
         // User management endpoints
         .route("/api/users", post(users::create_user))
         .route(
@@ -373,6 +387,10 @@ pub fn create_router(
         .route("/api/bots/{id}/stop", post(trading_bots::stop_bot))
         .route("/api/bots/{id}/grid", get(trading_bots::get_grid_state))
         .route("/api/bots/{id}/grid/reset", post(trading_bots::reset_grid_state))
+        .route("/api/bots/{id}/market-making", get(trading_bots::get_mm_state))
+        .route("/api/bots/{id}/market-making/reset", post(trading_bots::reset_mm_state))
+        .route("/api/bots/{id}/donchian", get(trading_bots::get_donchian_state))
+        .route("/api/bots/{id}/donchian/reset", post(trading_bots::reset_donchian_state))
         .route(
             "/api/bots/{id}/performance",
             get(trading_bots::get_bot_performance),
@@ -386,6 +404,12 @@ pub fn create_router(
         .route(
             "/api/account/performance",
             get(performance::get_account_performance),
+        )
+        // Lightweight cockpit summary: period P&L (today/7d/30d/all) + open
+        // positions & exposure, aggregated across all of the caller's bots.
+        .route(
+            "/api/account/activity",
+            get(performance::get_account_activity),
         )
         // Time-based analytics (equity curve, daily volume, hour/day buckets)
         .route(
@@ -602,6 +626,15 @@ pub fn create_router(
             post(funds::create_deployment).get(funds::list_deployments),
         )
         .route("/api/funds/{fund_id}/performance", get(funds::fund_performance))
+        // Investor accounting: per-investor attribution + exportable statements.
+        .route(
+            "/api/funds/{fund_id}/investors",
+            get(funds::fund_investors),
+        )
+        .route(
+            "/api/funds/{fund_id}/accounts/{managed_account_id}/statement",
+            get(funds::account_statement),
+        )
         .route(
             "/api/funds/{fund_id}/accounting",
             post(funds::record_period),
@@ -618,6 +651,7 @@ pub fn create_router(
         // Risk management endpoints
         .route("/api/risk/limits", post(risk::upsert_risk_limits))
         .route("/api/risk/limits", get(risk::get_risk_limits))
+        .route("/api/risk/reset-hard-halt", post(risk::reset_hard_halt))
         // Reporting & audit endpoints
         .route("/api/reports/trades", get(reports::export_trades_json))
         .route("/api/reports/trades.csv", get(reports::export_trades_csv))
@@ -639,6 +673,65 @@ pub fn create_router(
         .route(
             "/api/orgs/{org_id}/members/{member_id}",
             delete(orgs::remove_member),
+        )
+        // Org governance policy ("compliance as code"): four-eyes go-live,
+        // minimum paper duration, live exchange/leverage gates. Reads are
+        // member-visible; writes are org-Admin + Enterprise effective tier.
+        .route(
+            "/api/orgs/{org_id}/policy",
+            get(governance::get_org_policy).put(governance::put_org_policy),
+        )
+        // Four-eyes sign-offs for Paper→Live strategy promotion.
+        .route(
+            "/api/orgs/{org_id}/strategy-approvals",
+            post(governance::create_strategy_approval).get(governance::list_strategy_approvals),
+        )
+        // Org research workspace: the team view over members' strategies,
+        // validation runs and datasets, with per-member attribution.
+        .route(
+            "/api/orgs/{org_id}/research-log",
+            get(org_research::org_research_log),
+        )
+        .route(
+            "/api/orgs/{org_id}/strategies",
+            get(org_research::list_org_strategies),
+        )
+        .route(
+            "/api/orgs/{org_id}/members/{owner_id}/strategies/{strategy_id}/runs",
+            get(org_research::org_member_strategy_runs),
+        )
+        .route(
+            "/api/orgs/{org_id}/datasets",
+            get(org_research::list_org_datasets),
+        )
+        // Client-deliverable research report artifact (HTML; org white-label
+        // branding applied when org_id is supplied).
+        .route(
+            "/api/research-report/export",
+            get(report_export::export_research_report),
+        )
+        // Org audit trail: SIEM-ready export + provable tamper-evidence.
+        .route(
+            "/api/orgs/{org_id}/audit/export",
+            get(audit::export_org_audit),
+        )
+        .route(
+            "/api/orgs/{org_id}/audit/verify-chain",
+            get(audit::verify_org_audit_chain),
+        )
+        // Per-org SLA report (engine uptime + this org's order latency).
+        .route("/api/orgs/{org_id}/sla", get(sla::get_org_sla))
+        // SCIM 2.0 provisioning (Users) — IdP-driven org membership.
+        .route(
+            "/api/orgs/{org_id}/scim/v2/Users",
+            get(scim::list_users).post(scim::create_user),
+        )
+        .route(
+            "/api/orgs/{org_id}/scim/v2/Users/{member_id}",
+            get(scim::get_user)
+                .patch(scim::patch_user)
+                .put(scim::patch_user)
+                .delete(scim::delete_user),
         )
         // Webhook subscriptions (org-scoped)
         .route(
@@ -680,6 +773,24 @@ pub fn create_router(
             "/api/monte-carlo/bot/{bot_id}",
             get(monte_carlo::list_bot_simulations),
         )
+        // Research data layer: dataset catalog, productized IC feature screen,
+        // user CSV dataset uploads (raw text/csv body; per-tier caps enforced
+        // in the handler — the route-level body limit is just the ceiling).
+        .route("/api/research/catalog", get(research_data::get_catalog))
+        .route(
+            "/api/research/feature-screen",
+            post(research_data::feature_screen).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("backtests"),
+            )),
+        )
+        .route(
+            "/api/datasets",
+            post(research_data::upload_dataset)
+                .get(research_data::list_datasets)
+                .layer(axum::extract::DefaultBodyLimit::max(110_000_000)),
+        )
+        .route("/api/datasets/{id}", delete(research_data::delete_dataset))
         // Backtest endpoints with tier-based limits
         .route(
             "/api/backtests",
@@ -702,6 +813,50 @@ pub fn create_router(
                 create_rate_limit_middleware("backtests"),
             )),
         )
+        .route(
+            "/api/walk-forward/bot/{bot_id}",
+            get(walk_forward::list_bot_walk_forwards),
+        )
+        // Unified research report: backtest + walk-forward + Monte Carlo +
+        // costs composed into one immutable artifact with an APPROVED /
+        // REJECTED / NEEDS_MORE_DATA decision. Heaviest research call, so it
+        // shares the backtests rate-limit bucket.
+        .route(
+            "/api/research-report",
+            post(research_report::create_research_report).route_layer(
+                middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    create_rate_limit_middleware("backtests"),
+                ),
+            ),
+        )
+        // ── Strategy entities: the research-platform lifecycle spine.
+        // research → validated → paper → live → deprecated, enforced
+        // server-side; validation evidence is persisted, immutable and tied
+        // to the exact config hash it was produced from.
+        .route(
+            "/api/strategies",
+            post(strategies::create_strategy).get(strategies::list_strategies),
+        )
+        .route(
+            "/api/strategies/{id}",
+            get(strategies::get_strategy).patch(strategies::update_strategy),
+        )
+        .route(
+            "/api/strategies/{id}/transition",
+            post(strategies::transition_strategy),
+        )
+        .route(
+            "/api/strategies/{id}/events",
+            get(strategies::list_strategy_events),
+        )
+        .route(
+            "/api/strategies/{id}/runs",
+            get(strategies::list_strategy_runs),
+        )
+        // Searchable research log: every validation run across the user's
+        // strategies, filterable — rejected research included by design.
+        .route("/api/research-log", get(strategies::research_log))
         // Broker endpoints with market data limits
         .route("/api/brokers", get(broker_endpoints::get_supported_brokers))
         .route(
@@ -1036,6 +1191,26 @@ pub fn create_router(
         .route(
             "/api/products/research/backtests/bot/{bot_id}",
             get(backtest::list_bot_backtests).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                product_api::create_product_access_middleware(
+                    product_api::PRODUCT_RESEARCH,
+                    product_api::DEFAULT_CREDITS_PER_CALL,
+                ),
+            )),
+        )
+        .route(
+            "/api/products/research/feature-screen",
+            post(research_data::feature_screen).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                product_api::create_product_access_middleware(
+                    product_api::PRODUCT_RESEARCH,
+                    product_api::DEFAULT_CREDITS_PER_CALL,
+                ),
+            )),
+        )
+        .route(
+            "/api/products/research/catalog",
+            get(research_data::get_catalog).route_layer(middleware::from_fn_with_state(
                 auth_service.clone(),
                 product_api::create_product_access_middleware(
                     product_api::PRODUCT_RESEARCH,

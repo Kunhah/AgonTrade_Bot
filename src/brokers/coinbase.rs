@@ -11,11 +11,60 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+/// Map a Coinbase Exchange order payload to the trait's `OrderStatus`.
+/// Coinbase reports lifecycle via `status` ("received"/"pending"/"open"/
+/// "active"/"done"/"rejected") plus `done_reason` ("filled"/"canceled") once
+/// terminal. Hardcoding `New` here (the old behaviour) broke the settle loop:
+/// it only stops polling on a definitive status, and cancels + records FAILED
+/// when it never sees one — even for orders that really filled.
+fn coinbase_order_status(json: &Value, filled: Decimal, orig: Decimal) -> OrderStatus {
+    let fully_filled = orig > Decimal::ZERO && filled >= orig;
+    match json.get("status").and_then(Value::as_str) {
+        Some("done") => match json.get("done_reason").and_then(Value::as_str) {
+            Some("filled") => OrderStatus::Filled,
+            Some("canceled") | Some("cancelled") => OrderStatus::Canceled,
+            // done with an unknown reason: trust the fill arithmetic.
+            _ if fully_filled => OrderStatus::Filled,
+            _ if filled > Decimal::ZERO => OrderStatus::PartiallyFilled,
+            _ => OrderStatus::Canceled,
+        },
+        Some("rejected") => OrderStatus::Rejected,
+        Some("open") | Some("active") if filled > Decimal::ZERO => OrderStatus::PartiallyFilled,
+        Some("open") | Some("active") | Some("received") | Some("pending") => OrderStatus::New,
+        // Unknown/missing status: infer from quantities, else keep polling.
+        _ if fully_filled => OrderStatus::Filled,
+        _ if filled > Decimal::ZERO => OrderStatus::PartiallyFilled,
+        _ => OrderStatus::New,
+    }
+}
+
 fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
     value
         .get(key)
         .and_then(Value::as_str)
         .and_then(|s| s.parse().ok())
+}
+
+/// Average fill price for a Coinbase Exchange order. Market orders carry no
+/// `price` field, so the venue reports the quote spent as `executed_value`;
+/// the average price is `executed_value / filled_size`. Falling back to a
+/// missing `price` (which parses to 0) made `record_bot_trade` silently drop
+/// the fill — no history row, blind cost basis, and a blocked closing order.
+/// Prefer the explicit `price` when present (limit orders), else derive it.
+fn coinbase_average_fill_price(json: &Value, filled_quantity: Decimal) -> Decimal {
+    if let Some(price) = parse_str_field(json, "price") {
+        if price > Decimal::ZERO {
+            return price;
+        }
+    }
+    if filled_quantity > Decimal::ZERO {
+        if let Some(executed_value) = parse_str_field(json, "executed_value") {
+            if executed_value > Decimal::ZERO {
+                return executed_value / filled_quantity;
+            }
+        }
+    }
+    Decimal::ZERO
 }
 
 pub struct CoinbaseBroker {
@@ -178,17 +227,18 @@ impl Broker for CoinbaseBroker {
             .ok_or_else(|| "Coinbase place_order ack had empty id".to_string())?
             .to_string();
 
+        let filled_quantity = parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO);
         Ok(OrderResponse {
             id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
-            price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
+            filled_quantity,
+            price: coinbase_average_fill_price(&json, filled_quantity),
             quoted_price: None,
             execution_fee_cost: None,
             network_cost: None,
-            status: OrderStatus::New,
+            status: coinbase_order_status(&json, filled_quantity, order.quantity),
             created_at: chrono::Utc::now(),
         })
     }
@@ -258,17 +308,19 @@ impl Broker for CoinbaseBroker {
             _ => OrderSide::Buy,
         };
 
+        let quantity = parse_str_field(&json, "size").unwrap_or(Decimal::ZERO);
+        let filled_quantity = parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO);
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol,
             side,
-            quantity: parse_str_field(&json, "size").unwrap_or(Decimal::ZERO),
-            filled_quantity: parse_str_field(&json, "filled_size").unwrap_or(Decimal::ZERO),
-            price: parse_str_field(&json, "price").unwrap_or(Decimal::ZERO),
+            quantity,
+            filled_quantity,
+            price: coinbase_average_fill_price(&json, filled_quantity),
             quoted_price: None,
             execution_fee_cost: Some(parse_str_field(&json, "fill_fees").unwrap_or(Decimal::ZERO)),
             network_cost: None,
-            status: OrderStatus::New,
+            status: coinbase_order_status(&json, filled_quantity, quantity),
             created_at: chrono::Utc::now(),
         })
     }

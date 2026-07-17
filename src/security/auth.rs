@@ -199,6 +199,38 @@ pub async fn require_org_role(
     }
 }
 
+/// The org's "effective tier": the highest subscription tier among its active
+/// admin members. Org-scoped premium features (SAML SSO, white-label branding,
+/// org-wide audit exports, dedicated infra) are contract items sold with the
+/// Enterprise plan, so they gate on the org itself rather than on whichever
+/// member happens to call the endpoint — a Free-tier viewer inside an
+/// Enterprise org keeps access, and an Enterprise user can't grant the feature
+/// to an org whose admins are all on lower tiers.
+pub async fn org_effective_tier(pg_pool: &PgPool, org_id: Uuid) -> Result<UserTier> {
+    let tier: Option<i32> = sqlx::query_scalar(
+        r#"
+        SELECT MAX(u.tier)
+        FROM org_memberships m
+        INNER JOIN users u ON u.id = m.user_id
+        WHERE m.org_id = $1
+          AND m.role = 'admin'
+          AND COALESCE(m.status, 'active') <> 'suspended'
+          AND u.is_active = TRUE
+        "#,
+    )
+    .bind(org_id)
+    .fetch_one(pg_pool)
+    .await?;
+    Ok(UserTier::from_i32(tier.unwrap_or(0)))
+}
+
+pub async fn require_org_enterprise_tier(pg_pool: &PgPool, org_id: Uuid) -> Result<()> {
+    match org_effective_tier(pg_pool, org_id).await? {
+        UserTier::Enterprise => Ok(()),
+        _ => Err(anyhow!("Forbidden: Enterprise tier required")),
+    }
+}
+
 /// Tier-based limits for different actions (easily configurable)
 #[derive(Debug, Clone)]
 pub struct TierLimits {
@@ -976,6 +1008,18 @@ pub async fn jwt_auth_middleware(
             )
             .await;
         });
+        // Org IP allowlisting applies to API-key traffic too — an exfiltrated
+        // key must not bypass the org's network policy.
+        if let Err(message) =
+            crate::security::ip_allowlist::check_request(&auth_service.pg_pool, verified.user_id, &headers)
+                .await
+        {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "ip_not_allowed", "message": message })),
+            )
+                .into_response());
+        }
         request.extensions_mut().insert(claims);
         request.extensions_mut().insert(user);
         request.extensions_mut().insert(internal_admin);
@@ -1003,6 +1047,22 @@ pub async fn jwt_auth_middleware(
             })).into_response());
         }
     };
+
+    // Org IP allowlisting: members of an org whose policy restricts source
+    // addresses may only call the API from those addresses. Cached lookup;
+    // no-op for everyone else.
+    if let Ok(user_uuid) = Uuid::parse_str(&claims.sub) {
+        if let Err(message) =
+            crate::security::ip_allowlist::check_request(&auth_service.pg_pool, user_uuid, &headers)
+                .await
+        {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "ip_not_allowed", "message": message })),
+            )
+                .into_response());
+        }
+    }
 
     // Add claims and user info to request extensions for use in handlers
     request.extensions_mut().insert(claims);

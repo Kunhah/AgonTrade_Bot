@@ -13,6 +13,8 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 
+use crate::research::ic::TakerFlowPoint;
+
 const FUNDING_URL: &str = "https://fapi.binance.com/fapi/v1/fundingRate";
 const REQUEST_TIMEOUT_SECS: u64 = 15;
 const MAX_LIMIT: u32 = 1000;
@@ -116,8 +118,37 @@ const KLINES_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
 /// most recently CLOSED bar. Errors if the endpoint fails or there isn't enough
 /// closed history to define the z-score (the caller then fails closed: no entry).
 pub async fn fetch_recent_ofi_z(symbol: &str, interval: &str, now_ms: i64) -> Result<f64> {
-    use crate::research::ic::{align_taker_flow, TakerFlowPoint};
+    use crate::research::ic::align_taker_flow;
 
+    let points = fetch_recent_taker_flow(symbol, interval, now_ms).await?;
+    if points.len() < 3 {
+        return Err(anyhow!("not enough closed klines for ofi_z ({})", points.len()));
+    }
+    let times: Vec<i64> = points.iter().map(|p| p.time_ms).collect();
+    let tf = align_taker_flow(
+        &times,
+        &points,
+        crate::data::spec::DEFAULT_Z_WINDOW,
+        crate::data::spec::DEFAULT_CUM_WINDOW,
+    );
+    tf.ofi_z
+        .iter()
+        .rev()
+        .find(|z| z.is_finite())
+        .copied()
+        .ok_or_else(|| anyhow!("ofi_z undefined (insufficient flow history)"))
+}
+
+/// Closed-bar taker-flow points from the live kline endpoint — the live-side
+/// twin of the disk loader (`ic::load_taker_flow_csv`); both feed the same
+/// `align_taker_flow`, which is what keeps research and live OFI identical.
+/// Drops the in-progress candle (closeTime > `now_ms`) so only settled flow is
+/// used. Returns ascending points.
+pub async fn fetch_recent_taker_flow(
+    symbol: &str,
+    interval: &str,
+    now_ms: i64,
+) -> Result<Vec<TakerFlowPoint>> {
     let client = build_client()?;
     // 130 bars comfortably covers the 96-bar z-window plus the dropped in-progress one.
     let resp = client
@@ -135,7 +166,6 @@ pub async fn fetch_recent_ofi_z(symbol: &str, interval: &str, now_ms: i64) -> Re
         resp.json().await.context("binance klines parse failed")?;
 
     let mut points: Vec<TakerFlowPoint> = Vec::with_capacity(raw.len());
-    let mut times: Vec<i64> = Vec::with_capacity(raw.len());
     for k in &raw {
         if k.len() < 10 {
             continue;
@@ -156,19 +186,10 @@ pub async fn fetch_recent_ofi_z(symbol: &str, interval: &str, now_ms: i64) -> Re
         if !volume.is_finite() || !taker_buy.is_finite() {
             continue;
         }
-        times.push(open_time);
         points.push(TakerFlowPoint { time_ms: open_time, taker_buy_base: taker_buy, total_base: volume });
     }
-    if times.len() < 3 {
-        return Err(anyhow!("not enough closed klines for ofi_z ({})", times.len()));
-    }
-    let tf = align_taker_flow(&times, &points, 96, 8);
-    tf.ofi_z
-        .iter()
-        .rev()
-        .find(|z| z.is_finite())
-        .copied()
-        .ok_or_else(|| anyhow!("ofi_z undefined (insufficient flow history)"))
+    points.sort_by_key(|p| p.time_ms);
+    Ok(points)
 }
 
 /// Fetch every funding settlement for `symbol` in `[start_ms, end_ms]`,

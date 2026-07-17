@@ -415,7 +415,7 @@ pub fn align_funding(
 }
 
 /// One bar's aggressive-taker flow, parsed straight from the standard Binance
-/// 12-column kline CSV (`taker_buy_base_volume` = col 10, total `volume` = col
+/// 12-column kline CSV (`taker_buy_base_volume` = col 9, total `volume` = col
 /// 5). This is genuine microstructure — who lifted the offer vs hit the bid —
 /// and it is already on disk for every symbol, so no new data source or live
 /// feed is required to vet it. `total_base` is the bar's full base volume.
@@ -447,83 +447,23 @@ pub struct TakerFlowFeatures {
 /// Load per-bar taker flow from the on-disk kline CSVs and aggregate it to the
 /// target timeframe (sum of taker-buy and total base volume within each target
 /// bucket — exactly how `resample_klines` buckets price, so the emitted
-/// `time_ms` matches the resampled kline `open_time` 1:1). Reads the raw
-/// 12-column Binance format directly; the `Kline` struct drops these columns so
-/// we parse them here rather than threading them through the broker layer.
+/// `time_ms` matches the resampled kline `open_time` 1:1).
+///
+/// COLUMN FIX (re-baseline note): this loader previously read CSV column 10
+/// (taker-buy QUOTE volume) as the taker-buy amount while dividing by column 5
+/// (BASE volume) — a price-scaled, dimensionally wrong ratio. The live path
+/// (`fetch_recent_ofi_z`) always used column 9 (taker-buy BASE). Both now use
+/// base units via [`crate::data::KlineFull`], so historical OFI numbers shift
+/// and any `--osweep`/`--ofilter` result predating this fix must be re-run.
 pub fn load_taker_flow_csv(
     data_dir: &str,
     symbol: &str,
     base_timeframe: &str,
     target_ms: i64,
 ) -> anyhow::Result<Vec<TakerFlowPoint>> {
-    use std::collections::BTreeMap;
-    use std::path::Path;
-
-    if target_ms <= 0 {
-        anyhow::bail!("invalid target_ms {target_ms}");
-    }
-    let dir = Path::new(data_dir).join(symbol).join(base_timeframe);
-    if !dir.exists() {
-        anyhow::bail!("no kline data at {}", dir.display());
-    }
-    let mut files: Vec<_> = std::fs::read_dir(&dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("csv"))
-        .collect();
-    files.sort();
-
-    // bucket-start-ms -> (taker_buy_base, total_base)
-    let mut buckets: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
-    for file in files {
-        let text = std::fs::read_to_string(&file)?;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let cols: Vec<&str> = line.split(',').collect();
-            // Standard Binance kline: 0=open_time, 5=volume, 10=taker_buy_base.
-            if cols.len() < 11 {
-                continue;
-            }
-            let (Ok(open_time_raw), Ok(volume), Ok(taker_buy)) = (
-                cols[0].trim().parse::<i64>(),
-                cols[5].trim().parse::<f64>(),
-                cols[10].trim().parse::<f64>(),
-            ) else {
-                continue; // header or malformed row, skipped silently
-            };
-            // Some monthly files switch ms (13-digit) -> microseconds (16-digit)
-            // -> nanoseconds (19-digit) mid-stream; normalise to ms so buckets
-            // line up with the kline loader (mirrors `parse_timestamp_value`).
-            let open_time = if open_time_raw.abs() >= 1_000_000_000_000_000_000 {
-                open_time_raw / 1_000_000
-            } else if open_time_raw.abs() >= 1_000_000_000_000_000 {
-                open_time_raw / 1_000
-            } else {
-                open_time_raw
-            };
-            if !volume.is_finite() || !taker_buy.is_finite() {
-                continue;
-            }
-            let bucket = open_time - open_time.rem_euclid(target_ms);
-            let entry = buckets.entry(bucket).or_insert((0.0, 0.0));
-            entry.0 += taker_buy;
-            entry.1 += volume;
-        }
-    }
-
-    if buckets.is_empty() {
-        anyhow::bail!("no taker-flow rows parsed for {symbol}");
-    }
-    Ok(buckets
-        .into_iter()
-        .map(|(time_ms, (taker_buy_base, total_base))| TakerFlowPoint {
-            time_ms,
-            taker_buy_base,
-            total_base,
-        })
-        .collect())
+    let klines = crate::data::load_klines_full(data_dir, symbol, base_timeframe, None)
+        .map_err(|e| anyhow::anyhow!("no taker-flow rows parsed for {symbol}: {e}"))?;
+    crate::data::taker_flow_from_klines(&klines, target_ms)
 }
 
 /// Attach causal order-flow-imbalance features to ascending candle timestamps.

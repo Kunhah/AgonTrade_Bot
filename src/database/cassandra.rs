@@ -408,6 +408,78 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (bot_id ASC, backtest_id DESC)
               AND comment = 'Historical backtest results for strategy analysis'
             "#,
+            // ── Strategy entity: the research-platform spine. A strategy is a
+            // first-class research object (not a bot instance) that moves
+            // through the lifecycle research → validated → paper → live →
+            // deprecated. Transitions are enforced server-side (see
+            // strategy_lifecycle.rs); a strategy can NEVER go straight from a
+            // backtest state to live, and editing its config resets it to
+            // research (evidence is only valid for the exact config hash it
+            // was produced from). No TTL, no hard delete: deprecated
+            // strategies and their history stay queryable forever.
+            r#"
+            CREATE TABLE IF NOT EXISTS strategies (
+                user_id uuid,
+                strategy_id uuid,
+                name text,
+                description text,
+                category text,       -- 'alpha' | 'risk_overlay'
+                status text,         -- research|validated|paper|live|deprecated
+                config text,         -- runner-config JSON envelope (same shape as /api/backtests parameters)
+                config_hash text,    -- sha256 of the canonical config JSON
+                engine_version text, -- crate version that created/last edited it
+                created_at timestamp,
+                updated_at timestamp,
+
+                PRIMARY KEY (user_id, strategy_id)
+            ) WITH comment = 'Strategy entities with lifecycle status - research platform spine'
+            "#,
+            // Append-only audit trail of every strategy status transition —
+            // who moved it, from what to what, why, and which validation run
+            // was the evidence. A strategy never silently changes state.
+            r#"
+            CREATE TABLE IF NOT EXISTS strategy_status_events (
+                user_id uuid,
+                strategy_id uuid,
+                created_at timestamp,
+                event_id uuid,
+                from_status text,
+                to_status text,
+                reason text,
+                evidence_run_id uuid, -- validation_runs row backing the transition (null when none required)
+                actor text,           -- 'user' | 'system' | 'admin'
+
+                PRIMARY KEY ((user_id, strategy_id), created_at, event_id)
+            ) WITH CLUSTERING ORDER BY (created_at DESC, event_id ASC)
+              AND comment = 'Append-only strategy lifecycle audit trail'
+            "#,
+            // Immutable research artifacts: every persisted validation run
+            // (walk-forward today; backtest/monte-carlo/report composites
+            // later) with the exact config hash, data window and engine
+            // version that produced it — the reproducibility record. Subject
+            // is either a strategy or a bot. No TTL: rejected research is
+            // valuable and reports must outlive the strategies they judged.
+            r#"
+            CREATE TABLE IF NOT EXISTS validation_runs (
+                user_id uuid,
+                subject_kind text,   -- 'strategy' | 'bot'
+                subject_id uuid,
+                created_at timestamp,
+                run_id uuid,
+                kind text,           -- 'walk_forward' | 'backtest' | 'monte_carlo'
+                symbol text,
+                timeframe text,
+                config_hash text,
+                engine_version text,
+                data_start_ms bigint,
+                data_end_ms bigint,
+                verdict text,        -- e.g. Validated | Promising | Unvalidated | Likely no edge
+                report text,         -- full response JSON, immutable
+
+                PRIMARY KEY ((user_id, subject_kind, subject_id), created_at, run_id)
+            ) WITH CLUSTERING ORDER BY (created_at DESC, run_id ASC)
+              AND comment = 'Immutable validation-run artifacts - reproducible research log'
+            "#,
             // User monthly analytics - partitioned by user_id
             r#"
             CREATE TABLE IF NOT EXISTS user_monthly_analytics (

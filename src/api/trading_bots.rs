@@ -1008,9 +1008,9 @@ pub async fn predict_ml(
     };
 
     let model = if let Some(snapshot) = payload.model {
-        ml::MlModel::from_snapshot(snapshot)
+        ml::MlModel::from_snapshot(snapshot).map_err(|_| StatusCode::BAD_REQUEST)?
     } else if let Some(snapshot) = load_ml_model_snapshot(&app_state, bot_id).await? {
-        ml::MlModel::from_snapshot(snapshot)
+        ml::MlModel::from_snapshot(snapshot).map_err(|_| StatusCode::BAD_REQUEST)?
     } else {
         let bot_clone = bot.clone();
         let indicator_cfg_clone = indicator_cfg.clone();
@@ -1095,7 +1095,7 @@ pub async fn get_ml_status(
                 let model = if let Some(snapshot) =
                     load_ml_model_snapshot(&app_state, bot_id).await?
                 {
-                    Some(ml::MlModel::from_snapshot(snapshot))
+                    ml::MlModel::from_snapshot(snapshot).ok()
                 } else {
                     model_trained_now = true;
                     let bot_clone = bot.clone();
@@ -1344,9 +1344,15 @@ fn validate_grid_bot_config(
     if bot_type == "funding_fade" {
         return validate_funding_fade_config(cfg);
     }
+    if bot_type == "market_making" {
+        return validate_market_making_config(cfg);
+    }
+    if bot_type == "donchian" {
+        return validate_donchian_config(cfg);
+    }
     if bot_type != "grid" {
         return Some(format!(
-            "Unknown bot_type '{}': expected 'signal', 'grid', 'cash_carry', or 'funding_fade'",
+            "Unknown bot_type '{}': expected 'signal', 'grid', 'cash_carry', 'funding_fade', 'market_making', or 'donchian'",
             bot_type
         ));
     }
@@ -1381,6 +1387,106 @@ fn validate_grid_bot_config(
             return Some(
                 "grid_config.stop_upper must be strictly above upper_price".to_string(),
             );
+        }
+    }
+    None
+}
+
+/// Validate a `market_making` bot's config at create/update time. Returns
+/// `Some(err)` on the first problem, `None` if valid.
+fn validate_market_making_config(
+    cfg: &crate::models::trading_bot::IndicatorConfig,
+) -> Option<String> {
+    let mm = match cfg.market_making_config.as_ref() {
+        Some(m) => m,
+        None => return Some("market_making bot requires market_making_config".to_string()),
+    };
+    if mm.half_spread_bps <= Decimal::ZERO {
+        return Some("market_making_config.half_spread_bps must be > 0".to_string());
+    }
+    if mm.half_spread_bps > Decimal::from(5_000) {
+        return Some("market_making_config.half_spread_bps must not exceed 5000 (50%)".to_string());
+    }
+    if mm.levels < 1 {
+        return Some("market_making_config.levels must be at least 1".to_string());
+    }
+    if mm.levels > 50 {
+        return Some("market_making_config.levels must not exceed 50".to_string());
+    }
+    if mm.level_spacing_bps < Decimal::ZERO {
+        return Some("market_making_config.level_spacing_bps must be >= 0".to_string());
+    }
+    if mm.order_size_base <= Decimal::ZERO {
+        return Some("market_making_config.order_size_base must be > 0".to_string());
+    }
+    if mm.max_inventory_base <= Decimal::ZERO {
+        return Some("market_making_config.max_inventory_base must be > 0".to_string());
+    }
+    if mm.inventory_skew_bps < Decimal::ZERO {
+        return Some("market_making_config.inventory_skew_bps must be >= 0".to_string());
+    }
+    if mm.refresh_bps <= Decimal::ZERO {
+        return Some("market_making_config.refresh_bps must be > 0".to_string());
+    }
+    if let Some(lo) = mm.stop_lower {
+        if lo <= Decimal::ZERO {
+            return Some("market_making_config.stop_lower must be > 0".to_string());
+        }
+    }
+    if let (Some(lo), Some(hi)) = (mm.stop_lower, mm.stop_upper) {
+        if hi <= lo {
+            return Some(
+                "market_making_config.stop_upper must be strictly above stop_lower".to_string(),
+            );
+        }
+    }
+    None
+}
+
+/// Validate a `donchian` bot's config at create/update time. Returns `Some(err)`
+/// on the first problem, `None` if valid.
+fn validate_donchian_config(
+    cfg: &crate::models::trading_bot::IndicatorConfig,
+) -> Option<String> {
+    let dc = match cfg.donchian_config.as_ref() {
+        Some(d) => d,
+        None => return Some("donchian bot requires donchian_config".to_string()),
+    };
+    if dc.entry_period < 2 {
+        return Some("donchian_config.entry_period must be at least 2".to_string());
+    }
+    if dc.entry_period > 1000 {
+        return Some("donchian_config.entry_period must not exceed 1000".to_string());
+    }
+    if dc.exit_period < 1 {
+        return Some("donchian_config.exit_period must be at least 1".to_string());
+    }
+    if dc.exit_period > dc.entry_period {
+        return Some(
+            "donchian_config.exit_period must not exceed entry_period".to_string(),
+        );
+    }
+    if dc.order_size_base <= Decimal::ZERO {
+        return Some("donchian_config.order_size_base must be > 0".to_string());
+    }
+    if let Some(f) = dc.failsafe_period {
+        if f <= dc.entry_period {
+            return Some(
+                "donchian_config.failsafe_period must be greater than entry_period".to_string(),
+            );
+        }
+        if f > 1000 {
+            return Some("donchian_config.failsafe_period must not exceed 1000".to_string());
+        }
+    }
+    if let Some(a) = dc.atr_period {
+        if a < 1 || a > 1000 {
+            return Some("donchian_config.atr_period must be in [1, 1000]".to_string());
+        }
+    }
+    if let Some(m) = dc.stop_atr_mult {
+        if m <= Decimal::ZERO {
+            return Some("donchian_config.stop_atr_mult must be > 0".to_string());
         }
     }
     None
@@ -2140,7 +2246,7 @@ pub async fn create_bot(
     Extension(app_state): Extension<AppState>,
     Extension(claims): Extension<Claims>,
     Extension(internal_admin): Extension<InternalAdminAccess>,
-    JsonBody(request): JsonBody<CreateTradingBot>,
+    JsonBody(mut request): JsonBody<CreateTradingBot>,
 ) -> Result<Json<serde_json::Value>, Response> {
     tracing::info!(
         sub = %claims.sub,
@@ -2232,6 +2338,27 @@ pub async fn create_bot(
             "success": false,
             "error": "Invalid trading symbol format"
         })));
+    }
+
+    // Normalize the symbol(s) to the broker's VENUE notation before anything
+    // else touches them, so the DB stores exactly ONE form (e.g. "BTC/USDT" →
+    // "BTCUSDT" for Binance, "BTC-USDT" for KuCoin/OKX, "BTC/USDT" for Kraken).
+    // This is load-bearing: the kline websocket emits bars tagged with the venue
+    // symbol, and the engine routes a bar to its bots by that exact string. A bot
+    // stored in a different notation than its stream emits is NEVER dispatched a
+    // bar — it sits forever with last_signal_at=null and zero trades (the
+    // "BTC/USDT bot that never runs" bug). The engine also canonicalizes at
+    // routing time as a backstop, but normalizing at the source keeps stored
+    // data, the dashboard, and analytics all speaking one notation.
+    {
+        let bt = crate::brokers::parse_broker_type(&request.broker)
+            .unwrap_or(crate::brokers::BrokerType::BinanceSpot);
+        request.symbol = crate::brokers::canonical_broker_symbol(bt.clone(), &request.symbol);
+        if let Some(list) = request.watchlist.as_mut() {
+            for s in list.iter_mut() {
+                *s = crate::brokers::canonical_broker_symbol(bt.clone(), s);
+            }
+        }
     }
 
     if !validate_broker(&request.broker) {
@@ -2340,6 +2467,12 @@ pub async fn create_bot(
             .get_or_insert_with(Default::default)
             .regime_filter = Some(rf);
     }
+    // Protective exit rides on `indicator_config.protective_exit` the same way.
+    if let Some(pe) = request.protective_exit.clone() {
+        indicator_cfg_for_persist
+            .get_or_insert_with(Default::default)
+            .protective_exit = Some(pe);
+    }
     let indicator_config_json = indicator_cfg_for_persist
         .as_ref()
         .and_then(|cfg| serde_json::to_string(cfg).ok());
@@ -2416,6 +2549,38 @@ pub async fn create_bot(
             .into_response());
     }
 
+    // Org governance: live bots must respect every applicable org policy
+    // (allowed exchanges, leverage cap). Fails closed on lookup errors —
+    // a live-money gate that can't read its policy refuses.
+    if !simulation_mode {
+        let violation = crate::api::governance::live_bot_policy_violation(
+            &app_state.pg_pool,
+            user_id,
+            &request.broker,
+            request.leverage,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(user = %user_id, error = ?e, "create_bot: org policy lookup failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to check your organization's trading policy. Please retry.",
+            )
+        })?;
+        if let Some(v) = violation {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "success": false,
+                    "error": v.code,
+                    "org_id": v.org_id,
+                    "message": v.message,
+                })),
+            )
+                .into_response());
+        }
+    }
+
     let insert_q = r#"
         INSERT INTO trading_bots (
             id, user_id, bot_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode,
@@ -2452,7 +2617,14 @@ pub async fn create_bot(
         simulation_mode,
         sensitivity_buy: to_cass_dec_or_400(&request.sensitivity_buy.unwrap_or(Decimal::ONE))?,
         sensitivity_sell: to_cass_dec_or_400(&request.sensitivity_sell.unwrap_or(Decimal::ONE))?,
-        threshold: to_cass_dec_or_400(&request.threshold.unwrap_or(Decimal::new(95, 2)))?,
+        // Default 0.50, NOT 0.95. `finalize()` trades only when
+        // |buy−sell|/(buy+sell) > threshold, so 0.95 demands the winning side
+        // carry ~39× the losing side's strength — near-unanimous agreement that
+        // essentially never occurs with multiple indicators, leaving the bot at
+        // HOLD forever (user-created bots showed zero trades for days). 0.50
+        // (the winning side must be ~3× the other) matches the quick-create
+        // default below and actually fires in real directional moves.
+        threshold: to_cass_dec_or_400(&request.threshold.unwrap_or(Decimal::new(50, 2)))?,
         quantity: to_cass_dec_or_400(&request.quantity)?,
         position_sizing_mode: match position_sizing_mode {
             PositionSizingMode::FixedQuantity => "fixed_quantity",
@@ -2928,6 +3100,46 @@ pub async fn update_bot(
             tracing::info!(bot_id = %bot_id, user = %owner_row.user_id, "update_bot: live switch blocked — risk not acknowledged");
             return Err(StatusCode::FORBIDDEN);
         }
+        // Org governance: the sim→live flip is a live-bot creation in
+        // disguise — check the same exchange/leverage policy. The bot's
+        // broker and (post-update) leverage need a dedicated read; the
+        // owner_row SELECT above is deliberately minimal.
+        {
+            #[derive(scylla::DeserializeRow)]
+            struct BrokerLeverageRow {
+                broker: String,
+                leverage: Option<i32>,
+            }
+            let rows: Vec<BrokerLeverageRow> = app_state
+                .cassandra
+                .execute_typed(
+                    "SELECT broker, leverage FROM trading_bots WHERE id = ?",
+                    (bot_id,),
+                    Consistency::Quorum,
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some(row) = rows.into_iter().next() {
+                let effective_leverage = update.leverage.or(row.leverage);
+                let violation = crate::api::governance::live_bot_policy_violation(
+                    &app_state.pg_pool,
+                    owner_row.user_id,
+                    &row.broker,
+                    effective_leverage,
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                if let Some(v) = violation {
+                    tracing::info!(bot_id = %bot_id, user = %owner_row.user_id, code = v.code, "update_bot: live switch blocked by org policy");
+                    return Ok(Json(json!({
+                        "success": false,
+                        "error": v.code,
+                        "org_id": v.org_id,
+                        "message": v.message,
+                    })));
+                }
+            }
+        }
         let _ = crate::observability::AuditService::new()
             .record_event(
                 owner_row.user_id,
@@ -2990,6 +3202,11 @@ pub async fn update_bot(
                 merged
                     .get_or_insert_with(Default::default)
                     .regime_filter = Some(rf);
+            }
+            if let Some(pe) = update.protective_exit.clone() {
+                merged
+                    .get_or_insert_with(Default::default)
+                    .protective_exit = Some(pe);
             }
             merged.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok())
         },
@@ -3606,6 +3823,152 @@ pub async fn reset_grid_state(
     app_state
         .bot_cache
         .delete_grid_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({ "success": true })))
+}
+
+/// Read the live market-making state for a bot — inventory, resting quotes,
+/// realized PnL. Returns a flat "not started" body if no state exists yet.
+pub async fn get_mm_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
+    let state = app_state
+        .bot_cache
+        .get_mm_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let state = match state {
+        Some(s) => s,
+        None => {
+            return Ok(Json(json!({
+                "success": true,
+                "initialized": false,
+                "halted": false,
+                "inventory_base": "0",
+                "avg_entry_price": "0",
+                "quotes": [],
+                "realized_quote_pnl": "0",
+            })));
+        }
+    };
+
+    Ok(Json(json!({
+        "success": true,
+        "initialized": state.initialized,
+        "halted": state.halted,
+        "inventory_base": state.inventory_base.to_string(),
+        "avg_entry_price": state.avg_entry_price.to_string(),
+        "quotes": state.quotes,
+        "realized_quote_pnl": state.realized_quote_pnl.to_string(),
+    })))
+}
+
+/// Reset a market-making bot's state — clears Valkey state only (does not cancel
+/// resting orders; stop the bot first). Owner-only, destructive.
+pub async fn reset_mm_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let select_q = "SELECT user_id FROM trading_bots WHERE id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != requester_id && !internal_admin.0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    app_state
+        .bot_cache
+        .delete_mm_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({ "success": true })))
+}
+
+/// Read the live donchian-breakout state for a bot — current position (incl.
+/// whether it's a trade-dependency phantom), the last-trade outcome the filter
+/// keys off, and realized paper P&L. Returns a flat "not started" body if no
+/// state exists yet.
+pub async fn get_donchian_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    verify_bot_reader(&app_state, bot_id, requester_id, internal_admin).await?;
+
+    let state = app_state
+        .bot_cache
+        .get_donchian_state(&bot_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let state = match state {
+        Some(s) => s,
+        None => {
+            return Ok(Json(json!({
+                "success": true,
+                "initialized": false,
+                "position": null,
+                "last_trade_won": null,
+                "realized_quote_pnl": "0",
+                "trades": 0,
+                "wins": 0,
+            })));
+        }
+    };
+
+    Ok(Json(json!({
+        "success": true,
+        "initialized": state.initialized,
+        "position": state.position,
+        "last_trade_won": state.last_trade_won,
+        "realized_quote_pnl": state.realized_quote_pnl.to_string(),
+        "trades": state.trades,
+        "wins": state.wins,
+    })))
+}
+
+/// Reset a donchian bot's state — clears Valkey state only (does not flatten any
+/// live position; stop the bot / flatten manually first). Owner-only, destructive.
+pub async fn reset_donchian_state(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    Extension(internal_admin): Extension<InternalAdminAccess>,
+    Path(bot_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let requester_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let select_q = "SELECT user_id FROM trading_bots WHERE id = ?";
+    let rows: Vec<BotOwnerRow> = app_state
+        .cassandra
+        .execute_typed(select_q, (bot_id,), Consistency::Quorum)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let owner = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if owner.user_id != requester_id && !internal_admin.0 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    app_state
+        .bot_cache
+        .delete_donchian_state(&bot_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 

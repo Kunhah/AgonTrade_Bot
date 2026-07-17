@@ -162,6 +162,11 @@ pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSched
             // Bitget USDT-M perp retail: 2/6 bps; funding similar to peers.
             _ => FeeSchedule::perp(2.0, 6.0, 7.0, 11.0),
         },
+        // BloFin lists no spot market, so every contract type is a USDT-M perp.
+        // Retail tier: 2/6 bps. Liquidity is thinner than Binance/Bybit outside
+        // the majors, so slippage is set a notch wider at 9 bps; funding tracks
+        // peers at ~11 bps/day.
+        BrokerType::BloFin => FeeSchedule::perp(2.0, 6.0, 9.0, 11.0),
 
         // ---- DEX / on-chain ----
         // PancakeSwap V3 on BNB Chain: 0.01%, 0.05%, 0.25%, 1% pool tiers — most
@@ -307,6 +312,8 @@ pub fn parse_broker_type(broker: &str) -> Option<BrokerType> {
         "mexc" => Some(BrokerType::MEXC),
         "okx" => Some(BrokerType::OKX),
         "bybit" => Some(BrokerType::Bybit),
+        "bitget" => Some(BrokerType::Bitget),
+        "blofin" => Some(BrokerType::BloFin),
         "pancakeswap" => Some(BrokerType::PancakeSwap),
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),

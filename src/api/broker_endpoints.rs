@@ -6,6 +6,7 @@ use crate::{
     },
     security::auth::UserInfo,
     security::validation::validate_password,
+    security::vault::VaultService,
 };
 use axum::{
     Extension,
@@ -15,6 +16,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use uuid::Uuid;
 
 #[derive(Debug, Serialize)]
 pub struct SupportedBrokersResponse {
@@ -50,12 +52,19 @@ pub struct SetLeverageRequest {
     pub broker_type: String,
     pub symbol: String,
     pub leverage: u32,
+    /// Vault credential to authenticate the leverage change against. Optional:
+    /// when omitted we resolve the caller's single active credential for the
+    /// venue (ambiguous or missing -> error; never a dummy key).
+    pub credential_id: Option<Uuid>,
     pub is_testnet: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GetPositionsQuery {
     pub broker_type: String,
+    /// Vault credential whose account positions to read. Optional: when omitted
+    /// we resolve the caller's single active credential for the venue.
+    pub credential_id: Option<Uuid>,
     pub is_testnet: Option<bool>,
 }
 
@@ -146,6 +155,15 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                 BrokerType::Bitget => (
                     "Bitget (USDT-M perps)".to_string(),
                     "bitget".to_string(),
+                    vec![
+                        "api_key".to_string(),
+                        "secret_key".to_string(),
+                        "passphrase".to_string(),
+                    ],
+                ),
+                BrokerType::BloFin => (
+                    "BloFin (USDT-M perps)".to_string(),
+                    "blofin".to_string(),
                     vec![
                         "api_key".to_string(),
                         "secret_key".to_string(),
@@ -315,6 +333,83 @@ pub async fn get_market_data(
     })
 }
 
+/// Load a user's stored vault credential and build an authenticated
+/// `BrokerConfig` for `broker_type`. Fails closed: an unparseable user id, a
+/// credential that isn't the caller's, or one filed under a different venue all
+/// return an error rather than falling back to dummy keys.
+async fn authenticated_broker_config(
+    user: &UserInfo,
+    broker_type: BrokerType,
+    broker_slug: &str,
+    credential_id: Option<Uuid>,
+) -> Result<BrokerConfig, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let vault = VaultService::new();
+
+    let credential_id = match credential_id {
+        // Confirm an explicit credential belongs to this user and is filed under
+        // the venue we're about to route to, before any secret is decrypted.
+        Some(id) => {
+            let filed_broker = vault
+                .credential_broker(user_id, None, id)
+                .await
+                .map_err(|_| StatusCode::NOT_FOUND)?;
+            if !filed_broker.eq_ignore_ascii_case(broker_slug) {
+                tracing::warn!(
+                    user = %user_id,
+                    credential = %id,
+                    filed = %filed_broker,
+                    requested = %broker_slug,
+                    "authenticated_broker_config: credential venue mismatch -> 400"
+                );
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            id
+        }
+        // No credential specified: resolve the caller's single active credential
+        // for this venue. Zero -> 404, more than one -> 400 (must disambiguate).
+        None => {
+            let mut matches = vault
+                .list_credentials(user_id, None)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .into_iter()
+                .filter(|(_, broker, _, is_active)| {
+                    *is_active && broker.eq_ignore_ascii_case(broker_slug)
+                })
+                .map(|(id, _, _, _)| id);
+            let first = matches.next().ok_or(StatusCode::NOT_FOUND)?;
+            if matches.next().is_some() {
+                tracing::warn!(
+                    user = %user_id,
+                    venue = %broker_slug,
+                    "authenticated_broker_config: multiple credentials for venue, credential_id required -> 400"
+                );
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            first
+        }
+    };
+
+    let creds = vault
+        .load_credentials(user_id, None, credential_id, Some(user_id))
+        .await
+        .map_err(|e| {
+            tracing::error!(user = %user_id, credential = %credential_id, error = %e, "authenticated_broker_config: load_credentials failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+    Ok(BrokerConfig {
+        broker_type,
+        api_key: creds.api_key,
+        secret_key: creds.secret_key,
+        passphrase: creds.passphrase,
+        is_testnet: creds.is_testnet,
+        onchain: None,
+        gmx_chain_id: None,
+    })
+}
+
 /// Set leverage for a symbol (futures only)
 pub async fn set_leverage(
     Extension(user): Extension<UserInfo>,
@@ -341,16 +436,13 @@ pub async fn set_leverage(
         }
     }
 
-    // TODO: Get actual credentials from user's bot configuration
-    let config = BrokerConfig {
+    let config = authenticated_broker_config(
+        &user,
         broker_type,
-        api_key: "user_api_key".to_string(), // Get from database
-        secret_key: "user_secret_key".to_string(), // Get from database
-        passphrase: None,
-        is_testnet: request.is_testnet.unwrap_or(false),
-        onchain: None,
-        gmx_chain_id: None,
-    };
+        &request.broker_type,
+        request.credential_id,
+    )
+    .await?;
 
     let broker = match BrokerFactory::create_broker(config) {
         Ok(broker) => broker,
@@ -380,16 +472,13 @@ pub async fn get_positions(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
-    // TODO: Get actual credentials from user's bot configuration
-    let config = BrokerConfig {
+    let config = authenticated_broker_config(
+        &user,
         broker_type,
-        api_key: "user_api_key".to_string(), // Get from database
-        secret_key: "user_secret_key".to_string(), // Get from database
-        passphrase: None,
-        is_testnet: query.is_testnet.unwrap_or(false),
-        onchain: None,
-        gmx_chain_id: None,
-    };
+        &query.broker_type,
+        query.credential_id,
+    )
+    .await?;
 
     let broker = match BrokerFactory::create_broker(config) {
         Ok(broker) => broker,

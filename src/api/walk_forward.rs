@@ -30,15 +30,23 @@ use crate::{
         WalkForwardReport, WalkForwardSegmentResult, run_walk_forward_from_config,
     },
     security::auth::{InternalAdminAccess, UserInfo},
+    validation_stats::{bootstrap_mean_gt_zero_pvalue, deflated_sharpe, series_sharpe},
 };
 
 #[derive(Debug, Deserialize)]
 pub struct CreateWalkForwardRequest {
-    /// When omitted, runs in PREVIEW mode (no ownership check, no
-    /// persistence — just compute and return). Matches the backtest /
-    /// monte-carlo preview flow.
+    /// When BOTH this and `strategy_id` are omitted, runs in PREVIEW mode (no
+    /// ownership check, no persistence — just compute and return). Matches
+    /// the backtest / monte-carlo preview flow.
     #[serde(default)]
     pub bot_id: Option<Uuid>,
+    /// Run against a strategy entity instead. The strategy's STORED config is
+    /// used (any inline `parameters` are ignored) and the run is persisted to
+    /// the research log as validation evidence for that exact config hash —
+    /// this is how a strategy earns its research → validated transition.
+    /// Takes precedence over `bot_id`.
+    #[serde(default)]
+    pub strategy_id: Option<Uuid>,
     #[serde(default = "default_initial_balance")]
     pub initial_balance: f64,
     /// Number of contiguous segments to evaluate. Clamped to 3..=12, and
@@ -118,6 +126,11 @@ impl From<WalkForwardSegmentResult> for WalkForwardSegmentDto {
 #[derive(Debug, Serialize)]
 pub struct WalkForwardResponse {
     pub bot_id: Option<Uuid>,
+    /// Strategy entity this run validates, when run with `strategy_id`.
+    pub strategy_id: Option<Uuid>,
+    /// Id of the persisted validation-run artifact (research log). `None` for
+    /// preview runs (never stored) or when the log write itself failed.
+    pub persisted_run_id: Option<Uuid>,
     pub symbol: String,
     pub timeframe: String,
     pub n_segments: u32,
@@ -140,6 +153,64 @@ pub struct WalkForwardResponse {
     pub verdict: String,
     /// One-sentence honest explanation of the verdict, safe to show a beginner.
     pub verdict_detail: String,
+    /// Formal statistical evidence backing (or undercutting) the verdict.
+    pub significance: WalkForwardSignificance,
+}
+
+/// Statistical-significance block computed from the per-segment results.
+/// These are the numbers an institutional reviewer asks for after seeing the
+/// robustness score: "is the alpha distinguishable from noise, and with how
+/// much data?" Deterministic (fixed bootstrap seed) so the same run always
+/// reports the same p-value — reproducibility over cosmetic randomness.
+#[derive(Debug, Serialize)]
+pub struct WalkForwardSignificance {
+    /// Segment-level Sharpe: mean ÷ std of the per-segment returns. NOT
+    /// annualized — segments are arbitrary-length slices, so this is a
+    /// relative score, comparable across runs with the same segmentation.
+    pub observed_segment_sharpe: f64,
+    /// Probabilistic Sharpe Ratio (López de Prado): probability the
+    /// segment-level Sharpe is genuinely above zero given the sample size and
+    /// the return distribution's skew/kurtosis. 0.5 ≈ no evidence either way.
+    pub probabilistic_sharpe: f64,
+    /// One-sided bootstrap p-value for H0 "mean segment alpha (strategy −
+    /// buy-and-hold) ≤ 0". Small (< 0.05) = the average alpha is unlikely to
+    /// be a resampling artifact.
+    pub alpha_bootstrap_p_value: f64,
+    /// Number of segment observations behind these statistics. Reported
+    /// deliberately: with 3–12 segments the tests have LOW power.
+    pub n_observations: u32,
+    /// Honest interpretation guidance, safe to show a beginner.
+    pub note: String,
+}
+
+impl WalkForwardSignificance {
+    fn from_segments(segments: &[WalkForwardSegmentResult]) -> Self {
+        use rand::{SeedableRng, rngs::StdRng};
+
+        let seg_returns: Vec<f64> = segments.iter().map(|s| s.return_pct).collect();
+        let seg_alphas: Vec<f64> = segments.iter().map(|s| s.alpha_vs_hold_pct).collect();
+        // n_trials = 1: the user evaluated ONE config, so no multiple-testing
+        // haircut applies and the deflated benchmark degenerates to zero —
+        // this is the plain PSR. (Parameter-sweep flows must pass their real
+        // trial count instead; see validation_stats::deflated_sharpe.)
+        let ds = deflated_sharpe(&seg_returns, &[series_sharpe(&seg_returns)], 1);
+        // Fixed seed: the report is a document, not a dice roll.
+        let mut rng = StdRng::seed_from_u64(0xE90C_4A17);
+        let p = bootstrap_mean_gt_zero_pvalue(&seg_alphas, 5_000, &mut rng);
+        let n = segments.len() as u32;
+        let note = format!(
+            "Computed on {n} out-of-sample segments — low statistical power. \
+             A p-value ≥ 0.05 here means 'not proven', not 'proven absent'; \
+             a p-value < 0.05 with so few observations is encouraging but not conclusive."
+        );
+        Self {
+            observed_segment_sharpe: ds.observed_sharpe,
+            probabilistic_sharpe: ds.probabilistic_sharpe,
+            alpha_bootstrap_p_value: p,
+            n_observations: n,
+            note,
+        }
+    }
 }
 
 /// Plain-language, deliberately conservative verdict on whether a strategy's
@@ -188,7 +259,9 @@ pub fn validation_verdict(
 }
 
 impl WalkForwardResponse {
-    fn from_report(bot_id: Option<Uuid>, report: WalkForwardReport) -> Self {
+    /// pub(crate): the research-report endpoint composes the same response
+    /// shape (verdict + significance included) as its validation section.
+    pub(crate) fn from_report(bot_id: Option<Uuid>, report: WalkForwardReport) -> Self {
         let summary = format!(
             "{}/{} positive · {}/{} beat hold · avg {:+.2}% vs hold {:+.2}% (alpha {:+.2}%) · worst {:+.2}% · best {:+.2}% · max DD {:.2}% · robustness {:.0}/100",
             report.positive_periods,
@@ -209,8 +282,11 @@ impl WalkForwardResponse {
             report.n_segments,
             report.mean_alpha_pct,
         );
+        let significance = WalkForwardSignificance::from_segments(&report.segments);
         Self {
             bot_id,
+            strategy_id: None,
+            persisted_run_id: None,
             symbol: report.symbol,
             timeframe: report.timeframe,
             n_segments: report.n_segments,
@@ -231,6 +307,7 @@ impl WalkForwardResponse {
             summary,
             verdict: verdict.to_string(),
             verdict_detail,
+            significance,
         }
     }
 }
@@ -246,17 +323,25 @@ pub async fn create_walk_forward(
     Extension(internal_admin): Extension<InternalAdminAccess>,
     JsonBody(request): JsonBody<CreateWalkForwardRequest>,
 ) -> Result<Response, Response> {
-    let preview_mode = request.bot_id.is_none();
+    let preview_mode = request.bot_id.is_none() && request.strategy_id.is_none();
 
     tracing::info!(
         sub = %user.id,
         tier = ?user.tier,
         bot_id = ?request.bot_id,
+        strategy_id = ?request.strategy_id,
         preview = preview_mode,
         requested_segments = request.n_segments,
         initial_balance = request.initial_balance,
         "create_walk_forward: handler entered"
     );
+
+    // Priority research compute: bounded concurrency with a reserved
+    // Fund/Enterprise lane (crate::research_compute). The slot is held for
+    // the whole computation and freed when the handler returns.
+    let _compute_slot = crate::research_compute::acquire(&user.tier)
+        .await
+        .map_err(|q| err_response(axum::http::StatusCode::SERVICE_UNAVAILABLE, q.message))?;
 
     if request.initial_balance <= 0.0 {
         return Err(err_response(
@@ -315,6 +400,16 @@ pub async fn create_walk_forward(
         err_response(StatusCode::BAD_REQUEST, "Invalid authentication token.")
     })?;
 
+    // Strategy runs use the STORED config as the single source of truth —
+    // evidence generated from a client-supplied copy could silently diverge
+    // from what the strategy will actually trade.
+    let strategy = match request.strategy_id {
+        Some(sid) => Some(
+            crate::api::strategies::load_strategy_for_run(&app_state, user_id, sid).await?,
+        ),
+        None => None,
+    };
+
     if let Some(bot_id) = request.bot_id {
         let owner_rows: Vec<BotOwnerRow> = app_state
             .cassandra
@@ -365,25 +460,28 @@ pub async fn create_walk_forward(
         }
     }
 
-    let symbol = request
-        .parameters
+    let params_source: &Value = match &strategy {
+        Some(s) => &s.config,
+        None => &request.parameters,
+    };
+
+    let symbol = params_source
         .get("symbol")
         .and_then(Value::as_str)
         .unwrap_or("BTCUSDT");
-    let interval = request
-        .parameters
+    let interval = params_source
         .get("interval")
         .and_then(Value::as_str)
-        .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
+        .or_else(|| params_source.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
 
     let mut runner_config = runner_config_from_parameters(
-        &request.parameters,
+        params_source,
         symbol,
         interval,
         request.initial_balance,
     );
-    if runner_config.is_none() {
+    if runner_config.is_none() && strategy.is_none() {
         if let Some(bot_id) = request.bot_id {
             runner_config = Some(
                 runner_config_from_saved_bot(
@@ -395,12 +493,24 @@ pub async fn create_walk_forward(
             );
         }
     }
-    let runner_config = runner_config.ok_or_else(|| {
+    let mut runner_config = runner_config.ok_or_else(|| {
         err_response(
             StatusCode::BAD_REQUEST,
-            "Walk-forward requires either a saved bot_id or an inline bot envelope.",
+            if strategy.is_some() {
+                "This strategy's stored config is not a runnable bot envelope. Update the strategy config (PATCH /api/strategies/{id}) so it contains { \"symbol\": …, \"timeframe\": …, \"bot\": { … } }."
+            } else {
+                "Walk-forward requires a saved bot_id, a strategy_id, or an inline bot envelope."
+            },
         )
     })?;
+
+    // Tenancy: client-supplied `feature_specs` (inline parameters or a saved
+    // bot) resolve to `past_data/user_{id}/…` in the frame builder. Reject any
+    // spec naming another user's namespace and rewrite Custom specs onto the
+    // caller, so a crafted config can't read another tenant's dataset.
+    if let Some(specs) = runner_config.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+        crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
+    }
 
     let report = tokio::task::spawn_blocking(move || run_walk_forward_from_config(&runner_config, n_segments))
         .await
@@ -422,13 +532,155 @@ pub async fn create_walk_forward(
             )
         })?;
 
-    let response = WalkForwardResponse::from_report(request.bot_id, report);
+    let data_start_ms = report.segments.first().map(|s| s.start_time_ms).unwrap_or(0);
+    let data_end_ms = report.segments.last().map(|s| s.end_time_ms).unwrap_or(0);
+
+    let mut response = WalkForwardResponse::from_report(request.bot_id, report);
+    response.strategy_id = request.strategy_id;
+
+    // Persist every non-preview run to the immutable research log. For
+    // strategy runs the stored config hash is the evidence key that the
+    // lifecycle transition endpoint checks; for bot runs it documents exactly
+    // what was tested. Persistence failure is surfaced (persisted_run_id
+    // stays null) but doesn't destroy the computed result.
+    if !preview_mode {
+        let request_params_hash;
+        let (subject_kind, subject_id, config_hash): (&str, Uuid, &str) =
+            if let (Some(sid), Some(s)) = (request.strategy_id, &strategy) {
+                ("strategy", sid, s.config_hash.as_str())
+            } else {
+                // preview_mode is false and strategy is None ⇒ bot_id is Some.
+                let bot_id = request.bot_id.expect("non-preview walk-forward without strategy has a bot_id");
+                request_params_hash =
+                    crate::api::strategies::canonical_config_hash(&request.parameters);
+                ("bot", bot_id, request_params_hash.as_str())
+            };
+        let report_json = serde_json::to_string(&response).unwrap_or_default();
+        match crate::api::strategies::record_validation_run(
+            &app_state.cassandra,
+            crate::api::strategies::NewValidationRun {
+                user_id,
+                subject_kind,
+                subject_id,
+                kind: "walk_forward",
+                symbol: &response.symbol,
+                timeframe: &response.timeframe,
+                config_hash,
+                data_start_ms,
+                data_end_ms,
+                verdict: &response.verdict,
+                report: &report_json,
+            },
+        )
+        .await
+        {
+            Ok(run_id) => response.persisted_run_id = Some(run_id),
+            Err(e) => {
+                tracing::warn!(user = %user_id, subject = %subject_id, error = ?e, "create_walk_forward: validation_runs INSERT failed (result still returned; persisted_run_id = null)");
+            }
+        }
+    }
+
     Ok((StatusCode::OK, Json(response)).into_response())
+}
+
+/// GET /api/walk-forward/bot/{bot_id} — the persisted walk-forward history
+/// for a bot, newest first. Part of the "no run ever silently disappears"
+/// research-log guarantee.
+pub async fn list_bot_walk_forwards(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    axum::extract::Path(bot_id): axum::extract::Path<Uuid>,
+) -> Result<Response, Response> {
+    let user_id = Uuid::parse_str(&user.id)
+        .map_err(|_| err_response(StatusCode::BAD_REQUEST, "Invalid authentication token."))?;
+    let runs =
+        crate::api::strategies::list_validation_runs(&app_state.cassandra, user_id, "bot", bot_id)
+            .await
+            .map_err(|e| {
+                tracing::error!(user = %user_id, bot = %bot_id, error = ?e, "list_bot_walk_forwards failed");
+                err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!(
+                        "Failed to list walk-forward history: {}",
+                        truncate_for_user(&format!("{e:#}"), 300)
+                    ),
+                )
+            })?;
+    Ok(Json(runs).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::validation_verdict;
+    use super::{WalkForwardSegmentResult, WalkForwardSignificance};
+
+    fn segment(i: u32, return_pct: f64, alpha_vs_hold_pct: f64) -> WalkForwardSegmentResult {
+        WalkForwardSegmentResult {
+            segment_index: i,
+            start_time_ms: 0,
+            end_time_ms: 0,
+            start_date: String::new(),
+            end_date: String::new(),
+            candles: 100,
+            initial_balance: 10_000.0,
+            final_balance: 10_000.0 * (1.0 + return_pct / 100.0),
+            return_pct,
+            buy_hold_return_pct: return_pct - alpha_vs_hold_pct,
+            alpha_vs_hold_pct,
+            max_drawdown: 0.1,
+            sharpe_ratio: Some(1.0),
+            total_trades: 10,
+            winning_trades: 6,
+            losing_trades: 4,
+            win_rate: 0.6,
+        }
+    }
+
+    #[test]
+    fn significance_is_deterministic() {
+        let segs: Vec<_> = (0..8).map(|i| segment(i, 2.0 + i as f64, 1.0)).collect();
+        let a = WalkForwardSignificance::from_segments(&segs);
+        let b = WalkForwardSignificance::from_segments(&segs);
+        assert_eq!(a.alpha_bootstrap_p_value, b.alpha_bootstrap_p_value);
+        assert_eq!(a.probabilistic_sharpe, b.probabilistic_sharpe);
+        assert_eq!(a.n_observations, 8);
+    }
+
+    #[test]
+    fn consistent_positive_alpha_scores_small_p_value() {
+        // Alpha positive in all 10 segments with modest spread — the bootstrap
+        // should find it very unlikely that the mean alpha ≤ 0.
+        let alphas = [2.0, 3.0, 1.5, 2.5, 2.2, 1.8, 2.9, 2.1, 1.6, 2.4];
+        let segs: Vec<_> = alphas
+            .iter()
+            .enumerate()
+            .map(|(i, a)| segment(i as u32, 3.0 + *a, *a))
+            .collect();
+        let sig = WalkForwardSignificance::from_segments(&segs);
+        assert!(
+            sig.alpha_bootstrap_p_value < 0.01,
+            "expected tiny p-value, got {}",
+            sig.alpha_bootstrap_p_value
+        );
+        assert!(sig.probabilistic_sharpe > 0.9);
+    }
+
+    #[test]
+    fn sign_flipping_alpha_scores_large_p_value() {
+        let alphas = [2.0, -2.5, 1.5, -1.8, 2.2, -2.0, 1.6, -1.4];
+        let segs: Vec<_> = alphas
+            .iter()
+            .enumerate()
+            .map(|(i, a)| segment(i as u32, *a, *a))
+            .collect();
+        let sig = WalkForwardSignificance::from_segments(&segs);
+        assert!(
+            sig.alpha_bootstrap_p_value > 0.2,
+            "expected inconclusive p-value, got {}",
+            sig.alpha_bootstrap_p_value
+        );
+    }
 
     #[test]
     fn validated_requires_majority_oos_positive_alpha_and_robustness() {

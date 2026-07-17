@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{InternalAdminAccess, OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{InternalAdminAccess, OrgRole, UserInfo, UserTier, require_org_role};
 use crate::security::user_cap::{self, UserCapError, UserCapStatus};
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +57,14 @@ pub async fn create_org(
     Extension(user): Extension<UserInfo>,
     JsonBody(request): JsonBody<CreateOrgRequest>,
 ) -> Result<Json<OrgResponse>, StatusCode> {
+    // Organizations (team workspaces) are a Fund/Enterprise plan feature. The
+    // org sub-features each carry their own gate (role checks everywhere,
+    // Enterprise effective-tier on SAML/branding/org-audit), but creation is
+    // the front door — without this, any authenticated user could provision a
+    // workspace and use the team feature set for free.
+    if !matches!(user.tier, UserTier::Fund | UserTier::Enterprise) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let org_id = Uuid::new_v4();
 

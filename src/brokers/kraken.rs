@@ -315,17 +315,37 @@ impl Broker for KrakenBroker {
                 .unwrap_or(Decimal::ZERO)
         };
 
+        // Kraken QueryOrders reports lifecycle via `status`: pending/open/
+        // closed/canceled/expired. `closed` means fully executed. Mapping it
+        // (instead of the old hardcoded `New`) is what lets the settle loop
+        // recognise a real fill rather than cancelling it after the poll
+        // budget and recording the trade as FAILED.
+        let quantity = parse_dec("vol");
+        let filled_quantity = parse_dec("vol_exec");
+        let status = match order_data.get("status").and_then(Value::as_str) {
+            Some("closed") => OrderStatus::Filled,
+            Some("canceled") | Some("cancelled") => OrderStatus::Canceled,
+            Some("expired") => OrderStatus::Expired,
+            Some("pending") | Some("open") if filled_quantity > Decimal::ZERO => {
+                OrderStatus::PartiallyFilled
+            }
+            Some("pending") | Some("open") => OrderStatus::New,
+            _ if quantity > Decimal::ZERO && filled_quantity >= quantity => OrderStatus::Filled,
+            _ if filled_quantity > Decimal::ZERO => OrderStatus::PartiallyFilled,
+            _ => OrderStatus::New,
+        };
+
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: pair,
             side,
-            quantity: parse_dec("vol"),
-            filled_quantity: parse_dec("vol_exec"),
+            quantity,
+            filled_quantity,
             price: parse_dec("price"),
             quoted_price: None,
             execution_fee_cost: Some(parse_dec("fee")),
             network_cost: None,
-            status: OrderStatus::New,
+            status,
             created_at: chrono::Utc::now(),
         })
     }

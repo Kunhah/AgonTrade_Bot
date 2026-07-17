@@ -334,15 +334,19 @@ fn water_fill_cap(weights: &mut BTreeMap<String, f64>, cap: f64) {
 
 /// Symmetric to [`water_fill_cap`]: raise every weight below `floor` up to
 /// `floor` and draw the deficit from the pairs with slack above the floor.
-/// Infeasible floors (`floor·n ≥ 1`) collapse to `floor` for all.
+/// Infeasible floors (`floor·n ≥ 1`) collapse to EQUAL weight — you can't give
+/// every pair `floor` without the shares summing past 1.0 (the old code set all
+/// to `floor`, yielding e.g. 1.2 for floor=0.4·3 pairs → the bot deployed ~120%
+/// of its allocation, since `apply_clamps` does not renormalize afterward).
 fn water_fill_floor(weights: &mut BTreeMap<String, f64>, floor: f64) {
     let n = weights.len();
     if n == 0 {
         return;
     }
     if floor * n as f64 >= 1.0 - EPS {
+        let equal = 1.0 / n as f64;
         for v in weights.values_mut() {
-            *v = floor;
+            *v = equal;
         }
         return;
     }
@@ -431,6 +435,21 @@ mod tests {
         let syms = vec!["BTCUSDT".to_string()];
         let w = compute_weights(&syms, &HashMap::new(), "1h", &cfg(RiskDistributionScheme::InverseVol));
         assert!((w.weight_for("BTCUSDT") - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn infeasible_floor_collapses_to_equal_weight_not_overallocation() {
+        // min_weight_pct = 0.4 with 3 pairs is infeasible (0.4·3 = 1.2). The
+        // old code set every weight to 0.4 → total 1.2 → the bot deployed ~120%
+        // of its allocation. It must collapse to equal weight, summing to 1.0.
+        let syms = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let mut c = cfg(RiskDistributionScheme::Equal);
+        c.min_weight_pct = Some(0.4);
+        let w = compute_weights(&syms, &HashMap::new(), "1h", &c);
+        assert!((sum(&w) - 1.0).abs() < 1e-9, "weights must sum to 1.0, got {}", sum(&w));
+        for s in &syms {
+            assert!((w.weight_for(s) - 1.0 / 3.0).abs() < 1e-9);
+        }
     }
 
     #[test]

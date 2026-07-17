@@ -170,6 +170,18 @@ pub struct IndicatorConfig {
     /// `indicator_config` JSON column (no schema change), same as `grid_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding_fade_config: Option<crate::trading::funding_fade::FundingFadeConfig>,
+    /// Market-making config, required when `bot_type == "market_making"`. Places
+    /// resting two-sided limit quotes around the last close and manages
+    /// inventory. Rides on the `indicator_config` JSON column (no schema
+    /// change), same as `grid_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_making_config: Option<crate::trading::market_making::MarketMakingConfig>,
+    /// Donchian-breakout config, required when `bot_type == "donchian"`. The
+    /// classic Turtle channel breakout, with the optional last-trade dependency
+    /// filter. Rides on the `indicator_config` JSON column (no schema change),
+    /// same as `grid_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donchian_config: Option<crate::trading::donchian::DonchianConfig>,
     /// Adaptive market-regime filter. Lives inside `IndicatorConfig` so it
     /// rides on the `indicator_config` JSON column without a Cassandra schema
     /// change. `None` (legacy default) → no regime gating; the runtime config
@@ -177,6 +189,15 @@ pub struct IndicatorConfig {
     /// `enabled: false`), preserving legacy single-config behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
+
+    /// Fully-settable protective exit (stop-loss / take-profit / trailing /
+    /// partial scale-out / break-even / time stop). Bot-type agnostic: rides on
+    /// the `indicator_config` JSON column like the other sub-configs, so ANY bot
+    /// can carry a live protective stop. `None`/`enabled:false` → no protection
+    /// (legacy behavior). Evaluated on the bot's tick and by the stop-loss
+    /// monitor worker. See [`crate::trading::protective_exit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
 
     /// Vol-target sizing: the annualized vol the position should contribute
     /// when `position_sizing_mode = "vol_targeted"`. Expressed as a decimal
@@ -249,6 +270,17 @@ pub struct IndicatorConfig {
     /// [`crate::trading::risk_distributor::RiskDistributionConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk_distribution: Option<crate::trading::risk_distributor::RiskDistributionConfig>,
+    /// External data series this bot consumes beyond klines (funding, OI,
+    /// liquidations, macro, custom uploads), as unified-data-layer specs. The
+    /// engine's data service resolves these live with per-kind cadence
+    /// caching; research/backtests resolve the same specs from disk. For
+    /// ML-enabled bots the effective specs are `ml_config.feature_specs`;
+    /// this field is for non-ML strategies that want external gates. Rides on
+    /// the `indicator_config` JSON column — no Cassandra schema change, and
+    /// the gateway passes it through via its `extra` flatten (do NOT add a
+    /// typed mirror field there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_requirements: Option<Vec<crate::data::FeatureSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +323,12 @@ pub struct MlConfig {
     /// false to skip — useful on very large feature sets where the extra
     /// `O(features × val_samples)` forward passes are expensive.
     pub feature_importance: Option<bool>,
+    /// Unified-data-layer specs backing any `ext:<column>` entries in
+    /// `feature_keys` (e.g. `ext:funding_z` needs a `{"kind":"funding"}`
+    /// spec). Training resolves them from disk, live inference from the
+    /// engine data service — same columns by construction. `ext:` keys
+    /// without a covering spec are rejected at validation time.
+    pub feature_specs: Option<Vec<crate::data::FeatureSpec>>,
 }
 
 impl Default for MlConfig {
@@ -317,6 +355,7 @@ impl Default for MlConfig {
             activation: None,
             walk_forward_folds: None,
             feature_importance: None,
+            feature_specs: None,
         }
     }
 }
@@ -485,6 +524,13 @@ pub struct CreateTradingBot {
     #[serde(default)]
     pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
 
+    /// Live protective exit (stop-loss / take-profit / trailing / partial /
+    /// break-even / time). Sent as a top-level JSON field by the frontend and
+    /// spliced into `indicator_config.protective_exit` on insert, exactly like
+    /// `regime_filter`. Bot-type agnostic. `None` = no protective stop.
+    #[serde(default)]
+    pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
+
     // EVM chain (e.g. "ethereum", "polygon", "bsc") - required for `broker == "onchain"`.
     pub chain: Option<String>,
 }
@@ -516,6 +562,11 @@ pub struct UpdateTradingBot {
     /// must include the full struct.
     #[serde(default)]
     pub regime_filter: Option<crate::regime::RegimeFilterConfig>,
+    /// Sent as a top-level JSON field; on update, spliced into
+    /// `indicator_config.protective_exit`. Supplying it overwrites the persisted
+    /// protective-exit block.
+    #[serde(default)]
+    pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
     pub watchlist: Option<Vec<String>>,
     pub only_best_signal: Option<bool>,
     /// Toggle paper trading on/off for an existing bot. Some(true) = simulate,

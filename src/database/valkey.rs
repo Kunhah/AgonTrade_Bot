@@ -385,6 +385,82 @@ impl BotCacheValkey {
         Ok(())
     }
 
+    fn mm_state_key(bot_id: &Uuid) -> String {
+        format!("mm:state:{}", bot_id)
+    }
+
+    pub async fn set_mm_state(
+        &self,
+        bot_id: &Uuid,
+        state: &crate::trading::market_making::MarketMakingState,
+    ) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::mm_state_key(bot_id);
+        let value = serde_json::to_string(state)?;
+        // No TTL — quoting state (inventory, resting orders, realized PnL) must
+        // survive bot inactivity, same as grid state.
+        let _: () = conn.set(&key, value).await?;
+        Ok(())
+    }
+
+    pub async fn get_mm_state(
+        &self,
+        bot_id: &Uuid,
+    ) -> Result<Option<crate::trading::market_making::MarketMakingState>> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::mm_state_key(bot_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_mm_state(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::mm_state_key(bot_id);
+        let _: i64 = conn.del(&key).await?;
+        Ok(())
+    }
+
+    fn donchian_state_key(bot_id: &Uuid) -> String {
+        format!("donchian:state:{}", bot_id)
+    }
+
+    pub async fn set_donchian_state(
+        &self,
+        bot_id: &Uuid,
+        state: &crate::trading::donchian::DonchianState,
+    ) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::donchian_state_key(bot_id);
+        let value = serde_json::to_string(state)?;
+        // No TTL — position, trade-dependency reference and realized PnL must
+        // survive bot inactivity, same as grid/mm/fade state.
+        let _: () = conn.set(&key, value).await?;
+        Ok(())
+    }
+
+    pub async fn get_donchian_state(
+        &self,
+        bot_id: &Uuid,
+    ) -> Result<Option<crate::trading::donchian::DonchianState>> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::donchian_state_key(bot_id);
+        let value: Option<String> = conn.get(&key).await?;
+        match value {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn delete_donchian_state(&self, bot_id: &Uuid) -> Result<()> {
+        let mut conn = self.valkey.get_conn().await?;
+        let key = Self::donchian_state_key(bot_id);
+        let _: i64 = conn.del(&key).await?;
+        Ok(())
+    }
+
     fn carry_state_key(bot_id: &Uuid) -> String {
         format!("carry:state:{}", bot_id)
     }

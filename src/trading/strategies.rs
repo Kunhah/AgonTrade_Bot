@@ -168,6 +168,11 @@ pub struct EnhancedTradingStrategy {
     last_obv: Option<Decimal>,
     last_cmf: Option<Decimal>,
     ml_model: Option<MlModel>,
+    /// Current-bar external (`ext:`) feature values (column name without
+    /// prefix → value), set by the caller (engine data service live; backtest
+    /// loop from the disk frame) before `analyze`. `None` + an ext-keyed
+    /// model ⇒ the ML term stays silent (fail-closed).
+    ext_values: Option<std::collections::HashMap<String, f64>>,
 }
 
 impl EnhancedTradingStrategy {
@@ -178,6 +183,7 @@ impl EnhancedTradingStrategy {
             last_obv: None,
             last_cmf: None,
             ml_model: None,
+            ext_values: None,
         }
     }
 
@@ -188,11 +194,26 @@ impl EnhancedTradingStrategy {
             last_obv: None,
             last_cmf: None,
             ml_model: None,
+            ext_values: None,
         }
     }
 
     pub fn set_ml_model(&mut self, model: MlModel) {
         self.ml_model = Some(model);
+    }
+
+    pub fn set_ext_values(&mut self, values: Option<std::collections::HashMap<String, f64>>) {
+        self.ext_values = values;
+    }
+
+    /// Whether the wired ML model needs external data-layer columns each bar.
+    pub fn ml_needs_ext(&self) -> bool {
+        self.ml_model.as_ref().is_some_and(|m| m.has_ext_keys())
+    }
+
+    /// Specs to resolve for [`EnhancedTradingStrategy::set_ext_values`].
+    pub fn ml_feature_specs(&self) -> Option<&[crate::data::FeatureSpec]> {
+        self.ml_model.as_ref().and_then(|m| m.feature_specs())
     }
 
     /// Run the trading-decision logic against the kline that just closed.
@@ -362,7 +383,15 @@ impl EnhancedTradingStrategy {
             // mode (indicator_config.rsi_mode = "wilder") uses a standard
             // Wilder RSI of length rsi_period instead.
             let rsi_opt = if self.params.rsi_use_wilder {
-                calculator.calculate_rsi_wilder(self.params.rsi_period)
+                let wilder = calculator.calculate_rsi_wilder(self.params.rsi_period);
+                // The legacy path records into `rsi_values` itself; the Wilder
+                // fn is `&self` and can't, so record here — otherwise the
+                // Stochastic-RSI term (which reads `rsi_values`) never warms up
+                // for a bot in Wilder mode.
+                if let Some(rsi) = wilder {
+                    calculator.record_rsi(rsi);
+                }
+                wilder
             } else {
                 calculator.calculate_rsi(bot.ema_long_period as usize)
             };
@@ -582,9 +611,13 @@ impl EnhancedTradingStrategy {
         if let Some(ml_config) = indicator_cfg.ml_config.as_ref() {
             if ml_config.enabled {
                 if let Some(model) = &self.ml_model {
-                    if let Some(prediction) =
-                        model.predict_return(&calculator, current_price, bot, &indicator_cfg)
-                    {
+                    if let Some(prediction) = model.predict_return_with_ext(
+                        &calculator,
+                        current_price,
+                        bot,
+                        &indicator_cfg,
+                        self.ext_values.as_ref(),
+                    ) {
                         let threshold = model.prediction_threshold();
                         let strength_f = (prediction.abs() * 100.0).min(10.0);
                         if prediction.abs() >= threshold && strength_f > 0.0 {
@@ -721,7 +754,13 @@ impl EnhancedTradingStrategy {
         if adx < self.params.adx_trend_threshold {
             return Some((Decimal::ZERO, Decimal::ZERO));
         }
-        let macd_hist = calculator.macd_history.back().copied().unwrap_or(Decimal::ZERO);
+        // Use a freshly-computed MACD histogram for the direction. The old code
+        // read `calculator.macd_history`, a buffer NOTHING ever writes to, so
+        // this always saw 0 and the ADX term never emitted a signal.
+        let macd_hist = calculator
+            .calculate_macd(self.params.macd_fast, self.params.macd_slow, self.params.macd_signal)
+            .map(|(_, _, hist)| hist)
+            .unwrap_or(Decimal::ZERO);
         if macd_hist > Decimal::ZERO {
             Some((Decimal::from_f64(0.5).unwrap_or(Decimal::ZERO), Decimal::ZERO))
         } else if macd_hist < Decimal::ZERO {
@@ -732,15 +771,19 @@ impl EnhancedTradingStrategy {
     }
 
     fn calculate_supertrend_strategy(&self, calculator: &mut TechnicalIndicatorCalculator, current_price: Decimal) -> Option<(Decimal, Decimal)> {
-        let (upper, lower) = calculator.calculate_supertrend(
+        let (line, is_uptrend) = calculator.calculate_supertrend(
             self.params.supertrend_period,
             self.params.supertrend_multiplier,
         )?;
+        // SuperTrend is a directional regime signal: in an uptrend the line sits
+        // below price (support) → buy bias; in a downtrend it sits above →
+        // sell bias. The `current_price` vs `line` check confirms price is on the
+        // expected side of the trailing line.
         let mut buy = Decimal::ZERO;
         let mut sell = Decimal::ZERO;
-        if current_price > upper {
+        if is_uptrend && current_price >= line {
             buy += Decimal::ONE;
-        } else if current_price < lower {
+        } else if !is_uptrend && current_price <= line {
             sell += Decimal::ONE;
         }
         Some((buy, sell))

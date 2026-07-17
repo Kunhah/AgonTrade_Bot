@@ -195,6 +195,18 @@ pub struct BacktestResponse {
     pub buy_hold_final_balance: Option<f64>,
     /// Strategy return − buy-and-hold return, in percentage points.
     pub alpha_vs_hold_pct: Option<f64>,
+    // ── Institutional report metrics. `None` when the engine path can't
+    // compute one honestly (short window, no closed trades, legacy DB row).
+    /// Compound annual growth rate (%). `None` for windows under ~1 month.
+    pub cagr_pct: Option<f64>,
+    /// CAGR ÷ max drawdown. `None` when CAGR is absent or drawdown was zero.
+    pub calmar_ratio: Option<f64>,
+    /// Annualized Sortino ratio (downside-deviation Sharpe).
+    pub sortino_ratio: Option<f64>,
+    /// Gross profit ÷ gross loss over closed trades.
+    pub profit_factor: Option<f64>,
+    /// Mean net realized P&L per closed trade, in quote currency.
+    pub expectancy: Option<f64>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -340,17 +352,19 @@ pub fn backtest_research_policy_for_tier(tier: &UserTier) -> BacktestResearchPol
             allow_walk_forward: true,
             max_walk_forward_segments: 12,
         },
-        UserTier::Enterprise => BacktestResearchPolicy {
-            max_runs: 1_000,
-            max_parameter_search_depth: 10_000,
-            allow_walk_forward: true,
-            max_walk_forward_segments: 12,
-        },
         UserTier::Fund => BacktestResearchPolicy {
             max_runs: 2_000,
             max_parameter_search_depth: 20_000,
             allow_walk_forward: true,
             max_walk_forward_segments: 12,
+        },
+        // Enterprise must dominate Fund on every axis — it is the higher tier
+        // and research capacity is a contract line item.
+        UserTier::Enterprise => BacktestResearchPolicy {
+            max_runs: 5_000,
+            max_parameter_search_depth: 50_000,
+            allow_walk_forward: true,
+            max_walk_forward_segments: 16,
         },
     }
 }
@@ -373,6 +387,13 @@ pub async fn create_backtest(
         initial_balance = request.initial_balance,
         "create_backtest: handler entered"
     );
+
+    // Priority research compute: bounded concurrency with a reserved
+    // Fund/Enterprise lane (crate::research_compute). The slot is held for
+    // the whole computation and freed when the handler returns.
+    let _compute_slot = crate::research_compute::acquire(&user.tier)
+        .await
+        .map_err(|q| err_response(axum::http::StatusCode::SERVICE_UNAVAILABLE, q.message))?;
     if request.initial_balance <= 0.0 {
         tracing::info!(initial_balance = request.initial_balance, "create_backtest: rejected, initial_balance <= 0");
         return Err(err_response(
@@ -534,6 +555,16 @@ pub async fn create_backtest(
                 )
                 .await?,
             );
+        }
+    }
+
+    // Tenancy: client-supplied `feature_specs` (inline parameters or a saved
+    // bot) resolve to `past_data/user_{id}/…` in the frame builder. Reject any
+    // spec naming another user's namespace and rewrite Custom specs onto the
+    // caller, so a crafted config can't read another tenant's dataset.
+    if let Some(cfg) = full_runner_config.as_mut() {
+        if let Some(specs) = cfg.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+            crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
         }
     }
 
@@ -804,6 +835,11 @@ pub async fn create_backtest(
                 buy_hold_return_pct: Some(report.buy_hold_return_pct),
                 buy_hold_final_balance: Some(report.buy_hold_final_balance),
                 alpha_vs_hold_pct: Some(report.alpha_vs_hold_pct),
+                cagr_pct: report.cagr_pct,
+                calmar_ratio: report.calmar_ratio,
+                sortino_ratio: report.sortino_ratio,
+                profit_factor: report.profit_factor,
+                expectancy: report.expectancy,
             };
             (
                 report.initial_balance,
@@ -936,7 +972,7 @@ pub async fn create_backtest(
 /// The first existing path wins; if none exist we still return path #1/2/3
 /// in that order so the loader's "file not found" error is surfaced
 /// instead of silently falling back to the broker.
-fn resolve_runtime_data_dir() -> String {
+pub(crate) fn resolve_runtime_data_dir() -> String {
     if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
         if !p.is_empty() {
             return p;
@@ -1577,6 +1613,11 @@ struct BacktestExtras {
     buy_hold_return_pct: Option<f64>,
     buy_hold_final_balance: Option<f64>,
     alpha_vs_hold_pct: Option<f64>,
+    cagr_pct: Option<f64>,
+    calmar_ratio: Option<f64>,
+    sortino_ratio: Option<f64>,
+    profit_factor: Option<f64>,
+    expectancy: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1649,6 +1690,11 @@ fn build_backtest_response(
         alpha_vs_hold_pct: extras
             .alpha_vs_hold_pct
             .or_else(|| extras.buy_hold_return_pct.map(|bh| return_pct - bh)),
+        cagr_pct: extras.cagr_pct,
+        calmar_ratio: extras.calmar_ratio,
+        sortino_ratio: extras.sortino_ratio,
+        profit_factor: extras.profit_factor,
+        expectancy: extras.expectancy,
     }
 }
 
@@ -1880,6 +1926,40 @@ mod tests {
     /// default strategy instead of the tuned one — producing spurious
     /// losses on the copy-trade catalog page. The bug also affected
     /// Monte Carlo + walk-forward via the shared `runner_config_from_saved_bot`.
+    /// Regression: a saved ext-ML bot's `ml_config.feature_specs` must
+    /// survive the bot-object → HistoricalRunnerConfig → MlConfig round trip
+    /// (dropping them fails `ext:` key validation at backtest time).
+    #[test]
+    fn build_runner_config_carries_ext_ml_feature_specs() {
+        let mut bot = serde_json::Map::new();
+        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot.insert(
+            "indicator_config".to_string(),
+            serde_json::json!({
+                "ml_config": {
+                    "enabled": true,
+                    "feature_keys": ["return", "ext:funding_z"],
+                    "feature_specs": [{ "kind": "funding" }],
+                }
+            }),
+        );
+        let cfg = build_runner_config_from_bot_object(
+            &bot, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        let ml = cfg
+            .bot
+            .indicator_config
+            .ml_config
+            .to_model()
+            .expect("ml config converts");
+        assert!(ml.feature_keys.iter().any(|k| k == "ext:funding_z"));
+        let specs = ml.feature_specs.as_deref().expect("specs survive the round trip");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].kind, crate::data::SeriesKind::Funding);
+        // And the resolved keys validate (the spec covers the ext column).
+        crate::trading::ml::resolve_feature_keys(&ml).expect("ext key validates against spec");
+    }
+
     #[test]
     fn build_runner_config_honors_persisted_indicator_config() {
         let mut bot = serde_json::Map::new();

@@ -39,6 +39,51 @@ pub struct RiskLimitUpsertRequest {
     /// Cap on variance-based effective exposure across correlated positions.
     #[serde(default)]
     pub max_correlation_adjusted_notional: Option<rust_decimal::Decimal>,
+
+    // ── "Risk Management Layer" (Phase 5) — portfolio-level percentage caps ──
+    #[serde(default)]
+    pub max_total_exposure_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub max_single_position_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub max_concurrent_positions: Option<i32>,
+    #[serde(default)]
+    pub max_daily_trades: Option<i32>,
+    #[serde(default)]
+    pub max_portfolio_leverage: Option<rust_decimal::Decimal>,
+
+    // ── Position-level rules ──
+    #[serde(default)]
+    pub require_stop_loss: Option<bool>,
+    #[serde(default)]
+    pub min_position_usd: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub gap_risk_multiplier: Option<rust_decimal::Decimal>,
+
+    // ── Tiered equity-drawdown circuit breakers ──
+    #[serde(default)]
+    pub daily_dd_reduce_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub daily_dd_halt_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub weekly_dd_reduce_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub weekly_dd_halt_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub peak_dd_halt_pct: Option<rust_decimal::Decimal>,
+    #[serde(default)]
+    pub dd_reduce_size_mult: Option<rust_decimal::Decimal>,
+    /// `"halt_only"` (default) or `"auto_liquidate"`.
+    #[serde(default)]
+    pub breaker_action: Option<String>,
+    /// Operators may set/clear the hard-halt latch directly (the peak-DD breaker
+    /// sets it automatically; use the reset endpoint to clear it).
+    #[serde(default)]
+    pub hard_halted: Option<bool>,
+    /// Max tolerated slippage (bps) — market orders become LIMIT-IOC at
+    /// quote±bps. `None` leaves orders as plain MARKET.
+    #[serde(default)]
+    pub max_slippage_bps: Option<rust_decimal::Decimal>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +120,23 @@ pub async fn upsert_risk_limits(
         max_consecutive_losses: request.max_consecutive_losses,
         max_daily_drawdown_pct: request.max_daily_drawdown_pct,
         max_correlation_adjusted_notional: request.max_correlation_adjusted_notional,
+        max_total_exposure_pct: request.max_total_exposure_pct,
+        max_single_position_pct: request.max_single_position_pct,
+        max_concurrent_positions: request.max_concurrent_positions,
+        max_daily_trades: request.max_daily_trades,
+        max_portfolio_leverage: request.max_portfolio_leverage,
+        require_stop_loss: request.require_stop_loss,
+        min_position_usd: request.min_position_usd,
+        gap_risk_multiplier: request.gap_risk_multiplier,
+        daily_dd_reduce_pct: request.daily_dd_reduce_pct,
+        daily_dd_halt_pct: request.daily_dd_halt_pct,
+        weekly_dd_reduce_pct: request.weekly_dd_reduce_pct,
+        weekly_dd_halt_pct: request.weekly_dd_halt_pct,
+        peak_dd_halt_pct: request.peak_dd_halt_pct,
+        dd_reduce_size_mult: request.dd_reduce_size_mult,
+        breaker_action: request.breaker_action,
+        hard_halted: request.hard_halted,
+        max_slippage_bps: request.max_slippage_bps,
     };
 
     if let Some(org_id) = request.org_id {
@@ -118,4 +180,38 @@ pub async fn get_risk_limits(
     };
 
     Ok(Json(limits))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetHardHaltRequest {
+    pub org_id: Option<Uuid>,
+    pub scope_type: String,
+    pub scope_id: Uuid,
+}
+
+/// Clear the peak-drawdown hard-halt latch (and any active reduce/halt windows)
+/// for a scope. This is the explicit manual reset the breaker requires before
+/// trading can resume. Org scope needs Admin; user scope needs only the caller.
+pub async fn reset_hard_halt(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<ResetHardHaltRequest>,
+) -> Result<Json<RiskLimitResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let service = RiskService::new(app_state.cassandra.clone());
+    if let Some(org_id) = request.org_id {
+        require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
+            .await
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        service
+            .reset_hard_halt(org_id, "org", &request.scope_type, request.scope_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        service
+            .reset_hard_halt(user_id, "user", &request.scope_type, request.scope_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(Json(RiskLimitResponse { success: true }))
 }

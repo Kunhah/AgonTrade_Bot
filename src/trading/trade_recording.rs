@@ -278,6 +278,119 @@ pub async fn record_bot_trade(
     })
 }
 
+/// Record a strategy fill that carries its OWN realized PnL, instead of deriving
+/// it from spot FIFO cost basis. Needed by strategies like funding-fade that run
+/// a perp/short paper ledger — there a SELL can OPEN a short, so the spot
+/// "SELL = close, compute FIFO PnL" rule is wrong. `realized`:
+///   * `None`  → an OPENING fill: recorded with PnL 0, counted as a trade, no
+///               metrics roll (mirrors the spot BUY leg).
+///   * `Some(pnl)` → a CLOSING fill: recorded with that PnL and rolled into
+///               `bot_performance_metrics` + the win-rate (mirrors spot SELL).
+/// `pnl` is taken verbatim (already net of the strategy's own fees), so no
+/// broker fee is re-applied here. This is what makes funding-fade activity show
+/// up in "Histórico de Operações" and the perf stats (both read
+/// `trading_history` / the counters); previously the ledger lived only in Valkey
+/// + the decision journal, so the trade table stayed empty for those bots.
+pub async fn record_strategy_fill(
+    cassandra: &CassandraClient,
+    bot_id: Uuid,
+    side: OrderSide,
+    filled_quantity: Decimal,
+    executed_price: Decimal,
+    realized: Option<Decimal>,
+) -> Result<TradeRecordOutcome> {
+    if filled_quantity <= Decimal::ZERO || executed_price <= Decimal::ZERO {
+        return Ok(TradeRecordOutcome::default());
+    }
+    let total_amount = filled_quantity * executed_price;
+    let is_sell = matches!(side, OrderSide::Sell);
+    let order_type = if is_sell { "SELL" } else { "BUY" };
+    let profit_loss = realized.unwrap_or(Decimal::ZERO);
+
+    let insert_q = r#"
+        INSERT INTO trading_history (bot_id, timestamp, trade_id, order_type, quantity, price, total_amount, profit_loss, quoted_price, execution_fee_cost, network_cost, status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    "#;
+    cassandra
+        .execute_rows(
+            insert_q,
+            (
+                bot_id,
+                CqlTimestamp(Utc::now().timestamp_millis()),
+                Uuid::new_v4(),
+                order_type,
+                to_cassandra_decimal(&filled_quantity)?,
+                to_cassandra_decimal(&executed_price)?,
+                to_cassandra_decimal(&total_amount)?,
+                to_cassandra_decimal(&profit_loss)?,
+                to_cassandra_decimal(&executed_price)?,
+                to_cassandra_decimal(&Decimal::ZERO)?,
+                to_cassandra_decimal(&Decimal::ZERO)?,
+                TRADE_STATUS_FILLED,
+            ),
+            Consistency::Quorum,
+        )
+        .await
+        .map_err(|e| anyhow!("insert trading_history (strategy fill): {e}"))?;
+
+    if let Some(pnl) = realized {
+        // Closing fill: count it AND roll PnL into win-rate + metrics.
+        let win = if pnl > Decimal::ZERO { 1_i64 } else { 0_i64 };
+        cassandra
+            .execute_rows(
+                r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1, winning_trades = winning_trades + ? WHERE bot_id = ?"#,
+                (win, bot_id),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|e| anyhow!("update counters: {e}"))?;
+        let pnl_f = pnl.to_f64().unwrap_or(0.0);
+        let prior: Vec<MetricsRow> = cassandra
+            .execute_typed(
+                r#"SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?"#,
+                (bot_id,),
+                Consistency::Quorum,
+            )
+            .await
+            .unwrap_or_default();
+        let (prev_total, prev_max, prev_min) = prior
+            .first()
+            .map(|m| (m.total_profit_loss, m.max_profit, m.max_loss))
+            .unwrap_or((0.0, 0.0, 0.0));
+        cassandra
+            .execute_rows(
+                r#"UPDATE bot_performance_metrics SET total_profit_loss = ?, max_profit = ?, max_loss = ?, updated_at = ? WHERE bot_id = ?"#,
+                (
+                    prev_total + pnl_f,
+                    prev_max.max(pnl_f),
+                    prev_min.min(pnl_f),
+                    CqlTimestamp(Utc::now().timestamp_millis()),
+                    bot_id,
+                ),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|e| anyhow!("update metrics: {e}"))?;
+    } else {
+        // Opening fill: count it only.
+        cassandra
+            .execute_rows(
+                r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1 WHERE bot_id = ?"#,
+                (bot_id,),
+                Consistency::Quorum,
+            )
+            .await
+            .map_err(|e| anyhow!("update counters: {e}"))?;
+    }
+
+    Ok(TradeRecordOutcome {
+        realized_pnl: profit_loss,
+        notional: total_amount,
+        is_sell,
+        recorded: true,
+    })
+}
+
 /// Best-effort: roll a confirmed fill's realized PnL + notional into the daily
 /// risk metrics (`risk_daily_metrics`) at both user and bot scope, so the
 /// daily-loss and give-back circuit breakers see autonomous engine trades (the

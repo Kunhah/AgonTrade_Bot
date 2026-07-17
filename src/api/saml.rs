@@ -24,7 +24,9 @@ use crate::saml::handshake::{
 };
 use crate::saml::service::{IdpConfig, IdpConfigPatch, NewIdpConfig, SamlService};
 use crate::saml::{metadata, ValidationError, DEFAULT_NAME_ID_FORMAT};
-use crate::security::auth::{OrgRole, UserInfo, UserTier, generate_jwt_token, require_org_role};
+use crate::security::auth::{
+    OrgRole, UserInfo, UserTier, generate_jwt_token, require_org_enterprise_tier, require_org_role,
+};
 use crate::security::crypto::hash_password_secure;
 
 fn user_id(user: &UserInfo) -> Result<Uuid, StatusCode> {
@@ -96,6 +98,13 @@ pub async fn upsert_org_saml(
     require_org_role(&app_state.pg_pool, org_id, uid, OrgRole::Admin)
         .await
         .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
+    // SAML SSO is an Enterprise contract feature. Provisioning/altering the
+    // IdP config gates on the org's effective tier; read + delete stay open so
+    // a downgraded org can still inspect and remove its config (no lock-in),
+    // and already-configured logins keep working.
+    require_org_enterprise_tier(&app_state.pg_pool, org_id)
+        .await
+        .map_err(|_| StatusCode::PAYMENT_REQUIRED.into_response())?;
     let service = SamlService::new(app_state.pg_pool.clone());
     match service.upsert(org_id, request, Some(uid)).await {
         Ok(config) => {
@@ -132,6 +141,10 @@ pub async fn patch_org_saml(
     require_org_role(&app_state.pg_pool, org_id, uid, OrgRole::Admin)
         .await
         .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
+    // Enterprise-only, same rationale as upsert_org_saml.
+    require_org_enterprise_tier(&app_state.pg_pool, org_id)
+        .await
+        .map_err(|_| StatusCode::PAYMENT_REQUIRED.into_response())?;
     let service = SamlService::new(app_state.pg_pool.clone());
     match service.update(org_id, patch).await {
         Ok(Some(config)) => Ok(Json(config.into())),

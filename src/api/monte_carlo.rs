@@ -21,7 +21,7 @@ use crate::{
         fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
     },
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    research::{HistoricalRunnerConfig, build_trading_bot, infer_days_per_step, load_klines_from_runner_config},
+    research::{build_trading_bot, infer_days_per_step, load_klines_from_runner_config},
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
 
@@ -95,6 +95,11 @@ pub struct SimulationResponse {
     pub win_rate: f64,
     pub loss_rate: f64,
     pub sharpe_ratio: Option<f64>,
+    /// Simulated steps (bars) per path, and the real elapsed days that
+    /// represents. The UI needs `horizon_days` (not the raw step count) to
+    /// label the projection window and derive a correct per-month figure.
+    pub horizon_steps: Option<u32>,
+    pub horizon_days: Option<f64>,
     pub outcome_histogram: Vec<HistogramBucket>,
     pub summary: String,
     pub parameters: Value,
@@ -156,6 +161,14 @@ struct MonteCarloAnalysis {
     final_balance_p95: Option<f64>,
     final_balance_max: Option<f64>,
     loss_rate: Option<f64>,
+    // ── Projection horizon (so the UI can label the period + derive a
+    // per-month figure correctly on any timeframe) ──
+    /// Number of simulated steps (bars) per path.
+    horizon_steps: Option<u32>,
+    /// Real elapsed days per path = `horizon_steps × days_per_step`. This is
+    /// the honest length of the projection; the raw step count is timeframe
+    /// dependent and must not be treated as days.
+    horizon_days: Option<f64>,
     #[serde(default)]
     outcome_histogram: Vec<HistogramBucket>,
     summary: Option<String>,
@@ -286,6 +299,13 @@ pub async fn create_simulation(
         simulation_name = %request.simulation_name,
         "create_simulation: handler entered"
     );
+
+    // Priority research compute: bounded concurrency with a reserved
+    // Fund/Enterprise lane (crate::research_compute). The slot is held for
+    // the whole computation and freed when the handler returns.
+    let _compute_slot = crate::research_compute::acquire(&user.tier)
+        .await
+        .map_err(|q| err_response(axum::http::StatusCode::SERVICE_UNAVAILABLE, q.message))?;
     if request.initial_balance <= 0.0 || request.iterations == 0 {
         tracing::info!(
             initial_balance = request.initial_balance,
@@ -416,8 +436,20 @@ pub async fn create_simulation(
             .into_response());
     }
 
-    let mut full_runner_config =
-        runner_config_from_parameters(&request.parameters, request.initial_balance);
+    // Reuse the backtest endpoint's config builder so the Monte Carlo path
+    // honours the SAME envelope blocks the backtest does — most importantly the
+    // `monte_carlo: { horizon_steps, iterations, trades_per_step, mu, sigma,
+    // days_per_step, fees }` block the catalog presets ship. The old
+    // MC-local builder dropped that block on the floor: a preset asking for an
+    // 8760-step (1-year) 1h projection was silently run as a 288-step (~12-day)
+    // one with default costs, producing a near-flat result that was then
+    // *labelled* as a multi-month horizon. See commit history / MEMORY.
+    let mut full_runner_config = crate::api::backtest::runner_config_from_parameters(
+        &request.parameters,
+        "BTCUSDT",
+        "1h",
+        request.initial_balance,
+    );
     // Hydrate from the saved bot when only bot_id was supplied (per-bot MC
     // button in the dashboard). Mirrors the same fallback in create_backtest.
     if full_runner_config.is_none() {
@@ -431,6 +463,16 @@ pub async fn create_simulation(
                 .await
                 .map_err(|response| response)?,
             );
+        }
+    }
+
+    // Tenancy: the strategy-replay path runs the engine on this config, so
+    // client-supplied `feature_specs` reach the frame builder (which resolves
+    // `Namespace::User` to `past_data/user_{id}/…`). Reject specs naming
+    // another user and rewrite Custom specs onto the caller.
+    if let Some(cfg) = full_runner_config.as_mut() {
+        if let Some(specs) = cfg.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+            crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
         }
     }
     // MC horizon cap. Raised from 2000 → 17520 so a 1y-forward projection on
@@ -774,10 +816,15 @@ pub async fn create_simulation(
         .as_ref()
         .map(|config| config.monte_carlo.initial_balance)
         .unwrap_or(request.initial_balance);
+    // The envelope's `monte_carlo.iterations` is now honoured (catalog presets
+    // ship e.g. 1000). Clamp it to the tier's iteration cap so the config block
+    // can't silently exceed the limit we validated `request.iterations` against
+    // above — and so no path can request an unbounded amount of compute.
     let effective_iterations = full_runner_config
         .as_ref()
         .map(|config| config.monte_carlo.iterations as u32)
-        .unwrap_or(request.iterations);
+        .unwrap_or(request.iterations)
+        .clamp(1, iteration_cap);
     let broker_str = full_runner_config
         .as_ref()
         .map(|config| config.bot.broker.as_str())
@@ -1045,8 +1092,10 @@ pub async fn create_simulation(
         sharpe_ratio,
         &finals,
         effective_iterations,
-        steps as u32,
+        steps as f64 * days_per_step,
     );
+    analysis.horizon_steps = Some(steps as u32);
+    analysis.horizon_days = Some(steps as f64 * days_per_step);
     analysis.var_95 = mc.var_95;
     analysis.var_99 = mc.var_99;
     analysis.cvar_95 = mc.cvar_95;
@@ -1171,93 +1220,6 @@ pub async fn create_simulation(
         );
     }
     Ok(Json(response).into_response())
-}
-
-fn runner_config_from_parameters(
-    parameters: &Value,
-    request_initial_balance: f64,
-) -> Option<HistoricalRunnerConfig> {
-    let initial_for_form_path = parameters
-        .get("monte_carlo")
-        .and_then(|m| m.get("initial_balance"))
-        .and_then(|v| v.as_f64())
-        .or_else(|| {
-            parameters
-                .get("backtest")
-                .and_then(|b| b.get("initial_balance"))
-                .and_then(|v| v.as_f64())
-        })
-        .unwrap_or(request_initial_balance);
-
-    // Priority 1: create-bot form's wrapped envelope. Build manually so
-    // arbitrary form fields don't break us.
-    if let Some(bot_obj) = parameters.get("bot").and_then(|v| v.as_object()) {
-        if bot_obj.contains_key("broker") {
-            let symbol = parameters
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .or_else(|| bot_obj.get("symbol").and_then(|v| v.as_str()))
-                .unwrap_or("BTCUSDT")
-                .to_string();
-            let timeframe = parameters
-                .get("timeframe")
-                .and_then(|v| v.as_str())
-                .or_else(|| bot_obj.get("timeframe").and_then(|v| v.as_str()))
-                .unwrap_or("1h")
-                .to_string();
-            return Some(crate::api::backtest::build_runner_config_from_bot_object_pub(
-                bot_obj,
-                symbol,
-                timeframe,
-                initial_for_form_path,
-            ));
-        }
-    }
-
-    // Priority 2: top-level FLAT bot-creation payload.
-    if let Some(top) = parameters.as_object() {
-        if top.contains_key("broker") {
-            let symbol = top
-                .get("symbol")
-                .and_then(|v| v.as_str())
-                .unwrap_or("BTCUSDT")
-                .to_string();
-            let timeframe = top
-                .get("timeframe")
-                .and_then(|v| v.as_str())
-                .unwrap_or("1h")
-                .to_string();
-            return Some(crate::api::backtest::build_runner_config_from_bot_object_pub(
-                top,
-                symbol,
-                timeframe,
-                request_initial_balance,
-            ));
-        }
-    }
-
-    // Priority 3: a fully-formed runner-config envelope (advanced JSON editor).
-    if parameters.get("bot").is_some() {
-        let mut value = parameters.clone();
-        if let Some(bot_obj) = value
-            .as_object_mut()
-            .and_then(|o| o.get_mut("bot"))
-            .and_then(|v| v.as_object_mut())
-        {
-            bot_obj.retain(|_, v| !v.is_null());
-        }
-        match serde_json::from_value::<HistoricalRunnerConfig>(value.clone()) {
-            Ok(cfg) => return Some(cfg),
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "create_simulation: strict envelope deserialize failed; gave up"
-                );
-            }
-        }
-    }
-
-    None
 }
 
 pub async fn get_simulation(
@@ -1746,9 +1708,10 @@ fn build_simulation_response(
     created_at: DateTime<Utc>,
 ) -> SimulationResponse {
     let loss_rate = analysis.loss_rate.unwrap_or((1.0 - win_rate).clamp(0.0, 1.0));
-    // Fallback path doesn't know the MC horizon — assume the catalog default
-    // of 720 daily steps so the summary still reads coherently.
-    let summary = analysis.summary.unwrap_or_else(|| {
+    // Fallback path doesn't know the MC horizon — assume ~720 days (~2y) so the
+    // summary still reads coherently. Prefer the analysis' real `horizon_days`
+    // when it's available.
+    let summary = analysis.summary.clone().unwrap_or_else(|| {
         summarize_monte_carlo(
             final_balance_avg,
             initial_balance,
@@ -1756,7 +1719,7 @@ fn build_simulation_response(
             loss_rate,
             max_drawdown,
             iterations,
-            720,
+            analysis.horizon_days.unwrap_or(720.0),
         )
     });
 
@@ -1781,6 +1744,8 @@ fn build_simulation_response(
         win_rate,
         loss_rate,
         sharpe_ratio,
+        horizon_steps: analysis.horizon_steps,
+        horizon_days: analysis.horizon_days,
         outcome_histogram: analysis.outcome_histogram,
         summary,
         parameters,
@@ -1842,7 +1807,7 @@ fn monte_carlo_analysis_from_finals(
     _sharpe_ratio: Option<f64>,
     finals: &[f64],
     iterations: u32,
-    horizon_steps: u32,
+    horizon_days: f64,
 ) -> MonteCarloAnalysis {
     let sorted = sorted_values(finals);
     let loss_rate = (1.0 - win_rate).clamp(0.0, 1.0);
@@ -1857,6 +1822,11 @@ fn monte_carlo_analysis_from_finals(
         final_balance_p95: percentile_sorted(&sorted, 0.95),
         final_balance_max: sorted.last().copied(),
         loss_rate: Some(loss_rate),
+        // Filled in by the create_simulation handler (which knows `steps` and
+        // `days_per_step`); the fallback keeps `horizon_days` consistent with
+        // the summary computed just below.
+        horizon_steps: None,
+        horizon_days: Some(horizon_days),
         outcome_histogram: histogram(&sorted, 10),
         // Tail-risk + drawdown percentiles + engine metadata are filled in by
         // the create_simulation handler from the run-time McRun result.
@@ -1887,15 +1857,18 @@ fn monte_carlo_analysis_from_finals(
             loss_rate,
             max_drawdown,
             iterations,
-            horizon_steps,
+            horizon_days,
         )),
     }
 }
 
 /// MC summary phrased the same way as `summarize_backtest`: lead with the
 /// monthly gain on a $10,000 reference investment, then quote the standard
-/// MC profit-probability + drawdown stats. `iterations` and `horizon_steps`
-/// (≈ daily) make the period explicit.
+/// MC profit-probability + drawdown stats. `iterations` and `horizon_days`
+/// (the real wall-clock length of a path = steps × days_per_step) make the
+/// period explicit. Passing *days* here — not raw step count — is what keeps
+/// the "months" figure correct on sub-daily timeframes: an 8760-step 1h path
+/// is 365 days (~12 months), not 8760 days.
 fn summarize_monte_carlo(
     final_balance_avg: f64,
     initial_balance: f64,
@@ -1903,9 +1876,9 @@ fn summarize_monte_carlo(
     loss_rate: f64,
     max_drawdown: f64,
     iterations: u32,
-    horizon_steps: u32,
+    horizon_days: f64,
 ) -> String {
-    let months = (horizon_steps as f64 / 30.4).max(0.1);
+    let months = (horizon_days / 30.4).max(0.1);
     let monthly_pct = if initial_balance > 0.0 && final_balance_avg > 0.0 {
         ((final_balance_avg / initial_balance).powf(1.0 / months) - 1.0) * 100.0
     } else {
@@ -2031,5 +2004,43 @@ mod tests {
         // Rate 25bps + $1 gas on 10k notional, single trade.
         let out = apply_trade_cost(10_000.0, 0.0025, 1.0, 1.0);
         assert!((out - 9974.0).abs() < 1e-8, "expected gas-deducted balance");
+    }
+
+    /// Regression: the MC endpoint must honour the envelope's `monte_carlo`
+    /// block (the catalog presets ship horizon_steps=8760 / iterations=1000 /
+    /// trades_per_step). The old MC-local config builder dropped it, so an
+    /// intended 1-year 1h projection silently ran as a 288-step (~12-day) one.
+    #[test]
+    fn mc_config_builder_honours_monte_carlo_envelope() {
+        let params = json!({
+            "symbol": "SOLUSDT",
+            "timeframe": "1h",
+            "bot": { "broker": "binance_spot", "symbol": "SOLUSDT", "timeframe": "1h" },
+            "monte_carlo": {
+                "initial_balance": 10_000.0,
+                "iterations": 1000,
+                "horizon_steps": 8760,
+                "trades_per_step": 0.05
+            }
+        });
+        let cfg = crate::api::backtest::runner_config_from_parameters(
+            &params, "BTCUSDT", "1h", 10_000.0,
+        )
+        .expect("preset-shaped params should build a runner config");
+        assert_eq!(cfg.monte_carlo.horizon_steps, 8760, "horizon_steps must be lifted from the envelope");
+        assert_eq!(cfg.monte_carlo.iterations, 1000, "iterations must be lifted from the envelope");
+        assert!((cfg.monte_carlo.trades_per_step - 0.05).abs() < 1e-12, "trades_per_step must be lifted");
+    }
+
+    /// The summary's period must be derived from REAL elapsed days, not the raw
+    /// step count. An 8760-step 1h path is ~12 months — not 8760 days.
+    #[test]
+    fn summary_horizon_is_in_real_days_not_steps() {
+        // 8760 hourly bars → 365 real days → ~12 months.
+        let real_days = 8760.0 * (1.0 / 24.0);
+        let s = summarize_monte_carlo(12_000.0, 10_000.0, 0.6, 0.4, 0.2, 1000, real_days);
+        assert!(s.contains("12.0-month"), "expected ~12-month horizon, got: {s}");
+        // A naive "steps as days" reading would have said ~288 months.
+        assert!(!s.contains("288"), "must not treat step count as days: {s}");
     }
 }

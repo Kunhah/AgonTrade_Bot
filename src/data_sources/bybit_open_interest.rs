@@ -128,17 +128,65 @@ pub async fn fetch_oi_range(
     Ok(out)
 }
 
-/// Load full OI history from `{data_dir}/{symbol}/open_interest/{symbol}-oi.csv`
-/// (two columns `timeMs,openInterest`; a header row or any non-numeric line is
-/// skipped). Returns ascending points. Mirrors `binance_funding::load_funding_csv`.
+/// Load full OI history from `{data_dir}/{symbol}/open_interest/`, merging the
+/// Bybit daily backfill (`{symbol}-oi.csv`) with the forward-capture file the
+/// live collector appends to (`{symbol}-oi-live.csv`, hourly Binance polls).
+/// Two columns `timeMs,openInterest`; header/non-numeric lines are skipped.
+/// On a timestamp collision the backfill row wins (it is the curated series).
+/// Returns ascending, de-duplicated points. The backfill file is required;
+/// the live file is optional (absent until the collector has been deployed).
 pub fn load_oi_csv(data_dir: &str, symbol: &str) -> Result<Vec<OpenInterestPoint>> {
     use std::path::Path;
-    let path = Path::new(data_dir)
-        .join(symbol)
-        .join("open_interest")
-        .join(format!("{symbol}-oi.csv"));
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading oi csv {}", path.display()))?;
+    let dir = Path::new(data_dir).join(symbol).join("open_interest");
+
+    let backfill = dir.join(format!("{symbol}-oi.csv"));
+    let text = std::fs::read_to_string(&backfill)
+        .with_context(|| format!("reading oi csv {}", backfill.display()))?;
+    // (time, priority): backfill=0, live=1 — after a stable sort, dedup keeps
+    // the first row per timestamp, i.e. the backfill one.
+    let mut rows: Vec<(OpenInterestPoint, u8)> =
+        parse_oi_lines(&text).into_iter().map(|p| (p, 0)).collect();
+
+    let live = dir.join(format!("{symbol}-oi-live.csv"));
+    if let Ok(text) = std::fs::read_to_string(&live) {
+        // The live collector polls hourly, but the daily backfill AND the live
+        // engine path (which fetches Bybit "1d") are daily. Merging the raw
+        // hourly tail makes `align_open_interest`'s N-observation change/z
+        // window silently become N *hours* in the tail — so research/training
+        // computes a different `oi_*` feature than live. Collapse the live tail
+        // to one point per UTC day first so the merged grid stays daily.
+        let mut live_points = parse_oi_lines(&text);
+        live_points.sort_by_key(|p| p.time_ms);
+        rows.extend(
+            downsample_daily_last(&live_points)
+                .into_iter()
+                .map(|p| (p, 1)),
+        );
+    }
+
+    rows.sort_by_key(|(p, priority)| (p.time_ms, *priority));
+    rows.dedup_by_key(|(p, _)| p.time_ms);
+    Ok(rows.into_iter().map(|(p, _)| p).collect())
+}
+
+/// Collapse sub-daily OI points to one per UTC day — the last observation of
+/// each day. Input must be ascending by `time_ms`. Used to bring the hourly
+/// live-capture file onto the same daily cadence as the backfill and the live
+/// engine, so the change/z window is measured in days everywhere.
+fn downsample_daily_last(ascending: &[OpenInterestPoint]) -> Vec<OpenInterestPoint> {
+    const DAY_MS: i64 = 86_400_000;
+    let mut out: Vec<OpenInterestPoint> = Vec::new();
+    for p in ascending {
+        let day = p.time_ms.div_euclid(DAY_MS);
+        match out.last_mut() {
+            Some(last) if last.time_ms.div_euclid(DAY_MS) == day => *last = *p,
+            _ => out.push(*p),
+        }
+    }
+    out
+}
+
+fn parse_oi_lines(text: &str) -> Vec<OpenInterestPoint> {
     let mut points: Vec<OpenInterestPoint> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -154,6 +202,83 @@ pub fn load_oi_csv(data_dir: &str, symbol: &str) -> Result<Vec<OpenInterestPoint
         };
         points.push(OpenInterestPoint { time_ms, oi });
     }
-    points.sort_by_key(|p| p.time_ms);
-    Ok(points)
+    points
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_live_tail_and_prefers_backfill_on_collision() {
+        let tmp = std::env::temp_dir().join(format!("oi_merge_test_{}", std::process::id()));
+        let dir = tmp.join("TESTUSDT").join("open_interest");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("TESTUSDT-oi.csv"),
+            "timeMs,openInterest\n1000,10.0\n2000,20.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("TESTUSDT-oi-live.csv"),
+            "timeMs,openInterest\n2000,99.0\n3000,30.0\n",
+        )
+        .unwrap();
+
+        let pts = load_oi_csv(tmp.to_str().unwrap(), "TESTUSDT").unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+
+        assert_eq!(pts.len(), 3);
+        assert_eq!(pts[0].time_ms, 1000);
+        // Collision at t=2000: backfill (20.0) wins over live (99.0).
+        assert!((pts[1].oi - 20.0).abs() < 1e-12);
+        // Live-only tail is appended.
+        assert_eq!(pts[2].time_ms, 3000);
+        assert!((pts[2].oi - 30.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn live_tail_downsampled_to_one_point_per_day() {
+        const DAY: i64 = 86_400_000;
+        let tmp = std::env::temp_dir().join(format!("oi_daily_test_{}", std::process::id()));
+        let dir = tmp.join("TESTUSDT").join("open_interest");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Backfill: one daily point on day 0.
+        std::fs::write(dir.join("TESTUSDT-oi.csv"), "timeMs,openInterest\n0,10.0\n").unwrap();
+        // Live: three hourly points on day 1, two on day 2.
+        std::fs::write(
+            dir.join("TESTUSDT-oi-live.csv"),
+            format!(
+                "timeMs,openInterest\n{},1.0\n{},2.0\n{},3.0\n{},4.0\n{},5.0\n",
+                DAY + 3_600_000,
+                DAY + 7_200_000,
+                DAY + 10_800_000,
+                2 * DAY + 3_600_000,
+                2 * DAY + 7_200_000,
+            ),
+        )
+        .unwrap();
+
+        let pts = load_oi_csv(tmp.to_str().unwrap(), "TESTUSDT").unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+
+        // day 0 backfill + one point for day 1 (last = 3.0) + one for day 2 (5.0).
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].oi - 10.0).abs() < 1e-12);
+        assert!((pts[1].oi - 3.0).abs() < 1e-12);
+        assert!((pts[2].oi - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn works_without_live_file() {
+        let tmp = std::env::temp_dir().join(format!("oi_nolive_test_{}", std::process::id()));
+        let dir = tmp.join("TESTUSDT").join("open_interest");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("TESTUSDT-oi.csv"), "timeMs,openInterest\n1000,10.0\n").unwrap();
+
+        let pts = load_oi_csv(tmp.to_str().unwrap(), "TESTUSDT").unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(pts.len(), 1);
+    }
+}
+

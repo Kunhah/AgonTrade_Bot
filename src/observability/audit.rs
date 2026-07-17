@@ -16,7 +16,13 @@ pub struct PendingOrder {
     pub bot_id: Uuid,
     pub broker_type: String,
     pub venue_symbol: String,
+    /// Venue-assigned order id — empty until the submit ACK lands (the row is
+    /// now written BEFORE submit). The reconciliation worker falls back to
+    /// `client_order_id` when this is empty.
     pub venue_order_id: String,
+    /// Caller-generated client order id sent to the venue, so an order can be
+    /// re-queried even when its submit response was lost.
+    pub client_order_id: Option<String>,
     pub side: String,
     pub quantity: Decimal,
     pub attempts: i32,
@@ -49,21 +55,20 @@ impl AuditService {
     ) -> Result<()> {
         let event_id = Uuid::new_v4();
         if let Some(org_id) = org_id {
-            sqlx::query(
-                r#"
-                INSERT INTO org_audit_events (org_id, event_id, actor_id, action, resource, metadata, created_at)
-                VALUES ($1, $2, $3, $4, $5, $6, NOW())
-                "#,
+            // Single choke point for org rows: hash-chains when enabled and
+            // publishes the SIEM webhook envelope itself, so return early.
+            crate::observability::org_audit::record(
+                &self.pg_pool,
+                org_id,
+                actor_id,
+                action,
+                resource,
+                metadata,
             )
-            .bind(org_id)
-            .bind(event_id)
-            .bind(actor_id)
-            .bind(action)
-            .bind(resource)
-            .bind(&metadata)
-            .execute(&self.pg_pool)
             .await?;
-        } else {
+            return Ok(());
+        }
+        {
             sqlx::query(
                 r#"
                 INSERT INTO audit_events (user_id, event_id, actor_id, action, resource, metadata, created_at)
@@ -115,7 +120,9 @@ impl OrderLifecycleService {
         let database_url = std::env::var("POSTGRES_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
-        let pg_pool = crate::database::create_pool_disabled(&database_url)
+        // Shared, memoized pool — see database::shared_pool. Previously each
+        // per-order lifecycle handle built its own single-connection pool.
+        let pg_pool = crate::database::shared_pool(&database_url)
             .expect("Failed to initialize Postgres pool for OrderLifecycleService");
         let event_bus = EventBus::from_env("epochalquant-bot.order-lifecycle").ok();
         Self { pg_pool, event_bus }
@@ -193,6 +200,11 @@ impl OrderLifecycleService {
     /// write fails we still proceed with the trade (the row is a safety net,
     /// not a gate) — the caller logs and continues.
     #[allow(clippy::too_many_arguments)]
+    /// Record an in-flight order in the crash-recovery ledger. `venue_order_id`
+    /// is `None` when the row is written BEFORE submit (the main market path,
+    /// which then calls [`Self::attach_venue_order_id`] once the ACK lands);
+    /// `Some` for callers that record after a successful ACK. `client_order_id`
+    /// is the id sent to the venue so a lost-ACK order stays recoverable.
     pub async fn record_pending_order(
         &self,
         user_id: Uuid,
@@ -200,7 +212,8 @@ impl OrderLifecycleService {
         bot_id: Uuid,
         broker_type: &str,
         venue_symbol: &str,
-        venue_order_id: &str,
+        venue_order_id: Option<&str>,
+        client_order_id: Option<&str>,
         side: &str,
         quantity: Decimal,
     ) -> Result<Uuid> {
@@ -208,8 +221,8 @@ impl OrderLifecycleService {
         sqlx::query(
             r#"
             INSERT INTO pending_orders
-                (id, user_id, org_id, bot_id, broker_type, venue_symbol, venue_order_id, side, quantity, status, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending', NOW())
+                (id, user_id, org_id, bot_id, broker_type, venue_symbol, venue_order_id, client_order_id, side, quantity, status, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending', NOW())
             "#,
         )
         .bind(id)
@@ -219,11 +232,25 @@ impl OrderLifecycleService {
         .bind(broker_type)
         .bind(venue_symbol)
         .bind(venue_order_id)
+        .bind(client_order_id)
         .bind(side)
         .bind(quantity)
         .execute(&self.pg_pool)
         .await?;
         Ok(id)
+    }
+
+    /// Attach the venue-assigned order id to a pending row once the submit ACK
+    /// arrives. No-op if the row was already resolved.
+    pub async fn attach_venue_order_id(&self, id: Uuid, venue_order_id: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE pending_orders SET venue_order_id = $1 WHERE id = $2 AND status = 'pending'",
+        )
+        .bind(venue_order_id)
+        .bind(id)
+        .execute(&self.pg_pool)
+        .await?;
+        Ok(())
     }
 
     /// Mark a pending order resolved once we've confirmed and recorded its
@@ -258,7 +285,9 @@ impl OrderLifecycleService {
                 ORDER BY created_at ASC
                 LIMIT $2
             )
-            RETURNING id, user_id, org_id, bot_id, broker_type, venue_symbol, venue_order_id, side, quantity, attempts
+            RETURNING id, user_id, org_id, bot_id, broker_type, venue_symbol,
+                      COALESCE(venue_order_id, '') AS venue_order_id, client_order_id,
+                      side, quantity, attempts
             "#,
         )
         .bind(grace_secs as f64)

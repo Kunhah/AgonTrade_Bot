@@ -1,5 +1,86 @@
-use crate::brokers::traits::{BrokerType, OrderSide};
+use crate::brokers::traits::{BrokerType, OrderSide, SymbolFilters};
 use rust_decimal::{Decimal, RoundingStrategy};
+
+/// Why a quantity can't be sent to the venue after normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuantityError {
+    /// Rounding down to the venue's step size left nothing to trade.
+    BelowStep { step: Decimal },
+    /// Below the venue's minimum order quantity.
+    BelowMinQty { qty: Decimal, min_qty: Decimal },
+    /// `price * qty` is under the venue's minimum notional.
+    BelowMinNotional { notional: Decimal, min: Decimal },
+}
+
+impl std::fmt::Display for QuantityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            QuantityError::BelowStep { step } => write!(
+                f,
+                "quantity rounded down to zero at the venue's {step} step size"
+            ),
+            QuantityError::BelowMinQty { qty, min_qty } => write!(
+                f,
+                "quantity {qty} is below the venue minimum of {min_qty}"
+            ),
+            QuantityError::BelowMinNotional { notional, min } => write!(
+                f,
+                "order notional {notional} is below the venue minimum of {min}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for QuantityError {}
+
+/// Snap a computed order quantity to the venue's LOT_SIZE step and validate it
+/// against minQty / minNotional, so a dynamically-sized order isn't rejected
+/// deterministically by the exchange (Binance `-1013 LOT_SIZE`, `-1013
+/// MIN_NOTIONAL`). Rounds the step DOWN (ToZero): rounding up could overshoot
+/// the available balance, and full-precision quantities from `notional / price`
+/// carry scale-28 digits that also trip the venue's precision filter.
+///
+/// `reference_price` is the price the notional check uses (mid/last). A filter
+/// field left `None` is simply not enforced — never reject-everything.
+pub fn normalize_quantity(
+    quantity: Decimal,
+    reference_price: Decimal,
+    filters: &SymbolFilters,
+) -> Result<Decimal, QuantityError> {
+    let mut qty = quantity;
+
+    if let Some(step) = filters.step_size.filter(|s| *s > Decimal::ZERO) {
+        // Round DOWN to the nearest multiple of `step`.
+        let steps = (qty / step).round_dp_with_strategy(0, RoundingStrategy::ToZero);
+        qty = steps * step;
+        // Trim any trailing-precision noise from the multiply back to the
+        // step's own scale so the wire value is clean.
+        qty = qty.round_dp_with_strategy(step.scale(), RoundingStrategy::ToZero);
+        if qty <= Decimal::ZERO {
+            return Err(QuantityError::BelowStep { step });
+        }
+    }
+
+    if let Some(min_qty) = filters.min_qty.filter(|m| *m > Decimal::ZERO) {
+        if qty < min_qty {
+            return Err(QuantityError::BelowMinQty { qty, min_qty });
+        }
+    }
+
+    if let Some(min_notional) = filters.min_notional.filter(|m| *m > Decimal::ZERO) {
+        if reference_price > Decimal::ZERO {
+            let notional = qty * reference_price;
+            if notional < min_notional {
+                return Err(QuantityError::BelowMinNotional {
+                    notional,
+                    min: min_notional,
+                });
+            }
+        }
+    }
+
+    Ok(qty)
+}
 
 /// Whether the order is meant to cross the book (Taker) or sit on it (Maker).
 /// Drives the rounding direction in [`round_price_to_tick`].
@@ -29,6 +110,45 @@ pub fn round_price_to_tick(
         (OrderRole::Maker, OrderSide::Sell) => RoundingStrategy::ToPositiveInfinity,
     };
     price.round_dp_with_strategy(scale, strategy)
+}
+
+/// Compute the LIMIT price that caps slippage at `max_bps` for a market-style
+/// order, snapped to the venue tick. Buy caps at `ask × (1 + bps)`, sell floors
+/// at `bid × (1 − bps)`. Rounding goes toward the TIGHTER side (buy ceiling
+/// rounds down, sell floor rounds up — Maker direction) so a tick of rounding
+/// can never let the fill exceed the cap. Returns `None` when inputs are
+/// unusable (no tick, non-positive price/bps) — the caller then falls back to a
+/// plain MARKET order rather than risk sending an invalid limit.
+pub fn slippage_limit_price(
+    side: OrderSide,
+    bid: Decimal,
+    ask: Decimal,
+    max_bps: Decimal,
+    tick: Decimal,
+) -> Option<Decimal> {
+    if tick <= Decimal::ZERO || max_bps <= Decimal::ZERO {
+        return None;
+    }
+    let factor = max_bps / Decimal::from(10_000);
+    let scale = tick.scale();
+    let raw = match side {
+        OrderSide::Buy => {
+            let reference = if ask > Decimal::ZERO { ask } else { bid };
+            if reference <= Decimal::ZERO {
+                return None;
+            }
+            reference * (Decimal::ONE + factor)
+        }
+        OrderSide::Sell => {
+            let reference = if bid > Decimal::ZERO { bid } else { ask };
+            if reference <= Decimal::ZERO {
+                return None;
+            }
+            reference * (Decimal::ONE - factor)
+        }
+    };
+    let capped = round_price_to_tick(raw, scale, side, OrderRole::Maker);
+    (capped > Decimal::ZERO).then_some(capped)
 }
 
 /// Quote tickers we recognise when the user enters a concatenated symbol like
@@ -89,7 +209,10 @@ pub fn canonical_broker_symbol(broker: BrokerType, input: &str) -> String {
         | BrokerType::CoinEx => format!("{base}{quote}"),
 
         // BTC-USDT — dash separator.
-        BrokerType::KuCoin | BrokerType::OKX | BrokerType::Coinbase => format!("{base}-{quote}"),
+        BrokerType::KuCoin
+        | BrokerType::OKX
+        | BrokerType::Coinbase
+        | BrokerType::BloFin => format!("{base}-{quote}"),
 
         // BTC_USDT — underscore separator.
         BrokerType::CoinW => format!("{base}_{quote}"),
@@ -155,6 +278,82 @@ mod tests {
         let snapped =
             round_price_to_tick(dec!(81402.781050), 2, OrderSide::Sell, OrderRole::Taker);
         assert_eq!(snapped, dec!(81402.78));
+    }
+
+    fn filters(step: &str, min_qty: &str, min_notional: &str) -> SymbolFilters {
+        SymbolFilters {
+            step_size: Some(step.parse().unwrap()),
+            min_qty: Some(min_qty.parse().unwrap()),
+            min_notional: Some(min_notional.parse().unwrap()),
+            tick_size: None,
+        }
+    }
+
+    #[test]
+    fn normalize_rounds_quantity_down_to_step() {
+        // BTC LOT_SIZE step 0.00001: a scale-28 quantity from notional/price
+        // must snap DOWN to the step and lose its precision tail.
+        let f = filters("0.00001", "0.00001", "5");
+        let raw = dec!(0.0034567891234567);
+        let out = normalize_quantity(raw, dec!(50000), &f).unwrap();
+        assert_eq!(out, dec!(0.00345));
+        assert!(out.scale() <= 5);
+    }
+
+    #[test]
+    fn normalize_rejects_below_min_notional() {
+        // 0.00002 BTC * $50k = $1 < $5 min notional.
+        let f = filters("0.00001", "0.00001", "5");
+        let err = normalize_quantity(dec!(0.00002), dec!(50000), &f).unwrap_err();
+        assert!(matches!(err, QuantityError::BelowMinNotional { .. }));
+    }
+
+    #[test]
+    fn normalize_rejects_below_min_qty() {
+        let f = filters("0.001", "0.01", "0");
+        // 0.004 rounds to 0.004 (>= step) but is below the 0.01 minQty.
+        let err = normalize_quantity(dec!(0.004), dec!(50000), &f).unwrap_err();
+        assert!(matches!(err, QuantityError::BelowMinQty { .. }));
+    }
+
+    #[test]
+    fn normalize_rejects_when_step_rounds_to_zero() {
+        let f = filters("0.001", "0", "0");
+        let err = normalize_quantity(dec!(0.0004), dec!(50000), &f).unwrap_err();
+        assert!(matches!(err, QuantityError::BelowStep { .. }));
+    }
+
+    #[test]
+    fn normalize_is_noop_for_empty_filters() {
+        // No published constraints → quantity passes through untouched.
+        let f = SymbolFilters::default();
+        let raw = dec!(1.2345);
+        assert_eq!(normalize_quantity(raw, dec!(50000), &f).unwrap(), raw);
+    }
+
+    #[test]
+    fn slippage_buy_caps_above_ask_within_bps() {
+        // 50 bps over a 20000.00 ask = 20100.00, snapped to the 0.01 tick and
+        // never above the cap.
+        let px = slippage_limit_price(OrderSide::Buy, dec!(19999), dec!(20000), dec!(50), dec!(0.01)).unwrap();
+        assert_eq!(px, dec!(20100.00));
+        assert!(px <= dec!(20000) * (dec!(1) + dec!(50) / dec!(10000)));
+    }
+
+    #[test]
+    fn slippage_sell_floors_below_bid_within_bps() {
+        // 50 bps under a 20000 bid = 19900, floor rounds UP to the tick and
+        // never below the cap.
+        let px = slippage_limit_price(OrderSide::Sell, dec!(20000), dec!(20001), dec!(50), dec!(0.01)).unwrap();
+        assert_eq!(px, dec!(19900.00));
+        assert!(px >= dec!(20000) * (dec!(1) - dec!(50) / dec!(10000)));
+    }
+
+    #[test]
+    fn slippage_none_without_tick_or_bps() {
+        assert!(slippage_limit_price(OrderSide::Buy, dec!(1), dec!(1), dec!(50), dec!(0)).is_none());
+        assert!(slippage_limit_price(OrderSide::Buy, dec!(1), dec!(1), dec!(0), dec!(0.01)).is_none());
+        assert!(slippage_limit_price(OrderSide::Buy, dec!(0), dec!(0), dec!(50), dec!(0.01)).is_none());
     }
 
 

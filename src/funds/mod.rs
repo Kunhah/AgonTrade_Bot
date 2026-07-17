@@ -19,6 +19,7 @@ pub mod service;
 pub mod strategies;
 
 pub use service::{
-    AccountBotSpec, ConsentGrant, Fund, FundAccountingEntry, FundDeployment, FundError,
-    FundPerformance, FundService, ManagedAccount, NewDeployment, NewFund, NewManagedAccount,
+    AccountBotSpec, AccountStatement, ConsentGrant, Fund, FundAccountingEntry, FundDeployment,
+    FundError, FundPerformance, FundService, InvestorSummary, ManagedAccount, NewDeployment,
+    NewFund, NewManagedAccount,
 };

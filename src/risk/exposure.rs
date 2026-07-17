@@ -168,11 +168,17 @@ pub async fn check_correlation_adjusted_exposure(
         .await
         .map_err(|e| anyhow::anyhow!("correlation exposure: get_positions failed: {}", e))?;
 
-    // Signed notional per symbol: long +, short −.
+    // Signed notional per symbol: long +, short −. `Position.size` is a
+    // non-negative MAGNITUDE (brokers return `positionAmt.abs()`), so the sign
+    // MUST come from `pos.side`, not the size. The old code multiplied
+    // `mark * size` and called it "signed" — every short counted as long
+    // notional, so a hedged book never netted down and could be spuriously
+    // blocked (or, worse, a genuinely concentrated short book looked flat).
     let mut signed: Vec<(String, f64)> = Vec::with_capacity(positions.len() + 1);
     for pos in &positions {
         let mark = if pos.mark_price > Decimal::ZERO { pos.mark_price } else { pos.entry_price };
-        let notional = (mark * pos.size).to_f64().unwrap_or(0.0); // keeps sign of size
+        let magnitude = (mark * pos.size).to_f64().unwrap_or(0.0).abs();
+        let notional = if matches!(pos.side, OrderSide::Sell) { -magnitude } else { magnitude };
         if notional != 0.0 {
             signed.push((pos.symbol.trim().to_ascii_uppercase(), notional));
         }
@@ -338,5 +344,45 @@ mod tests {
         .unwrap();
         // current symbol 20k + 15k = 35k > 30k symbol cap.
         assert!(matches!(out.decision, RiskDecision::Deny { .. }));
+    }
+
+    fn short_pos(symbol: &str, size: i64, mark: i64) -> Position {
+        Position {
+            symbol: symbol.to_string(),
+            side: OrderSide::Sell,
+            size: Decimal::new(size, 0), // magnitude — abs(), like the real brokers
+            entry_price: Decimal::new(mark, 0),
+            mark_price: Decimal::new(mark, 0),
+            unrealized_pnl: Decimal::ZERO,
+            leverage: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn short_hedge_nets_down_against_a_long() {
+        // A 100k long in BTC and a 100k short in the SAME symbol are a flat
+        // book — signed exposure ~0. Under the old "keeps sign of size" bug the
+        // short's abs() size counted as +100k long, so the book looked like
+        // 200k gross and a tiny new order tripped the cap. With the sign taken
+        // from `side`, the hedge nets down and a small add stays under cap.
+        let broker = broker_with(vec![
+            pos("BTCUSDT", 10, 10_000),        // +100k long
+            short_pos("BTCUSDT", 10, 10_000),  // -100k short
+        ]);
+        let corr = CorrelationMatrix::default();
+        let out = check_correlation_adjusted_exposure(
+            &broker,
+            "ETHUSDT",
+            Decimal::new(5_000, 0),
+            OrderSide::Buy,
+            &corr,
+            Some(Decimal::new(50_000, 0)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(out, RiskDecision::Allow),
+            "a hedged (flat) book must not trip the correlation cap"
+        );
     }
 }

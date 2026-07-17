@@ -8,6 +8,7 @@ pub mod vault;
 pub mod exchange_cap;
 pub mod audit_retention;
 pub mod user_cap;
+pub mod ip_allowlist;
 
 pub use auth::*;
 pub use crypto::*;

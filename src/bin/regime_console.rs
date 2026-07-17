@@ -128,7 +128,8 @@ fn main() -> Result<()> {
         base.max_candles = None;
         let klines = load_klines_from_runner_config(&base)
             .with_context(|| format!("load klines for {sym}"))?;
-        let history = classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr);
+        let bars_per_year = epochalquant::trading::vol_targeting::bars_per_year(&base.timeframe);
+        let history = classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr, bars_per_year);
         print_symbol(sym, &klines, &history);
         // Suppress unused-warning on RegimeFeatures import — kept for callers.
         let _: Option<RegimeFeatures> = history.first().map(|p| p.features);

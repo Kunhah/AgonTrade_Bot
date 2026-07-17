@@ -497,6 +497,7 @@ async fn execute_plan_live(broker: &dyn Broker, plan: &mirror::MirrorPlan) -> Re
                 contract_type: ContractType::LinearPerpetual,
                 margin_mode: None,
                 collateral: None,
+                client_order_id: None,
             };
             broker
                 .place_order(order)
@@ -531,6 +532,7 @@ async fn execute_plan_live(broker: &dyn Broker, plan: &mirror::MirrorPlan) -> Re
                 contract_type: ContractType::LinearPerpetual,
                 margin_mode: None,
                 collateral: None,
+                client_order_id: None,
             };
             broker
                 .place_order(order)

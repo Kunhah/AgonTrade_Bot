@@ -96,6 +96,42 @@ pub fn create_pool_disabled(database_url: &str) -> Result<PgPool> {
         .connect_lazy_with(connect_options))
 }
 
+/// Process-global, memoized lazy pools keyed by database URL. `PgPool` is an
+/// `Arc` internally, so handing out clones shares one connection pool across
+/// every caller.
+static SHARED_POOLS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, PgPool>>,
+> = std::sync::OnceLock::new();
+
+/// A shared, lazily-connected pool for the given URL — built once per URL and
+/// reused thereafter. Short-lived per-request services (`RiskService`,
+/// `OrderLifecycleService`) are constructed on nearly every order; each one
+/// previously spun up its own fresh single-connection pool (connection churn)
+/// and `expect()`ed on construction (a panic vector on the money path). Sharing
+/// one pool per URL removes both: the pool is created a single time, gets a
+/// real connection budget, and construction can't panic per order.
+pub fn shared_pool(database_url: &str) -> Result<PgPool> {
+    let map = SHARED_POOLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    // A poisoned lock only means some other thread panicked *while holding it*;
+    // the map itself is still valid, so recover the guard rather than propagate.
+    let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(pool) = guard.get(database_url) {
+        return Ok(pool.clone());
+    }
+    let connect_options = apply_ssl(
+        PgConnectOptions::from_str(database_url)?
+            .application_name("epochalquant")
+            .statement_cache_capacity(1000),
+    );
+    let pool = PgPoolOptions::new()
+        .min_connections(0)
+        .max_connections(10)
+        .idle_timeout(Duration::from_secs(600))
+        .connect_lazy_with(connect_options);
+    guard.insert(database_url.to_string(), pool.clone());
+    Ok(pool)
+}
+
 pub async fn test_connection(pool: &PgPool) -> Result<()> {
     sqlx::query("SELECT 1").fetch_one(pool).await?;
     Ok(())
@@ -894,6 +930,17 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    // Client order id (Binance newClientOrderId): lets the reconciliation
+    // worker find an order on the venue even when the submit ACK was lost
+    // (timeout / 5xx), so an ambiguous-but-executed order is recoverable. Also
+    // relax venue_order_id to NULL — the row is now written BEFORE submit, when
+    // the venue id isn't known yet. ADD COLUMN / DROP NOT NULL are idempotent.
+    sqlx::query("ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS client_order_id TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE pending_orders ALTER COLUMN venue_order_id DROP NOT NULL")
+        .execute(pool)
+        .await?;
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_pending_orders_open ON pending_orders(created_at) WHERE status = 'pending'")
         .execute(pool)
         .await?;
@@ -1082,6 +1129,92 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .execute(pool)
         .await?;
 
+    // Max tolerated slippage (bps) — market orders become LIMIT-IOC at
+    // quote±bps. NULL = unbounded (plain MARKET), preserving legacy behavior.
+    sqlx::query("ALTER TABLE risk_limits ADD COLUMN IF NOT EXISTS max_slippage_bps NUMERIC")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE org_risk_limits ADD COLUMN IF NOT EXISTS max_slippage_bps NUMERIC")
+        .execute(pool)
+        .await?;
+
+    // Per-org tamper-evidence hash chain over org_audit_events (opt-in via
+    // ORG_AUDIT_HASH_CHAIN). chain_seq gives each org's chain a stable total
+    // order; row_hash = sha256(prev_hash || canonical(row)) so any edit,
+    // delete or reorder is detectable via the verify endpoint.
+    sqlx::query("ALTER TABLE org_audit_events ADD COLUMN IF NOT EXISTS chain_seq BIGSERIAL")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE org_audit_events ADD COLUMN IF NOT EXISTS prev_hash TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE org_audit_events ADD COLUMN IF NOT EXISTS row_hash TEXT")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_org_audit_events_org_seq ON org_audit_events (org_id, chain_seq)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Org governance policy — "compliance as code". Deployment-time rules
+    // that complement the order-time org_risk_limits: whether Paper→Live
+    // strategy promotion needs a second admin's sign-off (four-eyes), how
+    // long a strategy must paper-trade before going live, and which
+    // exchanges / what leverage live bots may be created with. One row per
+    // org; absence of a row (or NULL fields) means no restriction.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS org_policies (
+            org_id UUID PRIMARY KEY REFERENCES organizations(org_id) ON DELETE CASCADE,
+            require_live_approval BOOLEAN NOT NULL DEFAULT FALSE,
+            min_paper_days INTEGER,
+            allowed_live_exchanges TEXT[],
+            max_live_leverage INTEGER,
+            updated_by UUID,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Four-eyes sign-offs for Paper→Live strategy promotion. An approval is
+    // bound to the strategy's exact config hash (the same anti-drift rule
+    // walk-forward evidence follows) and is consumed by the transition that
+    // uses it, so one sign-off authorizes exactly one go-live of exactly the
+    // reviewed configuration.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS strategy_live_approvals (
+            approval_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            org_id UUID NOT NULL REFERENCES organizations(org_id) ON DELETE CASCADE,
+            strategy_owner_id UUID NOT NULL,
+            strategy_id UUID NOT NULL,
+            config_hash TEXT NOT NULL,
+            approved_by UUID NOT NULL,
+            note TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            consumed_at TIMESTAMPTZ,
+            UNIQUE (org_id, strategy_id, config_hash, approved_by)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_strategy_live_approvals_strategy ON strategy_live_approvals (strategy_id, config_hash)",
+    )
+    .execute(pool)
+    .await?;
+
+    // IP allowlist (CIDR strings) — when non-empty, members of this org may
+    // only call the API from matching addresses. Enforced in the auth
+    // middleware; standard enterprise security-questionnaire item.
+    sqlx::query("ALTER TABLE org_policies ADD COLUMN IF NOT EXISTS allowed_ip_cidrs TEXT[]")
+        .execute(pool)
+        .await?;
+
     // Auto circuit-breaker limits (consecutive losing closes; intraday
     // give-back fraction from peak realized PnL) + the correlation-adjusted
     // exposure cap. NULL = disabled.
@@ -1093,6 +1226,100 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
             .execute(pool)
             .await?;
         sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS max_correlation_adjusted_notional NUMERIC"))
+            .execute(pool)
+            .await?;
+    }
+
+    // "Risk Management Layer" (Phase 5) config: percentage-of-equity portfolio
+    // caps, position-level rules, and tiered equity-drawdown circuit breakers.
+    // All NULL = disabled, so existing deployments are unaffected until set.
+    for tbl in ["risk_limits", "org_risk_limits"] {
+        for col in [
+            "max_total_exposure_pct NUMERIC",
+            "max_single_position_pct NUMERIC",
+            "max_concurrent_positions INTEGER",
+            "max_daily_trades INTEGER",
+            "max_portfolio_leverage NUMERIC",
+            "require_stop_loss BOOLEAN",
+            "min_position_usd NUMERIC",
+            "gap_risk_multiplier NUMERIC",
+            "daily_dd_reduce_pct NUMERIC",
+            "daily_dd_halt_pct NUMERIC",
+            "weekly_dd_reduce_pct NUMERIC",
+            "weekly_dd_halt_pct NUMERIC",
+            "peak_dd_halt_pct NUMERIC",
+            "dd_reduce_size_mult NUMERIC",
+            "breaker_action TEXT",
+            "hard_halted BOOLEAN",
+        ] {
+            sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col}"))
+                .execute(pool)
+                .await?;
+        }
+    }
+
+    // Per-scope mark-to-market equity state driving the tiered drawdown
+    // breakers. `peak_equity` is the all-time high-water mark; the day/week
+    // anchors reset the daily/weekly drawdown references. `reduce_until` /
+    // `halt_until` are the active breaker windows (rest-of-day or rest-of-week)
+    // written by the evaluator and read live by the pre-trade gate. The scope
+    // key mirrors `risk_limits` so a bot, user or org can each carry its own
+    // equity curve.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS risk_equity_state (
+            owner_id UUID NOT NULL,
+            owner_kind TEXT NOT NULL,
+            scope_type TEXT NOT NULL,
+            scope_id UUID NOT NULL,
+            current_equity NUMERIC,
+            peak_equity NUMERIC,
+            day_date DATE,
+            day_start_equity NUMERIC,
+            week_start DATE,
+            week_start_equity NUMERIC,
+            reduce_until TIMESTAMPTZ,
+            halt_until TIMESTAMPTZ,
+            last_reason TEXT,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (owner_id, owner_kind, scope_type, scope_id)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Live protective-exit runtime state (stop-loss / take-profit / trailing /
+    // partial / break-even / time). One row per open position; seeded when a
+    // position opens, updated each evaluation (peak/latches/fired rungs), and
+    // deleted when the position closes. Read by both the on-tick hook and the
+    // stop-loss monitor worker. See `trading::protective_exit`.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS position_exit_state (
+            user_id UUID NOT NULL,
+            bot_id UUID NOT NULL,
+            symbol TEXT NOT NULL,
+            side TEXT NOT NULL,
+            entry_price DOUBLE PRECISION NOT NULL,
+            entry_time_ms BIGINT NOT NULL,
+            best_price DOUBLE PRECISION NOT NULL,
+            break_even_armed BOOLEAN NOT NULL DEFAULT FALSE,
+            trailing_armed BOOLEAN NOT NULL DEFAULT FALSE,
+            stop_partial_done BOOLEAN NOT NULL DEFAULT FALSE,
+            rungs_done INTEGER NOT NULL DEFAULT 0,
+            bars_held INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (user_id, bot_id, symbol)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Trade-count cap: number of FILLED entries recorded per scope per day.
+    for tbl in ["risk_daily_metrics", "org_risk_daily_metrics"] {
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS trades_count INTEGER NOT NULL DEFAULT 0"))
             .execute(pool)
             .await?;
     }
@@ -1670,6 +1897,39 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_qr_conversion_user \
          ON qr_code_events(qr_id, user_id) \
          WHERE event_type = 'conversion' AND user_id IS NOT NULL",
+    )
+    .execute(pool)
+    .await?;
+
+    // User-uploaded research datasets (unified data layer, Namespace::User).
+    // Metadata only — the normalized CSV lives at
+    // past_data/user_{user_id}/{slug}.csv. The slug CHECK matches the
+    // registry's path-safety regex; UNIQUE(user_id, slug) makes re-upload an
+    // explicit replace. Mirror of migrations/20260702000017_add_user_datasets.sql.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS user_datasets (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            columns TEXT[] NOT NULL,
+            row_count BIGINT NOT NULL,
+            size_bytes BIGINT NOT NULL,
+            first_time_ms BIGINT NOT NULL,
+            last_time_ms BIGINT NOT NULL,
+            mapping JSONB,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT user_datasets_slug_format CHECK (slug ~ '^[a-z0-9_]{1,64}$'),
+            CONSTRAINT user_datasets_unique_slug UNIQUE (user_id, slug)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_user_datasets_user_created \
+         ON user_datasets(user_id, created_at DESC)",
     )
     .execute(pool)
     .await?;

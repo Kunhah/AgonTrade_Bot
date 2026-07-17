@@ -14,11 +14,79 @@ use crate::brokers::traits::{
 };
 
 /// Whether an `OrderStatus` is a definitive outcome (the venue is done with
-/// this order). `New` is the only transient state — every other variant
-/// means the order has either filled, been canceled, been rejected, or
-/// expired, all of which are safe to surface to the caller.
+/// this order). `New` and `PartiallyFilled` are the transient states — a
+/// partial fill on an IOC/market order means the matching engine is still
+/// working the order, so returning it as terminal understates the recorded
+/// quantity and leaks the unfilled remainder (neither tracked nor cancelled).
+/// Keep polling on a partial; the settle loop cancels any remainder when the
+/// poll budget is exhausted and surfaces the partial via the cancel branch.
+/// Every other variant (Filled / Canceled / Rejected / Expired) is terminal
+/// and safe to surface to the caller.
 fn order_status_is_definitive(status: &OrderStatus) -> bool {
-    !matches!(status, OrderStatus::New)
+    !matches!(status, OrderStatus::New | OrderStatus::PartiallyFilled)
+}
+
+/// Whether a *settled* (definitive) order actually moved money. A definitive
+/// status is NOT the same as a fill: Rejected, Expired and Canceled are
+/// definitive too. Treating them as success (the old behaviour) recorded
+/// phantom fills for zero-fill EXPIRED market orders and told callers like
+/// the funding-fade leg coordinator that a leg was open when nothing
+/// executed — the state says hedged while the account is naked.
+fn settled_order_executed(resp: &OrderResponse) -> bool {
+    matches!(resp.status, OrderStatus::Filled | OrderStatus::PartiallyFilled)
+        || resp.filled_quantity > Decimal::ZERO
+}
+
+/// Process-global per-account order locks. The pre-trade risk gate (per-order
+/// caps + aggregate exposure + daily-notional) READS state, then submits, with
+/// no serialization — so concurrent orders on ONE account (multi-pair
+/// distributor bots, funding-fade legs, several bots sharing credentials, all
+/// dispatched in parallel by the engine's `FuturesUnordered`) each observe the
+/// same headroom and collectively breach the cap. Serializing the
+/// gate→submit→record section per account closes that window: the next order's
+/// gate runs only after the previous order has recorded, so it sees the updated
+/// exposure. Keyed by `user_id` (the account owner) — the granularity every
+/// notional cap is scoped at. NB: this is per-PROCESS; a truly multi-instance
+/// guarantee would need a DB-level atomic reservation, out of scope here.
+static ACCOUNT_ORDER_LOCKS: std::sync::OnceLock<
+    dashmap::DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
+> = std::sync::OnceLock::new();
+
+fn account_order_lock(user_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    ACCOUNT_ORDER_LOCKS
+        .get_or_init(dashmap::DashMap::new)
+        .entry(user_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Effective max-slippage tolerance (bps) for an order: the TIGHTER of the
+/// bot's configured `max_slippage_bps` risk limit and the operator floor
+/// `EQ_MAX_SLIPPAGE_BPS`. `None` means unbounded (plain MARKET). An operator
+/// can thus impose a platform-wide slippage ceiling even on bots that set none.
+fn effective_max_slippage_bps(limit_bps: Option<Decimal>) -> Option<Decimal> {
+    let env_bps = std::env::var("EQ_MAX_SLIPPAGE_BPS")
+        .ok()
+        .and_then(|s| s.parse::<Decimal>().ok())
+        .filter(|v| *v > Decimal::ZERO);
+    match (limit_bps.filter(|v| *v > Decimal::ZERO), env_bps) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Why a settle failed, and — critically — whether the order is provably no
+/// longer live on the venue. `order_resolved == false` (our cancel attempt
+/// failed, outcome unknown) must leave the pending-orders safety-net row in
+/// place so the reconciliation worker chases the true outcome; resolving it
+/// as "canceled" (the old behaviour) cleared the net in exactly the case it
+/// exists for.
+#[derive(Debug)]
+struct SettleFailure {
+    reason: String,
+    order_resolved: bool,
 }
 
 /// Max resubmits for a market order, and only for provably pre-send-safe
@@ -31,12 +99,15 @@ const ORDER_SUBMIT_MAX_RETRIES: u32 = 2;
 /// and if the venue genuinely keeps the order on the book we leak a resting
 /// order the bot doesn't track.
 ///
-/// This helper polls `get_order` up to 5× with 40 ms between calls
-/// (≤200 ms total budget). Breaks as soon as we see a definitive status.
-/// If the order is still `New` after the budget runs out, cancels it
-/// explicitly so we don't leak a resting order, then returns `Err`. A cancel
-/// failure here is logged via `tracing::warn!` so an operator can chase it
-/// down — *that's* the leak case worth investigating.
+/// This helper polls `get_order` with linear backoff (40 ms, 80 ms, … up to
+/// 8 attempts ≈ 1.4 s of sleep) and breaks as soon as it sees a definitive
+/// status — one slow venue response no longer burns the whole budget the way
+/// the old flat 5×40 ms loop did. If the order is still `New` afterwards,
+/// cancels it so we don't leak a resting order. A failed cancel usually
+/// means "the order just filled" (venues reject cancels on executed orders),
+/// so we re-query once before giving up; a genuinely unknown outcome is
+/// returned with `order_resolved = false` so the caller keeps the
+/// reconciliation safety net armed.
 ///
 /// Only call this for orders that are expected to resolve immediately
 /// (IOC / market). Don't call it for GTC limits like a grid bot's resting
@@ -45,34 +116,39 @@ async fn settle_ioc_or_market_order(
     broker: &Arc<dyn Broker>,
     symbol: &str,
     submitted: OrderResponse,
-) -> std::result::Result<OrderResponse, String> {
+) -> std::result::Result<OrderResponse, SettleFailure> {
     if order_status_is_definitive(&submitted.status) {
         return Ok(submitted);
     }
     if submitted.id.is_empty() {
-        return Err("broker ack had empty order id — cannot poll status".to_string());
+        return Err(SettleFailure {
+            reason: "broker ack had empty order id — cannot poll status".to_string(),
+            // Nothing to reconcile against either — no id was ever recorded.
+            order_resolved: true,
+        });
     }
 
     let mut latest = submitted.clone();
     let mut last_err: Option<String> = None;
-    for _ in 0..5 {
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let mut refresh = |refreshed: OrderResponse, latest: &mut OrderResponse| {
+        latest.filled_quantity = if refreshed.filled_quantity > Decimal::ZERO {
+            refreshed.filled_quantity
+        } else {
+            latest.filled_quantity
+        };
+        latest.price = if refreshed.price > Decimal::ZERO {
+            refreshed.price
+        } else {
+            latest.price
+        };
+        latest.execution_fee_cost = refreshed.execution_fee_cost.or(latest.execution_fee_cost);
+        latest.status = refreshed.status;
+    };
+    for attempt in 1..=8u64 {
+        tokio::time::sleep(std::time::Duration::from_millis(40 * attempt)).await;
         match broker.get_order(symbol, &submitted.id).await {
             Ok(refreshed) => {
-                latest.filled_quantity = if refreshed.filled_quantity > Decimal::ZERO {
-                    refreshed.filled_quantity
-                } else {
-                    latest.filled_quantity
-                };
-                latest.price = if refreshed.price > Decimal::ZERO {
-                    refreshed.price
-                } else {
-                    latest.price
-                };
-                latest.execution_fee_cost = refreshed
-                    .execution_fee_cost
-                    .or(latest.execution_fee_cost);
-                latest.status = refreshed.status;
+                refresh(refreshed, &mut latest);
                 if order_status_is_definitive(&latest.status) {
                     return Ok(latest);
                 }
@@ -87,23 +163,49 @@ async fn settle_ioc_or_market_order(
     // Still `New` after the poll budget — cancel before reporting failure so
     // we don't silently leak a resting order on the venue.
     if let Err(cancel_err) = broker.cancel_order(symbol, &submitted.id).await {
+        // Cancels routinely fail BECAUSE the order filled in the race window.
+        // One more query settles it either way.
+        if let Ok(refreshed) = broker.get_order(symbol, &submitted.id).await {
+            refresh(refreshed, &mut latest);
+            if order_status_is_definitive(&latest.status) {
+                return Ok(latest);
+            }
+        }
         tracing::warn!(
             "settle_ioc_or_market_order: order {} stuck at New, cancel also failed: {}. \
-             Manual venue cleanup may be required.",
+             Outcome UNKNOWN — leaving the pending-order row for the reconciliation worker.",
             submitted.id,
             cancel_err
         );
-        return Err(format!(
-            "order {} stuck at New after 200 ms; cancel-on-stuck failed: {} (last poll error: {})",
-            submitted.id,
-            cancel_err,
-            last_err.unwrap_or_else(|| "none".to_string()),
-        ));
+        return Err(SettleFailure {
+            reason: format!(
+                "order {} stuck at New after poll budget; cancel-on-stuck failed: {} (last poll error: {})",
+                submitted.id,
+                cancel_err,
+                last_err.unwrap_or_else(|| "none".to_string()),
+            ),
+            order_resolved: false,
+        });
     }
-    Err(format!(
-        "order {} stuck at New after 200 ms; canceled to avoid leaking a resting order",
-        submitted.id
-    ))
+    // Cancel succeeded — but the order may have partially filled before the
+    // cancel landed. Surface that fill to the caller instead of dropping it
+    // from the ledger.
+    if let Ok(refreshed) = broker.get_order(symbol, &submitted.id).await {
+        refresh(refreshed, &mut latest);
+        if latest.filled_quantity > Decimal::ZERO {
+            if !order_status_is_definitive(&latest.status) {
+                latest.status = OrderStatus::Canceled;
+            }
+            return Ok(latest);
+        }
+    }
+    Err(SettleFailure {
+        reason: format!(
+            "order {} stuck at New after poll budget; canceled to avoid leaking a resting order",
+            submitted.id
+        ),
+        order_resolved: true,
+    })
 }
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 use crate::database::cassandra::CassandraClient;
@@ -115,7 +217,7 @@ use crate::risk::{check_aggregate_exposure, check_correlation_adjusted_exposure,
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
 
-#[derive(Debug, DeserializeRow)]
+#[derive(Debug, Clone, DeserializeRow)]
 struct BotExecRow {
     pub user_id: Uuid,
     pub bot_id: Uuid,
@@ -348,6 +450,178 @@ fn choose_collateral_balance(balances: &[AccountBalance], quote_asset: Option<&s
         .iter()
         .map(|balance| balance.free.max(Decimal::ZERO))
         .max()
+}
+
+/// Map the drawdown-breaker thresholds out of a bot's effective `RiskLimits`.
+fn breaker_thresholds_from(limits: &crate::risk::RiskLimits) -> crate::risk::BreakerThresholds {
+    crate::risk::BreakerThresholds {
+        daily_reduce: limits.daily_dd_reduce_pct,
+        daily_halt: limits.daily_dd_halt_pct,
+        weekly_reduce: limits.weekly_dd_reduce_pct,
+        weekly_halt: limits.weekly_dd_halt_pct,
+        peak_halt: limits.peak_dd_halt_pct,
+        reduce_size_mult: limits.dd_reduce_size_mult,
+    }
+}
+
+/// New-order size multiplier from the drawdown "reduce" tier: `1.0` normally,
+/// or the configured `dd_reduce_size_mult` (default 0.5) while a soft breaker
+/// window is open at the bot or the account scope. Reads the window persisted by
+/// the last equity evaluation / the risk-monitor worker, so it costs one indexed
+/// row read per scope and never blocks on the network.
+///
+/// Shared by every entry path so "reduce all sizes" means the same thing for a
+/// signal bot, a grid ladder and a perp open.
+async fn breaker_reduce_multiplier(
+    risk_service: &RiskService,
+    effective_limits: &crate::risk::RiskLimits,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Decimal {
+    for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
+        if risk_service
+            .read_breaker_runtime(user_id, "user", stype, sid)
+            .await
+            .reduce_active
+        {
+            return effective_limits
+                .dd_reduce_size_mult
+                .filter(|m| *m > Decimal::ZERO)
+                .unwrap_or(Decimal::new(5, 1));
+        }
+    }
+    Decimal::ONE
+}
+
+/// Shared "Risk Management Layer" ENTRY gates: the position-level rules
+/// (mandatory stop, minimum size), the portfolio percentage caps (total
+/// exposure / single name / concurrent positions / leverage), gap risk, and the
+/// tiered equity-drawdown circuit breakers.
+///
+/// This is called by EVERY entry path — spot market, perp open, and resting
+/// limit orders — so the configured limits bind identically for every bot type
+/// (signal, grid, market-making, funding-fade, cash-carry, and anything added
+/// later). Callers pass the symbol they price exposure against (`bot.symbol` on
+/// spot, the venue symbol on perps) and must only invoke this for ENTRIES:
+/// exits are never gated, so a position can always be closed.
+///
+/// Every rule is a no-op when its limit is unset, and the two network polls
+/// (positions/balances) are skipped entirely when nothing is configured.
+#[allow(clippy::too_many_arguments)]
+async fn risk_management_entry_gates(
+    risk_service: &RiskService,
+    effective_limits: &crate::risk::RiskLimits,
+    broker: &Arc<dyn Broker>,
+    bot: &BotExecRow,
+    user_id: Uuid,
+    bot_id: Uuid,
+    symbol: &str,
+    notional: Decimal,
+) -> Result<()> {
+    // Mandatory stop-loss: refuse entries with no positive stop configured.
+    if effective_limits.require_stop_loss.unwrap_or(false) && stop_loss_pct(bot).is_err() {
+        let reason =
+            "Entry refused: a stop-loss is required by risk controls but none is configured".to_string();
+        record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_require_stop", &reason).await;
+        return Err(anyhow!("Risk check failed: {}", reason));
+    }
+
+    // Minimum position notional (dust / sub-scale guard).
+    if let Some(min_usd) = effective_limits.min_position_usd {
+        if notional < min_usd {
+            let reason = format!(
+                "Entry refused: order notional ${} is below the ${} minimum position",
+                notional.round_dp(2),
+                min_usd
+            );
+            record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_min_position", &reason).await;
+            return Err(anyhow!("Risk check failed: {}", reason));
+        }
+    }
+
+    // Portfolio-level percentage caps. Polls balances + positions once.
+    let plimits = crate::risk::PortfolioLimits {
+        max_total_exposure_pct: effective_limits.max_total_exposure_pct,
+        max_single_position_pct: effective_limits.max_single_position_pct,
+        max_concurrent_positions: effective_limits.max_concurrent_positions,
+        max_portfolio_leverage: effective_limits.max_portfolio_leverage,
+    };
+    let portfolio = crate::risk::check_portfolio_limits(broker, symbol, notional, &plimits).await?;
+    if let RiskDecision::Deny { reason } = &portfolio.decision {
+        record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_portfolio", reason).await;
+        return Err(anyhow!("Portfolio limit check failed: {}", reason));
+    }
+
+    // Gap risk: assume an adverse move gaps THROUGH the stop by
+    // `gap_risk_multiplier`×. Refuse when that modelled loss exceeds the
+    // gap-loss budget (2% of portfolio). Needs a stop and a known portfolio
+    // value; otherwise a no-op.
+    if let Some(gap_mult) = effective_limits.gap_risk_multiplier.filter(|m| *m > Decimal::ZERO) {
+        if let (Ok(stop_pct), true) = (stop_loss_pct(bot), portfolio.portfolio_value > Decimal::ZERO) {
+            let gap_loss = notional * stop_pct * gap_mult;
+            let budget = Decimal::new(2, 2) * portfolio.portfolio_value; // 2%
+            if gap_loss > budget {
+                let reason = format!(
+                    "Gap-risk cap: a {}× gap through the {}% stop models a ${} loss, over the ${} budget (2% of ${} portfolio)",
+                    gap_mult,
+                    (stop_pct * Decimal::from(100)).round_dp(2),
+                    gap_loss.round_dp(2),
+                    budget.round_dp(2),
+                    portfolio.portfolio_value.round_dp(2),
+                );
+                record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_gap_risk", &reason).await;
+                return Err(anyhow!("Risk check failed: {}", reason));
+            }
+        }
+    }
+
+    // Tiered equity-drawdown breakers. Feeding the freshly-polled portfolio
+    // value both advances the high-water state and returns the live outcome, so
+    // a breach halts this order immediately. Evaluated at the bot scope and the
+    // account scope; a peak breach latches until manual reset.
+    let thresholds = breaker_thresholds_from(effective_limits);
+    if !thresholds.is_empty() && portfolio.portfolio_value > Decimal::ZERO {
+        for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
+            if let Ok(outcome) = risk_service
+                .update_equity_and_evaluate(user_id, "user", stype, sid, portfolio.portfolio_value, &thresholds)
+                .await
+            {
+                if outcome.level.is_halt() {
+                    let reason = outcome
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "Drawdown circuit breaker halted trading".to_string());
+                    record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_breaker", &reason).await;
+                    return Err(anyhow!("Risk check failed: {}", reason));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Best-effort lifecycle event for a pre-trade risk rejection (mirrors the
+/// inline pattern used by the exposure gates).
+async fn record_risk_reject(
+    user_id: Uuid,
+    org_id: Option<Uuid>,
+    bot_id: Uuid,
+    symbol: &str,
+    event: &str,
+    reason: &str,
+) {
+    let lifecycle = OrderLifecycleService::new();
+    let _ = lifecycle
+        .record_event(
+            user_id,
+            org_id,
+            event,
+            "rejected",
+            Some(reason),
+            json!({ "bot_id": bot_id.to_string(), "symbol": symbol }),
+        )
+        .await;
 }
 
 fn stop_loss_pct(bot: &BotExecRow) -> Result<Decimal> {
@@ -599,6 +873,18 @@ async fn compute_bot_order_quantity(
         return fixed_quantity(bot);
     }
 
+    // Every non-fixed sizing mode divides by `price` (percent-of-equity,
+    // risk-per-trade, vol-targeted, fixed-notional). `rust_decimal` PANICS on
+    // division by zero — and an empty order book makes Binance's bookTicker
+    // return "0" bid/ask, which parses to a clean Decimal::ZERO here. Reject
+    // it as an error so the whole engine task doesn't crash on a thin market.
+    if price <= Decimal::ZERO {
+        return Err(anyhow!(
+            "Cannot size an order at a non-positive reference price ({price}) — \
+             refusing to trade on a stale/empty book"
+        ));
+    }
+
     let balances = broker
         .get_balances()
         .await
@@ -750,6 +1036,17 @@ async fn place_market_order_inner(
 ) -> Result<OrderResponse> {
     let venue_symbol =
         crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    // Serialize the risk-gate→submit→record critical section per account so
+    // concurrent orders can't collectively slip past the exposure/daily caps
+    // (see ACCOUNT_ORDER_LOCKS). Held for the whole function via RAII, so every
+    // early return releases it. Live orders only — a paper fill touches no real
+    // exposure and shouldn't stall a busy account behind another bot's settle.
+    let _account_guard = if bot.simulation_mode {
+        None
+    } else {
+        let lock = account_order_lock(user_id);
+        Some(lock.lock_owned().await)
+    };
     tracing::info!(
         %bot_id,
         %user_id,
@@ -769,8 +1066,83 @@ async fn place_market_order_inner(
             anyhow!(e.to_string())
         })?;
 
-    let notional = quantity * market_data.price;
+    // "Risk Management Layer" gates below apply to ENTRIES only (buys / opens);
+    // exits always pass so a position can always be closed. The RiskService and
+    // merged limits are resolved once here and reused by every gate.
+    let is_entry = matches!(side, OrderSide::Buy);
     let risk_service = RiskService::new(cassandra.clone());
+    let effective_limits = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+
+    // Drawdown "reduce" tier: shrink this entry while a soft breaker window is
+    // open. Applied before LOT_SIZE normalization so the scaled size still snaps
+    // to the venue's step.
+    let quantity = if is_entry {
+        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
+        if mult < Decimal::ONE {
+            let scaled = quantity * mult;
+            tracing::info!(%bot_id, original = %quantity, %mult, scaled = %scaled,
+                "risk breaker: reduce tier active — scaling entry size down");
+            scaled
+        } else {
+            quantity
+        }
+    } else {
+        quantity
+    };
+
+    // Normalize the computed quantity to the venue's LOT_SIZE step and reject
+    // it up-front if it's below minQty / minNotional. Without this a
+    // dynamically-sized order (percent-of-equity, vol-target, risk-distributed)
+    // carries a scale-28 quantity that Binance rejects deterministically with
+    // `-1013 LOT_SIZE` — every such live order failed. Fail-OPEN if the venue
+    // doesn't publish filters (default None) or the fetch hiccups: the settle
+    // path now handles a real venue rejection correctly, so a missing filter
+    // must not block trading. A definitive below-minimum is a hard reject.
+    // Fetch venue filters once; reused for both quantity normalization and the
+    // slippage-cap tick rounding below. Fail-open on error (None).
+    let symbol_filters = match broker.get_symbol_filters(&venue_symbol).await {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!(%bot_id, %venue_symbol, error = %err, "place_market_order: could not fetch venue filters — sending un-normalized (fail-open)");
+            None
+        }
+    };
+    let quantity = match symbol_filters.as_ref() {
+        Some(filters) => {
+            match crate::brokers::symbols::normalize_quantity(quantity, market_data.price, filters) {
+                Ok(normalized) => {
+                    if normalized != quantity {
+                        tracing::info!(
+                            %bot_id, %venue_symbol,
+                            raw = %quantity, normalized = %normalized,
+                            "place_market_order: snapped quantity to venue LOT_SIZE step"
+                        );
+                    }
+                    normalized
+                }
+                Err(reason) => {
+                    tracing::warn!(%bot_id, %venue_symbol, %reason, "place_market_order: quantity fails venue filters — rejecting before submit");
+                    let lifecycle = OrderLifecycleService::new();
+                    let _ = lifecycle
+                        .record_event(
+                            user_id,
+                            bot.org_id,
+                            "pre_trade_lot_size",
+                            "rejected",
+                            Some(&reason.to_string()),
+                            json!({ "bot_id": bot_id.to_string(), "symbol": bot.symbol }),
+                        )
+                        .await;
+                    return Err(anyhow!("Order quantity rejected by venue filters: {}", reason));
+                }
+            }
+        }
+        None => quantity,
+    };
+
+    let notional = quantity * market_data.price;
     match risk_service
         .check_pre_trade(
             bot.org_id,
@@ -806,10 +1178,7 @@ async fn place_market_order_inner(
     // because it needs the broker to enumerate live positions — that's a
     // live network call we only want to make once we know per-order caps
     // already passed. No-op when both `max_aggregate_notional` and
-    // `max_symbol_notional` are NULL.
-    let effective_limits = risk_service
-        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
-        .await?;
+    // `max_symbol_notional` are NULL. `effective_limits` was resolved above.
     let agg = check_aggregate_exposure(
         &broker,
         &bot.symbol,
@@ -870,6 +1239,22 @@ async fn place_market_order_inner(
         }
     }
 
+    // "Risk Management Layer" entry gates — shared with the perp-open and
+    // limit-order paths so every bot type is held to the same limits.
+    if is_entry {
+        risk_management_entry_gates(
+            &risk_service,
+            &effective_limits,
+            &broker,
+            &bot,
+            user_id,
+            bot_id,
+            &bot.symbol,
+            notional,
+        )
+        .await?;
+    }
+
     if bot.simulation_mode {
         let lifecycle = OrderLifecycleService::new();
         let _ = lifecycle
@@ -923,29 +1308,96 @@ async fn place_market_order_inner(
             _ => None,
         }
     });
+    // Max-slippage guard: when a slippage cap is in effect AND we know the
+    // venue tick, send a LIMIT-IOC at quote±bps instead of a pure MARKET, so a
+    // thin book can't fill the order arbitrarily far from the price the risk
+    // checks used. The unfilled remainder just doesn't execute (settle handles
+    // partial/zero fills). Falls back to MARKET when no cap is set or the tick
+    // is unknown (can't build a valid limit) rather than blocking the trade.
+    let (order_type, limit_price, tif) = match (
+        effective_max_slippage_bps(effective_limits.max_slippage_bps),
+        symbol_filters.as_ref().and_then(|f| f.tick_size),
+    ) {
+        (Some(bps), Some(tick)) => {
+            match crate::brokers::symbols::slippage_limit_price(
+                side,
+                market_data.bid_price,
+                market_data.ask_price,
+                bps,
+                tick,
+            ) {
+                Some(px) => {
+                    tracing::info!(%bot_id, %venue_symbol, %bps, limit_price = %px,
+                        "place_market_order: slippage-capped LIMIT-IOC in place of MARKET");
+                    (OrderType::Limit, Some(px), Some(TimeInForce::IOC))
+                }
+                None => (OrderType::Market, None, Some(TimeInForce::GTC)),
+            }
+        }
+        (Some(bps), None) => {
+            tracing::info!(%bot_id, %venue_symbol, %bps,
+                "place_market_order: slippage cap set but venue tick unknown — sending MARKET (guard not applied)");
+            (OrderType::Market, None, Some(TimeInForce::GTC))
+        }
+        (None, _) => (OrderType::Market, None, Some(TimeInForce::GTC)),
+    };
+    // Client order id (H4): generated BEFORE submit and sent to the venue as
+    // `newClientOrderId`, so an order whose submit ACK is lost (timeout / 5xx)
+    // can still be found on the venue by the reconciliation worker. Binance
+    // caps client ids at 36 chars; "eq" + 32 hex = 34.
+    let client_order_id = format!("eq{}", Uuid::new_v4().simple());
     let order = OrderRequest {
         symbol: venue_symbol.clone(),
         side,
-        order_type: OrderType::Market,
+        order_type,
         quantity,
-        price: None,
+        price: limit_price,
         stop_price: None,
-        time_in_force: Some(TimeInForce::GTC),
+        time_in_force: tif,
         leverage: bot.leverage.map(|l| l as u32),
         contract_type,
         margin_mode,
         collateral: None,
+        client_order_id: Some(client_order_id.clone()),
     };
 
     // Single lifecycle handle reused across this order's submit / settle /
     // record path (it owns its own pool).
     let lifecycle = OrderLifecycleService::new();
 
+    // Safety net FIRST: record the in-flight order keyed on the client id
+    // BEFORE submitting. Previously the pending row was written only after a
+    // successful ACK — so a submit that timed out AFTER the venue executed it
+    // left an untracked live position with nothing to reconcile against. With
+    // the row written first, the reconciliation worker can query the venue by
+    // client id and recover the true outcome. Best-effort — never blocks trading.
+    let pending_id: Option<Uuid> = match lifecycle
+        .record_pending_order(
+            user_id,
+            bot.org_id,
+            bot_id,
+            &format!("{:?}", broker.get_type()),
+            &venue_symbol,
+            None, // venue id not known until the ACK lands
+            Some(&client_order_id),
+            &format!("{:?}", side),
+            quantity,
+        )
+        .await
+    {
+        Ok(id) => Some(id),
+        Err(err) => {
+            tracing::warn!(%bot_id, error = %err, "place_market_order: failed to pre-record pending order (continuing)");
+            None
+        }
+    };
+
     // Submit with a bounded retry that ONLY resubmits on provably pre-send-safe
     // failures (connection refused / DNS / TLS). Timeouts, resets, and 5xx are
     // *ambiguous* — the order may already be live on the venue — so we never
     // blindly resubmit them; they're recorded as `unknown` and the
-    // reconciliation worker verifies the true outcome against the venue.
+    // reconciliation worker verifies the true outcome against the venue by
+    // client id.
     let submitted = {
         let mut attempt: u32 = 0;
         loop {
@@ -966,23 +1418,25 @@ async fn place_market_order_inner(
                         tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                         continue;
                     }
-                    // `unknown` for ambiguous outcomes (downstream alerting +
-                    // ops can flag for venue verification); `rejected` for hard
-                    // business errors and exhausted safe retries.
-                    let status_label = if matches!(
+                    let ambiguous = matches!(
                         class,
                         crate::trading::order_errors::OrderErrorClass::Ambiguous
-                    ) {
-                        "unknown"
-                    } else {
-                        "rejected"
-                    };
+                    );
+                    // Ambiguous (`unknown`): the order MAY be live — LEAVE the
+                    // pending row so the worker reconciles it by client id.
+                    // Otherwise (pre-send-safe / hard business reject): the order
+                    // never reached the matching engine, so resolve the row.
+                    if !ambiguous {
+                        if let Some(pid) = pending_id {
+                            let _ = lifecycle.resolve_pending_order(pid, "rejected").await;
+                        }
+                    }
                     let _ = lifecycle
                         .record_event(
                             user_id,
                             bot.org_id,
                             &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
-                            status_label,
+                            if ambiguous { "unknown" } else { "rejected" },
                             Some(&reason),
                             serde_json::json!({
                                 "bot_id": bot_id.to_string(),
@@ -992,6 +1446,7 @@ async fn place_market_order_inner(
                                 "quantity": quantity.to_string(),
                                 "error_class": format!("{:?}", class),
                                 "submit_attempts": attempt + 1,
+                                "client_order_id": client_order_id,
                             }),
                         )
                         .await;
@@ -1001,51 +1456,34 @@ async fn place_market_order_inner(
         }
     };
 
-    // Safety net: record the in-flight order the instant the venue accepts it,
-    // BEFORE we poll/settle. If the process dies between here and fill
-    // recording, the reconciliation worker re-queries the venue so a real fill
-    // is never silently lost. Best-effort — never blocks the trade.
-    let pending_id: Option<Uuid> = if submitted.id.is_empty() {
-        None
-    } else {
-        match lifecycle
-            .record_pending_order(
-                user_id,
-                bot.org_id,
-                bot_id,
-                &format!("{:?}", broker.get_type()),
-                &venue_symbol,
-                &submitted.id,
-                &format!("{:?}", side),
-                quantity,
-            )
-            .await
-        {
-            Ok(id) => Some(id),
-            Err(err) => {
-                tracing::warn!(%bot_id, error = %err, "place_market_order: failed to record pending order (continuing)");
-                None
-            }
-        }
-    };
+    // ACK landed — attach the venue order id to the pending row so reconciliation
+    // (and settle below) can also address the order the normal way.
+    if let (Some(pid), false) = (pending_id, submitted.id.is_empty()) {
+        let _ = lifecycle.attach_venue_order_id(pid, &submitted.id).await;
+    }
 
     // Market orders return status=New from the broker layer for ~ms while the
     // venue resolves; poll-and-confirm before reporting back, and cancel any
     // order that stays stuck at New so we don't leak a resting order.
     let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
         Ok(resp) => resp,
-        Err(reason) => {
-            // settle_ioc_or_market_order cancels stuck orders, so the order is
-            // no longer live — resolve the pending row so reconciliation skips it.
-            if let Some(pid) = pending_id {
-                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+        Err(failure) => {
+            // Only resolve the safety-net row when the order is provably no
+            // longer live (settle canceled it). An UNKNOWN outcome (cancel
+            // failed) must stay 'pending' so the reconciliation worker
+            // re-queries the venue — that's the crash-net's whole job.
+            if failure.order_resolved {
+                if let Some(pid) = pending_id {
+                    let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+                }
             }
+            let reason = failure.reason;
             let _ = lifecycle
                 .record_event(
                     user_id,
                     bot.org_id,
                     &format!("market-{}-{}", bot_id, chrono::Utc::now().timestamp_millis()),
-                    "rejected",
+                    if failure.order_resolved { "rejected" } else { "unknown" },
                     Some(&reason),
                     serde_json::json!({
                         "bot_id": bot_id.to_string(),
@@ -1060,6 +1498,40 @@ async fn place_market_order_inner(
             return Err(anyhow!(reason));
         }
     };
+
+    // Definitive but NOT executed (rejected / expired / canceled with zero
+    // fill) is a failed trade, not a fill — recording it as one wrote phantom
+    // full-size rows into trading_history and let strategy callers believe a
+    // position exists.
+    if !settled_order_executed(&response) {
+        let reason = format!(
+            "order {} ended {:?} with zero fill — treated as a failed trade",
+            response.id, response.status
+        );
+        if let Some(pid) = pending_id {
+            let _ = lifecycle
+                .resolve_pending_order(pid, &format!("{:?}", response.status).to_lowercase())
+                .await;
+        }
+        let _ = lifecycle
+            .record_event(
+                user_id,
+                bot.org_id,
+                &response.id,
+                "rejected",
+                Some(&reason),
+                serde_json::json!({
+                    "bot_id": bot_id.to_string(),
+                    "symbol": venue_symbol,
+                    "side": format!("{:?}", side).to_lowercase(),
+                    "order_type": "market",
+                    "quantity": quantity.to_string(),
+                    "stage": "settle",
+                }),
+            )
+            .await;
+        return Err(anyhow!(reason));
+    }
 
     let _ = lifecycle
         .record_event(
@@ -1212,6 +1684,21 @@ async fn perp_open_risk_gate(
         }
     }
 
+    // Same "Risk Management Layer" entry gates the spot path runs. This function
+    // is the perp OPEN gate (flatten/close deliberately bypasses it), so every
+    // call here is an entry regardless of side — a short open is `Sell`.
+    risk_management_entry_gates(
+        &risk_service,
+        &effective_limits,
+        broker,
+        bot,
+        user_id,
+        bot_id,
+        venue_symbol,
+        notional,
+    )
+    .await?;
+
     Ok(())
 }
 
@@ -1302,6 +1789,7 @@ async fn place_perp_market_for_symbol_inner(
         contract_type: crate::brokers::traits::ContractType::LinearPerpetual,
         margin_mode: None,
         collateral: None,
+        client_order_id: None,
     };
 
     let lifecycle = OrderLifecycleService::new();
@@ -1319,7 +1807,8 @@ async fn place_perp_market_for_symbol_inner(
                 bot_id,
                 &format!("{:?}", broker.get_type()),
                 &venue_symbol,
-                &submitted.id,
+                Some(&submitted.id),
+                None,
                 &format!("{:?}", side),
                 quantity,
             )
@@ -1328,13 +1817,28 @@ async fn place_perp_market_for_symbol_inner(
     };
     let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
         Ok(r) => r,
-        Err(reason) => {
-            if let Some(pid) = pending_id {
-                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+        Err(failure) => {
+            // Keep the safety-net row on an unknown outcome (see place_market_order).
+            if failure.order_resolved {
+                if let Some(pid) = pending_id {
+                    let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+                }
             }
-            return Err(anyhow!(reason));
+            return Err(anyhow!(failure.reason));
         }
     };
+    if !settled_order_executed(&response) {
+        let reason = format!(
+            "perp order {} ended {:?} with zero fill — treated as a failed trade",
+            response.id, response.status
+        );
+        if let Some(pid) = pending_id {
+            let _ = lifecycle
+                .resolve_pending_order(pid, &format!("{:?}", response.status).to_lowercase())
+                .await;
+        }
+        return Err(anyhow!(reason));
+    }
     record_filled_trade(
         cassandra,
         user_id,
@@ -1391,6 +1895,7 @@ pub(crate) async fn flatten_perp_for_symbol(
         contract_type: crate::brokers::traits::ContractType::LinearPerpetual,
         margin_mode: None,
         collateral: None,
+        client_order_id: None,
     };
 
     // NB: a flatten is risk-reducing, so it is NOT subject to the pre-trade risk
@@ -1416,7 +1921,8 @@ pub(crate) async fn flatten_perp_for_symbol(
                 bot_id,
                 &format!("{:?}", broker.get_type()),
                 &venue_symbol,
-                &submitted.id,
+                Some(&submitted.id),
+                None,
                 &format!("{:?}", close_side),
                 pos.size,
             )
@@ -1425,14 +1931,33 @@ pub(crate) async fn flatten_perp_for_symbol(
     };
     let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
         Ok(r) => r,
-        Err(reason) => {
-            if let Some(pid) = pending_id {
-                let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+        Err(failure) => {
+            // Keep the safety-net row on an unknown outcome (see place_market_order).
+            if failure.order_resolved {
+                if let Some(pid) = pending_id {
+                    let _ = lifecycle.resolve_pending_order(pid, "canceled").await;
+                }
             }
+            let reason = failure.reason;
             record_failed_perp_trade(cassandra, bot_id, close_side, pos.size, &reason).await;
             return Err(anyhow!(reason));
         }
     };
+    // A "successful" close that never executed leaves the position OPEN — the
+    // naked-exposure case. Fail loudly so the caller retries the flatten.
+    if !settled_order_executed(&response) {
+        let reason = format!(
+            "flatten order {} ended {:?} with zero fill — position is still open",
+            response.id, response.status
+        );
+        if let Some(pid) = pending_id {
+            let _ = lifecycle
+                .resolve_pending_order(pid, &format!("{:?}", response.status).to_lowercase())
+                .await;
+        }
+        record_failed_perp_trade(cassandra, bot_id, close_side, pos.size, &reason).await;
+        return Err(anyhow!(reason));
+    }
     record_filled_trade(
         cassandra,
         user_id,
@@ -1464,10 +1989,22 @@ async fn record_filled_trade(
     chain_hint: Option<&str>,
     response: &OrderResponse,
 ) {
+    // Trust the reported fill quantity. Falling back to the ORDERED quantity
+    // is only sound when the venue says the order fully executed but its ack
+    // omitted the executed amount — for any other status it fabricates a
+    // phantom full-size fill in trading_history (cost basis, PnL, breakers
+    // and the spot position gate all consume these rows).
     let filled = if response.filled_quantity > Decimal::ZERO {
         response.filled_quantity
-    } else {
+    } else if matches!(response.status, OrderStatus::Filled) {
         response.quantity
+    } else {
+        tracing::warn!(
+            order_id = %response.id,
+            status = ?response.status,
+            "record_filled_trade: no fill quantity to record — skipping trading_history row"
+        );
+        return;
     };
     match crate::trading::trade_recording::record_bot_trade(
         cassandra,
@@ -1844,6 +2381,251 @@ pub async fn execute_full_exit_for_bot(
         .map(Some)
 }
 
+/// Idle-time drawdown-breaker check for one bot (the risk-monitor worker's unit
+/// of work). Resolves the bot's effective breaker thresholds; if none are set,
+/// returns immediately without touching the network. Otherwise it polls the
+/// account's mark-to-market equity, feeds it to the tiered breakers at the bot
+/// and account scope (updating the high-water state), and — when a halt trips
+/// and the scope's `breaker_action` is `auto_liquidate` — best-effort flattens
+/// the bot's position. This is what catches a drawdown when the strategy has
+/// stopped trading and the order path is therefore never exercised.
+pub async fn run_breaker_check_for_bot(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Result<()> {
+    let risk_service = RiskService::new(cassandra.clone());
+    let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let effective = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+    let thresholds = breaker_thresholds_from(&effective);
+    if thresholds.is_empty() {
+        return Ok(());
+    }
+    let equity = crate::risk::poll_portfolio_equity(&broker).await?;
+    if equity <= Decimal::ZERO {
+        return Ok(());
+    }
+    let auto_liquidate =
+        effective.breaker_action.as_deref() == Some(crate::risk::BREAKER_ACTION_AUTO_LIQUIDATE);
+    for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
+        if let Ok(outcome) = risk_service
+            .update_equity_and_evaluate(user_id, "user", stype, sid, equity, &thresholds)
+            .await
+        {
+            if outcome.level.is_halt() && auto_liquidate {
+                tracing::warn!(%bot_id, scope = stype, reason = ?outcome.reason,
+                    "risk monitor: breaker halt with auto_liquidate — flattening bot position");
+                if let Err(e) = execute_full_exit_for_bot(cassandra, user_id, bot_id).await {
+                    tracing::warn!(%bot_id, error = %e, "risk monitor: auto-liquidation flatten failed");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ── Live protective exit (stop-loss / take-profit / trailing / partial / …) ──
+
+/// Live order placement for protective exits is gated behind this flag, exactly
+/// like the other money-moving strategies here. Simulation bots always paper.
+fn stop_loss_live_enabled() -> bool {
+    std::env::var("STOP_LOSS_LIVE_ENABLED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn exec_pg_pool() -> Result<sqlx::PgPool> {
+    let database_url = std::env::var("POSTGRES_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+    crate::database::create_pool_disabled(&database_url)
+}
+
+/// Parse a bot's protective-exit config off its `indicator_config` JSON.
+/// Returns `None` unless it is present, enabled, and carries at least one
+/// trigger — so bots without it never pay for the position poll.
+fn parse_protective_exit(bot: &BotExecRow) -> Option<crate::trading::protective_exit::ProtectiveExitConfig> {
+    let raw = bot.indicator_config.as_ref()?;
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let cfg: crate::trading::protective_exit::ProtectiveExitConfig =
+        serde_json::from_value(v.get("protective_exit")?.clone()).ok()?;
+    (cfg.enabled && cfg.has_any_trigger()).then_some(cfg)
+}
+
+/// Loose symbol match tolerant of separators (`BTC-USDT` vs `BTCUSDT`).
+fn symbols_match(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+    norm(a) == norm(b)
+}
+
+/// Read the bot's current open position as `(side, quantity, entry_price)`.
+/// Spot: the free base balance, always Long, no venue entry price (the caller
+/// seeds entry from the current price on first sight). Perp: the matching
+/// position's signed size + venue entry price.
+async fn read_open_position(
+    broker: &Arc<dyn Broker>,
+    broker_type: BrokerType,
+    bot: &BotExecRow,
+) -> Result<(crate::trading::protective_exit::ExitSide, Decimal, Option<Decimal>)> {
+    use crate::trading::protective_exit::ExitSide;
+    if is_spot_broker(broker_type) {
+        let (base_asset, _quote) = split_symbol_assets(&bot.symbol);
+        let Some(base_asset) = base_asset else { return Ok((ExitSide::Long, Decimal::ZERO, None)) };
+        let balances = broker.get_balances().await.map_err(|e| anyhow!("protective exit: balances: {e}"))?;
+        let qty = balance_free_for_asset(&balances, &base_asset).unwrap_or(Decimal::ZERO);
+        Ok((ExitSide::Long, qty, None))
+    } else {
+        let positions = broker.get_positions().await.map_err(|e| anyhow!("protective exit: positions: {e}"))?;
+        for p in &positions {
+            if symbols_match(&p.symbol, &bot.symbol) && p.size != Decimal::ZERO {
+                let side = if p.size < Decimal::ZERO { ExitSide::Short } else { ExitSide::Long };
+                let qty = if p.size < Decimal::ZERO { -p.size } else { p.size };
+                let entry = (p.entry_price > Decimal::ZERO).then_some(p.entry_price);
+                return Ok((side, qty, entry));
+            }
+        }
+        Ok((ExitSide::Long, Decimal::ZERO, None))
+    }
+}
+
+/// Evaluate the protective-exit triggers for one bot and act on any exit.
+///
+/// Called both from the engine's per-bar tick (`advance_bar = true`, so the
+/// time-stop bar counter advances) and from the stop-loss monitor worker
+/// (`advance_bar = false`). Returns `true` when it closed (or paper-closed)
+/// something. A no-op when the bot has no protective-exit config or is flat.
+pub async fn run_protective_exit_for_bot(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    price_hint: Option<Decimal>,
+    advance_bar: bool,
+) -> Result<bool> {
+    use crate::trading::protective_exit as pe;
+    use rust_decimal::prelude::ToPrimitive;
+
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let Some(cfg) = parse_protective_exit(&bot) else { return Ok(false) };
+    let pool = exec_pg_pool()?;
+
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+    let current_price = match price_hint {
+        Some(p) if p > Decimal::ZERO => p,
+        _ => broker
+            .get_market_data(&venue_symbol)
+            .await
+            .map(|m| m.price)
+            .unwrap_or(Decimal::ZERO),
+    };
+    if current_price <= Decimal::ZERO {
+        return Ok(false);
+    }
+
+    let (side, qty, entry_hint) = read_open_position(&broker, broker_type, &bot).await?;
+    if qty <= Decimal::ZERO {
+        // Flat → clear any stale state so the next entry starts a fresh stop.
+        let _ = pe::delete_exit_state(&pool, user_id, bot_id, &bot.symbol).await;
+        return Ok(false);
+    }
+
+    let cur_f = current_price.to_f64().unwrap_or(0.0);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let existing = pe::load_exit_state(&pool, user_id, bot_id, &bot.symbol).await.ok().flatten();
+    let mut bars_held = pe::load_bars_held(&pool, user_id, bot_id, &bot.symbol).await;
+    let state = existing.unwrap_or_else(|| {
+        let entry = entry_hint.and_then(|d| d.to_f64()).filter(|v| *v > 0.0).unwrap_or(cur_f);
+        pe::ExitState::opened(entry, now_ms)
+    });
+    if advance_bar {
+        bars_held = bars_held.saturating_add(1);
+    }
+    let age_secs = ((now_ms - state.entry_time_ms).max(0) / 1000) as u64;
+
+    let eval = pe::evaluate(&cfg, side, cur_f, &state, bars_held, age_secs);
+    let _ = pe::save_exit_state(&pool, user_id, bot_id, &bot.symbol, side, &eval.state, bars_held).await;
+
+    match eval.action {
+        pe::ExitAction::Hold => Ok(false),
+        pe::ExitAction::Close { fraction, reason } => {
+            let fraction_dec = Decimal::from_f64_retain(fraction).unwrap_or(Decimal::ONE);
+            execute_protective_exit(
+                cassandra, &pool, user_id, bot_id, &bot, &broker, broker_type, qty, fraction_dec, &reason,
+            )
+            .await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Close all-or-part of a bot's position for a protective-exit trigger.
+/// Paper-gated: a real (non-simulation) bot only places live orders when
+/// `STOP_LOSS_LIVE_ENABLED` is set — otherwise the intended exit is logged and
+/// recorded as a `protective_exit`/`paper` lifecycle event, nothing is sent.
+#[allow(clippy::too_many_arguments)]
+async fn execute_protective_exit(
+    cassandra: &Arc<CassandraClient>,
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    bot_id: Uuid,
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    broker_type: BrokerType,
+    position_qty: Decimal,
+    fraction: Decimal,
+    reason: &str,
+) -> Result<()> {
+    use crate::trading::protective_exit as pe;
+
+    let live_ok = bot.simulation_mode || stop_loss_live_enabled();
+    if !live_ok {
+        tracing::info!(%bot_id, %reason, %fraction,
+            "protective exit (PAPER): would close position but STOP_LOSS_LIVE_ENABLED is off — no live order placed");
+        let lifecycle = OrderLifecycleService::new();
+        let _ = lifecycle
+            .record_event(
+                user_id,
+                bot.org_id,
+                "protective_exit",
+                "paper",
+                Some(reason),
+                json!({ "bot_id": bot_id.to_string(), "symbol": bot.symbol, "fraction": fraction.to_string() }),
+            )
+            .await;
+        // A full paper-exit still clears the state so the paper position is
+        // considered closed for the stop's bookkeeping.
+        if fraction >= Decimal::ONE {
+            let _ = pe::delete_exit_state(pool, user_id, bot_id, &bot.symbol).await;
+        }
+        return Ok(());
+    }
+
+    let full = fraction >= Decimal::ONE;
+    // Perp partials are not yet supported by a reduce-only primitive here, so a
+    // partial on a perp is rounded UP to a full flatten (never leaves a
+    // mis-tracked residual). Spot partials sell exactly the fraction.
+    if full || !is_spot_broker(broker_type) {
+        if !full {
+            tracing::warn!(%bot_id, %reason,
+                "protective exit: perp partial not supported — flattening the whole position instead");
+        }
+        tracing::info!(%bot_id, %reason, "protective exit: full close");
+        execute_full_exit_for_bot(cassandra, user_id, bot_id).await?;
+        let _ = pe::delete_exit_state(pool, user_id, bot_id, &bot.symbol).await;
+        return Ok(());
+    }
+
+    // Spot partial: sell `fraction` of the held base quantity.
+    let qty_to_close = position_qty * fraction;
+    if qty_to_close <= Decimal::ZERO {
+        return Ok(());
+    }
+    tracing::info!(%bot_id, %reason, %qty_to_close, "protective exit: partial spot close");
+    place_market_order(cassandra, user_id, bot_id, bot.clone(), broker.clone(), OrderSide::Sell, qty_to_close).await?;
+    Ok(())
+}
+
 /// Rebalance a SPOT bot to hold `target_weight` (0..1) of its account equity in
 /// the base asset, trading ONLY the delta vs current holdings. This is the
 /// "Balanced Shield" primitive: the trend gate targets a full position above the
@@ -1999,6 +2781,7 @@ pub async fn reconcile_pending_order(
     org_id: Option<Uuid>,
     venue_symbol: &str,
     venue_order_id: &str,
+    client_order_id: Option<&str>,
     side_str: &str,
     quantity: Decimal,
 ) -> ReconcileOutcome {
@@ -2016,14 +2799,25 @@ pub async fn reconcile_pending_order(
         }
     };
 
-    let resp = match broker.get_order(venue_symbol, venue_order_id).await {
+    // Prefer the venue order id; fall back to the client id when the submit ACK
+    // was lost so we never recorded a venue id. If we have neither, there is
+    // nothing to query — leave it pending for a manual check.
+    let lookup = if !venue_order_id.is_empty() {
+        broker.get_order(venue_symbol, venue_order_id).await
+    } else if let Some(cid) = client_order_id.filter(|c| !c.is_empty()) {
+        broker.get_order_by_client_id(venue_symbol, cid).await
+    } else {
+        tracing::warn!(%bot_id, "reconcile_pending_order: row has neither venue nor client order id — leaving pending");
+        return ReconcileOutcome::StillPending;
+    };
+    let resp = match lookup {
         Ok(resp) => resp,
         Err(err) => {
             tracing::warn!(
                 %bot_id,
                 venue_order_id,
                 error = %err,
-                "reconcile_pending_order: venue get_order failed — will retry"
+                "reconcile_pending_order: venue lookup failed — will retry"
             );
             return ReconcileOutcome::StillPending;
         }
@@ -2031,6 +2825,21 @@ pub async fn reconcile_pending_order(
 
     match resp.status {
         OrderStatus::Filled | OrderStatus::PartiallyFilled if resp.filled_quantity > Decimal::ZERO => {
+            // A still-`PartiallyFilled` order past the grace window has a LIVE
+            // remainder resting on the venue. Recording the fill and resolving
+            // the row (as the old code did) would orphan that remainder — it
+            // stays on the book, untracked, and can fill later against a
+            // position the bot believes is closed. Cancel the remainder first;
+            // record only the confirmed fill afterward.
+            if matches!(resp.status, OrderStatus::PartiallyFilled) {
+                let cancel_id = if venue_order_id.is_empty() { resp.id.as_str() } else { venue_order_id };
+                if cancel_id.is_empty() {
+                    tracing::warn!(%bot_id, "reconcile_pending_order: partial fill with no venue id to cancel remainder — manual cleanup");
+                } else if let Err(err) = broker.cancel_order(venue_symbol, cancel_id).await {
+                    tracing::warn!(%bot_id, cancel_id, error = %err,
+                        "reconcile_pending_order: failed to cancel partial-fill remainder — manual venue cleanup may be needed");
+                }
+            }
             tracing::warn!(
                 %bot_id,
                 venue_order_id,
@@ -2066,10 +2875,15 @@ pub async fn reconcile_pending_order(
         // for a market order. Cancel to avoid leaking a resting order, then
         // record the attempt as failed.
         _ => {
-            if let Err(err) = broker.cancel_order(venue_symbol, venue_order_id).await {
+            // When the row was recovered via client id the param is empty — use
+            // the venue id the lookup returned so the cancel can target the order.
+            let cancel_id = if venue_order_id.is_empty() { resp.id.as_str() } else { venue_order_id };
+            if cancel_id.is_empty() {
+                tracing::warn!(%bot_id, "reconcile_pending_order: stuck order has no venue id to cancel — manual cleanup");
+            } else if let Err(err) = broker.cancel_order(venue_symbol, cancel_id).await {
                 tracing::warn!(
                     %bot_id,
-                    venue_order_id,
+                    cancel_id,
                     error = %err,
                     "reconcile_pending_order: cancel of stuck order failed — manual venue cleanup may be needed"
                 );
@@ -2102,8 +2916,28 @@ pub async fn place_limit_order_for_bot(
 ) -> Result<OrderResponse> {
     let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
 
-    let notional = quantity * price;
     let risk_service = RiskService::new(Arc::new(cassandra.clone()));
+    let effective_limits = risk_service
+        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
+        .await?;
+
+    // Drawdown "reduce" tier applies to resting entries too: a grid that keeps
+    // laddering buys through a drawdown must ladder SMALLER ones.
+    let quantity = if matches!(side, OrderSide::Buy) {
+        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
+        if mult < Decimal::ONE {
+            let scaled = quantity * mult;
+            tracing::info!(%bot_id, original = %quantity, %mult, scaled = %scaled,
+                "risk breaker: reduce tier active — scaling resting limit entry down");
+            scaled
+        } else {
+            quantity
+        }
+    } else {
+        quantity
+    };
+
+    let notional = quantity * price;
     match risk_service
         .check_pre_trade(
             bot.org_id,
@@ -2138,10 +2972,7 @@ pub async fn place_limit_order_for_bot(
     // Same cross-bot aggregate exposure gate as the market-order path. Grid
     // bots are the canonical case where this matters: a runaway grid that
     // ladders new buys on every tick could quietly accumulate exposure that
-    // no per-order cap catches.
-    let effective_limits = risk_service
-        .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
-        .await?;
+    // no per-order cap catches. `effective_limits` was resolved above.
     let agg = check_aggregate_exposure(
         &broker,
         &bot.symbol,
@@ -2170,6 +3001,23 @@ pub async fn place_limit_order_for_bot(
             )
             .await;
         return Err(anyhow!("Aggregate exposure check failed: {}", reason));
+    }
+
+    // Same "Risk Management Layer" entry gates the market-order path runs, so a
+    // grid / market-making bot is held to the identical limits. A resting BUY is
+    // the entry; the paired SELL unwinds inventory and is never gated.
+    if matches!(side, OrderSide::Buy) {
+        risk_management_entry_gates(
+            &risk_service,
+            &effective_limits,
+            &broker,
+            &bot,
+            user_id,
+            bot_id,
+            &bot.symbol,
+            notional,
+        )
+        .await?;
     }
 
     if bot.simulation_mode {
@@ -2208,6 +3056,7 @@ pub async fn place_limit_order_for_bot(
         contract_type: crate::brokers::traits::ContractType::Spot,
         margin_mode: None,
         collateral: None,
+        client_order_id: None,
     };
 
     // NOTE: Err-branch lifecycle capture is the caller's responsibility for
@@ -2367,7 +3216,7 @@ mod settle_money_path_tests {
     struct MockBroker {
         statuses: Mutex<VecDeque<OrderStatus>>,
         cancel_called: AtomicBool,
-        cancel_should_fail: bool,
+        cancel_should_fail: AtomicBool,
     }
 
     impl MockBroker {
@@ -2375,8 +3224,12 @@ mod settle_money_path_tests {
             Self {
                 statuses: Mutex::new(statuses.into()),
                 cancel_called: AtomicBool::new(false),
-                cancel_should_fail: false,
+                cancel_should_fail: AtomicBool::new(false),
             }
+        }
+
+        fn set_cancel_should_fail(&self, v: bool) {
+            self.cancel_should_fail.store(v, Ordering::SeqCst);
         }
     }
 
@@ -2398,7 +3251,7 @@ mod settle_money_path_tests {
         }
         async fn cancel_order(&self, _symbol: &str, _order_id: &str) -> Result<(), BrokerErr> {
             self.cancel_called.store(true, Ordering::SeqCst);
-            if self.cancel_should_fail {
+            if self.cancel_should_fail.load(Ordering::SeqCst) {
                 Err("cancel failed".into())
             } else {
                 Ok(())
@@ -2494,5 +3347,80 @@ mod settle_money_path_tests {
         let submitted = order_resp("", OrderStatus::New, Decimal::ZERO);
         let result = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted).await;
         assert!(result.is_err(), "an empty broker order id can't be polled");
+    }
+
+    #[tokio::test]
+    async fn stuck_then_cancel_succeeds_marks_order_resolved() {
+        // Always New, cancel succeeds → order is provably gone, so the caller
+        // may resolve the safety-net row.
+        let broker: Arc<dyn Broker> = Arc::new(MockBroker::new(vec![OrderStatus::New]));
+        let submitted = order_resp("o5", OrderStatus::New, Decimal::ZERO);
+        let failure = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted)
+            .await
+            .expect_err("a never-resolving order must error");
+        assert!(
+            failure.order_resolved,
+            "a successfully-canceled order is resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn stuck_then_cancel_fails_leaves_order_unresolved() {
+        // Always New AND cancel fails, and the extra re-query is still New →
+        // outcome is unknown, so the safety-net row must stay armed.
+        let mock = Arc::new(MockBroker::new(vec![OrderStatus::New]));
+        mock.set_cancel_should_fail(true);
+        let broker: Arc<dyn Broker> = mock;
+        let submitted = order_resp("o6", OrderStatus::New, Decimal::ZERO);
+        let failure = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted)
+            .await
+            .expect_err("unknown outcome must error");
+        assert!(
+            !failure.order_resolved,
+            "an unknown outcome must NOT be marked resolved so reconciliation runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_failure_but_order_actually_filled_returns_ok() {
+        // The classic race: cancel fails because the order just filled. Keep
+        // it New across the whole 8-poll budget, then Filled on the
+        // post-cancel re-query — settle must surface the fill, not an error.
+        let mut seq = vec![OrderStatus::New; 8];
+        seq.push(OrderStatus::Filled);
+        let mock = Arc::new(MockBroker::new(seq));
+        mock.set_cancel_should_fail(true);
+        let broker: Arc<dyn Broker> = mock;
+        let submitted = order_resp("o7", OrderStatus::New, Decimal::ZERO);
+        let out = settle_ioc_or_market_order(&broker, "BTCUSDT", submitted)
+            .await
+            .expect("a fill discovered after a failed cancel must be reported");
+        assert_eq!(out.status, OrderStatus::Filled);
+    }
+
+    #[test]
+    fn terminal_unfilled_is_not_executed() {
+        for status in [OrderStatus::Rejected, OrderStatus::Expired, OrderStatus::Canceled] {
+            let resp = order_resp("t", status.clone(), Decimal::ZERO);
+            assert!(
+                !settled_order_executed(&resp),
+                "{status:?} with zero fill is not an execution"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_or_filled_is_executed() {
+        assert!(settled_order_executed(&order_resp(
+            "f",
+            OrderStatus::Filled,
+            Decimal::new(1, 0)
+        )));
+        // Even a Canceled order that partially filled moved money.
+        assert!(settled_order_executed(&order_resp(
+            "p",
+            OrderStatus::Canceled,
+            Decimal::new(5, 1)
+        )));
     }
 }

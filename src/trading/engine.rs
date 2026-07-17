@@ -63,6 +63,20 @@ use crate::event_bus::EventBus;
 
 const RECONCILE_INTERVAL_SECS: u64 = 300;
 
+/// Minimum spacing between history-backfill attempts for one stream. Without
+/// it, a stream whose seed fetch keeps failing (rate limit, venue outage)
+/// re-fetches on EVERY kline × every subscribed bot — exactly the burst that
+/// deepens a rate-limit hole. One attempt per stream per interval bounds the
+/// retry pressure while still self-healing within a minute.
+const BACKFILL_RETRY_SECS: u64 = 60;
+
+/// Bounded queue depth per stream signal-worker. A stream that briefly can't
+/// keep up (e.g. a one-off history backfill fetch) buffers up to this many
+/// klines; beyond it the OLDEST-superseded bar is dropped with a warning
+/// rather than stalling the shared receive loop. Klines are cumulative
+/// snapshots of the same candle, so an occasional drop is recoverable.
+const STREAM_WORKER_QUEUE: usize = 256;
+
 /// TTL of the per-bot Valkey execution lease. Must comfortably exceed the
 /// recheck interval so an actively-trading owner never lets its own lease
 /// lapse, yet stay short enough that a crashed instance's leases free up
@@ -208,6 +222,33 @@ pub struct TradingEngine {
     /// `DECISION_HEARTBEAT_SECS`. Keeps the journal honest ("still alive,
     /// still holding, here's why") without one row per candle.
     pub decision_last: Arc<dashmap::DashMap<Uuid, (std::time::Instant, &'static str)>>,
+    /// Unified data layer, live side: resolves the `FeatureSpec`s bots declare
+    /// (funding, order flow, OI, macro, …) with per-kind cadence caching, and
+    /// serves current-bar `ext:` feature values for ML models. See
+    /// `trading::data_service`.
+    pub data_service: Arc<crate::trading::data_service::EngineDataService>,
+    /// Close-time (ms) of the last kline folded into each stream's calculator.
+    /// Websocket reconnects routinely replay the last closed candle (and the
+    /// legacy path can briefly run two sockets for one stream during a
+    /// membership change) — without this guard a replayed bar is appended to
+    /// the indicator buffers AGAIN and every subscribed bot re-evaluates (and
+    /// can re-trade) the same bar. Monotonic close_time per stream drops
+    /// duplicates and out-of-order bars before they reach any bot.
+    pub stream_last_close: Arc<dashmap::DashMap<StreamKey, i64>>,
+    /// When each stream last *attempted* a history backfill, successful or
+    /// not. Throttles `backfill_stream_history_if_short` to one exchange
+    /// fetch per stream per `BACKFILL_RETRY_SECS` instead of one per kline
+    /// per bot while a fetch keeps failing.
+    pub backfill_last_attempt: Arc<dashmap::DashMap<StreamKey, std::time::Instant>>,
+    /// Per-stream signal worker queues. The single broadcast receive loop only
+    /// *routes* each kline to its stream's worker (a cheap `try_send`); the
+    /// worker then does the heavy per-bot processing sequentially. This removes
+    /// head-of-line blocking: a slow stream (mid-backfill) no longer stalls
+    /// klines for every OTHER stream the way the old inline `.await` did.
+    /// Per-stream ordering is preserved (one queue → one worker), and a bot
+    /// lives on exactly one stream so it's never processed by two workers at
+    /// once. Senders are dropped on stream teardown, ending the idle worker.
+    pub signal_workers: Arc<dashmap::DashMap<StreamKey, tokio::sync::mpsc::Sender<WebSocketSignal>>>,
 }
 
 /// What the two-sided slow-trend gate should do this bar.
@@ -283,6 +324,12 @@ impl TradingEngine {
             execution_lease_checked: Arc::new(dashmap::DashMap::new()),
             trend_gate_cash: Arc::new(dashmap::DashMap::new()),
             decision_last: Arc::new(dashmap::DashMap::new()),
+            data_service: Arc::new(crate::trading::data_service::EngineDataService::new(
+                std::env::var("PAST_DATA_DIR").unwrap_or_else(|_| "past_data".to_string()),
+            )),
+            stream_last_close: Arc::new(dashmap::DashMap::new()),
+            backfill_last_attempt: Arc::new(dashmap::DashMap::new()),
+            signal_workers: Arc::new(dashmap::DashMap::new()),
         })
     }
 
@@ -725,9 +772,19 @@ impl TradingEngine {
                         // (same feature keys, etc.) — retraining on every
                         // engine restart wastes minutes of CPU per bot.
                         let saved = load_persisted_ml_model(&cassandra, bot_id).await;
-                        let model = match saved {
-                            Some(snapshot) => Some(ml::MlModel::from_snapshot(snapshot)),
-                            None => {
+                        let model = match saved.map(ml::MlModel::from_snapshot) {
+                            Some(Ok(model)) => Some(model),
+                            saved_result => {
+                                // Unusable snapshot (e.g. ext: keys without
+                                // feature_specs) falls through to retraining,
+                                // same as no snapshot at all.
+                                if let Some(Err(err)) = saved_result {
+                                    tracing::warn!(
+                                        "⚠️ persisted ML model for bot {} is unusable ({}); retraining",
+                                        bot_id,
+                                        err
+                                    );
+                                }
                                 let bot_for_training = bot_clone.clone();
                                 let cfg_for_training = indicator_cfg.clone();
                                 let ml_for_training = ml_config.clone();
@@ -821,6 +878,15 @@ impl TradingEngine {
                             timeframe: broker_key.timeframe.clone(),
                         };
                         self.calculators.remove(&stream_key);
+                        // Drop the stream's replay-guard watermark and backfill
+                        // throttle with it — a future re-subscription starts
+                        // fresh (its re-seeded calculator has fresh history, so
+                        // an old watermark would wrongly drop the first bars).
+                        self.stream_last_close.remove(&stream_key);
+                        self.backfill_last_attempt.remove(&stream_key);
+                        // Drop the stream's signal-worker sender — the worker's
+                        // channel closes and the idle task exits.
+                        self.signal_workers.remove(&stream_key);
                         tracing::info!(
                             ?broker_key,
                             "remove_bot_internal: dropped broker instance and stream calculator (no remaining bots)"
@@ -868,6 +934,19 @@ impl TradingEngine {
     }
 
     fn symbols_for_bot(&self, bot: &TradingBot) -> Vec<String> {
+        // Canonicalize every symbol to the broker's VENUE form (e.g.
+        // "BTC/USDT" → "BTCUSDT"). This is load-bearing: the kline websocket
+        // emits `signal.symbol` in the venue form, and `process_websocket_signal`
+        // matches a bar back to its bots via `broker_instances.get(broker_key)`
+        // keyed on that symbol. If a bot registers under its raw stored symbol
+        // ("BTC/USDT") while klines arrive as "BTCUSDT", the lookup misses, the
+        // bot is NEVER dispatched, and it sits forever with last_signal_at=null
+        // and zero decisions/trades. Canonicalizing here keys registration,
+        // stream calculators and strategies to the same venue form the klines
+        // carry. Idempotent for already-canonical symbols ("BTCUSDT" stays put).
+        let broker_type = self.parse_broker_type(&bot.broker);
+        let canon = |s: &str| crate::brokers::canonical_broker_symbol(broker_type.clone(), s);
+
         let mut symbols: Vec<String> = Vec::new();
         // Fan out to the whole watchlist when the bot is in a multi-pair mode:
         // legacy `only_best_signal` (pick the single best) OR the automatic risk
@@ -876,6 +955,7 @@ impl TradingEngine {
         if multi_pair {
             if let Some(list) = bot.watchlist.clone() {
                 for symbol in list {
+                    let symbol = canon(&symbol);
                     if !symbols.contains(&symbol) {
                         symbols.push(symbol);
                     }
@@ -883,10 +963,11 @@ impl TradingEngine {
             }
         }
 
+        let primary = canon(&bot.symbol);
         if symbols.is_empty() {
-            symbols.push(bot.symbol.clone());
-        } else if !symbols.contains(&bot.symbol) {
-            symbols.insert(0, bot.symbol.clone());
+            symbols.push(primary);
+        } else if !symbols.contains(&primary) {
+            symbols.insert(0, primary);
         }
 
         symbols
@@ -979,6 +1060,17 @@ impl TradingEngine {
         if have >= need {
             return;
         }
+        // Throttle: one fetch attempt per stream per BACKFILL_RETRY_SECS,
+        // no matter how many bots share the stream or how fast bars arrive.
+        // A stream that keeps failing to seed (rate limit, venue outage) must
+        // not turn every kline into another exchange request.
+        if let Some(last) = self.backfill_last_attempt.get(stream_key) {
+            if last.elapsed().as_secs() < BACKFILL_RETRY_SECS {
+                return;
+            }
+        }
+        self.backfill_last_attempt
+            .insert(stream_key.clone(), std::time::Instant::now());
         match self.initialize_calculator_for_bot(bot, symbol, timeframe).await {
             Ok(calculator) => {
                 let filled = calculator.prices.len();
@@ -1067,9 +1159,10 @@ impl TradingEngine {
         loop {
             match rx.recv().await {
                 Ok(signal) => {
-                    if let Err(e) = self.process_websocket_signal(signal).await {
-                        tracing::error!(error = %e, "websocket_signal_loop: error processing signal");
-                    }
+                    // Route to the per-stream worker instead of processing inline.
+                    // Keeps this receive loop hot so one slow stream can't make
+                    // the whole engine lag the broadcast channel.
+                    self.dispatch_to_stream_worker(signal);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     // Channel buffer (1000) overflowed — caller fell behind.
@@ -1081,6 +1174,52 @@ impl TradingEngine {
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     tracing::error!("websocket_signal_loop: broadcast channel closed, exiting");
                     return;
+                }
+            }
+        }
+    }
+
+    /// Hand a kline to its stream's worker, spawning the worker on first sight.
+    /// The worker processes that stream's klines sequentially (preserving
+    /// per-stream order the replay guard + shared calculator depend on) while
+    /// different streams run concurrently. Non-blocking: a full queue drops the
+    /// bar with a warning rather than stalling the shared receive loop.
+    fn dispatch_to_stream_worker(&self, signal: WebSocketSignal) {
+        let stream_key = StreamKey {
+            broker_type: signal.broker_type.clone(),
+            symbol: signal.symbol.clone(),
+            timeframe: signal.timeframe.clone(),
+        };
+        let sender = self
+            .signal_workers
+            .entry(stream_key.clone())
+            .or_insert_with(|| {
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<WebSocketSignal>(STREAM_WORKER_QUEUE);
+                let engine = self.clone();
+                let worker_key = stream_key.clone();
+                tokio::spawn(async move {
+                    while let Some(sig) = rx.recv().await {
+                        if let Err(e) = engine.process_websocket_signal(sig).await {
+                            tracing::error!(error = %e, ?worker_key, "stream worker: error processing signal");
+                        }
+                    }
+                    tracing::debug!(?worker_key, "stream worker: channel closed, exiting");
+                });
+                tx
+            })
+            .clone();
+
+        if let Err(err) = sender.try_send(signal) {
+            match err {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => tracing::warn!(
+                    ?stream_key,
+                    "stream worker queue full — dropping this kline (worker is behind; next bar supersedes it)"
+                ),
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    // Worker died/exited — drop the stale sender so the next
+                    // kline respawns a fresh worker.
+                    self.signal_workers.remove(&stream_key);
+                    tracing::warn!(?stream_key, "stream worker channel closed — will respawn on next kline");
                 }
             }
         }
@@ -1153,6 +1292,32 @@ impl TradingEngine {
             symbol: signal.symbol.clone(),
             timeframe: signal.timeframe.clone(),
         };
+
+        // Replay guard: only strictly-newer bars may enter the pipeline. A WS
+        // reconnect replays the last closed candle, and during a rebalance the
+        // legacy path can briefly run two sockets for one stream — either way
+        // the duplicate would be appended to the shared indicator buffers a
+        // second time AND re-dispatched to every bot (a second decision, and
+        // potentially a second order, off the same bar). Bars without a
+        // close_time (<= 0) pass through: we can't judge them, and stalling a
+        // whole stream on a broker quirk is worse than forgoing dedup for it.
+        let close_time = signal.kline.close_time;
+        if close_time > 0 {
+            let last = self.stream_last_close.get(&stream_key).map(|v| *v);
+            if let Some(last) = last {
+                if close_time <= last {
+                    tracing::info!(
+                        ?stream_key,
+                        close_time,
+                        last_close_time = last,
+                        "process_websocket_signal: duplicate/out-of-order kline dropped (replay guard)"
+                    );
+                    return Ok(());
+                }
+            }
+            self.stream_last_close.insert(stream_key.clone(), close_time);
+        }
+
         if let Some(mut calculator) = self.calculators.get_mut(&stream_key) {
             calculator.add_price_data(
                 signal.kline.open,
@@ -1257,7 +1422,10 @@ impl TradingEngine {
         };
 
         let thresholds = filter.thresholds();
-        let raw = classify_current(&klines, 14, &thresholds)?;
+        // Annualize vol with THIS stream's real bars-per-year so the vol
+        // thresholds mean the same thing on every timeframe (was hardcoded 1h).
+        let bars_per_year = crate::trading::vol_targeting::bars_per_year(timeframe);
+        let raw = classify_current(&klines, 14, &thresholds, bars_per_year)?;
 
         // Convert hysteresis_days into a bar count for this stream's
         // timeframe. 7 days @ 1h = 168 bars; @ 5m = 2016. The mapping is
@@ -1387,6 +1555,84 @@ impl TradingEngine {
             }
         };
 
+        // Stale-bar execution guard: never place orders off a bar that closed
+        // too long ago. The stream-level replay guard already dropped
+        // duplicates; what reaches here can still be a BACKLOG — a WS
+        // reconnect flushing queued candles, or the signal loop catching up
+        // after a stall — where each bar is new but its price is minutes old.
+        // Acting on those fires orders at prices the market has left.
+        // Indicator buffers were already updated upstream (correct — history
+        // should absorb every bar); we only refuse to TRADE on it. The bot
+        // journals why so the operator can see backlog pressure directly.
+        if let Some(age_secs) =
+            stale_kline_age_secs(signal.kline.close_time, &signal.timeframe, chrono::Utc::now().timestamp_millis())
+        {
+            self.record_decision(
+                bot_id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::SUPPRESSED,
+                    format!(
+                        "Bar closed {age_secs}s ago (stale — engine is catching up on a data backlog); \
+                         not trading on an old price. Trading resumes on the next fresh bar"
+                    ),
+                    &signal.symbol,
+                    signal.kline.close,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
+        // ── Live protective exit (stop-loss / take-profit / trailing / partial /
+        // break-even / time). Runs on EVERY bar for EVERY bot type, before the
+        // strategy-specific branches, so a configured stop is honored the same
+        // way whether this is a signal, grid, donchian or funding-fade bot. When
+        // it closes the position we stop processing this bar so the strategy
+        // can't immediately re-enter on the very tick the stop fired. Best-effort:
+        // an error here never aborts the bot's tick.
+        //
+        // Cheap gate first: only bots that actually carry an enabled protective
+        // exit pay for the position poll / broker build inside the entrypoint —
+        // the in-memory `bot` already holds the parsed config, so bots without
+        // one skip the whole thing at zero cost. ──
+        let has_protective_exit = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.protective_exit.as_ref())
+            .map(|pe| pe.enabled && pe.has_any_trigger())
+            .unwrap_or(false);
+        if has_protective_exit {
+        match crate::trading::execution::run_protective_exit_for_bot(
+            &self.cassandra,
+            bot.user_id,
+            bot.id,
+            Some(signal.kline.close),
+            true,
+        )
+        .await
+        {
+            Ok(true) => {
+                self.record_decision(
+                    bot_id,
+                    true,
+                    DecisionRecord::new(
+                        decision_log::action::SUPPRESSED,
+                        "Protective exit fired this bar — position closed by stop-loss / take-profit / trailing rule".to_string(),
+                        &signal.symbol,
+                        signal.kline.close,
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(err) => {
+                tracing::warn!(%bot_id, error = %err, "protective exit check failed on tick (continuing)");
+            }
+        }
+        }
+
         // Grid bots take a completely different path — no indicator strategy, no signal scoring.
         if matches!(bot_type_of(&bot), Some("grid")) {
             if let Err(err) = self.process_grid_for_bot(&bot, signal.kline.close).await {
@@ -1411,6 +1657,27 @@ impl TradingEngine {
         if matches!(bot_type_of(&bot), Some("funding_fade")) {
             if let Err(err) = self.process_funding_fade_for_bot(&bot).await {
                 tracing::warn!("funding_fade tick failed for bot {}: {err:?}", bot.id);
+            }
+            return Ok(());
+        }
+
+        // Market-making bots quote resting two-sided limit orders around the
+        // last close and manage inventory — a resting-limit-order strategy like
+        // grid (same execution path), not a signal-scoring one.
+        if matches!(bot_type_of(&bot), Some("market_making")) {
+            if let Err(err) = self.process_market_making_for_bot(&bot, signal.kline.close).await {
+                tracing::warn!("market_making tick failed for bot {}: {err:?}", bot.id);
+            }
+            return Ok(());
+        }
+
+        // Donchian-breakout bots are directional trend-followers (the classic
+        // Turtle channel breakout, with the optional last-trade dependency
+        // filter). The handler fetches fresh OHLC history for the channels and
+        // hard-gates live execution (paper-only) behind DONCHIAN_LIVE_ENABLED.
+        if matches!(bot_type_of(&bot), Some("donchian")) {
+            if let Err(err) = self.process_donchian_for_bot(&bot, signal.kline.close).await {
+                tracing::warn!("donchian tick failed for bot {}: {err:?}", bot.id);
             }
             return Ok(());
         }
@@ -1757,6 +2024,35 @@ impl TradingEngine {
             }
         }
 
+        // Resolve current-bar external (`ext:`) feature values for ML models
+        // that consume unified-data-layer columns — BEFORE taking the DashMap
+        // guards, because the resolution awaits. Fail-closed: on any error the
+        // values stay None and the ML term simply doesn't fire this bar.
+        let ml_ext_values = {
+            let needed_specs = self
+                .strategies
+                .get(&key)
+                .filter(|s| s.ml_needs_ext())
+                .and_then(|s| s.ml_feature_specs().map(|sp| sp.to_vec()));
+            match needed_specs {
+                Some(specs) if !specs.is_empty() => {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    match self
+                        .data_service
+                        .ext_values(&specs, &signal.symbol, &signal.timeframe, now)
+                        .await
+                    {
+                        Ok(vals) => Some(vals),
+                        Err(e) => {
+                            tracing::debug!(%bot_id, "ext feature resolution failed: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+
         // Generate trading signal. Hold the stream calculator's RefMut
         // and the strategy's RefMut at the same time (different DashMaps,
         // so different shard locks — no deadlock risk). Drop both before
@@ -1766,6 +2062,7 @@ impl TradingEngine {
                 self.strategies.get_mut(&key),
                 self.calculators.get_mut(&stream_key),
             ) {
+                strategy.set_ext_values(ml_ext_values);
                 Some(strategy.analyze(
                     &bot,
                     &mut *calculator,
@@ -2552,6 +2849,402 @@ impl TradingEngine {
         Ok(())
     }
 
+    /// Market-making handler. Each closed bar, refresh a resting two-sided
+    /// ladder of limit quotes around the last close, skewed by inventory, and
+    /// fold in any fills that landed since the previous tick. Reuses the same
+    /// resting-limit-order execution path as grid (`place_limit_order_for_bot` /
+    /// `get_order_status_for_bot` / `cancel_order_for_bot`), so it respects the
+    /// same pre-trade risk and aggregate-exposure gates and is capital-safe on
+    /// spot (asks the venue can't back with held base are rejected, not silently
+    /// shorted). This is a bar-driven maker, not a low-latency HFT one.
+    async fn process_market_making_for_bot(
+        &self,
+        bot: &TradingBot,
+        current_price: Decimal,
+    ) -> Result<()> {
+        use crate::trading::market_making as mm;
+        let cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.market_making_config.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("market_making bot {} has no market_making_config", bot.id)
+            })?;
+
+        let mut state = self
+            .bot_cache
+            .get_mm_state(&bot.id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        if state.halted {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    "Market maker is halted (price left its configured stop bounds) — holding until you reset it",
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Stop-bounds check: cancel every resting quote and halt.
+        if let Some(mm::MmAction::CancelAll) = mm::check_stops(&state, &cfg, current_price) {
+            self.cancel_all_mm_orders(bot, &mut state).await;
+            state.halted = true;
+            self.bot_cache.set_mm_state(&bot.id, &state).await?;
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::EXIT,
+                    format!(
+                        "Price {current_price} left the market-maker stop bounds [{:?}, {:?}] — cancelled all quotes and halted",
+                        cfg.stop_lower, cfg.stop_upper
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Fold in fills that landed since the previous tick (updates inventory
+        // and realized PnL, records each fill to trading_history).
+        let fills = self.poll_and_record_mm_fills(bot, &mut state).await;
+
+        // Re-quote (cancel-replace the ladder) only when the mid has drifted past
+        // the refresh threshold, the book emptied (all live orders filled or
+        // canceled), or we've never quoted. Crucially we do NOT re-center on
+        // every fill: keeping the ladder anchored is what lets a bid-fill's
+        // paired ask keep resting and capture the round-trip on the bounce.
+        // Chasing price after each fill would instead lock in whipsaw losses.
+        if mm::needs_requote(&state, &cfg, current_price) {
+            let actions = mm::requote(&mut state, &cfg, current_price);
+            let placed = actions
+                .iter()
+                .filter(|a| matches!(a, mm::MmAction::PlaceLimit { .. }))
+                .count();
+            // Persist the pending ladder before hitting the broker so a crash
+            // mid-placement leaves recoverable state (same discipline as grid).
+            self.bot_cache.set_mm_state(&bot.id, &state).await?;
+            self.apply_mm_actions(bot, &mut state, actions, cfg.price_scale, cfg.quantity_scale)
+                .await;
+            self.bot_cache.set_mm_state(&bot.id, &state).await?;
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    if fills > 0 {
+                        decision_log::action::REBALANCE
+                    } else {
+                        decision_log::action::ENTER
+                    },
+                    format!(
+                        "Re-quoted market-making ladder ({placed} order(s)) around {current_price} — inventory {} base, net realized P&L {} (after {} fees)",
+                        state.inventory_base, state.net_realized_quote_pnl(), state.fees_quote_paid
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
+        // No re-quote this bar: just persist any fill-driven state changes.
+        self.bot_cache.set_mm_state(&bot.id, &state).await?;
+        if fills > 0 {
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::TRADE,
+                    format!(
+                        "{fills} market-making quote(s) filled at {current_price} — inventory {} base, net realized P&L {} (after {} fees)",
+                        state.inventory_base, state.net_realized_quote_pnl(), state.fees_quote_paid
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        } else {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    format!(
+                        "Quotes resting near {current_price} — inventory {} base, net realized P&L {} (after {} fees)",
+                        state.inventory_base, state.net_realized_quote_pnl(), state.fees_quote_paid
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Send each market-making action to the broker: cancel superseded quotes and
+    /// place the fresh ladder, attaching broker order ids back onto the matching
+    /// `Pending` entries (or marking them `Canceled` on failure). Mirrors
+    /// `apply_grid_actions`.
+    async fn apply_mm_actions(
+        &self,
+        bot: &TradingBot,
+        state: &mut crate::trading::market_making::MarketMakingState,
+        actions: Vec<crate::trading::market_making::MmAction>,
+        price_scale: Option<u32>,
+        quantity_scale: Option<u32>,
+    ) {
+        use crate::trading::market_making::{MmAction, MmOrderStatus, MmSide};
+        for action in actions {
+            match action {
+                MmAction::Cancel { broker_order_id } => {
+                    if let Err(err) = crate::trading::execution::cancel_order_for_bot(
+                        &self.cassandra,
+                        bot.user_id,
+                        bot.id,
+                        &broker_order_id,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            "market_making bot {} cancel failed for {}: {err:?}",
+                            bot.id,
+                            broker_order_id
+                        );
+                    }
+                }
+                MmAction::CancelAll => {
+                    self.cancel_all_mm_orders(bot, state).await;
+                }
+                MmAction::PlaceLimit { side, level, price, quantity } => {
+                    let order_side = match side {
+                        MmSide::Buy => crate::brokers::traits::OrderSide::Buy,
+                        MmSide::Sell => crate::brokers::traits::OrderSide::Sell,
+                    };
+                    // Snap price to the venue tick on the passive (maker) side and
+                    // quantity down to LOT_SIZE, same as grid — keeps quotes off
+                    // Binance's PRICE_FILTER/-1100/-1013 rejections.
+                    let send_price = match price_scale {
+                        Some(scale) => crate::brokers::symbols::round_price_to_tick(
+                            price,
+                            scale,
+                            order_side,
+                            crate::brokers::symbols::OrderRole::Maker,
+                        ),
+                        None => price,
+                    };
+                    let send_quantity = match quantity_scale {
+                        Some(scale) => quantity.round_dp_with_strategy(
+                            scale,
+                            rust_decimal::RoundingStrategy::ToZero,
+                        ),
+                        None => quantity,
+                    };
+                    if send_quantity <= Decimal::ZERO {
+                        if let Some(entry) = state.quotes.iter_mut().rev().find(|q| {
+                            q.side == side
+                                && q.level == level
+                                && q.status == MmOrderStatus::Pending
+                        }) {
+                            entry.status = MmOrderStatus::Canceled;
+                        }
+                        continue;
+                    }
+                    let result = crate::trading::execution::place_limit_order_for_bot(
+                        &self.cassandra,
+                        bot.user_id,
+                        bot.id,
+                        order_side,
+                        send_price,
+                        send_quantity,
+                    )
+                    .await;
+                    if let Some(entry) = state.quotes.iter_mut().rev().find(|q| {
+                        q.side == side && q.level == level && q.status == MmOrderStatus::Pending
+                    }) {
+                        match result {
+                            Ok(resp) => {
+                                entry.broker_order_id = Some(resp.id);
+                                entry.status = MmOrderStatus::Open;
+                            }
+                            Err(err) => {
+                                entry.status = MmOrderStatus::Canceled;
+                                let reason = err.to_string();
+                                tracing::warn!(
+                                    "market_making bot {} failed to place {:?} L{} at {}: {reason}",
+                                    bot.id,
+                                    side,
+                                    level,
+                                    send_price,
+                                );
+                                let lifecycle =
+                                    crate::observability::audit::OrderLifecycleService::new();
+                                let _ = lifecycle
+                                    .record_event(
+                                        bot.user_id,
+                                        bot.org_id,
+                                        &format!("mm-{}-{:?}-{}", bot.id, side, level),
+                                        "rejected",
+                                        Some(&reason),
+                                        serde_json::json!({
+                                            "bot_id": bot.id.to_string(),
+                                            "symbol": bot.symbol,
+                                            "side": format!("{:?}", side).to_lowercase(),
+                                            "price": send_price.to_string(),
+                                            "quantity": send_quantity.to_string(),
+                                            "level": level,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn cancel_all_mm_orders(
+        &self,
+        bot: &TradingBot,
+        state: &mut crate::trading::market_making::MarketMakingState,
+    ) {
+        use crate::trading::market_making::MmOrderStatus;
+        for q in state.quotes.iter_mut() {
+            if q.status != MmOrderStatus::Open {
+                continue;
+            }
+            if let Some(id) = q.broker_order_id.as_deref() {
+                if let Err(err) = crate::trading::execution::cancel_order_for_bot(
+                    &self.cassandra,
+                    bot.user_id,
+                    bot.id,
+                    id,
+                )
+                .await
+                {
+                    tracing::warn!("market_making bot {} cancel failed for {}: {err:?}", bot.id, id);
+                }
+            }
+            q.status = MmOrderStatus::Canceled;
+        }
+    }
+
+    /// Poll each Open quote's broker status. For each fill, record it to
+    /// trading_history + daily metrics (same as grid) and fold it into inventory
+    /// and realized PnL via `apply_fill`. Returns the number of fills observed.
+    async fn poll_and_record_mm_fills(
+        &self,
+        bot: &TradingBot,
+        state: &mut crate::trading::market_making::MarketMakingState,
+    ) -> usize {
+        use crate::trading::market_making::{self as mm, MmOrderStatus};
+        let open_indices: Vec<usize> = state
+            .quotes
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.status == MmOrderStatus::Open && q.broker_order_id.is_some())
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut fills = 0usize;
+        for idx in open_indices {
+            let order_id = match state.quotes[idx].broker_order_id.clone() {
+                Some(id) => id,
+                None => continue,
+            };
+            let resp = match crate::trading::execution::get_order_status_for_bot(
+                &self.cassandra,
+                bot.user_id,
+                bot.id,
+                &order_id,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    tracing::debug!(
+                        "market_making bot {} status poll failed for order {}: {err:?}",
+                        bot.id,
+                        order_id
+                    );
+                    continue;
+                }
+            };
+            match resp.status {
+                crate::brokers::traits::OrderStatus::Filled => {
+                    state.quotes[idx].status = MmOrderStatus::Filled;
+                    match crate::trading::trade_recording::record_bot_trade(
+                        &self.cassandra,
+                        bot.id,
+                        &self.parse_broker_type(&bot.broker),
+                        resp.side,
+                        resp.filled_quantity,
+                        resp.price,
+                        resp.quoted_price,
+                        resp.execution_fee_cost,
+                        resp.network_cost,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            crate::trading::trade_recording::record_daily_metrics_best_effort(
+                                self.cassandra.clone(),
+                                bot.org_id,
+                                bot.user_id,
+                                bot.id,
+                                &outcome,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                bot_id = %bot.id,
+                                order_id = %order_id,
+                                error = ?err,
+                                "failed to record market-making fill to trading_history"
+                            );
+                        }
+                    }
+                    // Fold into inventory / realized PnL using the executed side,
+                    // filled quantity, and fill price.
+                    let mm_side = state.quotes[idx].side;
+                    let filled_qty = if resp.filled_quantity > Decimal::ZERO {
+                        resp.filled_quantity
+                    } else {
+                        state.quotes[idx].quantity
+                    };
+                    mm::apply_fill(state, mm_side, filled_qty, resp.price);
+                    // Accumulate this fill's fees so the surfaced P&L is NET, not
+                    // the misleadingly-positive gross spread capture.
+                    state.fees_quote_paid +=
+                        resp.execution_fee_cost.unwrap_or_default() + resp.network_cost.unwrap_or_default();
+                    fills += 1;
+                }
+                crate::brokers::traits::OrderStatus::Canceled
+                | crate::brokers::traits::OrderStatus::Rejected
+                | crate::brokers::traits::OrderStatus::Expired => {
+                    state.quotes[idx].status = MmOrderStatus::Canceled;
+                }
+                _ => {}
+            }
+        }
+        fills
+    }
+
     /// Cash-and-carry funding-yield handler. Delta-neutral: long spot + short perp
     /// of equal size, collecting the funding longs pay.
     ///
@@ -2688,6 +3381,370 @@ impl TradingEngine {
     /// the operator env `FUNDING_FADE_LIVE_ENABLED=true`. Default-off means a live
     /// bot still runs as a faithful PAPER simulation until an operator flips the
     /// env flag per deployment. Same `decide()` drives both modes.
+    /// Persist a funding-fade fill into `trading_history` (+ perf counters) so
+    /// the strategy shows in "Histórico de Operações" and the perf stats — not
+    /// only the Valkey paper ledger + decision journal, which is why funding-fade
+    /// bots looked like they never traded. An `Opened` sleeve records the entry
+    /// (realized PnL 0); a `Closed` sleeve records the exit carrying the ledger's
+    /// own realized PnL. Best-effort — a recording hiccup must never disrupt the
+    /// strategy loop.
+    async fn record_fade_fill(&self, bot_id: Uuid, action: &crate::trading::funding_fade::FadeAction) {
+        use crate::brokers::traits::OrderSide;
+        let (side, qty_f, price_f, realized): (OrderSide, f64, f64, Option<f64>) = match *action {
+            crate::trading::funding_fade::FadeAction::Opened {
+                dir,
+                notional,
+                entry_price,
+                ..
+            } => {
+                let side = if dir > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+                (side, notional / entry_price.max(f64::MIN_POSITIVE), entry_price, None)
+            }
+            crate::trading::funding_fade::FadeAction::Closed {
+                dir,
+                exit_price,
+                notional,
+                ..
+            } => {
+                // Closing side is the opposite of the sleeve's direction.
+                let side = if dir > 0.0 { OrderSide::Sell } else { OrderSide::Buy };
+                (
+                    side,
+                    notional / exit_price.max(f64::MIN_POSITIVE),
+                    exit_price,
+                    Some(crate::trading::funding_fade::paper_pnl(action)),
+                )
+            }
+        };
+        let qty = Decimal::from_f64_retain(qty_f).unwrap_or(Decimal::ZERO);
+        let price = Decimal::from_f64_retain(price_f).unwrap_or(Decimal::ZERO);
+        let realized_dec = realized.and_then(Decimal::from_f64_retain);
+        if let Err(e) = crate::trading::trade_recording::record_strategy_fill(
+            &self.cassandra,
+            bot_id,
+            side,
+            qty,
+            price,
+            realized_dec,
+        )
+        .await
+        {
+            tracing::warn!(%bot_id, error = ?e, "record_fade_fill: failed to record funding-fade fill to trading_history");
+        }
+    }
+
+    /// Record one paper donchian action (open/close) to trading_history. Phantom
+    /// (trade-dependency) actions are NOT real fills and are skipped. Live actions
+    /// are recorded by the broker order path, not here.
+    async fn record_donchian_fill(
+        &self,
+        bot_id: Uuid,
+        action: &crate::trading::donchian::DonchianAction,
+    ) {
+        use crate::brokers::traits::OrderSide;
+        use crate::trading::donchian::{donchian_pnl, DonchianAction};
+        let (side, qty, price, realized): (OrderSide, Decimal, f64, Option<f64>) = match action {
+            DonchianAction::Open { phantom: true, .. }
+            | DonchianAction::Close { phantom: true, .. } => return,
+            DonchianAction::Open { dir, price, quantity, .. } => {
+                let side = if *dir > 0.0 { OrderSide::Buy } else { OrderSide::Sell };
+                (side, *quantity, *price, None)
+            }
+            DonchianAction::Close {
+                dir,
+                entry_price,
+                exit_price,
+                quantity,
+                ..
+            } => {
+                // Closing side is the opposite of the position's direction.
+                let side = if *dir > 0.0 { OrderSide::Sell } else { OrderSide::Buy };
+                let pnl = donchian_pnl(*dir, *entry_price, *exit_price, *quantity);
+                (side, *quantity, *exit_price, Some(pnl))
+            }
+        };
+        let price_dec = Decimal::from_f64_retain(price).unwrap_or(Decimal::ZERO);
+        let realized_dec = realized.and_then(Decimal::from_f64_retain);
+        if let Err(e) = crate::trading::trade_recording::record_strategy_fill(
+            &self.cassandra,
+            bot_id,
+            side,
+            qty,
+            price_dec,
+            realized_dec,
+        )
+        .await
+        {
+            tracing::warn!(%bot_id, error = ?e, "record_donchian_fill: failed to record donchian fill to trading_history");
+        }
+    }
+
+    /// Donchian-channel breakout runner (the "Turtle" system). Fetches fresh OHLC
+    /// history, computes the entry/exit (and optional failsafe/ATR) channels,
+    /// advances the pure `donchian::decide` state machine, then either books the
+    /// paper ledger or (behind DONCHIAN_LIVE_ENABLED) places real market orders.
+    async fn process_donchian_for_bot(
+        &self,
+        bot: &TradingBot,
+        current_price: Decimal,
+    ) -> Result<()> {
+        use crate::trading::donchian::{self as dc, DonchianQuote};
+        use rust_decimal::prelude::ToPrimitive;
+
+        let cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.donchian_config.clone())
+            .ok_or_else(|| anyhow::anyhow!("donchian bot {} has no donchian_config", bot.id))?;
+
+        // Live gate (mirrors funding_fade): live only when the bot is NOT in
+        // simulation AND the operator master switch is on. Otherwise paper.
+        let go_live = !bot.simulation_mode
+            && std::env::var("DONCHIAN_LIVE_ENABLED").ok().as_deref() == Some("true");
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut state = self
+            .bot_cache
+            .get_donchian_state(&bot.id)
+            .await
+            .unwrap_or(None)
+            .unwrap_or_default();
+
+        // Fetch fresh OHLC bars for the channels. The disk kline corpus can lag,
+        // so we pull live from the broker (same source `initialize_calculator_for_bot`
+        // uses), which always includes the latest closed bars.
+        let broker = self.create_broker_for_bot(bot)?;
+        let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+        let need = cfg.max_lookback() + 2; // +1 current bar, +1 ATR prev-close
+        let limit = (need as u32).clamp(50, 1000);
+        let klines = broker
+            .get_klines(&venue_symbol, &bot.timeframe, Some(limit))
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
+
+        let n = klines.len();
+        if n < cfg.max_lookback() + 1 {
+            state.initialized = true;
+            let _ = self.bot_cache.set_donchian_state(&bot.id, &state).await;
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::SUPPRESSED,
+                    format!(
+                        "Warming up — need {} bars for the Donchian channels, have {n}",
+                        cfg.max_lookback() + 1
+                    ),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Channel levels over the bars BEFORE the current one (no look-ahead).
+        let hi = |k: &crate::brokers::traits::Kline| k.high.to_f64().unwrap_or(0.0);
+        let lo = |k: &crate::brokers::traits::Kline| k.low.to_f64().unwrap_or(0.0);
+        let cl = |k: &crate::brokers::traits::Kline| k.close.to_f64().unwrap_or(0.0);
+        let win_high = |period: usize| -> f64 {
+            klines[(n - 1 - period)..(n - 1)]
+                .iter()
+                .map(hi)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let win_low = |period: usize| -> f64 {
+            klines[(n - 1 - period)..(n - 1)]
+                .iter()
+                .map(lo)
+                .fold(f64::INFINITY, f64::min)
+        };
+
+        let atr = cfg.atr_period.and_then(|p| {
+            if p == 0 || n < p + 2 {
+                return None;
+            }
+            let start = n - 1 - p;
+            let mut sum = 0.0;
+            for i in start..(n - 1) {
+                let h = hi(&klines[i]);
+                let l = lo(&klines[i]);
+                let pc = cl(&klines[i - 1]);
+                sum += (h - l).max((h - pc).abs()).max((l - pc).abs());
+            }
+            Some(sum / p as f64)
+        });
+
+        let (failsafe_high, failsafe_low) = match cfg.failsafe_period {
+            Some(p) if p > 0 && n > p => (Some(win_high(p)), Some(win_low(p))),
+            _ => (None, None),
+        };
+
+        let q = DonchianQuote {
+            price: current_price.to_f64().unwrap_or(0.0),
+            entry_high: win_high(cfg.entry_period),
+            entry_low: win_low(cfg.entry_period),
+            exit_high: win_high(cfg.exit_period),
+            exit_low: win_low(cfg.exit_period),
+            failsafe_high,
+            failsafe_low,
+            atr,
+            now_ms: now,
+        };
+
+        let acted;
+        let summary;
+        if go_live {
+            // LIVE: plan on a clone; place broker orders for the REAL (non-phantom)
+            // actions. Only commit the planned state if every real order
+            // succeeded — otherwise keep the old state so the next bar retries
+            // (the breakout/exit condition is re-detected on fresh bars).
+            let mut planned = state.clone();
+            let actions = dc::decide(&mut planned, &cfg, &q);
+            let mut all_ok = true;
+            for action in &actions {
+                if !self.apply_donchian_live_action(bot, &cfg, action).await {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                state = planned;
+            }
+            if !actions.is_empty() {
+                tracing::info!(
+                    "donchian LIVE bot {} actions={:?} committed={} pos={:?}",
+                    bot.id,
+                    actions,
+                    all_ok,
+                    state.position.as_ref().map(|p| p.dir)
+                );
+            }
+            acted = if all_ok { actions.len() } else { 0 };
+            summary = match &state.position {
+                Some(p) => format!(
+                    "holding {} @ {:.4} (live)",
+                    if p.dir > 0.0 { "long" } else { "short" },
+                    p.entry_price
+                ),
+                None => "flat (live)".to_string(),
+            };
+        } else {
+            // PAPER: run the state machine and book each real fill.
+            let actions = dc::decide(&mut state, &cfg, &q);
+            for action in &actions {
+                self.record_donchian_fill(bot.id, action).await;
+            }
+            if !actions.is_empty() {
+                tracing::info!(
+                    "donchian sim bot {} actions={:?} realized_pnl={:.2}",
+                    bot.id,
+                    actions,
+                    state.realized_quote_pnl
+                );
+            }
+            acted = actions.len();
+            summary = match &state.position {
+                Some(p) => format!(
+                    "holding {}{} @ {:.4}, realized P&L {:.2} (paper)",
+                    if p.dir > 0.0 { "long" } else { "short" },
+                    if p.phantom { " [phantom]" } else { "" },
+                    p.entry_price,
+                    state.realized_quote_pnl
+                ),
+                None => format!("flat, realized P&L {:.2} (paper)", state.realized_quote_pnl),
+            };
+        }
+
+        state.initialized = true;
+        if let Err(e) = self.bot_cache.set_donchian_state(&bot.id, &state).await {
+            tracing::warn!("donchian bot {} failed to persist state: {e}", bot.id);
+        }
+
+        if acted > 0 {
+            self.record_decision(
+                bot.id,
+                false,
+                DecisionRecord::new(
+                    decision_log::action::TRADE,
+                    format!("Donchian breakout acted this bar — {summary}"),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        } else {
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::HOLD,
+                    format!("No breakout/exit this bar — {summary}"),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Translate one planned donchian action into a real market order. Returns
+    /// `true` if nothing needed to be sent (phantom) or the order succeeded, and
+    /// `false` on a broker error (so the caller rolls back to retry next bar).
+    async fn apply_donchian_live_action(
+        &self,
+        bot: &TradingBot,
+        cfg: &crate::trading::donchian::DonchianConfig,
+        action: &crate::trading::donchian::DonchianAction,
+    ) -> bool {
+        use crate::brokers::traits::OrderSide;
+        use crate::trading::donchian::DonchianAction;
+        use rust_decimal::prelude::ToPrimitive;
+
+        // Phantom actions never touch the broker.
+        let (side, quantity): (OrderSide, Decimal) = match action {
+            DonchianAction::Open { phantom: true, .. }
+            | DonchianAction::Close { phantom: true, .. } => return true,
+            DonchianAction::Open { dir, quantity, .. } => {
+                (if *dir > 0.0 { OrderSide::Buy } else { OrderSide::Sell }, *quantity)
+            }
+            // Close flattens with the opposite side of the position.
+            DonchianAction::Close { dir, quantity, .. } => {
+                (if *dir > 0.0 { OrderSide::Sell } else { OrderSide::Buy }, *quantity)
+            }
+        };
+        let qty = match cfg.quantity_scale {
+            Some(scale) => quantity.round_dp_with_strategy(
+                scale,
+                rust_decimal::RoundingStrategy::ToZero,
+            ),
+            None => quantity,
+        };
+        if qty <= Decimal::ZERO {
+            tracing::warn!("donchian live action for bot {} has non-positive qty", bot.id);
+            return false;
+        }
+        match crate::trading::execution::execute_market_order_for_bot_symbol(
+            &self.cassandra,
+            bot.user_id,
+            bot.id,
+            None,
+            side,
+            Some(qty),
+        )
+        .await
+        {
+            Ok(resp) => {
+                let _ = resp.filled_quantity.to_f64();
+                true
+            }
+            Err(e) => {
+                tracing::warn!("donchian live order failed for bot {}: {e}", bot.id);
+                false
+            }
+        }
+    }
+
     async fn process_funding_fade_for_bot(&self, bot: &TradingBot) -> Result<()> {
         let cfg = bot
             .indicator_config
@@ -2737,15 +3794,25 @@ impl TradingEngine {
         let zw = cfg.z_window();
         let cum = crate::trading::funding_fade::DEFAULT_CUM_WINDOW;
         let q = cfg.gate_quantile();
+        // Persistence filter (skip sustained crowding): its own ~7d cumulative
+        // window + gate quantile, computed only when the filter is enabled.
+        let persist_on = cfg.persistence_filter();
+        let persist_cum = crate::trading::funding_fade::DEFAULT_PERSIST_CUM_WINDOW;
+        let persist_q = crate::trading::funding_fade::DEFAULT_PERSIST_QUANTILE;
 
         let mut observations: Vec<SymbolObs> = Vec::new();
         for sym in &cfg.symbols {
             // One page (~1000 settlements ≈ 333d) feeds both the live z and the
-            // gate's historical |z| distribution.
-            let funding =
-                match crate::data_sources::binance_funding::fetch_funding_history(sym, 1000).await {
-                    Ok(f) if !f.is_empty() => f,
-                    Ok(_) => continue,
+            // gate's historical |z| distribution. Resolved through the engine
+            // data service (hourly cadence cache shared across bots on the
+            // same symbol) instead of a direct fetcher call.
+            let funding_spec = crate::data::FeatureSpec::new(crate::data::SeriesKind::Funding);
+            let funding: Vec<crate::data_sources::binance_funding::FundingPoint> =
+                match self.data_service.series(&funding_spec, sym, "1h", now).await {
+                    Ok(data) => match data.as_ref() {
+                        crate::data::SeriesData::Funding(pts) if !pts.is_empty() => pts.clone(),
+                        _ => continue,
+                    },
                     Err(e) => {
                         tracing::debug!("funding_fade funding fetch failed for {sym}: {e}");
                         continue;
@@ -2761,8 +3828,26 @@ impl TradingEngine {
                 let zs = crate::research::ic::align_funding(&times, &funding, zw, cum).zscore;
                 let gate = funding_fade::gate_threshold(&zs, q);
                 state.gate.insert(sym.clone(), gate);
+                if persist_on {
+                    let ph = crate::research::ic::align_funding(&times, &funding, zw, persist_cum);
+                    let pg = funding_fade::persist_gate_threshold(&ph.cumulative, &ph.zscore, persist_q);
+                    state.persist_gate.insert(sym.clone(), pg);
+                }
             }
             let gate = state.gate.get(sym).copied().unwrap_or(f64::INFINITY);
+
+            // Live cumulative funding + its historical gate for the persistence
+            // filter. Only computed when enabled; `decide` fails open if missing.
+            let (cum_now, persist_gate) = if persist_on {
+                let c = crate::research::ic::align_funding(&[now], &funding, zw, persist_cum)
+                    .cumulative
+                    .first()
+                    .copied()
+                    .filter(|v| v.is_finite());
+                (c, state.persist_gate.get(sym).copied())
+            } else {
+                (None, None)
+            };
 
             let price = match crate::data_sources::binance_funding::fetch_mark_price(sym).await {
                 Ok(p) if p > 0.0 => p,
@@ -2776,13 +3861,14 @@ impl TradingEngine {
             // filter is on (an extra klines call per symbol). On failure leave it
             // None; `decide` then fail-closes that symbol's entry (no fade without
             // flow confirmation). The 1h timeframe matches the validated research.
+            // Served by the data service (same `align_taker_flow` + default
+            // 96/8 windows as `ml_test --ofilter`, per-bar cadence cache).
             let ofi_z = if cfg.ofi_divergence_filter() {
-                match crate::data_sources::binance_funding::fetch_recent_ofi_z(sym, "1h", now).await {
-                    Ok(v) if v.is_finite() => Some(v),
-                    other => {
-                        if let Err(e) = other {
-                            tracing::debug!("funding_fade ofi_z fetch failed for {sym}: {e}");
-                        }
+                let flow_spec = crate::data::FeatureSpec::new(crate::data::SeriesKind::TakerFlow);
+                match self.data_service.ext_values(&[flow_spec], sym, "1h", now).await {
+                    Ok(vals) => vals.get("ofi_z").copied().filter(|v| v.is_finite()),
+                    Err(e) => {
+                        tracing::debug!("funding_fade ofi_z fetch failed for {sym}: {e}");
                         None
                     }
                 }
@@ -2796,6 +3882,8 @@ impl TradingEngine {
                 gate,
                 price,
                 ofi_z,
+                cum: cum_now,
+                persist_gate,
             });
         }
 
@@ -2811,6 +3899,14 @@ impl TradingEngine {
             let mut planned = state.clone();
             let actions = funding_fade::decide(&mut planned, &cfg, &observations, now);
             for action in &actions {
+                // LIVE fills are recorded by the broker path inside
+                // `apply_funding_fade_live_action` (place/flatten →
+                // record_filled_trade) using the *real* fill price and quantity.
+                // Do NOT also call `record_fade_fill` here: that wrote a second
+                // FILLED row at the paper price — double-counting PnL/trade
+                // counts, and recording a fill even when the venue rejected the
+                // order (apply_* logs the failure but does not unwind). Paper
+                // recording lives in the else branch only.
                 self.apply_funding_fade_live_action(bot, &cfg, action, now, &mut state)
                     .await;
             }
@@ -2829,6 +3925,7 @@ impl TradingEngine {
             let actions = funding_fade::decide(&mut state, &cfg, &observations, now);
             for action in &actions {
                 state.realized_pnl += funding_fade::paper_pnl(action);
+                self.record_fade_fill(bot.id, action).await;
             }
             if !actions.is_empty() {
                 tracing::info!(
@@ -3231,6 +4328,38 @@ impl TradingEngine {
     }
 }
 
+/// Age (seconds) past which a bar is too old to TRADE on, per timeframe.
+/// A live bar arrives within seconds of its close, so a large age means the
+/// engine is consuming a backlog (WS reconnect flood, a long stall in the
+/// signal loop) — prices from minutes ago, in crypto, are not prices anymore.
+/// 3× the bar interval tolerates ordinary jitter; the 90s floor keeps 1m bots
+/// from tripping on a routine hiccup and the 300s cap bounds how old a price
+/// any bot may ever trade on. `STALE_KLINE_MAX_SECS` overrides for operators.
+fn stale_after_secs(timeframe: &str) -> i64 {
+    static OVERRIDE: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    if let Some(v) = OVERRIDE.get_or_init(|| {
+        std::env::var("STALE_KLINE_MAX_SECS")
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+    }) {
+        return *v;
+    }
+    let tf = crate::trading::symbol_subscription::timeframe_to_seconds(timeframe).unwrap_or(60);
+    (tf as i64).saturating_mul(3).clamp(90, 300)
+}
+
+/// Returns `Some(age_secs)` when the bar closed long enough ago that no order
+/// should be placed off it (see [`stale_after_secs`]); `None` when it's fresh
+/// enough to act on, or carries no close_time to judge by.
+pub(crate) fn stale_kline_age_secs(close_time_ms: i64, timeframe: &str, now_ms: i64) -> Option<i64> {
+    if close_time_ms <= 0 {
+        return None;
+    }
+    let age_secs = (now_ms.saturating_sub(close_time_ms)) / 1000;
+    (age_secs > stale_after_secs(timeframe)).then_some(age_secs)
+}
+
 /// Pull the bot type discriminator out of the indicator-config JSON blob. `None` or
 /// `Some("signal")` use the indicator strategy engine; `Some("grid")` activates grid mode.
 fn bot_type_of(bot: &TradingBot) -> Option<&str> {
@@ -3323,6 +4452,10 @@ impl Clone for TradingEngine {
             execution_lease_checked: Arc::clone(&self.execution_lease_checked),
             trend_gate_cash: Arc::clone(&self.trend_gate_cash),
             decision_last: Arc::clone(&self.decision_last),
+            data_service: Arc::clone(&self.data_service),
+            stream_last_close: Arc::clone(&self.stream_last_close),
+            backfill_last_attempt: Arc::clone(&self.backfill_last_attempt),
+            signal_workers: Arc::clone(&self.signal_workers),
         }
     }
 }
@@ -3377,6 +4510,45 @@ mod trend_gate_tests {
         let holding = false;
         let in_cash = !holding; // = true
         assert_eq!(trend_gate_action(true, in_cash), TrendGateAction::Enter);
+    }
+}
+
+#[cfg(test)]
+mod stale_kline_tests {
+    use super::stale_kline_age_secs;
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    #[test]
+    fn fresh_bar_is_tradable() {
+        // Closed 2s ago — normal live delivery.
+        assert_eq!(stale_kline_age_secs(NOW - 2_000, "1m", NOW), None);
+    }
+
+    #[test]
+    fn backlog_bar_is_suppressed_on_1m() {
+        // 1m ⇒ threshold clamp(3×60, 90, 300) = 180s; a 10-min-old close is backlog.
+        assert_eq!(stale_kline_age_secs(NOW - 600_000, "1m", NOW), Some(600));
+    }
+
+    #[test]
+    fn threshold_scales_with_timeframe_but_caps_at_300s() {
+        // 1h ⇒ 3×3600 capped at 300s: 4 minutes old is fine, 6 minutes is not.
+        assert_eq!(stale_kline_age_secs(NOW - 240_000, "1h", NOW), None);
+        assert!(stale_kline_age_secs(NOW - 360_000, "1h", NOW).is_some());
+    }
+
+    #[test]
+    fn short_timeframes_keep_the_90s_floor() {
+        // Unknown timeframe falls back to 60s ⇒ clamp(180, 90, 300) = 180s.
+        assert_eq!(stale_kline_age_secs(NOW - 100_000, "??", NOW), None);
+    }
+
+    #[test]
+    fn missing_close_time_passes_through() {
+        // A broker that doesn't stamp close_time must not stall its bots.
+        assert_eq!(stale_kline_age_secs(0, "1m", NOW), None);
+        assert_eq!(stale_kline_age_secs(-1, "1m", NOW), None);
     }
 }
 

@@ -31,20 +31,53 @@ impl OrderErrorClass {
     }
 }
 
+/// Structured venue error codes that are unambiguously business rejections
+/// (the order was refused by the matching engine — no fill possible). Matching
+/// the code is far more reliable than a substring of the human message, which
+/// is why these take precedence. Currently Binance spot/futures. Matched with
+/// non-digit boundaries via [`contains_code`] so `-2010` can't hit a substring
+/// of an unrelated number.
+const PERMANENT_CODES: &[&str] = &[
+    "-1013", // filter failure: LOT_SIZE / MIN_NOTIONAL / PRICE_FILTER / PERCENT_PRICE
+    "-1021", // timestamp outside recvWindow (rejected, not executed)
+    "-1022", // invalid signature
+    "-1100", // illegal characters in a parameter
+    "-1111", // precision over the max
+    "-1121", // invalid symbol
+    "-2010", // NEW_ORDER_REJECTED (insufficient balance, etc.)
+    "-2014", // bad API-key format
+    "-2015", // rejected API key / IP / permissions
+    "-2019", // margin is insufficient
+    "-4028", // invalid leverage
+    "-4131", // PERCENT_PRICE (futures)
+    "-4164", // order notional below the minimum (futures)
+];
+
 /// Business rejections — deterministic given the current account/market state.
+/// Phrases are deliberately SPECIFIC: bare tokens like "balance", "notional",
+/// "minimum" or "leverage" matched unrelated text (a 502 page mentioning a
+/// "load balancer" contains "balance"), which wrongly classified an ambiguous
+/// post-send failure as Permanent — suppressing the reconciliation that would
+/// have recovered a genuinely-live order. Every marker is a full phrase that
+/// only appears in a real business rejection.
 const PERMANENT_MARKERS: &[&str] = &[
-    "insufficient",
-    "balance",
-    "not enough",
+    "insufficient balance",
+    "insufficient funds",
+    "insufficient margin",
+    "not enough balance",
+    "not enough funds",
     "min notional",
     "minnotional",
-    "notional",
+    "min_notional",
+    "notional value",
     "lot_size",
     "lot size",
     "min_qty",
-    "minimum",
-    "too small",
-    "too large",
+    "below the minimum",
+    "less than the minimum",
+    "order size is too small",
+    "quantity too small",
+    "quantity too large",
     "price_filter",
     "percent_price",
     "invalid symbol",
@@ -54,15 +87,18 @@ const PERMANENT_MARKERS: &[&str] = &[
     "trading is suspended",
     "trading suspended",
     "not allowed",
-    "permission",
     "invalid api",
     "api-key",
     "api key",
     "apikey",
-    "signature",
+    "invalid signature",
+    "signature for this request",
     "unauthorized",
     "forbidden",
-    "leverage",
+    "invalid leverage",
+    "leverage is too",
+    "maximum allowable leverage",
+    "max leverage",
     "position side",
     "reduceonly",
     "reduce-only",
@@ -120,6 +156,10 @@ const AMBIGUOUS_MARKERS: &[&str] = &[
 /// to verify an unknown outcome than to risk a duplicate order.
 pub fn classify_broker_error(message: &str) -> OrderErrorClass {
     let m = message.to_ascii_lowercase();
+    // Structured code first — the most reliable signal — then specific phrases.
+    if PERMANENT_CODES.iter().any(|code| contains_code(&m, code)) {
+        return OrderErrorClass::Permanent;
+    }
     if PERMANENT_MARKERS.iter().any(|marker| m.contains(marker)) {
         return OrderErrorClass::Permanent;
     }
@@ -130,6 +170,22 @@ pub fn classify_broker_error(message: &str) -> OrderErrorClass {
         return OrderErrorClass::Ambiguous;
     }
     OrderErrorClass::Ambiguous
+}
+
+/// True if `haystack` contains `code` (e.g. `"-2010"`) NOT immediately followed
+/// by another digit — so `-2010` matches `"error -2010:"` but not `"-20100"`.
+/// The leading `-` already bounds the front. Keeps a numeric code from matching
+/// the middle of a longer, unrelated number.
+fn contains_code(haystack: &str, code: &str) -> bool {
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(code) {
+        let end = from + pos + code.len();
+        match haystack.as_bytes().get(end) {
+            Some(b) if b.is_ascii_digit() => from = end, // longer number — keep scanning
+            _ => return true,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -192,5 +248,45 @@ mod tests {
             classify_broker_error("503: insufficient balance"),
             OrderErrorClass::Permanent
         );
+    }
+
+    #[test]
+    fn structured_codes_classify_permanent() {
+        for msg in [
+            "Binance Spot error -2010: Account has insufficient balance",
+            "Binance Futures error -1013: Filter failure",
+            "error -4028: invalid leverage",
+            "-1121: Invalid symbol.",
+        ] {
+            assert_eq!(
+                classify_broker_error(msg),
+                OrderErrorClass::Permanent,
+                "expected Permanent for coded: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_balancer_5xx_is_ambiguous_not_permanent() {
+        // The bug L14 fixes: a transport 5xx whose body mentions a "load
+        // balancer" (contains "balance") must NOT be read as a business
+        // rejection — that would suppress reconciliation of a possibly-live order.
+        assert_eq!(
+            classify_broker_error("502 Bad Gateway: the load balancer could not reach upstream"),
+            OrderErrorClass::Ambiguous
+        );
+        // A bare "notional" or "leverage" in unrelated prose no longer trips it.
+        assert_eq!(
+            classify_broker_error("503: gateway timeout while computing notional exposure snapshot"),
+            OrderErrorClass::Ambiguous
+        );
+    }
+
+    #[test]
+    fn code_boundary_does_not_match_longer_number() {
+        // "-20100" must not match the "-2010" code.
+        assert!(!contains_code("err -20100 something", "-2010"));
+        assert!(contains_code("err -2010: rejected", "-2010"));
+        assert!(contains_code("trailing -2010", "-2010"));
     }
 }

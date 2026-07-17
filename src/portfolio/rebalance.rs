@@ -584,6 +584,7 @@ async fn place_order_with_guards(
         contract_type: ContractType::Spot,
         margin_mode: None,
         collateral: None,
+        client_order_id: None,
     };
     let response = broker
         .place_order(request)

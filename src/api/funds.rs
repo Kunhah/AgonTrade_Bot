@@ -391,6 +391,219 @@ pub async fn record_period(
     .map_err(map_fund_err)
 }
 
+// ── Investor accounting (statements + attribution) ───────────────────────
+
+/// GET /api/funds/{fund_id}/investors — per-investor P&L attribution: one row
+/// per managed account with equity, contributions, ledgered P&L, accrued fees
+/// (HWM performance + pro-rated management) and cumulative TWR.
+pub async fn fund_investors(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(fund_id): Path<Uuid>,
+) -> Result<Json<Vec<crate::funds::InvestorSummary>>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    svc.investor_summaries(uid, fund_id)
+        .await
+        .map(Json)
+        .map_err(map_fund_err)
+}
+
+#[derive(serde::Deserialize)]
+pub struct StatementQuery {
+    /// "json" (default) | "csv" | "html"
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// GET /api/funds/{fund_id}/accounts/{managed_account_id}/statement — one
+/// investor's exportable statement: every ledgered period plus the summary,
+/// and a preview of the PLATFORM performance fee the manager's tier ladder
+/// would charge on the account's cumulative profit (clearly marked as
+/// disabled while the master switch is off).
+pub async fn account_statement(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, managed_account_id)): Path<(Uuid, Uuid)>,
+    axum::extract::Query(params): axum::extract::Query<StatementQuery>,
+) -> Result<Response, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    let statement = svc
+        .account_statement(uid, fund_id, managed_account_id)
+        .await
+        .map_err(map_fund_err)?;
+
+    // Platform-fee preview from the billing ladder: what the platform's
+    // performance fee would take from this account's positive cumulative
+    // P&L at the manager's tier. Informational until the master switch
+    // (billing_tiers::PERFORMANCE_FEES_ENABLED) turns on.
+    let tier_number = user.tier.clone() as i32;
+    let platform_bps = crate::api::billing_tiers::performance_fee_bps_for_tier(tier_number);
+    let positive_pnl = statement
+        .summary
+        .total_pnl_usd
+        .max(rust_decimal::Decimal::ZERO);
+    let platform_fee_preview = positive_pnl * rust_decimal::Decimal::from(platform_bps)
+        / rust_decimal::Decimal::from(10_000);
+
+    let format = params
+        .format
+        .as_deref()
+        .unwrap_or("json")
+        .to_ascii_lowercase();
+    match format.as_str() {
+        "csv" => {
+            let mut csv = String::from(
+                "period_start,period_end,start_equity_usd,end_equity_usd,cash_in_usd,cash_out_usd,pnl_usd,mgmt_fee_usd,perf_fee_usd,hwm_usd\n",
+            );
+            for e in &statement.entries {
+                csv.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{},{}\n",
+                    e.period_start.to_rfc3339(),
+                    e.period_end.to_rfc3339(),
+                    e.start_equity_usd,
+                    e.end_equity_usd,
+                    e.cash_in_usd,
+                    e.cash_out_usd,
+                    e.pnl_usd,
+                    e.mgmt_fee_usd,
+                    e.perf_fee_usd,
+                    e.hwm_usd,
+                ));
+            }
+            Ok((
+                [
+                    (
+                        axum::http::header::CONTENT_TYPE,
+                        "text/csv; charset=utf-8".to_string(),
+                    ),
+                    (
+                        axum::http::header::CONTENT_DISPOSITION,
+                        format!(
+                            "attachment; filename=\"statement-{managed_account_id}.csv\""
+                        ),
+                    ),
+                ],
+                csv,
+            )
+                .into_response())
+        }
+        "html" => Ok((
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/html; charset=utf-8".to_string(),
+            )],
+            render_statement_html(&statement, platform_bps, &platform_fee_preview.round_dp(2).to_string()),
+        )
+            .into_response()),
+        _ => Ok(Json(json!({
+            "fund": statement.fund,
+            "account": statement.account,
+            "summary": statement.summary,
+            "entries": statement.entries,
+            "platform_performance_fee_preview": {
+                "enabled": crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED,
+                "manager_tier_bps": platform_bps,
+                "would_be_fee_usd": platform_fee_preview,
+                "note": "Platform performance-fee ladder preview on this account's positive cumulative P&L; not charged while performance billing is disabled.",
+            },
+        }))
+        .into_response()),
+    }
+}
+
+fn statement_esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Printable investor statement. Same self-contained-HTML approach as the
+/// research report artifact; fee terms and the honesty rules (HWM-only
+/// performance fee, TWR excludes flows) are stated on the document.
+fn render_statement_html(
+    statement: &crate::funds::AccountStatement,
+    platform_bps: i32,
+    platform_fee_preview: &str,
+) -> String {
+    let fund_name = statement_esc(&statement.fund.name);
+    let account_label = statement
+        .account
+        .alias
+        .as_deref()
+        .map(statement_esc)
+        .unwrap_or_else(|| statement.account.managed_account_id.to_string());
+    let s = &statement.summary;
+    let mut rows = String::new();
+    for e in &statement.entries {
+        rows.push_str(&format!(
+            "<tr><td>{} → {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            e.period_start.format("%Y-%m-%d"),
+            e.period_end.format("%Y-%m-%d"),
+            e.start_equity_usd.round_dp(2),
+            e.end_equity_usd.round_dp(2),
+            (e.cash_in_usd - e.cash_out_usd).round_dp(2),
+            e.pnl_usd.round_dp(2),
+            e.mgmt_fee_usd.round_dp(2),
+            e.perf_fee_usd.round_dp(2),
+        ));
+    }
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8" />
+<title>{fund_name} — Investor Statement</title>
+<style>
+ body {{ font-family: 'Segoe UI', system-ui, sans-serif; margin: 0; color: #1b2430; background: #f5f6f8; }}
+ .page {{ max-width: 860px; margin: 0 auto; background: #fff; padding: 2rem 2.5rem; }}
+ h1 {{ margin: 0 0 0.25rem; font-size: 1.4rem; }}
+ .sub {{ color: #5a6675; margin-bottom: 1.5rem; }}
+ h2 {{ font-size: 1rem; text-transform: uppercase; letter-spacing: 0.06em; border-bottom: 2px solid #00b685; padding-bottom: 0.3rem; margin: 1.75rem 0 0.6rem; }}
+ table {{ width: 100%; border-collapse: collapse; font-size: 0.9rem; }}
+ td, th {{ padding: 0.4rem 0.5rem; border-bottom: 1px solid #e7eaef; text-align: right; }}
+ td:first-child, th:first-child {{ text-align: left; }}
+ .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; }}
+ .grid div {{ background: #f5f6f8; border-radius: 8px; padding: 0.6rem 0.8rem; }}
+ .label {{ color: #5a6675; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.06em; }}
+ footer {{ color: #6a7686; font-size: 0.78rem; margin-top: 2rem; }}
+ @media print {{ body {{ background: #fff; }} }}
+</style></head><body><div class="page">
+<h1>Investor Statement</h1>
+<div class="sub">{fund_name} · account {account_label} · generated {generated}</div>
+<div class="grid">
+ <div><div class="label">Latest equity</div>${latest}</div>
+ <div><div class="label">Net contributions</div>${contrib}</div>
+ <div><div class="label">Cumulative TWR</div>{twr:.2}%</div>
+ <div><div class="label">Total P&amp;L</div>${pnl}</div>
+ <div><div class="label">Management fees accrued</div>${mgmt}</div>
+ <div><div class="label">Performance fees accrued</div>${perf}</div>
+ <div><div class="label">High-water mark</div>${hwm}</div>
+ <div><div class="label">Periods recorded</div>{periods}</div>
+</div>
+<h2>Accounting periods</h2>
+<table>
+<thead><tr><th>Period</th><th>Start equity</th><th>End equity</th><th>Net flow</th><th>P&amp;L</th><th>Mgmt fee</th><th>Perf fee</th></tr></thead>
+<tbody>{rows}</tbody>
+</table>
+<h2>Fee terms</h2>
+<p>Management fee {base_bps} bps per annum, pro-rated per period on average capital. Performance fee {perf_bps} bps, charged only on profit above the account's prior high-water mark — never twice on the same gains. Returns are time-weighted: deposits and withdrawals never count as performance. Platform performance-fee ladder preview at the manager's tier: {platform_bps} bps (≈ ${platform_fee_preview} on this account's cumulative profit); informational while platform performance billing is disabled.</p>
+<footer>Generated by EpochalQuant fund accounting. This statement reflects ledgered accounting periods as recorded by the fund manager; it is not investment advice, and past performance does not guarantee future results.</footer>
+</div></body></html>
+"#,
+        generated = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
+        latest = s.latest_equity_usd.round_dp(2),
+        contrib = s.net_contributions_usd.round_dp(2),
+        twr = s.cumulative_twr_pct,
+        pnl = s.total_pnl_usd.round_dp(2),
+        mgmt = s.total_mgmt_fee_usd.round_dp(2),
+        perf = s.total_perf_fee_usd.round_dp(2),
+        hwm = s.high_water_mark_usd.round_dp(2),
+        periods = s.periods,
+        base_bps = statement.fund.base_fee_bps,
+        perf_bps = statement.fund.perf_fee_bps,
+    )
+}
+
 /// Revoke a managed account. Either the client or the fund's manager may call.
 pub async fn revoke_managed_account(
     State(app): State<AppState>,

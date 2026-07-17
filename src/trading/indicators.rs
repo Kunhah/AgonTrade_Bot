@@ -390,12 +390,22 @@ impl TechnicalIndicatorCalculator {
         let rs = avg_gain / avg_loss;
         let rsi = Decimal::from(100) - (Decimal::from(100) / (Decimal::ONE + rs));
         
+        self.record_rsi(rsi);
+
+        Some(rsi)
+    }
+
+    /// Append an RSI reading to the bounded `rsi_values` history (kept to the
+    /// last 100). This is the series `calculate_stochastic_rsi` reads. The
+    /// legacy `calculate_rsi` records here itself; the Wilder path
+    /// (`calculate_rsi_wilder`) is `&self` and can't, so the caller
+    /// (`analyze`) records the Wilder reading here — otherwise Stochastic-RSI
+    /// stayed dead for any bot in `rsi_mode = "wilder"`.
+    pub fn record_rsi(&mut self, rsi: Decimal) {
         self.rsi_values.push_back(rsi);
         if self.rsi_values.len() > 100 {
             self.rsi_values.pop_front();
         }
-
-        Some(rsi)
     }
 
     /// Standard Wilder RSI of length `period` over the bounded price buffer.
@@ -412,6 +422,9 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn calculate_bollinger_bands(&self, period: usize, std_dev: f64) -> Option<(Decimal, Decimal, Decimal)> {
+        if period == 0 {
+            return None; // guard: `sum / Decimal::from(0)` panics (rust_decimal)
+        }
         let recent_prices = Self::latest_window(&self.prices, period)?;
         let sma: Decimal = recent_prices.clone().sum::<Decimal>() / Decimal::from(period);
 
@@ -871,13 +884,70 @@ impl TechnicalIndicatorCalculator {
         Some(prev_close + (ep - prev_close) * af)
     }
 
-    pub fn calculate_supertrend(&self, period: usize, multiplier: Decimal) -> Option<(Decimal, Decimal)> {
-        // Returns (upper_band, lower_band)
-        let atr = self.calculate_atr(period)?;
-        let mid = *self.prices.back()?;
-        let upper = mid + atr * multiplier;
-        let lower = mid - atr * multiplier;
-        Some((upper, lower))
+    /// Proper trailing SuperTrend: returns `(supertrend_line, is_uptrend)`.
+    ///
+    /// The previous version placed the bands around the CURRENT close
+    /// (`mid ± atr*mult`) and returned them as (upper, lower); the strategy then
+    /// tested `close > upper` / `close < lower`, which — since upper is always
+    /// `close + atr*mult` and lower always `close − atr*mult` — could NEVER be
+    /// true, so the whole SuperTrend weight was silently dead. This computes the
+    /// real trailing line (carry rule + direction flips on band crossings) over
+    /// the price history, using the same simple-mean ATR as `calculate_atr`.
+    pub fn calculate_supertrend(&self, period: usize, multiplier: Decimal) -> Option<(Decimal, bool)> {
+        let n = self.prices.len();
+        if period == 0 || n < period + 1 || self.highs.len() < n || self.lows.len() < n {
+            return None;
+        }
+        let two = Decimal::from(2);
+        let tr = |i: usize| -> Decimal {
+            let high = self.highs[i];
+            let low = self.lows[i];
+            let prev_close = self.prices[i - 1];
+            (high - low)
+                .max((high - prev_close).abs())
+                .max((low - prev_close).abs())
+        };
+        let hl2 = |i: usize| (self.highs[i] + self.lows[i]) / two;
+
+        // Seed the rolling ATR over TR[1..=period], then walk forward.
+        let mut atr_sum: Decimal = (1..=period).map(tr).sum();
+        let period_dec = Decimal::from(period);
+        let i0 = period;
+        let mut atr = atr_sum / period_dec;
+        let mut final_upper = hl2(i0) + multiplier * atr;
+        let mut final_lower = hl2(i0) - multiplier * atr;
+        // Seed direction from where the close sits relative to the midline.
+        let mut up = self.prices[i0] >= hl2(i0);
+
+        for i in (i0 + 1)..n {
+            // Roll the simple-mean ATR window forward one bar.
+            atr_sum = atr_sum + tr(i) - tr(i - period);
+            atr = atr_sum / period_dec;
+            let basic_upper = hl2(i) + multiplier * atr;
+            let basic_lower = hl2(i) - multiplier * atr;
+            let prev_close = self.prices[i - 1];
+            // Direction flips when the close pierces the prior final band.
+            up = if self.prices[i] > final_upper {
+                true
+            } else if self.prices[i] < final_lower {
+                false
+            } else {
+                up
+            };
+            // Carry rule tightens the trailing bands toward price.
+            final_upper = if basic_upper < final_upper || prev_close > final_upper {
+                basic_upper
+            } else {
+                final_upper
+            };
+            final_lower = if basic_lower > final_lower || prev_close < final_lower {
+                basic_lower
+            } else {
+                final_lower
+            };
+        }
+        let line = if up { final_lower } else { final_upper };
+        Some((line, up))
     }
 
     pub fn calculate_stochastic_rsi(&self, period: usize) -> Option<Decimal> {
@@ -919,9 +989,17 @@ impl TechnicalIndicatorCalculator {
     }
 
     pub fn calculate_cci(&self, period: usize) -> Option<Decimal> {
-        if self.prices.len() < period || self.highs.len() < period || self.lows.len() < period {
+        if period == 0
+            || self.prices.len() < period
+            || self.highs.len() < period
+            || self.lows.len() < period
+        {
             return None;
         }
+        // `.rev().take(period)` puts the NEWEST bar at index 0 and the oldest
+        // last. CCI's numerator is `current_TP − mean(TP)`, so it must use the
+        // LATEST typical price (`.first()`), not `.last()` (the oldest bar,
+        // `period` bars stale — which inverted or nulled the reading).
         let typical_prices: Vec<Decimal> = self.highs.iter().rev().take(period)
             .zip(self.lows.iter().rev().take(period))
             .zip(self.prices.iter().rev().take(period))
@@ -936,7 +1014,7 @@ impl TechnicalIndicatorCalculator {
             return None;
         }
         let constant = Decimal::from_str("0.015").unwrap_or(Decimal::new(15, 3));
-        Some((typical_prices.last()? - tp_mean) / (constant * mean_dev))
+        Some((*typical_prices.first()? - tp_mean) / (constant * mean_dev))
     }
 
     pub fn calculate_momentum(&self, period: usize) -> Option<Decimal> {
@@ -1234,5 +1312,54 @@ impl TechnicalIndicatorCalculator {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod indicator_fix_tests {
+    use super::*;
+
+    fn calc_from(closes: &[f64]) -> TechnicalIndicatorCalculator {
+        let mut c = TechnicalIndicatorCalculator::default();
+        for &p in closes {
+            let d = Decimal::from_f64(p).unwrap();
+            // high/low a hair around close so ATR/TR are well-defined.
+            let high = Decimal::from_f64(p + 0.5).unwrap();
+            let low = Decimal::from_f64(p - 0.5).unwrap();
+            c.add_price_data(d, d, Decimal::from(1), high, low);
+        }
+        c
+    }
+
+    #[test]
+    fn supertrend_detects_up_and_down_trends() {
+        // Steady uptrend → uptrend direction, and the price sits above the line.
+        let up: Vec<f64> = (0..60).map(|i| 100.0 + i as f64).collect();
+        let c = calc_from(&up);
+        let (line, is_up) = c.calculate_supertrend(10, Decimal::from(3)).expect("supertrend");
+        assert!(is_up, "a monotonic uptrend must read as uptrend");
+        assert!(c.prices.back().copied().unwrap() >= line, "price should be at/above the trailing line");
+
+        // Steady downtrend → downtrend direction.
+        let down: Vec<f64> = (0..60).map(|i| 160.0 - i as f64).collect();
+        let (_l, is_up_d) = calc_from(&down).calculate_supertrend(10, Decimal::from(3)).expect("supertrend");
+        assert!(!is_up_d, "a monotonic downtrend must read as downtrend");
+    }
+
+    #[test]
+    fn cci_uses_the_newest_bar_not_the_oldest() {
+        // Flat history, then the NEWEST bar spikes up. Correct CCI is strongly
+        // POSITIVE (overbought). The old code read the oldest (flat) bar → ~0.
+        let mut closes = vec![100.0; 30];
+        *closes.last_mut().unwrap() = 130.0;
+        let cci = calc_from(&closes).calculate_cci(20).expect("cci");
+        assert!(cci > Decimal::from(100), "newest-bar spike must give large +CCI, got {cci}");
+    }
+
+    #[test]
+    fn zero_period_does_not_panic() {
+        let c = calc_from(&[100.0; 30]);
+        assert!(c.calculate_bollinger_bands(0, 2.0).is_none());
+        assert!(c.calculate_cci(0).is_none());
     }
 }

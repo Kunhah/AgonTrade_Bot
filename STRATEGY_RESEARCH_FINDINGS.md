@@ -233,3 +233,68 @@ Allocate one pool across the three validated strategies — **fade + carry + shi
 
 ### 6.4 New tooling
 `ml_test --osweep --ofilter --bandit --fregime --book` (+ basis/macro columns in `--ic`); `src/bin/l2_collector.rs` (order-book collector); `live_collector` heartbeat. Data: `past_data/macro/`.
+
+---
+
+## 7. Newer strategy sleeves — profitability audit (2026-07-16)
+
+Scope: the strategy types added since the funding-fade work that had **never been held to the house bar** — market making, grid, the options VRP short-vol book, Donchian breakout, and the Polymarket prediction-arb. Same standard as everything above: net of fees, walk-forward, vs buy&hold, deflated/probabilistic Sharpe, willing to return a "no". Each verdict is now backed by a **committed, offline-reproducible** binary (the old options bins fetched Deribit live and could not be reproduced).
+
+| # | Strategy | Verdict | Status |
+|---|---|---|---|
+| 1 | **Market making** (bar-driven maker) | ❌ **FAIL** — loses *before fees*. Adverse selection > spread captured. | Backtest committed; strategy stays paper/experimental |
+| 2 | **Grid** (spot mean-reversion) | ⚠️ **WEAK** — tight grids FAIL (breached to death); wide ±40% beats a down-market buy&hold but **fails the overfitting haircut**. | Backtest committed; a drawdown tool, not a return edge |
+| 3 | **Options VRP** (put-skew iron condor) | ⚠️ **UNRATIFIED** — looks like +18%/yr NET but rests on **~15 independent trades** with no vol-crash in-window; classic short-vol tail risk. | Made offline-reproducible; **do not size on it** |
+| 4 | **Donchian** (Turtle breakout) | ⚠️ **MIXED** — beats buy&hold on return (via drawdown avoidance) but **deflated Sharpe < 0**. | Verdict committed; drawdown tool, not haircut-proof alpha |
+| 5 | **Polymarket prediction-arb** | detector sound; **live path had money-losing bugs — fixed**. Profitability is live-capture-bound, not backtestable offline. | Live path hardened (fail-closed); still triple-gated OFF |
+
+**One-sentence summary:** none of these five is a validated, fee-clearing return edge — market making is a hard *no* (negative before fees), grid and Donchian are *drawdown tools* whose apparent outperformance dies under the multiple-testing haircut, options VRP is *promising but unprovable* on the available sample, and Polymarket's detector is fine but its live executor had real bugs that are now closed. The funding fade remains the only ratified return edge.
+
+### 7.1 Market making — loses before it even pays a fee ❌
+
+**Test.** `market_making_backtest` drives the real `desired_quotes` / `apply_fill` functions over every 5-minute bar in `past_data/` (10 majors, ~4.5y, 4.5M+ quote fills), marking inventory to market each bar and flattening at the end. The fill model is *bracketed* so the truth is bounded, not cherry-picked: **THROUGH** (a quote fills only when price trades strictly past it — the adverse-selection floor) and **TOUCH** (fills on a mere touch — the optimistic ceiling). Net of a 1 bp maker fee + a 5 bp taker to flatten. Per-fill economics in bps of traded notional, so horizon/book-size can't distort the number.
+
+**Result (both fill models, essentially identical):**
+
+| half-spread | raw bps (pre-fee) | fee bps | **net bps/fill** | pooled ann Sharpe |
+|---|---|---|---|---|
+| 2 bp | −1.39 | 1.00 | **−2.39** | −16.6 |
+| 20 bp | −0.85 | 1.00 | **−1.85** | −6.3 |
+| 80 bp | −0.23 | 1.00 | **−1.23** | −0.7 |
+
+**Verdict: ❌ FAIL, decisively.** The `raw` column is **negative at every spread before a cent of fees** — the maker's spread capture is smaller than the adverse selection it eats. **Root cause:** a 5-minute bar's realized range (tens of bps) dwarfs any spread you'd quote, so a bar-driven maker with no queue model is *pure adverse selection* — it gets filled precisely when price is running through it. Widening the quote shrinks the bleed toward zero (and trades far less) but never turns positive. Deflated Sharpe −8.3, PSR 0. This is the textbook "you need queue priority / rebates / a real spread edge to make money as a maker," now measured on our own data.
+
+**Correctness fix shipped alongside:** the engine surfaced `realized_quote_pnl` **gross of fees** in the decision journal — misleadingly positive for a strategy whose thin capture fees erase. Added `MarketMakingState::fees_quote_paid` + `net_realized_quote_pnl()`; the journal now reports the **net** figure.
+
+### 7.2 Grid — a drawdown tool that fails the haircut ⚠️
+
+**Test.** `grid_backtest` runs the real `bootstrap` / `on_fill` / `check_stops` as **sequential static grids** on daily bars (faithful to the engine, which halts on a stop breach): a grid harvests while in range, gets stopped out on a breach (leftover inventory liquidated at the breach, taker-charged), then a fresh grid re-centres — exactly how an operator runs it. Net of fees, vs buy&hold, deflated across the width sweep.
+
+**Result:** tight grids are a **FAIL** — ±10% breaches 69–188 times per symbol and bag-holds losses, ending well below buy&hold. The **wide ±40%** grid returns +22% mean vs buy&hold's −32% and beats b&h **9/10** — but pooled Sharpe is only **0.17** and **deflated Sharpe = −0.46 (PSR 0)**: it does **not** clear the multiple-testing haircut. The wide grid is a slow accumulator that dodged the full alt drawdown (same lesson as the Drawdown-Shield), not a robust edge. **Verdict: ⚠️ WEAK** — don't ship it as a return strategy; its only real property is drawdown reduction, and it's not haircut-proof even at that.
+
+### 7.3 Options VRP short-vol — promising, unprovable on the sample ⚠️
+
+**Test.** `options_offline_verdict` makes the strategy **reproducible offline** for the first time: it joins local `past_data/macro/DVOL_{BTC,ETH}.csv` (daily Deribit vol index) with local daily closes (from 5m klines) by calendar day, then runs the exact live headline config from `options_final_backtest` (put-skew iron condor, 30Δp/20Δc/10Δ wings, z-gated, 30 DTE, 50% TP / 200% stop, net of modelled bid/ask + fees). Three methodology fixes over the live bins: **(a)** non-overlapping 30-day entries (the live bins ladder weekly → ~4× overlap → autocorrelated "independent" trades), **(b)** an honest **t-statistic** on the independent OOS trades (not just "≥3/5 folds positive"), **(c)** consistent annualization from the entry cadence.
+
+**Result (2.45y aligned):** BTC +0.79%/trade (t=+1.47, n=9), ETH +2.23%/trade (t=+5.82, n=6), pooled ~**+18%/yr NET**, 89–100% win rate. **Verdict: ⚠️ UNRATIFIED.** The headline looks strong, but: (1) only **15 independent OOS trades** — you cannot ratify a *monthly* strategy on ~2 dozen trades, and ETH's t=5.82 sits on **6** z-gate-selected trades; (2) 89–100% win rates are the **short-vol signature** (win small often, lose big rarely) and the aligned window contains **no vol-crash**, so the rare large loss simply isn't in-sample; (3) the collected premium leans on a *modelled* (not historical) skew. Honest call: **promising, do not size on it** until there are far more independent trades spanning at least one vol blow-off. This is a stricter — and more truthful — verdict than the live bins' "PASS on 3/5 folds".
+
+### 7.4 Donchian breakout — beats buy&hold, fails the haircut ⚠️
+
+**Test.** `donchian_backtest` promotes the old `#[ignore]`d in-module self-check to a committed verdict: the real `decide` state machine over daily majors, net of a 10 bp taker round-trip, three configs (classic 20/10, +trade-dependency+55-failsafe, +2N ATR stop), then the **deflated Sharpe across all 30 config×symbol trials** — the haircut the old self-check never applied.
+
+**Result:** all three configs beat buy&hold on mean return (best: +76% vs −9%, beats b&h 7/10) because trend-following sidesteps the brutal alt drawdowns (SOL/DOGE/ADA/AVAX buy&hold −30% to −89% while Donchian stays positive). **But** win rates are 30–40% (few big winners — the +76% rides on XRP +246%/SOL +218%/AVAX +186%, textbook small-sample dispersion) and **deflated Sharpe = −0.87 (PSR 0)**: it does **not** clear the overfitting haircut. **Verdict: ⚠️ MIXED** — a real drawdown/tail benefit (consistent with the Drawdown-Shield finding), **not** a haircut-proof return edge.
+
+### 7.5 Polymarket prediction-arb — detector fine, live executor had real bugs (now fixed)
+
+Profitability here is **not backtestable offline** (no historical order-book snapshots on disk; the edge is whether a sub-$1 window can actually be *captured* against faster co-located bots — a live-only question, already surfaced by `examples/polymarket_probe.rs`). The detection math is sound and fee-honest (9 unit tests). But the **live execution path** (gated triple-OFF, and self-documented "NOT END-TO-END VERIFIED") had three money-losing bugs, now fixed:
+
+- **Phantom-fill settlement (critical).** Legs were placed FOK and any HTTP 2xx was treated as filled — but a *killed* FOK also returns 2xx (`success:false` / `status:"unmatched"`). The on-chain merge/settle then ran against a set we didn't hold. Fixed: `submit_clob_order` now returns a `ClobFill { matched }` computed **fail-closed** (`fok_matched`, +unit test) — an ambiguous/missing status counts as *unfilled*, and the irreversible on-chain step runs **only** after every leg is confirmed matched.
+- **Sell-before-mint.** The overpriced path placed sell orders and only then surfaced the `splitPosition` calldata — but you must mint the set on-chain **before** you can sell it. Reordered: split first, then sell.
+- **Naked partial fills.** A partial now **aborts loudly** naming the stranded leg for manual unwind (no automated unwind on an unverified signing path — that could deepen the loss), instead of silently proceeding. Neg-risk baskets (no `NegRiskAdapter` merge wired) guard the same way and are held to resolution explicitly.
+
+**Verdict:** the paper detector is safe to keep scanning; the live path is *safer* now but still must not touch funds until the signing/CTF encodings are diffed against `py-clob-client` and a tiny live order is verified.
+
+### 7.6 New tooling
+`src/bin/market_making_backtest.rs`, `src/bin/grid_backtest.rs`, `src/bin/donchian_backtest.rs`, `src/bin/options_offline_verdict.rs` (all offline, reproducible from `past_data/`). Arbitrage repo: `exchanges/polymarket_exec.rs` fail-closed fill detection + reordered execution.
+
+_Discipline note: five sleeves audited, zero new ratified return edges — one hard "no" (market making), two "drawdown-tools-not-alpha" (grid, Donchian), one "promising-but-unprovable" (options VRP), and one "detector-fine-but-fix-the-executor" (Polymarket). Consistent with everything above: the edge lives in the risk/portfolio layer and in orthogonal non-price signals, not in more entry strategies._

@@ -16,6 +16,8 @@ pub mod order_reconciliation;
 pub mod alerting;
 pub mod subscription_expiry;
 pub mod analytics_rollup;
+pub mod risk_monitor;
+pub mod stop_loss_monitor;
 
 use std::sync::Arc;
 
@@ -149,6 +151,22 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     // audit rows in bounded batches)
     tokio::spawn(async move {
         audit_retention_cleanup::run_audit_retention_cleanup().await;
+    });
+
+    // Spawn the equity-drawdown risk monitor (opt-in via RISK_MONITOR_ENABLED;
+    // returns immediately when disabled). Catches drawdowns even when a bot has
+    // stopped trading and the inline order-path breaker never runs.
+    let risk_monitor_context = context.clone();
+    tokio::spawn(async move {
+        risk_monitor::run_risk_monitor(risk_monitor_context).await;
+    });
+
+    // Spawn the protective-exit monitor (opt-in via STOP_LOSS_MONITOR_ENABLED;
+    // returns immediately when disabled). Evaluates every active bot's stop-loss
+    // / take-profit / trailing rules between bars so a fast move can't slip past.
+    let stop_loss_context = context.clone();
+    tokio::spawn(async move {
+        stop_loss_monitor::run_stop_loss_monitor(stop_loss_context).await;
     });
 
     // Spawn engine heartbeat (writes a minute-bucketed row that

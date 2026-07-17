@@ -229,6 +229,40 @@ impl Broker for BinanceFuturesBroker {
         Ok(symbols)
     }
 
+    async fn get_symbol_filters(&self, symbol: &str) -> BrokerResult<Option<crate::brokers::traits::SymbolFilters>> {
+        let key = format!("futures:{symbol}");
+        if let Some(cached) = crate::brokers::binance_spot::cached_symbol_filters(&key) {
+            return Ok(Some(cached));
+        }
+        // Futures exchangeInfo has no per-symbol param, so this pulls the whole
+        // multi-MB payload. It lands on the ORDER path (a cache miss right
+        // before submit), so parse EVERY symbol's filters and warm the cache
+        // for all of them in one pass — otherwise the first order on each new
+        // symbol pays its own full fetch. One fetch/hour warms the venue.
+        let url = format!("{}/fapi/v1/exchangeInfo", self.base_url);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        let mut requested: Option<crate::brokers::traits::SymbolFilters> = None;
+        if let Some(arr) = response.get("symbols").and_then(Value::as_array) {
+            for entry in arr {
+                let Some(sym) = entry.get("symbol").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(filter_arr) = entry.get("filters").and_then(Value::as_array) else {
+                    continue;
+                };
+                let parsed = crate::brokers::binance_spot::parse_binance_filters(filter_arr);
+                crate::brokers::binance_spot::store_symbol_filters(
+                    &format!("futures:{sym}"),
+                    parsed.clone(),
+                );
+                if sym == symbol {
+                    requested = Some(parsed);
+                }
+            }
+        }
+        Ok(requested)
+    }
+
     async fn get_market_data(&self, symbol: &str) -> BrokerResult<MarketData> {
         let url = format!(
             "{}/fapi/v1/ticker/bookTicker?symbol={}",
@@ -278,6 +312,10 @@ impl Broker for BinanceFuturesBroker {
         );
         params.insert("quantity".to_string(), order.quantity.to_string());
 
+        if let Some(cid) = &order.client_order_id {
+            params.insert("newClientOrderId".to_string(), cid.clone());
+        }
+
         if let Some(price) = order.price {
             params.insert("price".to_string(), price.to_string());
         }
@@ -325,17 +363,22 @@ impl Broker for BinanceFuturesBroker {
             .await
             .ok();
 
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
         Ok(OrderResponse {
             id: order_id,
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            filled_quantity,
             price: executed_price,
             quoted_price: None,
             execution_fee_cost,
             network_cost: None,
-            status: OrderStatus::New,
+            status: crate::brokers::binance_spot::binance_order_status(
+                &response,
+                filled_quantity,
+                order.quantity,
+            ),
             created_at: chrono::Utc::now(),
         })
     }
@@ -369,18 +412,71 @@ impl Broker for BinanceFuturesBroker {
             .await
             .ok();
 
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
+        let orig_quantity = parse_str_field(&response, "origQty")
+            .ok_or("Binance Futures get_order: missing origQty")?;
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
             side,
-            quantity: parse_str_field(&response, "origQty")
-                .ok_or("Binance Futures get_order: missing origQty")?,
-            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            quantity: orig_quantity,
+            filled_quantity,
             price: executed_price,
             quoted_price: None,
             execution_fee_cost,
             network_cost: None,
-            status: OrderStatus::New,
+            status: crate::brokers::binance_spot::binance_order_status(
+                &response,
+                filled_quantity,
+                orig_quantity,
+            ),
+            created_at: chrono::Utc::now(),
+        })
+    }
+
+    async fn get_order_by_client_id(&self, symbol: &str, client_order_id: &str) -> BrokerResult<OrderResponse> {
+        let mut params = HashMap::new();
+        params.insert("symbol".to_string(), symbol.to_string());
+        params.insert("origClientOrderId".to_string(), client_order_id.to_string());
+
+        let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
+
+        let venue_order_id = response
+            .get("orderId")
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
+            "SELL" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+        let executed_price = parse_str_field(&response, "avgPrice").unwrap_or(Decimal::ZERO);
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(symbol, &venue_order_id, executed_price)
+            .await
+            .ok();
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
+        let orig_quantity = parse_str_field(&response, "origQty")
+            .ok_or("Binance Futures get_order_by_client_id: missing origQty")?;
+        Ok(OrderResponse {
+            id: venue_order_id,
+            symbol: symbol.to_string(),
+            side,
+            quantity: orig_quantity,
+            filled_quantity,
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
+            status: crate::brokers::binance_spot::binance_order_status(
+                &response,
+                filled_quantity,
+                orig_quantity,
+            ),
             created_at: chrono::Utc::now(),
         })
     }

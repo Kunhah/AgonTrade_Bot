@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use chrono::{DateTime, Datelike, Duration, Utc};
 use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -43,12 +43,90 @@ pub struct RiskLimits {
     /// matrix. Prices in concentration that per-symbol notional caps miss.
     /// `None` disables it. See `risk::correlation`.
     pub max_correlation_adjusted_notional: Option<Decimal>,
+
+    // ── Portfolio-level percentage limits ("Risk Management Layer" §1) ──
+    /// Max total open-position exposure as a fraction (0..1) of portfolio value
+    /// (cash + open exposure). `0.80` keeps ≥20% in cash. `None` disables.
+    pub max_total_exposure_pct: Option<Decimal>,
+    /// Max single-symbol exposure as a fraction (0..1) of portfolio value.
+    /// `0.15` = 15%. `None` disables.
+    pub max_single_position_pct: Option<Decimal>,
+    /// Max number of concurrently open positions (distinct symbols on the
+    /// broker). A new-symbol entry is denied once this many are already open.
+    /// `None` disables.
+    pub max_concurrent_positions: Option<i32>,
+    /// Max FILLED entries per UTC day (a trade *count* cap, distinct from the
+    /// notional-based `max_daily_notional`). `None` disables.
+    pub max_daily_trades: Option<i32>,
+    /// Max portfolio leverage as a decimal multiple (`exposure / equity`).
+    /// `1.25` allows 1.25×. Distinct from the per-order integer `max_leverage`.
+    /// `None` disables.
+    pub max_portfolio_leverage: Option<Decimal>,
+
+    // ── Position-level rules ("Risk Management Layer" §3) ──
+    /// When true, entries are refused unless the bot carries a positive
+    /// stop-loss. `None`/`false` leaves stops optional.
+    pub require_stop_loss: Option<bool>,
+    /// Reject any entry whose notional is below this many USD (venue dust /
+    /// sub-scale guard). `None` disables.
+    pub min_position_usd: Option<Decimal>,
+    /// Overnight gap assumption: when gap sizing is engaged, an entry is sized
+    /// as if its stop gaps through by this multiple (shrinks size). `3.0` =
+    /// assume 3× stop gap. `None` disables gap-aware sizing.
+    pub gap_risk_multiplier: Option<Decimal>,
+
+    // ── Tiered equity-drawdown circuit breakers ("Risk Management Layer" §2) ──
+    // All are fractions (0..1) of the relevant equity reference. They fire on
+    // mark-to-market account equity, INDEPENDENT of any strategy signal.
+    /// Daily equity DD that reduces new-order size (soft tier). `0.02` = 2%.
+    pub daily_dd_reduce_pct: Option<Decimal>,
+    /// Daily equity DD that halts new entries for the rest of the day. `0.03`.
+    pub daily_dd_halt_pct: Option<Decimal>,
+    /// Weekly equity DD that reduces new-order size for the rest of the week.
+    pub weekly_dd_reduce_pct: Option<Decimal>,
+    /// Weekly equity DD that halts new entries for the rest of the week.
+    pub weekly_dd_halt_pct: Option<Decimal>,
+    /// Peak (all-time high-water) equity DD that HARD-halts trading until an
+    /// explicit manual reset. `0.10` = 10%.
+    pub peak_dd_halt_pct: Option<Decimal>,
+    /// Size multiplier applied while a "reduce" tier is active. `0.5` = half.
+    pub dd_reduce_size_mult: Option<Decimal>,
+    /// Action taken when a halt tier trips: `"halt_only"` (default — deny new
+    /// entries + alert) or `"auto_liquidate"` (also flatten the bot's position).
+    pub breaker_action: Option<String>,
+    /// Hard-halt latch set by the peak-DD breaker. Requires an explicit manual
+    /// reset (distinct from `kill_switch`, which normal ops may clear/re-arm).
+    pub hard_halted: Option<bool>,
+    /// Max tolerated slippage in basis points. When set, market orders are sent
+    /// as LIMIT-IOC at `quote × (1 ± bps/10000)` so a thin book can't fill them
+    /// arbitrarily far from the price the risk checks were computed against; the
+    /// unfilled remainder simply doesn't execute. `None` = unbounded (plain
+    /// MARKET). Operator floor: env `EQ_MAX_SLIPPAGE_BPS`.
+    pub max_slippage_bps: Option<Decimal>,
 }
+
+/// Canonical breaker-action strings for [`RiskLimits::breaker_action`].
+pub const BREAKER_ACTION_HALT_ONLY: &str = "halt_only";
+pub const BREAKER_ACTION_AUTO_LIQUIDATE: &str = "auto_liquidate";
 
 #[derive(Debug, Clone)]
 pub enum RiskDecision {
     Allow,
     Deny { reason: String },
+}
+
+/// Live drawdown-breaker state for a scope, read cheaply from
+/// `risk_equity_state` by the pre-trade gate and the sizing path. Distinct from
+/// the *thresholds* in `RiskLimits`: this is the currently-active window a
+/// past equity evaluation left behind.
+#[derive(Debug, Clone, Default)]
+pub struct BreakerRuntime {
+    /// A halt window is active (rest-of-day or rest-of-week) — deny new entries.
+    pub halted: bool,
+    /// A reduce window is active — shrink new orders by the reduce multiplier.
+    pub reduce_active: bool,
+    /// The reason recorded when the window was last set.
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -67,6 +145,61 @@ struct RiskLimitRow {
     pub max_consecutive_losses: Option<i32>,
     pub max_daily_drawdown_pct: Option<Decimal>,
     pub max_correlation_adjusted_notional: Option<Decimal>,
+    pub max_total_exposure_pct: Option<Decimal>,
+    pub max_single_position_pct: Option<Decimal>,
+    pub max_concurrent_positions: Option<i32>,
+    pub max_daily_trades: Option<i32>,
+    pub max_portfolio_leverage: Option<Decimal>,
+    pub require_stop_loss: Option<bool>,
+    pub min_position_usd: Option<Decimal>,
+    pub gap_risk_multiplier: Option<Decimal>,
+    pub daily_dd_reduce_pct: Option<Decimal>,
+    pub daily_dd_halt_pct: Option<Decimal>,
+    pub weekly_dd_reduce_pct: Option<Decimal>,
+    pub weekly_dd_halt_pct: Option<Decimal>,
+    pub peak_dd_halt_pct: Option<Decimal>,
+    pub dd_reduce_size_mult: Option<Decimal>,
+    pub breaker_action: Option<String>,
+    pub hard_halted: Option<bool>,
+    pub max_slippage_bps: Option<Decimal>,
+}
+
+impl From<RiskLimitRow> for RiskLimits {
+    fn from(r: RiskLimitRow) -> Self {
+        RiskLimits {
+            max_position_size: r.max_position_size,
+            max_daily_loss: r.max_daily_loss,
+            max_notional_per_order: r.max_notional_per_order,
+            max_daily_notional: r.max_daily_notional,
+            max_open_orders: r.max_open_orders,
+            max_leverage: r.max_leverage,
+            allowed_margin_types: r.allowed_margin_types,
+            kill_switch: r.kill_switch,
+            is_paused: r.is_paused,
+            max_aggregate_notional: r.max_aggregate_notional,
+            max_symbol_notional: r.max_symbol_notional,
+            max_consecutive_losses: r.max_consecutive_losses,
+            max_daily_drawdown_pct: r.max_daily_drawdown_pct,
+            max_correlation_adjusted_notional: r.max_correlation_adjusted_notional,
+            max_total_exposure_pct: r.max_total_exposure_pct,
+            max_single_position_pct: r.max_single_position_pct,
+            max_concurrent_positions: r.max_concurrent_positions,
+            max_daily_trades: r.max_daily_trades,
+            max_portfolio_leverage: r.max_portfolio_leverage,
+            require_stop_loss: r.require_stop_loss,
+            min_position_usd: r.min_position_usd,
+            gap_risk_multiplier: r.gap_risk_multiplier,
+            daily_dd_reduce_pct: r.daily_dd_reduce_pct,
+            daily_dd_halt_pct: r.daily_dd_halt_pct,
+            weekly_dd_reduce_pct: r.weekly_dd_reduce_pct,
+            weekly_dd_halt_pct: r.weekly_dd_halt_pct,
+            peak_dd_halt_pct: r.peak_dd_halt_pct,
+            dd_reduce_size_mult: r.dd_reduce_size_mult,
+            breaker_action: r.breaker_action,
+            hard_halted: r.hard_halted,
+            max_slippage_bps: r.max_slippage_bps,
+        }
+    }
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -92,7 +225,9 @@ impl RiskService {
         let database_url = std::env::var("POSTGRES_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
-        let pg_pool = crate::database::create_pool_disabled(&database_url)
+        // Shared, memoized pool — built once per URL, reused across every
+        // per-order RiskService (was a fresh single-connection pool per call).
+        let pg_pool = crate::database::shared_pool(&database_url)
             .expect("Failed to initialize Postgres pool for RiskService");
         Self { cassandra, pg_pool }
     }
@@ -175,6 +310,60 @@ impl RiskService {
             });
         }
 
+        // Hard halt (peak-drawdown breaker): a latched stop that only an explicit
+        // manual reset can clear. Checked before every other cap.
+        if effective.hard_halted.unwrap_or(false) {
+            return Ok(RiskDecision::Deny {
+                reason: "Trading is HARD-HALTED by the peak-drawdown circuit breaker — manual reset required".to_string(),
+            });
+        }
+
+        // Active equity-drawdown halt window (rest-of-day / rest-of-week). The
+        // breaker state is written by `update_equity_and_evaluate` (order path
+        // or the risk-monitor worker); here we just honor an open window at the
+        // bot scope and, failing that, the account scope.
+        let breaker_scopes: &[(&str, Uuid)] = match bot_id {
+            Some(bid) => &[("bot", bid)],
+            None => &[],
+        };
+        for (stype, sid) in breaker_scopes.iter().copied() {
+            let rt = self.read_breaker_runtime(user_id, "user", stype, sid).await;
+            if rt.halted {
+                return Ok(RiskDecision::Deny {
+                    reason: rt
+                        .reason
+                        .unwrap_or_else(|| "Drawdown circuit breaker halted trading".to_string()),
+                });
+            }
+        }
+        {
+            let rt = self.read_breaker_runtime(user_id, "user", "user", user_id).await;
+            if rt.halted {
+                return Ok(RiskDecision::Deny {
+                    reason: rt
+                        .reason
+                        .unwrap_or_else(|| "Account drawdown circuit breaker halted trading".to_string()),
+                });
+            }
+        }
+
+        // Max daily trades (a FILLED-entry *count* cap). Enforced at the
+        // tightest scope that sets it: bot first, then account.
+        if let Some(max_trades) = effective.max_daily_trades {
+            if max_trades > 0 {
+                let (stype, sid) = match bot_id {
+                    Some(bid) => ("bot", bid),
+                    None => ("user", user_id),
+                };
+                let count = self.current_daily_trades(user_id, stype, sid).await.unwrap_or(0);
+                if count >= max_trades {
+                    return Ok(RiskDecision::Deny {
+                        reason: format!("Daily-trade cap reached: {} trades today (limit {})", count, max_trades),
+                    });
+                }
+            }
+        }
+
         if let Some(max_leverage) = effective.max_leverage {
             if let Some(requested) = leverage {
                 if requested > max_leverage {
@@ -246,7 +435,19 @@ impl RiskService {
         if let Some(max_streak) = effective.max_consecutive_losses {
             if max_streak > 0 {
                 if let Some(bid) = bot_id {
-                    let streak = self.recent_loss_streak(bid).await.unwrap_or(0);
+                    // A DB error here previously read as "0 losses in a row",
+                    // silently disabling the consecutive-loss breaker during the
+                    // outage. Still fail-open (a transient blip must not halt all
+                    // trading), but log LOUDLY so a persistent failure is visible
+                    // rather than a silently-defanged safety control.
+                    let streak = match self.recent_loss_streak(bid).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::error!(%bid, error = %err,
+                                "consecutive-loss breaker: could not read loss streak — breaker NOT enforced this order (failing open)");
+                            0
+                        }
+                    };
                     if streak >= max_streak {
                         self.set_kill_switch(user_id, "bot", bid).await.ok();
                         return Ok(RiskDecision::Deny {
@@ -532,8 +733,8 @@ impl RiskService {
 
         sqlx::query(
             r#"
-            INSERT INTO risk_daily_metrics (user_id, date, scope_type, scope_id, realized_pnl, notional_traded, peak_realized_pnl, updated_at)
-            VALUES ($1, $2, $3, $4, $5, $6, $5, NOW())
+            INSERT INTO risk_daily_metrics (user_id, date, scope_type, scope_id, realized_pnl, notional_traded, peak_realized_pnl, trades_count, updated_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $5, 1, NOW())
             ON CONFLICT (user_id, date, scope_type, scope_id)
             DO UPDATE SET
                 realized_pnl = risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl,
@@ -542,6 +743,7 @@ impl RiskService {
                     COALESCE(risk_daily_metrics.peak_realized_pnl, risk_daily_metrics.realized_pnl),
                     risk_daily_metrics.realized_pnl + EXCLUDED.realized_pnl
                 ),
+                trades_count = risk_daily_metrics.trades_count + 1,
                 updated_at = NOW()
             "#,
         )
@@ -670,8 +872,14 @@ impl RiskService {
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                 kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
-                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
+                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional,
+                max_total_exposure_pct, max_single_position_pct, max_concurrent_positions,
+                max_daily_trades, max_portfolio_leverage, require_stop_loss, min_position_usd,
+                gap_risk_multiplier, daily_dd_reduce_pct, daily_dd_halt_pct, weekly_dd_reduce_pct,
+                weekly_dd_halt_pct, peak_dd_halt_pct, dd_reduce_size_mult, breaker_action,
+                hard_halted, max_slippage_bps, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                      $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, NOW())
             ON CONFLICT (user_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -688,6 +896,23 @@ impl RiskService {
                 max_consecutive_losses = EXCLUDED.max_consecutive_losses,
                 max_daily_drawdown_pct = EXCLUDED.max_daily_drawdown_pct,
                 max_correlation_adjusted_notional = EXCLUDED.max_correlation_adjusted_notional,
+                max_total_exposure_pct = EXCLUDED.max_total_exposure_pct,
+                max_single_position_pct = EXCLUDED.max_single_position_pct,
+                max_concurrent_positions = EXCLUDED.max_concurrent_positions,
+                max_daily_trades = EXCLUDED.max_daily_trades,
+                max_portfolio_leverage = EXCLUDED.max_portfolio_leverage,
+                require_stop_loss = EXCLUDED.require_stop_loss,
+                min_position_usd = EXCLUDED.min_position_usd,
+                gap_risk_multiplier = EXCLUDED.gap_risk_multiplier,
+                daily_dd_reduce_pct = EXCLUDED.daily_dd_reduce_pct,
+                daily_dd_halt_pct = EXCLUDED.daily_dd_halt_pct,
+                weekly_dd_reduce_pct = EXCLUDED.weekly_dd_reduce_pct,
+                weekly_dd_halt_pct = EXCLUDED.weekly_dd_halt_pct,
+                peak_dd_halt_pct = EXCLUDED.peak_dd_halt_pct,
+                dd_reduce_size_mult = EXCLUDED.dd_reduce_size_mult,
+                breaker_action = EXCLUDED.breaker_action,
+                hard_halted = EXCLUDED.hard_halted,
+                max_slippage_bps = EXCLUDED.max_slippage_bps,
                 updated_at = NOW()
             "#,
         )
@@ -708,6 +933,23 @@ impl RiskService {
         .bind(limits.max_consecutive_losses)
         .bind(limits.max_daily_drawdown_pct)
         .bind(limits.max_correlation_adjusted_notional)
+        .bind(limits.max_total_exposure_pct)
+        .bind(limits.max_single_position_pct)
+        .bind(limits.max_concurrent_positions)
+        .bind(limits.max_daily_trades)
+        .bind(limits.max_portfolio_leverage)
+        .bind(limits.require_stop_loss)
+        .bind(limits.min_position_usd)
+        .bind(limits.gap_risk_multiplier)
+        .bind(limits.daily_dd_reduce_pct)
+        .bind(limits.daily_dd_halt_pct)
+        .bind(limits.weekly_dd_reduce_pct)
+        .bind(limits.weekly_dd_halt_pct)
+        .bind(limits.peak_dd_halt_pct)
+        .bind(limits.dd_reduce_size_mult)
+        .bind(limits.breaker_action)
+        .bind(limits.hard_halted)
+        .bind(limits.max_slippage_bps)
         .execute(&self.pg_pool)
         .await?;
 
@@ -728,8 +970,14 @@ impl RiskService {
                 max_position_size, max_daily_loss, max_notional_per_order,
                 max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                 kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
-                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW())
+                max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional,
+                max_total_exposure_pct, max_single_position_pct, max_concurrent_positions,
+                max_daily_trades, max_portfolio_leverage, require_stop_loss, min_position_usd,
+                gap_risk_multiplier, daily_dd_reduce_pct, daily_dd_halt_pct, weekly_dd_reduce_pct,
+                weekly_dd_halt_pct, peak_dd_halt_pct, dd_reduce_size_mult, breaker_action,
+                hard_halted, max_slippage_bps, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                      $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, NOW())
             ON CONFLICT (org_id, scope_type, scope_id)
             DO UPDATE SET
                 max_position_size = EXCLUDED.max_position_size,
@@ -746,6 +994,23 @@ impl RiskService {
                 max_consecutive_losses = EXCLUDED.max_consecutive_losses,
                 max_daily_drawdown_pct = EXCLUDED.max_daily_drawdown_pct,
                 max_correlation_adjusted_notional = EXCLUDED.max_correlation_adjusted_notional,
+                max_total_exposure_pct = EXCLUDED.max_total_exposure_pct,
+                max_single_position_pct = EXCLUDED.max_single_position_pct,
+                max_concurrent_positions = EXCLUDED.max_concurrent_positions,
+                max_daily_trades = EXCLUDED.max_daily_trades,
+                max_portfolio_leverage = EXCLUDED.max_portfolio_leverage,
+                require_stop_loss = EXCLUDED.require_stop_loss,
+                min_position_usd = EXCLUDED.min_position_usd,
+                gap_risk_multiplier = EXCLUDED.gap_risk_multiplier,
+                daily_dd_reduce_pct = EXCLUDED.daily_dd_reduce_pct,
+                daily_dd_halt_pct = EXCLUDED.daily_dd_halt_pct,
+                weekly_dd_reduce_pct = EXCLUDED.weekly_dd_reduce_pct,
+                weekly_dd_halt_pct = EXCLUDED.weekly_dd_halt_pct,
+                peak_dd_halt_pct = EXCLUDED.peak_dd_halt_pct,
+                dd_reduce_size_mult = EXCLUDED.dd_reduce_size_mult,
+                breaker_action = EXCLUDED.breaker_action,
+                hard_halted = EXCLUDED.hard_halted,
+                max_slippage_bps = EXCLUDED.max_slippage_bps,
                 updated_at = NOW()
             "#,
         )
@@ -766,6 +1031,23 @@ impl RiskService {
         .bind(limits.max_consecutive_losses)
         .bind(limits.max_daily_drawdown_pct)
         .bind(limits.max_correlation_adjusted_notional)
+        .bind(limits.max_total_exposure_pct)
+        .bind(limits.max_single_position_pct)
+        .bind(limits.max_concurrent_positions)
+        .bind(limits.max_daily_trades)
+        .bind(limits.max_portfolio_leverage)
+        .bind(limits.require_stop_loss)
+        .bind(limits.min_position_usd)
+        .bind(limits.gap_risk_multiplier)
+        .bind(limits.daily_dd_reduce_pct)
+        .bind(limits.daily_dd_halt_pct)
+        .bind(limits.weekly_dd_reduce_pct)
+        .bind(limits.weekly_dd_halt_pct)
+        .bind(limits.peak_dd_halt_pct)
+        .bind(limits.dd_reduce_size_mult)
+        .bind(limits.breaker_action)
+        .bind(limits.hard_halted)
+        .bind(limits.max_slippage_bps)
         .execute(&self.pg_pool)
         .await?;
 
@@ -854,7 +1136,12 @@ impl RiskService {
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                    kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
-                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional
+                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional,
+                   max_total_exposure_pct, max_single_position_pct, max_concurrent_positions,
+                   max_daily_trades, max_portfolio_leverage, require_stop_loss, min_position_usd,
+                   gap_risk_multiplier, daily_dd_reduce_pct, daily_dd_halt_pct, weekly_dd_reduce_pct,
+                   weekly_dd_halt_pct, peak_dd_halt_pct, dd_reduce_size_mult, breaker_action, hard_halted,
+                   max_slippage_bps
             FROM risk_limits
             WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -865,24 +1152,7 @@ impl RiskService {
         .fetch_optional(&self.pg_pool)
         .await?;
 
-        Ok(row
-            .map(|r| RiskLimits {
-                max_position_size: r.max_position_size,
-                max_daily_loss: r.max_daily_loss,
-                max_notional_per_order: r.max_notional_per_order,
-                max_daily_notional: r.max_daily_notional,
-                max_open_orders: r.max_open_orders,
-                max_leverage: r.max_leverage,
-                allowed_margin_types: r.allowed_margin_types,
-                kill_switch: r.kill_switch,
-                is_paused: r.is_paused,
-                max_aggregate_notional: r.max_aggregate_notional,
-                max_symbol_notional: r.max_symbol_notional,
-                max_consecutive_losses: r.max_consecutive_losses,
-                max_daily_drawdown_pct: r.max_daily_drawdown_pct,
-                max_correlation_adjusted_notional: r.max_correlation_adjusted_notional,
-            })
-            .unwrap_or_default())
+        Ok(row.map(RiskLimits::from).unwrap_or_default())
     }
 
     async fn load_org_limits(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
@@ -891,7 +1161,12 @@ impl RiskService {
             SELECT max_position_size, max_daily_loss, max_notional_per_order,
                    max_daily_notional, max_open_orders, max_leverage, allowed_margin_types,
                    kill_switch, is_paused, max_aggregate_notional, max_symbol_notional,
-                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional
+                   max_consecutive_losses, max_daily_drawdown_pct, max_correlation_adjusted_notional,
+                   max_total_exposure_pct, max_single_position_pct, max_concurrent_positions,
+                   max_daily_trades, max_portfolio_leverage, require_stop_loss, min_position_usd,
+                   gap_risk_multiplier, daily_dd_reduce_pct, daily_dd_halt_pct, weekly_dd_reduce_pct,
+                   weekly_dd_halt_pct, peak_dd_halt_pct, dd_reduce_size_mult, breaker_action, hard_halted,
+                   max_slippage_bps
             FROM org_risk_limits
             WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3
             "#,
@@ -902,24 +1177,7 @@ impl RiskService {
         .fetch_optional(&self.pg_pool)
         .await?;
 
-        Ok(row
-            .map(|r| RiskLimits {
-                max_position_size: r.max_position_size,
-                max_daily_loss: r.max_daily_loss,
-                max_notional_per_order: r.max_notional_per_order,
-                max_daily_notional: r.max_daily_notional,
-                max_open_orders: r.max_open_orders,
-                max_leverage: r.max_leverage,
-                allowed_margin_types: r.allowed_margin_types,
-                kill_switch: r.kill_switch,
-                is_paused: r.is_paused,
-                max_aggregate_notional: r.max_aggregate_notional,
-                max_symbol_notional: r.max_symbol_notional,
-                max_consecutive_losses: r.max_consecutive_losses,
-                max_daily_drawdown_pct: r.max_daily_drawdown_pct,
-                max_correlation_adjusted_notional: r.max_correlation_adjusted_notional,
-            })
-            .unwrap_or_default())
+        Ok(row.map(RiskLimits::from).unwrap_or_default())
     }
 
     /// Number of consecutive most-recent FILLED SELL closes with realized PnL
@@ -1142,27 +1400,53 @@ impl RiskService {
     }
 
     async fn set_kill_switch(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
-        sqlx::query(
-            "UPDATE risk_limits SET kill_switch = true, updated_at = NOW() WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3",
+        // UPSERT, not UPDATE: a limit can be breached at a scope that has no
+        // explicit row (the effective limit was INHERITED from a broader
+        // scope). A plain UPDATE matches 0 rows there and the trip is silently
+        // lost — the exact case a kill-switch exists for. ON CONFLICT on the
+        // (user_id, scope_type, scope_id) PK writes the flag whether or not a
+        // row already existed.
+        let result = sqlx::query(
+            "INSERT INTO risk_limits (user_id, scope_type, scope_id, kill_switch, updated_at) \
+             VALUES ($1, $2, $3, true, NOW()) \
+             ON CONFLICT (user_id, scope_type, scope_id) \
+             DO UPDATE SET kill_switch = true, updated_at = NOW()",
         )
         .bind(user_id)
         .bind(scope_type)
         .bind(scope_id)
         .execute(&self.pg_pool)
-        .await?;
+        .await;
+        // Callers trip the switch with `.ok()`; a swallowed persistence failure
+        // means a breaker fired but trading was NOT actually halted. Log loudly
+        // here so it can never vanish silently.
+        if let Err(err) = &result {
+            tracing::error!(%user_id, scope_type, %scope_id, error = %err,
+                "set_kill_switch: FAILED to persist kill switch — breaker tripped but halt NOT saved");
+        }
+        result?;
 
         Ok(())
     }
 
     async fn set_org_kill_switch(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
-        sqlx::query(
-            "UPDATE org_risk_limits SET kill_switch = true, updated_at = NOW() WHERE org_id = $1 AND scope_type = $2 AND scope_id = $3",
+        // See `set_kill_switch`: UPSERT so an inherited-scope trip can't no-op.
+        let result = sqlx::query(
+            "INSERT INTO org_risk_limits (org_id, scope_type, scope_id, kill_switch, updated_at) \
+             VALUES ($1, $2, $3, true, NOW()) \
+             ON CONFLICT (org_id, scope_type, scope_id) \
+             DO UPDATE SET kill_switch = true, updated_at = NOW()",
         )
         .bind(org_id)
         .bind(scope_type)
         .bind(scope_id)
         .execute(&self.pg_pool)
-        .await?;
+        .await;
+        if let Err(err) = &result {
+            tracing::error!(%org_id, scope_type, %scope_id, error = %err,
+                "set_org_kill_switch: FAILED to persist kill switch — breaker tripped but halt NOT saved");
+        }
+        result?;
 
         Ok(())
     }
@@ -1177,6 +1461,257 @@ impl RiskService {
         .await?;
 
         Ok(count as i32)
+    }
+
+    /// Today's FILLED trade count for a scope (drives `max_daily_trades`).
+    async fn current_daily_trades(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<i32> {
+        let date = Utc::now().date_naive();
+        let count = sqlx::query_scalar::<_, Option<i32>>(
+            "SELECT trades_count FROM risk_daily_metrics WHERE user_id = $1 AND date = $2 AND scope_type = $3 AND scope_id = $4",
+        )
+        .bind(user_id)
+        .bind(date)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+        Ok(count.flatten().unwrap_or(0))
+    }
+
+    // ── Equity-drawdown breaker state (`risk_equity_state`) ─────────────────
+    //
+    // `owner_kind` is "user" or "org"; the (owner_id, owner_kind, scope_type,
+    // scope_id) tuple mirrors `risk_limits` scoping so a bot, an account, or an
+    // org can each carry an independent equity curve.
+
+    /// Read the currently-active breaker window for a scope. Fast (one indexed
+    /// row) and safe to call on the hot path. Best-effort: a read error yields
+    /// the default (not halted) so a store hiccup never blocks trading.
+    pub async fn read_breaker_runtime(
+        &self,
+        owner_id: Uuid,
+        owner_kind: &str,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> BreakerRuntime {
+        #[derive(FromRow)]
+        struct Row {
+            reduce_until: Option<DateTime<Utc>>,
+            halt_until: Option<DateTime<Utc>>,
+            last_reason: Option<String>,
+        }
+        let row = sqlx::query_as::<_, Row>(
+            "SELECT reduce_until, halt_until, last_reason FROM risk_equity_state \
+             WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
+        )
+        .bind(owner_id)
+        .bind(owner_kind)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await
+        .ok()
+        .flatten();
+        match row {
+            Some(r) => {
+                let now = Utc::now();
+                BreakerRuntime {
+                    halted: r.halt_until.map(|t| t > now).unwrap_or(false),
+                    reduce_active: r.reduce_until.map(|t| t > now).unwrap_or(false),
+                    reason: r.last_reason,
+                }
+            }
+            None => BreakerRuntime::default(),
+        }
+    }
+
+    /// Feed a mark-to-market equity observation for a scope: roll the day/week
+    /// anchors and all-time peak forward, evaluate the tiered breakers, persist
+    /// the resulting reduce/halt windows, and hard-halt the scope on a peak
+    /// breach. Returns the evaluated outcome so callers can act (log / deny /
+    /// auto-liquidate) immediately.
+    pub async fn update_equity_and_evaluate(
+        &self,
+        owner_id: Uuid,
+        owner_kind: &str,
+        scope_type: &str,
+        scope_id: Uuid,
+        current_equity: Decimal,
+        thresholds: &crate::risk::circuit_breaker::BreakerThresholds,
+    ) -> Result<crate::risk::circuit_breaker::BreakerOutcome> {
+        use crate::risk::circuit_breaker::{evaluate, BreakerLevel, EquitySnapshot};
+
+        let now = Utc::now();
+        let today = now.date_naive();
+        // ISO week anchor: the Monday of the current week.
+        let week_start_date = today - Duration::days(today.weekday().num_days_from_monday() as i64);
+
+        #[derive(FromRow)]
+        struct StateRow {
+            peak_equity: Option<Decimal>,
+            day_date: Option<chrono::NaiveDate>,
+            day_start_equity: Option<Decimal>,
+            week_start: Option<chrono::NaiveDate>,
+            week_start_equity: Option<Decimal>,
+        }
+        let existing = sqlx::query_as::<_, StateRow>(
+            "SELECT peak_equity, day_date, day_start_equity, week_start, week_start_equity \
+             FROM risk_equity_state WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
+        )
+        .bind(owner_id)
+        .bind(owner_kind)
+        .bind(scope_type)
+        .bind(scope_id)
+        .fetch_optional(&self.pg_pool)
+        .await?;
+
+        // Roll anchors forward. A new day/week (or a first-ever observation)
+        // re-anchors to the current equity; the peak is a monotone high-water.
+        let (peak, day_start, week_start_equity) = match existing {
+            Some(s) => {
+                let peak = s.peak_equity.map(|p| p.max(current_equity)).unwrap_or(current_equity);
+                let day_start = match (s.day_date, s.day_start_equity) {
+                    (Some(d), Some(v)) if d == today => v,
+                    _ => current_equity,
+                };
+                let week_start_equity = match (s.week_start, s.week_start_equity) {
+                    (Some(w), Some(v)) if w == week_start_date => v,
+                    _ => current_equity,
+                };
+                (peak, day_start, week_start_equity)
+            }
+            None => (current_equity, current_equity, current_equity),
+        };
+
+        let snapshot = EquitySnapshot {
+            current: current_equity,
+            day_start,
+            week_start: week_start_equity,
+            peak,
+        };
+        let outcome = evaluate(&snapshot, thresholds);
+
+        // Translate the tier into concrete windows.
+        let end_of_day: DateTime<Utc> =
+            (today + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let end_of_week: DateTime<Utc> =
+            (week_start_date + Duration::days(7)).and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let (reduce_until, halt_until) = match outcome.level {
+            BreakerLevel::None => (None, None),
+            BreakerLevel::Reduce => (Some(end_of_day), None),
+            BreakerLevel::HaltRestOfDay => (None, Some(end_of_day)),
+            BreakerLevel::HaltRestOfWeek => (None, Some(end_of_week)),
+            // Hard halt: a far-future window plus the latched `hard_halted` flag.
+            BreakerLevel::HardHalt => (None, Some(now + Duration::days(3650))),
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO risk_equity_state (
+                owner_id, owner_kind, scope_type, scope_id,
+                current_equity, peak_equity, day_date, day_start_equity,
+                week_start, week_start_equity, reduce_until, halt_until, last_reason, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+            ON CONFLICT (owner_id, owner_kind, scope_type, scope_id)
+            DO UPDATE SET
+                current_equity = EXCLUDED.current_equity,
+                peak_equity = EXCLUDED.peak_equity,
+                day_date = EXCLUDED.day_date,
+                day_start_equity = EXCLUDED.day_start_equity,
+                week_start = EXCLUDED.week_start,
+                week_start_equity = EXCLUDED.week_start_equity,
+                reduce_until = EXCLUDED.reduce_until,
+                halt_until = EXCLUDED.halt_until,
+                last_reason = EXCLUDED.last_reason,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(owner_id)
+        .bind(owner_kind)
+        .bind(scope_type)
+        .bind(scope_id)
+        .bind(current_equity)
+        .bind(peak)
+        .bind(today)
+        .bind(day_start)
+        .bind(week_start_date)
+        .bind(week_start_equity)
+        .bind(reduce_until)
+        .bind(halt_until)
+        .bind(outcome.reason.clone())
+        .execute(&self.pg_pool)
+        .await?;
+
+        if outcome.level == BreakerLevel::HardHalt {
+            self.set_hard_halt(owner_id, owner_kind, scope_type, scope_id).await.ok();
+        }
+
+        Ok(outcome)
+    }
+
+    /// Latch the hard-halt flag on the scope's limits row (UPSERT, like
+    /// `set_kill_switch`, so an inherited-scope trip can't no-op).
+    async fn set_hard_halt(&self, owner_id: Uuid, owner_kind: &str, scope_type: &str, scope_id: Uuid) -> Result<()> {
+        let (table, id_col) = if owner_kind == "org" {
+            ("org_risk_limits", "org_id")
+        } else {
+            ("risk_limits", "user_id")
+        };
+        let sql = format!(
+            "INSERT INTO {table} ({id_col}, scope_type, scope_id, hard_halted, updated_at) \
+             VALUES ($1, $2, $3, true, NOW()) \
+             ON CONFLICT ({id_col}, scope_type, scope_id) \
+             DO UPDATE SET hard_halted = true, updated_at = NOW()"
+        );
+        let result = sqlx::query(&sql)
+            .bind(owner_id)
+            .bind(scope_type)
+            .bind(scope_id)
+            .execute(&self.pg_pool)
+            .await;
+        if let Err(err) = &result {
+            tracing::error!(%owner_id, owner_kind, scope_type, %scope_id, error = %err,
+                "set_hard_halt: FAILED to persist hard halt — peak-DD breaker tripped but halt NOT saved");
+        }
+        result?;
+        Ok(())
+    }
+
+    /// Clear the hard-halt latch AND any active halt/reduce windows for a scope.
+    /// This is the explicit manual reset the peak-DD breaker requires.
+    pub async fn reset_hard_halt(
+        &self,
+        owner_id: Uuid,
+        owner_kind: &str,
+        scope_type: &str,
+        scope_id: Uuid,
+    ) -> Result<()> {
+        let (table, id_col) = if owner_kind == "org" {
+            ("org_risk_limits", "org_id")
+        } else {
+            ("risk_limits", "user_id")
+        };
+        let sql = format!(
+            "UPDATE {table} SET hard_halted = false, updated_at = NOW() \
+             WHERE {id_col} = $1 AND scope_type = $2 AND scope_id = $3"
+        );
+        sqlx::query(&sql)
+            .bind(owner_id)
+            .bind(scope_type)
+            .bind(scope_id)
+            .execute(&self.pg_pool)
+            .await?;
+        sqlx::query(
+            "UPDATE risk_equity_state SET halt_until = NULL, reduce_until = NULL, last_reason = NULL, updated_at = NOW() \
+             WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
+        )
+        .bind(owner_id)
+        .bind(owner_kind)
+        .bind(scope_type)
+        .bind(scope_id)
+        .execute(&self.pg_pool)
+        .await?;
+        Ok(())
     }
 }
 
@@ -1197,8 +1732,50 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
     let max_correlation_adjusted_notional =
         min_decimal(collect_decimals(limits, |l| l.max_correlation_adjusted_notional));
 
+    // Percentage caps, counts and the portfolio-leverage cap all tighten with
+    // `min` — the strictest scope wins, matching every other cap here.
+    let max_total_exposure_pct = min_decimal(collect_decimals(limits, |l| l.max_total_exposure_pct));
+    let max_single_position_pct = min_decimal(collect_decimals(limits, |l| l.max_single_position_pct));
+    let max_concurrent_positions = min_i32(collect_i32(limits, |l| l.max_concurrent_positions));
+    let max_daily_trades = min_i32(collect_i32(limits, |l| l.max_daily_trades));
+    let max_portfolio_leverage = min_decimal(collect_decimals(limits, |l| l.max_portfolio_leverage));
+
+    // Position-level: a stop is required if ANY scope demands it. The dust floor
+    // and the gap multiplier take the *most conservative* value (largest min
+    // size, largest assumed gap). The reduce-size multiplier tightens with min.
+    let require_stop_loss = limits.iter().any(|l| l.require_stop_loss.unwrap_or(false));
+    let min_position_usd = max_decimal(collect_decimals(limits, |l| l.min_position_usd));
+    let gap_risk_multiplier = max_decimal(collect_decimals(limits, |l| l.gap_risk_multiplier));
+
+    // Drawdown breaker thresholds trip earliest at the tightest (smallest)
+    // fraction, so `min` again.
+    let daily_dd_reduce_pct = min_decimal(collect_decimals(limits, |l| l.daily_dd_reduce_pct));
+    let daily_dd_halt_pct = min_decimal(collect_decimals(limits, |l| l.daily_dd_halt_pct));
+    let weekly_dd_reduce_pct = min_decimal(collect_decimals(limits, |l| l.weekly_dd_reduce_pct));
+    let weekly_dd_halt_pct = min_decimal(collect_decimals(limits, |l| l.weekly_dd_halt_pct));
+    let peak_dd_halt_pct = min_decimal(collect_decimals(limits, |l| l.peak_dd_halt_pct));
+    let dd_reduce_size_mult = min_decimal(collect_decimals(limits, |l| l.dd_reduce_size_mult));
+
+    // Action: `auto_liquidate` is the stronger response, so any scope choosing
+    // it wins over `halt_only`.
+    let breaker_action = if limits.iter().any(|l| {
+        l.breaker_action
+            .as_deref()
+            .map(|a| a.eq_ignore_ascii_case(BREAKER_ACTION_AUTO_LIQUIDATE))
+            .unwrap_or(false)
+    }) {
+        Some(BREAKER_ACTION_AUTO_LIQUIDATE.to_string())
+    } else if limits.iter().any(|l| l.breaker_action.is_some()) {
+        Some(BREAKER_ACTION_HALT_ONLY.to_string())
+    } else {
+        None
+    };
+
     let kill_switch = limits.iter().any(|l| l.kill_switch.unwrap_or(false));
     let is_paused = limits.iter().any(|l| l.is_paused.unwrap_or(false));
+    let hard_halted = limits.iter().any(|l| l.hard_halted.unwrap_or(false));
+    // Tightest slippage tolerance wins — the smallest configured bps.
+    let max_slippage_bps = min_decimal(collect_decimals(limits, |l| l.max_slippage_bps));
     let allowed_margin_types = intersect_lists(limits);
 
     RiskLimits {
@@ -1216,7 +1793,28 @@ fn merge_limits(limits: &[&RiskLimits]) -> RiskLimits {
         max_consecutive_losses,
         max_daily_drawdown_pct,
         max_correlation_adjusted_notional,
+        max_total_exposure_pct,
+        max_single_position_pct,
+        max_concurrent_positions,
+        max_daily_trades,
+        max_portfolio_leverage,
+        require_stop_loss: Some(require_stop_loss).filter(|v| *v),
+        min_position_usd,
+        gap_risk_multiplier,
+        daily_dd_reduce_pct,
+        daily_dd_halt_pct,
+        weekly_dd_reduce_pct,
+        weekly_dd_halt_pct,
+        peak_dd_halt_pct,
+        dd_reduce_size_mult,
+        breaker_action,
+        hard_halted: Some(hard_halted).filter(|v| *v),
+        max_slippage_bps,
     }
+}
+
+fn max_decimal(values: Vec<Decimal>) -> Option<Decimal> {
+    values.into_iter().max()
 }
 
 fn collect_decimals<F>(limits: &[&RiskLimits], getter: F) -> Vec<Decimal>
@@ -1377,6 +1975,81 @@ mod tests {
         assert!(merged.max_daily_notional.is_none());
         assert!(merged.kill_switch.is_none());
         assert!(merged.is_paused.is_none());
+    }
+
+    #[test]
+    fn merge_new_percentage_caps_take_minimum() {
+        let account = RiskLimits {
+            max_total_exposure_pct: Some(Decimal::new(80, 2)),   // 0.80
+            max_single_position_pct: Some(Decimal::new(15, 2)),  // 0.15
+            max_concurrent_positions: Some(5),
+            max_daily_trades: Some(20),
+            max_portfolio_leverage: Some(Decimal::new(125, 2)),  // 1.25
+            ..empty()
+        };
+        let bot = RiskLimits {
+            max_single_position_pct: Some(Decimal::new(10, 2)),  // tighter 0.10
+            max_concurrent_positions: Some(3),                   // tighter
+            ..empty()
+        };
+        let merged = merge_limits(&[&account, &bot]);
+        assert_eq!(merged.max_total_exposure_pct, Some(Decimal::new(80, 2)));
+        assert_eq!(merged.max_single_position_pct, Some(Decimal::new(10, 2)), "bot tightens single-name");
+        assert_eq!(merged.max_concurrent_positions, Some(3));
+        assert_eq!(merged.max_daily_trades, Some(20));
+        assert_eq!(merged.max_portfolio_leverage, Some(Decimal::new(125, 2)));
+    }
+
+    #[test]
+    fn merge_position_rules_take_most_conservative() {
+        let account = RiskLimits {
+            require_stop_loss: Some(false),
+            min_position_usd: Some(dec(100)),
+            gap_risk_multiplier: Some(dec(3)),
+            dd_reduce_size_mult: Some(Decimal::new(5, 1)), // 0.5
+            ..empty()
+        };
+        let bot = RiskLimits {
+            require_stop_loss: Some(true),                 // any-true wins
+            min_position_usd: Some(dec(250)),              // larger min wins
+            gap_risk_multiplier: Some(dec(2)),             // larger gap wins → 3
+            dd_reduce_size_mult: Some(Decimal::new(3, 1)), // 0.3 smaller wins
+            ..empty()
+        };
+        let merged = merge_limits(&[&account, &bot]);
+        assert_eq!(merged.require_stop_loss, Some(true));
+        assert_eq!(merged.min_position_usd, Some(dec(250)));
+        assert_eq!(merged.gap_risk_multiplier, Some(dec(3)));
+        assert_eq!(merged.dd_reduce_size_mult, Some(Decimal::new(3, 1)));
+    }
+
+    #[test]
+    fn merge_breaker_action_auto_liquidate_wins_and_hard_halt_is_or() {
+        let a = RiskLimits { breaker_action: Some("halt_only".into()), ..empty() };
+        let b = RiskLimits { breaker_action: Some("auto_liquidate".into()), hard_halted: Some(true), ..empty() };
+        let merged = merge_limits(&[&a, &b]);
+        assert_eq!(merged.breaker_action.as_deref(), Some("auto_liquidate"));
+        assert_eq!(merged.hard_halted, Some(true));
+
+        let none_set = merge_limits(&[&empty(), &empty()]);
+        assert_eq!(none_set.breaker_action, None);
+        assert_eq!(none_set.hard_halted, None);
+    }
+
+    #[test]
+    fn merge_dd_breaker_thresholds_take_tightest() {
+        let a = RiskLimits {
+            daily_dd_halt_pct: Some(Decimal::new(3, 2)),  // 0.03
+            peak_dd_halt_pct: Some(Decimal::new(10, 2)),  // 0.10
+            ..empty()
+        };
+        let b = RiskLimits {
+            daily_dd_halt_pct: Some(Decimal::new(2, 2)),  // tighter 0.02
+            ..empty()
+        };
+        let merged = merge_limits(&[&a, &b]);
+        assert_eq!(merged.daily_dd_halt_pct, Some(Decimal::new(2, 2)));
+        assert_eq!(merged.peak_dd_halt_pct, Some(Decimal::new(10, 2)));
     }
 
     #[test]

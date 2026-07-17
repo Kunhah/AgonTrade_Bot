@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::branding::{Branding, BrandingPatch, BrandingService, ValidationError};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{OrgRole, UserInfo, require_org_enterprise_tier, require_org_role};
 
 pub async fn get_public_branding(
     State(app_state): State<AppState>,
@@ -69,6 +69,12 @@ pub async fn update_org_branding(
     require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Admin)
         .await
         .map_err(|_| StatusCode::FORBIDDEN.into_response())?;
+    // White-label branding is an Enterprise contract feature; writes gate on
+    // the org's effective tier. Reads (org + public lookup) stay open so an
+    // existing theme keeps rendering for tenants after a downgrade.
+    require_org_enterprise_tier(&app_state.pg_pool, org_id)
+        .await
+        .map_err(|_| StatusCode::PAYMENT_REQUIRED.into_response())?;
 
     let service = BrandingService::new(app_state.pg_pool.clone());
     match service.update(org_id, patch).await {

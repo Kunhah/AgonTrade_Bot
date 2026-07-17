@@ -176,6 +176,78 @@ pub struct FundAccountingEntry {
     pub created_at: DateTime<Utc>,
 }
 
+/// Per-investor attribution row (see `investor_summaries`).
+#[derive(Debug, Clone, Serialize)]
+pub struct InvestorSummary {
+    pub managed_account_id: Uuid,
+    pub client_user_id: Uuid,
+    pub alias: Option<String>,
+    pub status: String,
+    pub periods: usize,
+    pub first_period_start: Option<DateTime<Utc>>,
+    pub last_period_end: Option<DateTime<Utc>>,
+    pub latest_equity_usd: rust_decimal::Decimal,
+    /// Deposits minus withdrawals over all recorded periods.
+    pub net_contributions_usd: rust_decimal::Decimal,
+    pub total_pnl_usd: rust_decimal::Decimal,
+    pub total_mgmt_fee_usd: rust_decimal::Decimal,
+    pub total_perf_fee_usd: rust_decimal::Decimal,
+    pub high_water_mark_usd: rust_decimal::Decimal,
+    /// Compounded time-weighted return over all periods, in percent.
+    pub cumulative_twr_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountStatement {
+    pub fund: Fund,
+    pub account: ManagedAccount,
+    pub entries: Vec<FundAccountingEntry>,
+    pub summary: InvestorSummary,
+}
+
+/// Fold an account's ledger into its attribution summary. Pure — unit-tested
+/// without a database.
+pub fn summarize_account(
+    account: &ManagedAccount,
+    entries: &[FundAccountingEntry],
+) -> InvestorSummary {
+    use rust_decimal::prelude::ToPrimitive;
+    let z = rust_decimal::Decimal::ZERO;
+    let mut cumulative = 1.0f64;
+    for e in entries {
+        let twr = crate::funds::accounting::time_weighted_return(
+            e.start_equity_usd,
+            e.end_equity_usd,
+            e.cash_in_usd,
+            e.cash_out_usd,
+        );
+        cumulative *= 1.0 + twr.to_f64().unwrap_or(0.0);
+    }
+    InvestorSummary {
+        managed_account_id: account.managed_account_id,
+        client_user_id: account.client_user_id,
+        alias: account.alias.clone(),
+        status: account.status.clone(),
+        periods: entries.len(),
+        first_period_start: entries.first().map(|e| e.period_start),
+        last_period_end: entries.last().map(|e| e.period_end),
+        latest_equity_usd: entries.last().map(|e| e.end_equity_usd).unwrap_or(z),
+        net_contributions_usd: entries
+            .iter()
+            .map(|e| e.cash_in_usd - e.cash_out_usd)
+            .sum(),
+        total_pnl_usd: entries.iter().map(|e| e.pnl_usd).sum(),
+        total_mgmt_fee_usd: entries.iter().map(|e| e.mgmt_fee_usd).sum(),
+        total_perf_fee_usd: entries.iter().map(|e| e.perf_fee_usd).sum(),
+        high_water_mark_usd: entries
+            .iter()
+            .map(|e| e.hwm_usd)
+            .max()
+            .unwrap_or(z),
+        cumulative_twr_pct: (cumulative - 1.0) * 100.0,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FundPerformance {
     pub fund_id: Uuid,
@@ -616,6 +688,66 @@ impl FundService {
             total_mgmt_fee_usd: mgmt.unwrap_or(z),
             total_perf_fee_usd: perf.unwrap_or(z),
             active_clients: clients,
+        })
+    }
+
+    /// Per-investor P&L attribution for the whole fund: one row per managed
+    /// account with latest equity, contributions, ledgered P&L, accrued fees
+    /// and cumulative time-weighted return (compounded over the account's
+    /// recorded periods — flows never count as performance).
+    pub async fn investor_summaries(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+    ) -> Result<Vec<InvestorSummary>, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+        let accounts: Vec<ManagedAccount> = sqlx::query_as(
+            "SELECT * FROM managed_accounts WHERE fund_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(fund_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| FundError::Invalid(e.to_string()))?;
+
+        let mut summaries = Vec::with_capacity(accounts.len());
+        for account in accounts {
+            let entries: Vec<FundAccountingEntry> = sqlx::query_as(
+                "SELECT * FROM fund_accounting WHERE managed_account_id = $1 ORDER BY period_start ASC",
+            )
+            .bind(account.managed_account_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| FundError::Invalid(e.to_string()))?;
+            summaries.push(summarize_account(&account, &entries));
+        }
+        Ok(summaries)
+    }
+
+    /// One investor's full statement: every ledgered period plus the summary.
+    pub async fn account_statement(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        managed_account_id: Uuid,
+    ) -> Result<AccountStatement, FundError> {
+        let fund = self.get_fund_owned(manager_user_id, fund_id).await?;
+        let account = self.get_account(managed_account_id).await?;
+        if account.fund_id != fund_id {
+            return Err(FundError::AccountNotFound);
+        }
+        let entries: Vec<FundAccountingEntry> = sqlx::query_as(
+            "SELECT * FROM fund_accounting WHERE managed_account_id = $1 ORDER BY period_start ASC",
+        )
+        .bind(managed_account_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| FundError::Invalid(e.to_string()))?;
+        let summary = summarize_account(&account, &entries);
+        Ok(AccountStatement {
+            fund,
+            account,
+            entries,
+            summary,
         })
     }
 

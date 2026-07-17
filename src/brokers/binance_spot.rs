@@ -55,6 +55,126 @@ fn binance_order_id(value: &Value, key: &str) -> Option<String> {
     }
 }
 
+/// Map Binance's `status` field (shared by spot and futures) to the broker
+/// trait's `OrderStatus`. This mapping is LOAD-BEARING for live trading:
+/// `settle_ioc_or_market_order` keeps polling until it sees a definitive
+/// status and, when it never does, CANCELS the order and records the trade as
+/// FAILED — so a broker that reports every order as `New` (the old hardcoded
+/// value) makes the engine cancel-and-drop orders that actually filled: money
+/// moved, ledger says nothing did, and the strategy re-fires from a state it
+/// isn't in.
+///
+/// A missing/unknown status falls back to executed-vs-original quantity
+/// (`filled >= orig` on a real order can only mean Filled), then to `New` —
+/// "keep polling" is the only safe reading of a status we can't interpret.
+pub(crate) fn binance_order_status(
+    response: &Value,
+    filled_quantity: Decimal,
+    orig_quantity: Decimal,
+) -> OrderStatus {
+    match response.get("status").and_then(Value::as_str) {
+        Some("NEW") | Some("PENDING_NEW") => OrderStatus::New,
+        Some("PARTIALLY_FILLED") => OrderStatus::PartiallyFilled,
+        Some("FILLED") => OrderStatus::Filled,
+        Some("CANCELED") | Some("PENDING_CANCEL") => OrderStatus::Canceled,
+        Some("REJECTED") => OrderStatus::Rejected,
+        // EXPIRED_IN_MATCH is futures' self-trade-prevention expiry.
+        Some("EXPIRED") | Some("EXPIRED_IN_MATCH") => OrderStatus::Expired,
+        _ => {
+            if orig_quantity > Decimal::ZERO && filled_quantity >= orig_quantity {
+                OrderStatus::Filled
+            } else if filled_quantity > Decimal::ZERO {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::New
+            }
+        }
+    }
+}
+
+/// Average fill price for a spot order. Spot payloads report `price: "0"` on
+/// MARKET orders; the truthful executed price is cummulativeQuoteQty divided
+/// by executedQty (exactly how futures' `avgPrice` is derived). Falls back to
+/// the literal `price` field for unfilled/limit orders.
+fn spot_average_fill_price(response: &Value, filled_quantity: Decimal) -> Decimal {
+    let quote = parse_str_field(response, "cummulativeQuoteQty").unwrap_or(Decimal::ZERO);
+    if filled_quantity > Decimal::ZERO && quote > Decimal::ZERO {
+        return quote / filled_quantity;
+    }
+    parse_str_field(response, "price").unwrap_or(Decimal::ZERO)
+}
+
+/// Process-global cache of parsed exchange-info filters. Broker instances are
+/// built fresh per order (see `create_broker_for_bot` / `load_bot_and_broker`),
+/// so an instance-level cache would never hit — the cache MUST be global. Keyed
+/// by `"<venue>:<symbol>"` (e.g. `"spot:BTCUSDT"`). Entries live for
+/// `FILTER_CACHE_TTL`; venue filters change rarely, so an hour is safe and
+/// keeps the order path off the exchangeInfo endpoint on the hot path.
+static FILTER_CACHE: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, (crate::brokers::traits::SymbolFilters, std::time::Instant)>>,
+> = std::sync::OnceLock::new();
+
+const FILTER_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+fn filter_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, (crate::brokers::traits::SymbolFilters, std::time::Instant)>>
+{
+    FILTER_CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+/// Look up a fresh cached filter set for `key`, or `None` if absent/expired.
+pub(crate) fn cached_symbol_filters(key: &str) -> Option<crate::brokers::traits::SymbolFilters> {
+    let guard = filter_cache().read().ok()?;
+    let (filters, stored_at) = guard.get(key)?;
+    if stored_at.elapsed() < FILTER_CACHE_TTL {
+        Some(filters.clone())
+    } else {
+        None
+    }
+}
+
+/// Store a parsed filter set for `key` with the current timestamp.
+pub(crate) fn store_symbol_filters(key: &str, filters: crate::brokers::traits::SymbolFilters) {
+    if let Ok(mut guard) = filter_cache().write() {
+        guard.insert(key.to_string(), (filters, std::time::Instant::now()));
+    }
+}
+
+/// Parse a Binance `filters` array (shared shape across spot and futures) into
+/// the trait's `SymbolFilters`. Reads LOT_SIZE (stepSize/minQty), the market
+/// variant MARKET_LOT_SIZE when present (market orders use it and its step can
+/// differ), NOTIONAL/MIN_NOTIONAL (minNotional/notional), and PRICE_FILTER
+/// (tickSize). A missing filter leaves its field `None` — not enforced.
+pub(crate) fn parse_binance_filters(filters: &[Value]) -> crate::brokers::traits::SymbolFilters {
+    let mut out = crate::brokers::traits::SymbolFilters::default();
+    for f in filters {
+        let kind = f.get("filterType").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "LOT_SIZE" => {
+                out.step_size = parse_str_field(f, "stepSize").filter(|d| *d > Decimal::ZERO);
+                out.min_qty = parse_str_field(f, "minQty").filter(|d| *d > Decimal::ZERO);
+            }
+            // Market orders are bound by MARKET_LOT_SIZE when the venue sets a
+            // distinct step for them; prefer it over LOT_SIZE for the step.
+            "MARKET_LOT_SIZE" => {
+                if let Some(step) = parse_str_field(f, "stepSize").filter(|d| *d > Decimal::ZERO) {
+                    out.step_size = Some(step);
+                }
+            }
+            "MIN_NOTIONAL" | "NOTIONAL" => {
+                out.min_notional = parse_str_field(f, "minNotional")
+                    .or_else(|| parse_str_field(f, "notional"))
+                    .filter(|d| *d > Decimal::ZERO);
+            }
+            "PRICE_FILTER" => {
+                out.tick_size = parse_str_field(f, "tickSize").filter(|d| *d > Decimal::ZERO);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn split_compact_symbol(symbol: &str) -> (Option<String>, Option<String>) {
     const QUOTES: [&str; 11] = [
         "USDT", "USDC", "BUSD", "FDUSD", "USD", "BTC", "ETH", "EUR", "GBP", "BRL", "TRY",
@@ -347,17 +467,19 @@ impl BinanceSpotBroker {
                     .unwrap_or("missing orderId");
                 format!("Binance Spot WS place_order: {msg}")
             })?;
+            let filled_quantity =
+                parse_str_field(result, "executedQty").unwrap_or(Decimal::ZERO);
             return Ok(OrderResponse {
                 id: order_id,
                 symbol: order.symbol,
                 side: order.side,
                 quantity: order.quantity,
-                filled_quantity: Decimal::ZERO,
+                filled_quantity,
                 price: order.price.unwrap_or(Decimal::ZERO),
                 quoted_price: None,
                 execution_fee_cost: None,
                 network_cost: None,
-                status: OrderStatus::New,
+                status: binance_order_status(result, filled_quantity, order.quantity),
                 created_at: chrono::Utc::now(),
             });
         }
@@ -440,6 +562,10 @@ impl Broker for BinanceSpotBroker {
         );
         params.insert("quantity".to_string(), order.quantity.to_string());
 
+        if let Some(cid) = &order.client_order_id {
+            params.insert("newClientOrderId".to_string(), cid.clone());
+        }
+
         if let Some(price) = order.price {
             params.insert("price".to_string(), price.to_string());
         }
@@ -470,7 +596,11 @@ impl Broker for BinanceSpotBroker {
             format!("Binance Spot place_order: {msg}")
         })?;
 
-        let executed_price = parse_str_field(&response, "price").unwrap_or(Decimal::ZERO);
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
+        // Spot MARKET orders carry `price: "0"` — the real average fill price
+        // is cummulativeQuoteQty / executedQty. Recording 0 here made
+        // `record_bot_trade` silently drop the fill from trading_history.
+        let executed_price = spot_average_fill_price(&response, filled_quantity);
         let execution_fee_cost = match response.get("fills").and_then(Value::as_array) {
             Some(fills) => self.fills_fee_cost(fills, &order.symbol, executed_price).await.ok(),
             None => None,
@@ -481,12 +611,12 @@ impl Broker for BinanceSpotBroker {
             symbol: order.symbol,
             side: order.side,
             quantity: order.quantity,
-            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            filled_quantity,
             price: executed_price,
             quoted_price: None,
             execution_fee_cost,
             network_cost: None,
-            status: OrderStatus::New,
+            status: binance_order_status(&response, filled_quantity, order.quantity),
             created_at: chrono::Utc::now(),
         })
     }
@@ -530,26 +660,89 @@ impl Broker for BinanceSpotBroker {
             _ => OrderSide::Buy,
         };
 
-        let executed_price = parse_str_field(&response, "price").unwrap_or(Decimal::ZERO);
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
+        let executed_price = spot_average_fill_price(&response, filled_quantity);
         let execution_fee_cost = self
             .fetch_order_fee_cost(symbol, order_id, executed_price)
             .await
             .ok();
+        let orig_quantity = parse_str_field(&response, "origQty")
+            .ok_or("Binance get_order: missing origQty")?;
 
         Ok(OrderResponse {
             id: order_id.to_string(),
             symbol: symbol.to_string(),
             side,
-            quantity: parse_str_field(&response, "origQty")
-                .ok_or("Binance get_order: missing origQty")?,
-            filled_quantity: parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO),
+            quantity: orig_quantity,
+            filled_quantity,
             price: executed_price,
             quoted_price: None,
             execution_fee_cost,
             network_cost: None,
-            status: OrderStatus::New,
+            status: binance_order_status(&response, filled_quantity, orig_quantity),
             created_at: chrono::Utc::now(),
         })
+    }
+
+    async fn get_order_by_client_id(&self, symbol: &str, client_order_id: &str) -> BrokerResult<OrderResponse> {
+        let mut params = HashMap::new();
+        params.insert("symbol".to_string(), symbol.to_string());
+        params.insert("origClientOrderId".to_string(), client_order_id.to_string());
+
+        let response = self.signed_request("order", &mut params).await?;
+        binance_check_error(&response)?;
+
+        let venue_order_id = binance_order_id(&response, "orderId").unwrap_or_default();
+        let side = match response.get("side").and_then(Value::as_str).unwrap_or("BUY") {
+            "SELL" => OrderSide::Sell,
+            _ => OrderSide::Buy,
+        };
+        let filled_quantity = parse_str_field(&response, "executedQty").unwrap_or(Decimal::ZERO);
+        let executed_price = spot_average_fill_price(&response, filled_quantity);
+        let execution_fee_cost = self
+            .fetch_order_fee_cost(symbol, &venue_order_id, executed_price)
+            .await
+            .ok();
+        let orig_quantity = parse_str_field(&response, "origQty")
+            .ok_or("Binance get_order_by_client_id: missing origQty")?;
+
+        Ok(OrderResponse {
+            id: venue_order_id,
+            symbol: symbol.to_string(),
+            side,
+            quantity: orig_quantity,
+            filled_quantity,
+            price: executed_price,
+            quoted_price: None,
+            execution_fee_cost,
+            network_cost: None,
+            status: binance_order_status(&response, filled_quantity, orig_quantity),
+            created_at: chrono::Utc::now(),
+        })
+    }
+
+    async fn get_symbol_filters(&self, symbol: &str) -> BrokerResult<Option<crate::brokers::traits::SymbolFilters>> {
+        let key = format!("spot:{symbol}");
+        if let Some(cached) = cached_symbol_filters(&key) {
+            return Ok(Some(cached));
+        }
+        // Per-symbol exchangeInfo keeps the payload tiny vs. the full dump.
+        let url = format!("{}/api/v3/exchangeInfo?symbol={}", self.base_url, symbol);
+        let response: Value = self.client.get(&url).send().await?.json().await?;
+        let filters = response
+            .get("symbols")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.get("filters"))
+            .and_then(Value::as_array)
+            .map(|f| parse_binance_filters(f));
+        match filters {
+            Some(filters) => {
+                store_symbol_filters(&key, filters.clone());
+                Ok(Some(filters))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn get_balances(&self) -> BrokerResult<Vec<AccountBalance>> {

@@ -179,9 +179,13 @@ impl OnChainBroker {
                 self.update_price_cache(symbol, price).await;
                 Ok(price)
             },
-            Err(_) => {
-                // Fallback to a default price if simulation fails
-                Ok(Decimal::new(1, 0))
+            Err(e) => {
+                // No silent fallback: a fabricated price (previously 1.0) would
+                // feed pricing/sizing decisions with a bogus number. Surface the
+                // failure so callers can skip rather than trade on a fake quote.
+                Err(anyhow::anyhow!(
+                    "On-chain price unavailable for {symbol}: swap simulation failed: {e}"
+                ))
             }
         }
     }
@@ -253,7 +257,9 @@ impl Broker for OnChainBroker {
             price,
             bid_price: price * Decimal::new(9995, 4), // 0.05% below
             ask_price: price * Decimal::new(10005, 4), // 0.05% above
-            volume: Decimal::new(1000, 0), // Placeholder
+            // DEX swaps expose no trailing volume here. Report 0 (unknown)
+            // rather than a fabricated figure that could feed liquidity checks.
+            volume: Decimal::zero(),
             timestamp: chrono::Utc::now(),
         })
     }
@@ -269,13 +275,36 @@ impl Broker for OnChainBroker {
     }
     
     async fn get_balances(&self) -> Result<Vec<AccountBalance>, Box<dyn std::error::Error + Send + Sync>> {
-        // This would query all token balances for the wallet
-        let balance = AccountBalance {
-            asset: "ETH".to_string(),
-            free: Decimal::new(1, 0),
-            locked: Decimal::zero(),
-        };
-        Ok(vec![balance])
+        // Query real on-chain balances for the tokens across configured trading
+        // pairs (previously this returned a hardcoded "1 ETH"). Each pair's
+        // base/quote token is read from chain via the swap contract; the trade
+        // path (`check_balance_and_allowance`) uses the same source, so this is
+        // consistent with what actually gates execution.
+        let pairs = self.trading_pairs.read().await;
+        let mut seen: HashMap<Address, String> = HashMap::new();
+        for (symbol, pair) in pairs.iter() {
+            let (base, quote) = symbol.split_once('/').unwrap_or((symbol.as_str(), "QUOTE"));
+            seen.entry(pair.base_token).or_insert_with(|| base.to_string());
+            seen.entry(pair.quote_token).or_insert_with(|| quote.to_string());
+        }
+        drop(pairs);
+
+        let mut balances = Vec::new();
+        for (token, asset) in seen {
+            let raw = self
+                .swap_contract
+                .get_token_balance(token, self.wallet_address)
+                .await
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+                    format!("Failed to read on-chain balance for {asset}: {e}").into()
+                })?;
+            balances.push(AccountBalance {
+                asset,
+                free: self.u256_to_decimal(raw),
+                locked: Decimal::zero(),
+            });
+        }
+        Ok(balances)
     }
     
     async fn get_positions(&self) -> Result<Vec<Position>, Box<dyn std::error::Error + Send + Sync>> {
@@ -305,22 +334,12 @@ impl Broker for OnChainBroker {
         Ok(())
     }
     
-    async fn get_klines(&self, symbol: &str, _interval: &str, _limit: Option<u32>) -> Result<Vec<Kline>, Box<dyn std::error::Error + Send + Sync>> {
-        // On-chain brokers don't provide kline data directly
-        // This would need integration with price oracles or DEX subgraphs
-        // For now, generate a simple kline based on current price
-        let current_price = self.get_current_price(symbol).await?;
-        
-        let kline = Kline {
-            open_time: chrono::Utc::now().timestamp_millis(),
-            close_time: chrono::Utc::now().timestamp_millis(),
-            open: current_price,
-            high: current_price * Decimal::new(1001, 3), // +0.1%
-            low: current_price * Decimal::new(999, 3),   // -0.1%
-            close: current_price,
-            volume: Decimal::new(1000, 0),
-        };
-        
-        Ok(vec![kline])
+    async fn get_klines(&self, _symbol: &str, _interval: &str, _limit: Option<u32>) -> Result<Vec<Kline>, Box<dyn std::error::Error + Send + Sync>> {
+        // On-chain brokers don't provide historical klines. Previously this
+        // synthesized a single flat bar from the current price — garbage that
+        // any indicator strategy would silently run on. Fail honestly instead;
+        // OHLC for on-chain markets must come from a real data source (price
+        // oracle / DEX subgraph), not fabricated here.
+        Err("On-chain broker does not provide historical kline data".into())
     }
 }

@@ -126,12 +126,40 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Initialize authentication service with database
-    let jwt_secret = env::var("JWT_ACCESS_SECRET")
-        .unwrap_or_else(|_| {
-            info!("⚠️  JWT_ACCESS_SECRET not set, using default placeholder (NOT for production!)");
-            "missing_jwt_access_secret".to_string()
-        });
+    // Initialize authentication service with database.
+    //
+    // JWT_ACCESS_SECRET signs every access token, so a missing/weak value is a
+    // hard security failure. Fail closed in production: refuse to boot rather
+    // than silently signing tokens with a well-known placeholder. Only a
+    // non-production environment (SENTRY_ENVIRONMENT = dev/development/local/test,
+    // which also defaults to "production" when unset) is allowed a dev fallback.
+    let jwt_secret = match env::var("JWT_ACCESS_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(secret) if secret.len() >= 32 => secret,
+        Some(_) => {
+            return Err(anyhow::anyhow!(
+                "JWT_ACCESS_SECRET is set but too short (need >= 32 chars); refusing to start"
+            ));
+        }
+        None => {
+            let environment =
+                env::var("SENTRY_ENVIRONMENT").unwrap_or_else(|_| "production".to_string());
+            let is_dev = matches!(
+                environment.trim().to_ascii_lowercase().as_str(),
+                "dev" | "development" | "local" | "test"
+            );
+            if !is_dev {
+                return Err(anyhow::anyhow!(
+                    "JWT_ACCESS_SECRET is not set (environment = {environment}); refusing to start in production"
+                ));
+            }
+            info!("⚠️  JWT_ACCESS_SECRET not set; using dev-only placeholder (environment = {environment})");
+            "dev_only_placeholder_jwt_access_secret_change_me".to_string()
+        }
+    };
     let cassandra_nodes = env::var("CASSANDRA_NODES")
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
     let cassandra_keyspace = env::var("CASSANDRA_KEYSPACE")

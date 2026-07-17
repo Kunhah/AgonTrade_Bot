@@ -189,18 +189,11 @@ pub fn validate_trading_params(
     Ok(())
 }
 
-/// Rate limiting helper - check if action is allowed
-pub fn check_rate_limit(
-    user_id: &str,
-    action: &str,
-    max_requests: u32,
-    window_seconds: u64,
-) -> Result<bool> {
-    // This would integrate with Valkey or in-memory store
-    // For now, returning true (allowing all requests)
-    // TODO: Implement proper rate limiting with Valkey
-    Ok(true)
-}
+// NOTE: Request rate limiting is enforced by the Valkey-backed limiter in
+// `security::auth` (`AuthService::check_rate_limit` + `create_rate_limit_middleware`),
+// which is wired into the router. A duplicate stub used to live here and always
+// returned `Ok(true)` — a no-op that read like a working limiter — so it was
+// removed. Add new limits through the auth-service limiter, not here.
 
 #[cfg(test)]
 mod tests {

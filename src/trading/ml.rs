@@ -70,6 +70,7 @@
 //! - Where the prediction is *consumed* (how it turns into BUY/SELL signals
 //!   that the bot acts on) lives in [`crate::trading::strategies`].
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -292,6 +293,9 @@ pub struct MlModel {
     prediction_threshold: f64,
     train_metrics: Option<TrainMetrics>,
     feature_importance: Option<Vec<FeatureImportance>>,
+    /// Data-layer specs behind any `ext:` feature keys — persisted with the
+    /// snapshot so live inference reconstructs the exact training columns.
+    feature_specs: Option<Vec<crate::data::FeatureSpec>>,
 }
 
 impl MlModel {
@@ -325,6 +329,62 @@ impl MlModel {
 
     pub fn prediction_threshold(&self) -> f64 {
         self.prediction_threshold
+    }
+
+    /// Whether this model consumes external (`ext:`) data-layer columns.
+    pub fn has_ext_keys(&self) -> bool {
+        self.feature_keys.iter().any(|k| is_ext_key(k))
+    }
+
+    /// The specs live inference must resolve to feed the `ext:` columns.
+    pub fn feature_specs(&self) -> Option<&[crate::data::FeatureSpec]> {
+        self.feature_specs.as_deref()
+    }
+
+    /// [`MlModel::predict_return`] for models that (may) use `ext:` columns.
+    /// `ext_values` maps ext column names (WITHOUT the prefix, e.g.
+    /// "funding_z") to their current-bar values. Fail-closed: an ext-keyed
+    /// model with no/incomplete/non-finite ext values returns `None` — the
+    /// ML term simply doesn't fire rather than firing on wrong inputs.
+    pub fn predict_return_with_ext(
+        &self,
+        calculator: &TechnicalIndicatorCalculator,
+        current_price: Decimal,
+        bot: &TradingBot,
+        indicator_cfg: &IndicatorConfig,
+        ext_values: Option<&HashMap<String, f64>>,
+    ) -> Option<f64> {
+        if !self.has_ext_keys() {
+            return self.predict_return(calculator, current_price, bot, indicator_cfg);
+        }
+        let indicator_keys: Vec<String> = self
+            .feature_keys
+            .iter()
+            .filter(|k| !is_ext_key(k))
+            .cloned()
+            .collect();
+        let mut calc = calculator.clone();
+        let ind =
+            extract_features(&mut calc, current_price, bot, indicator_cfg, &indicator_keys)?;
+        let ext = ext_values?;
+        let mut features = Vec::with_capacity(self.feature_keys.len());
+        let mut ind_iter = ind.into_iter();
+        for key in &self.feature_keys {
+            match key.strip_prefix(EXT_KEY_PREFIX) {
+                Some(col) => {
+                    let v = *ext.get(col)?;
+                    if !v.is_finite() {
+                        return None;
+                    }
+                    features.push(v);
+                }
+                None => features.push(ind_iter.next()?),
+            }
+        }
+        if features.len() != self.feature_means.len() {
+            return None;
+        }
+        Some(self.forward(&self.normalize(&features)))
     }
 
     /// Predict directly from a pre-extracted raw feature row (same column order
@@ -388,10 +448,22 @@ impl MlModel {
             layers: Some(self.layers.clone()),
             train_metrics: self.train_metrics.clone(),
             feature_importance: self.feature_importance.clone(),
+            feature_specs: self.feature_specs.clone(),
         }
     }
 
-    pub fn from_snapshot(snapshot: MlModelSnapshot) -> Self {
+    /// Rebuild a model from its persisted snapshot. Fails closed when the
+    /// snapshot's keys reference `ext:` columns but carry no `feature_specs`
+    /// (a pre-data-layer snapshot cannot reconstruct those columns; loading
+    /// it would silently mis-feed the network).
+    pub fn from_snapshot(snapshot: MlModelSnapshot) -> Result<Self> {
+        if snapshot.feature_keys.iter().any(|k| is_ext_key(k))
+            && snapshot.feature_specs.as_deref().map_or(true, |s| s.is_empty())
+        {
+            return Err(anyhow!(
+                "model snapshot uses ext: features but has no feature_specs — retrain the model"
+            ));
+        }
         // Prefer the layered representation when present; otherwise rebuild a
         // single-layer Linear model from the legacy `weights` vector (so we
         // still load models trained before the MLP rewrite).
@@ -406,7 +478,7 @@ impl MlModel {
                 (ModelKind::Linear, vec![layer])
             }
         };
-        Self {
+        Ok(Self {
             kind,
             layers,
             feature_means: snapshot.feature_means,
@@ -415,7 +487,8 @@ impl MlModel {
             prediction_threshold: snapshot.prediction_threshold,
             train_metrics: snapshot.train_metrics,
             feature_importance: snapshot.feature_importance,
-        }
+            feature_specs: snapshot.feature_specs,
+        })
     }
 
     /// **Z-score normalisation** for one row of features.
@@ -496,6 +569,10 @@ pub struct MlCandleInput {
     high: Decimal,
     low: Decimal,
     volume: Decimal,
+    /// Bar open time in ms. 0 = unknown (legacy callers); external `ext:`
+    /// features require a real timestamp to join on and are rejected without one.
+    #[serde(default)]
+    open_time_ms: i64,
 }
 
 impl MlCandleInput {
@@ -506,8 +583,13 @@ impl MlCandleInput {
     pub fn high(&self) -> Decimal { self.high }
     pub fn low(&self) -> Decimal { self.low }
     pub fn volume(&self) -> Decimal { self.volume }
+    pub fn open_time_ms(&self) -> i64 { self.open_time_ms }
     pub fn from_ohlcv(open: Decimal, high: Decimal, low: Decimal, close: Decimal, volume: Decimal) -> Self {
-        Self { open, high, low, close, volume }
+        Self { open, high, low, close, volume, open_time_ms: 0 }
+    }
+    pub fn at_time(mut self, open_time_ms: i64) -> Self {
+        self.open_time_ms = open_time_ms;
+        self
     }
 }
 
@@ -539,6 +621,10 @@ pub struct MlModelSnapshot {
     pub train_metrics: Option<TrainMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feature_importance: Option<Vec<FeatureImportance>>,
+    /// Data-layer specs behind any `ext:` feature keys. Absent on legacy
+    /// snapshots; required (fail-closed at load) when keys contain `ext:`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_specs: Option<Vec<crate::data::FeatureSpec>>,
 }
 
 /// Indicator window/period parameters used during feature extraction. Sourced
@@ -593,7 +679,7 @@ pub fn train_model_for_bot(
     }
 
     let feature_keys = effective_feature_keys(ml_config);
-    validate_feature_keys(&feature_keys)?;
+    validate_feature_keys_with_specs(&feature_keys, ml_config.feature_specs.as_deref())?;
 
     let timeframe = ml_config
         .data_timeframe
@@ -617,8 +703,10 @@ pub fn train_model_for_bot(
     // walk-forward CV and the final train/val split can slice contiguous
     // prefixes.
     let target = ml_target_of(ml_config);
-    let (features, labels, _idx) =
-        build_dataset_for_target(&candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
+    let ext = build_ext_features_for_candles(bot, ml_config, &candles)?;
+    let (features, labels, _idx) = build_dataset_for_target_ext(
+        &candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target, Some(&ext),
+    );
 
     if features.len() < min_samples {
         return Err(anyhow!(
@@ -645,7 +733,7 @@ pub fn train_and_validate_for_bot(
         return Err(anyhow!("ML config is disabled"));
     }
     let feature_keys = effective_feature_keys(ml_config);
-    validate_feature_keys(&feature_keys)?;
+    validate_feature_keys_with_specs(&feature_keys, ml_config.feature_specs.as_deref())?;
     let timeframe = ml_config.data_timeframe.as_deref().unwrap_or(&bot.timeframe);
     let data_dir = ml_config.data_dir.as_deref().unwrap_or("past_data");
     let horizon = ml_config.horizon.unwrap_or(1).max(1);
@@ -658,8 +746,10 @@ pub fn train_and_validate_for_bot(
         return Err(anyhow!("Not enough past data to train ML model"));
     }
 
-    let (features, labels, _idx) =
-        build_dataset_for_target(&candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
+    let ext = build_ext_features_for_candles(bot, ml_config, &candles)?;
+    let (features, labels, _idx) = build_dataset_for_target_ext(
+        &candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target, Some(&ext),
+    );
     if features.len() < min_samples {
         return Err(anyhow!(
             "Insufficient ML samples (got {}, need {})",
@@ -758,6 +848,146 @@ fn label_for_target(
     }
 }
 
+/// Prefix marking a feature key as an external unified-data-layer column
+/// (e.g. `ext:funding_z`) rather than a technical indicator.
+pub const EXT_KEY_PREFIX: &str = "ext:";
+
+pub fn is_ext_key(key: &str) -> bool {
+    key.starts_with(EXT_KEY_PREFIX)
+}
+
+/// Split feature keys into (indicator keys, ext column names without prefix),
+/// preserving relative order within each group.
+fn split_ext_keys(feature_keys: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut indicator = Vec::new();
+    let mut ext = Vec::new();
+    for key in feature_keys {
+        match key.strip_prefix(EXT_KEY_PREFIX) {
+            Some(col) => ext.push(col.to_string()),
+            None => indicator.push(key.clone()),
+        }
+    }
+    (indicator, ext)
+}
+
+/// External (`ext:`) feature values keyed by bar open time. Built once per
+/// training/validation run from the unified data layer; rows with any
+/// non-finite value fail lookup so warmup/missing bars drop exactly like
+/// indicator warmup rows.
+#[derive(Debug, Clone, Default)]
+pub struct ExtFeatures {
+    /// Column names WITHOUT the `ext:` prefix, in `feature_keys` order.
+    cols: Vec<String>,
+    by_time: HashMap<i64, Vec<f64>>,
+}
+
+impl ExtFeatures {
+    pub fn is_empty(&self) -> bool {
+        self.cols.is_empty()
+    }
+
+    fn lookup(&self, open_time_ms: i64) -> Option<&Vec<f64>> {
+        self.by_time
+            .get(&open_time_ms)
+            .filter(|row| row.iter().all(|x| x.is_finite()))
+    }
+
+    /// The bar's ext values as a name→value map — the shape
+    /// `EnhancedTradingStrategy::set_ext_values` consumes (backtest replay).
+    /// `None` when the bar is missing or any value is non-finite.
+    pub fn values_at(&self, open_time_ms: i64) -> Option<HashMap<String, f64>> {
+        self.lookup(open_time_ms).map(|row| {
+            self.cols
+                .iter()
+                .cloned()
+                .zip(row.iter().copied())
+                .collect()
+        })
+    }
+}
+
+/// Resolve every `ext:` key in the config against the unified data layer,
+/// aligned exactly to `candles`' timestamps (strict: a missing series is an
+/// error, never a silent hole — this feeds a deployable model).
+pub fn build_ext_features_for_candles(
+    bot: &TradingBot,
+    ml_config: &MlConfig,
+    candles: &[MlCandleInput],
+) -> Result<ExtFeatures> {
+    let feature_keys = effective_feature_keys(ml_config);
+    let (_, ext_cols) = split_ext_keys(&feature_keys);
+    if ext_cols.is_empty() {
+        return Ok(ExtFeatures::default());
+    }
+    let times: Vec<i64> = candles.iter().map(|c| c.open_time_ms()).collect();
+    if times.iter().any(|t| *t <= 0) {
+        return Err(anyhow!(
+            "candles lack open_time_ms — external features cannot be time-joined"
+        ));
+    }
+    let closes: Vec<f64> = candles
+        .iter()
+        .map(|c| c.close().to_f64().unwrap_or(0.0))
+        .collect();
+    build_ext_features_for_times(bot, ml_config, &times, &closes)
+}
+
+/// Core ext-feature resolution against an explicit bar grid (the backtest
+/// replay has `Kline`s, not `MlCandleInput`s — both funnel here).
+pub fn build_ext_features_for_times(
+    bot: &TradingBot,
+    ml_config: &MlConfig,
+    times: &[i64],
+    closes: &[f64],
+) -> Result<ExtFeatures> {
+    let feature_keys = effective_feature_keys(ml_config);
+    let (_, ext_cols) = split_ext_keys(&feature_keys);
+    if ext_cols.is_empty() {
+        return Ok(ExtFeatures::default());
+    }
+    let specs = ml_config
+        .feature_specs
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("ext: feature keys require ml_config.feature_specs"))?;
+
+    let data_dir = ml_config.data_dir.as_deref().unwrap_or("past_data");
+    let timeframe = ml_config.data_timeframe.as_deref().unwrap_or(&bot.timeframe);
+    // Mirror `load_candles`' base-dir fallback so flow/basis series read the
+    // same raw files the candles came from.
+    let direct_dir = Path::new(data_dir).join(&bot.symbol).join(timeframe);
+    let base_timeframe_dir = if direct_dir.exists() {
+        timeframe.to_string()
+    } else {
+        "5m".to_string()
+    };
+    let ctx = crate::data::FrameContext {
+        registry: crate::data::DataRegistry::new(data_dir.to_string()),
+        symbol: bot.symbol.clone(),
+        base_timeframe_dir,
+        timeframe: timeframe.to_string(),
+    };
+    let (columns, _notes) =
+        crate::data::attach_columns_disk(&ctx, &times, Some(&closes), specs, true)?;
+
+    let mut col_slices: Vec<&[f64]> = Vec::with_capacity(ext_cols.len());
+    for col in &ext_cols {
+        let slice = columns
+            .iter()
+            .find(|(name, _)| name == col)
+            .map(|(_, v)| v.as_slice())
+            .ok_or_else(|| {
+                anyhow!("ext:{col} is not produced by the configured feature_specs")
+            })?;
+        col_slices.push(slice);
+    }
+    let mut by_time = HashMap::with_capacity(times.len());
+    for (i, &t) in times.iter().enumerate() {
+        by_time.insert(t, col_slices.iter().map(|s| s[i]).collect::<Vec<f64>>());
+    }
+    Ok(ExtFeatures { cols: ext_cols, by_time })
+}
+
 /// Target-aware version of [`build_dataset_from_candles_indexed`]. The feature
 /// pipeline is identical; only the label changes with `target`.
 pub fn build_dataset_for_target(
@@ -769,21 +999,85 @@ pub fn build_dataset_for_target(
     label_clip: f64,
     target: MlTarget,
 ) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
+    build_dataset_for_target_ext(
+        candles,
+        bot,
+        indicator_cfg,
+        feature_keys,
+        horizon,
+        label_clip,
+        target,
+        None,
+    )
+}
+
+/// [`build_dataset_for_target`] with external columns. Row assembly preserves
+/// the original `feature_keys` order (indicator and `ext:` slots interleave
+/// exactly as configured — the model's column order is the config's order).
+///
+/// Fail-closed: if `feature_keys` contains `ext:` entries and `ext` is `None`
+/// (or a bar's timestamp isn't in the table / any ext value is non-finite),
+/// that row is dropped — an unjoinable external feature never trains as a
+/// silent zero.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dataset_for_target_ext(
+    candles: &[MlCandleInput],
+    bot: &TradingBot,
+    indicator_cfg: &IndicatorConfig,
+    feature_keys: &[String],
+    horizon: usize,
+    label_clip: f64,
+    target: MlTarget,
+    ext: Option<&ExtFeatures>,
+) -> (Vec<Vec<f64>>, Vec<f64>, Vec<usize>) {
     let horizon = horizon.max(1);
     if candles.len() <= horizon {
         return (Vec::new(), Vec::new(), Vec::new());
     }
+    // Slot plan: for each output column, where does its value come from?
+    let (indicator_keys, ext_cols) = split_ext_keys(feature_keys);
+    enum Slot {
+        Ind(usize),
+        Ext(usize),
+    }
+    let mut slots = Vec::with_capacity(feature_keys.len());
+    let (mut ind_pos, mut ext_pos) = (0usize, 0usize);
+    for key in feature_keys {
+        if is_ext_key(key) {
+            slots.push(Slot::Ext(ext_pos));
+            ext_pos += 1;
+        } else {
+            slots.push(Slot::Ind(ind_pos));
+            ind_pos += 1;
+        }
+    }
+
     let mut calculator = TechnicalIndicatorCalculator::default();
     let mut features: Vec<Vec<f64>> = Vec::new();
     let mut labels: Vec<f64> = Vec::new();
     let mut kept_idx: Vec<usize> = Vec::new();
+    let no_ext_row: Vec<f64> = Vec::new();
     for idx in 0..candles.len() - horizon {
         let candle = &candles[idx];
         calculator.add_price_data(candle.open, candle.close, candle.volume, candle.high, candle.low);
         let label = label_for_target(candles, idx, horizon, label_clip, target);
-        let sample = extract_features(&mut calculator, candle.close, bot, indicator_cfg, feature_keys);
-        if let (Some(label), Some(sample)) = (label, sample) {
-            features.push(sample);
+        let sample =
+            extract_features(&mut calculator, candle.close, bot, indicator_cfg, &indicator_keys);
+        let ext_row: Option<&Vec<f64>> = if ext_cols.is_empty() {
+            Some(&no_ext_row)
+        } else {
+            ext.and_then(|e| e.lookup(candle.open_time_ms()))
+                .filter(|row| row.len() == ext_cols.len())
+        };
+        if let (Some(label), Some(ind_sample), Some(ext_row)) = (label, sample, ext_row) {
+            let row: Vec<f64> = slots
+                .iter()
+                .map(|slot| match slot {
+                    Slot::Ind(i) => ind_sample[*i],
+                    Slot::Ext(i) => ext_row[*i],
+                })
+                .collect();
+            features.push(row);
             labels.push(label);
             kept_idx.push(idx);
         }
@@ -825,7 +1119,7 @@ pub fn build_dataset_from_candles_indexed(
 /// effective feature key list `train_model_for_bot` would have used.
 pub fn resolve_feature_keys(ml_config: &MlConfig) -> Result<Vec<String>> {
     let keys = effective_feature_keys(ml_config);
-    validate_feature_keys(&keys)?;
+    validate_feature_keys_with_specs(&keys, ml_config.feature_specs.as_deref())?;
     Ok(keys)
 }
 
@@ -917,14 +1211,16 @@ pub fn walk_forward_validate_ml(
     folds: usize,
 ) -> Result<MlValidationReport> {
     let feature_keys = effective_feature_keys(ml_config);
-    validate_feature_keys(&feature_keys)?;
+    validate_feature_keys_with_specs(&feature_keys, ml_config.feature_specs.as_deref())?;
     let target = ml_target_of(ml_config);
     let horizon = ml_config.horizon.unwrap_or(1).max(1);
     let label_clip = ml_config.label_clip.unwrap_or(0.2);
     let folds = folds.clamp(3, 8);
 
-    let (features, labels, _idx) =
-        build_dataset_for_target(candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target);
+    let ext = build_ext_features_for_candles(bot, ml_config, candles)?;
+    let (features, labels, _idx) = build_dataset_for_target_ext(
+        candles, bot, indicator_cfg, &feature_keys, horizon, label_clip, target, Some(&ext),
+    );
     let n = features.len();
     let min_samples = ml_config.min_samples.unwrap_or(200);
     if n < min_samples * 2 {
@@ -1305,6 +1601,11 @@ pub fn train_model_from_dataset(
         layers,
         feature_means,
         feature_stds,
+        feature_specs: if feature_keys.iter().any(|k| is_ext_key(k)) {
+            ml_config.feature_specs.clone()
+        } else {
+            None
+        },
         feature_keys,
         prediction_threshold,
         train_metrics: Some(metrics),
@@ -2071,10 +2372,28 @@ fn default_feature_keys() -> Vec<String> {
 }
 
 fn validate_feature_keys(feature_keys: &[String]) -> Result<()> {
+    validate_feature_keys_with_specs(feature_keys, None)
+}
+
+/// Strict key validation. Indicator keys must be in the supported set;
+/// `ext:<col>` keys must be producible by one of the configured
+/// `feature_specs` (checked against `FeatureSpec::column_names`). Unknown
+/// keys are hard errors — a typo must never train a model missing a feature.
+fn validate_feature_keys_with_specs(
+    feature_keys: &[String],
+    specs: Option<&[crate::data::FeatureSpec]>,
+) -> Result<()> {
     let supported = supported_feature_keys();
+    let ext_available: std::collections::HashSet<String> = specs
+        .map(|s| s.iter().flat_map(|sp| sp.column_names()).collect())
+        .unwrap_or_default();
     let mut unknown = Vec::new();
     for key in feature_keys {
-        if !supported.contains(&key.as_str()) {
+        if let Some(col) = key.strip_prefix(EXT_KEY_PREFIX) {
+            if !ext_available.contains(col) {
+                unknown.push(format!("{key} (no feature_spec produces \"{col}\")"));
+            }
+        } else if !supported.contains(&key.as_str()) {
             unknown.push(key.clone());
         }
     }
@@ -2338,6 +2657,7 @@ fn load_candles(data_dir: &str, timeframe: &str, symbol: &str) -> Result<Vec<MlC
             high: kline.high,
             low: kline.low,
             volume: kline.volume,
+            open_time_ms: kline.open_time,
         })
         .collect();
 
@@ -2367,4 +2687,220 @@ fn is_supported_multiple_of_five_minutes(timeframe: &str) -> bool {
 #[allow(dead_code)]
 fn _force_fromstr_used() -> Option<f64> {
     f64::from_str("0").ok()
+}
+
+#[cfg(test)]
+impl ExtFeatures {
+    fn for_test(cols: Vec<String>, by_time: HashMap<i64, Vec<f64>>) -> Self {
+        Self { cols, by_time }
+    }
+}
+
+#[cfg(test)]
+mod ext_feature_tests {
+    use super::*;
+    use crate::data::{FeatureSpec, SeriesKind};
+    use crate::research::{build_trading_bot, HistoricalRunnerConfig};
+
+    fn bot() -> TradingBot {
+        build_trading_bot(&HistoricalRunnerConfig::default()).expect("test bot")
+    }
+
+    fn ml_config_with(keys: &[&str], specs: Option<Vec<FeatureSpec>>) -> MlConfig {
+        MlConfig {
+            enabled: true,
+            feature_keys: keys.iter().map(|s| s.to_string()).collect(),
+            feature_specs: specs,
+            ..MlConfig::default()
+        }
+    }
+
+    #[test]
+    fn ext_key_requires_covering_spec() {
+        let no_specs = ml_config_with(&["price", "ext:funding_z"], None);
+        assert!(resolve_feature_keys(&no_specs).is_err());
+
+        let wrong_spec = ml_config_with(
+            &["price", "ext:funding_z"],
+            Some(vec![FeatureSpec::new(SeriesKind::TakerFlow)]),
+        );
+        assert!(resolve_feature_keys(&wrong_spec).is_err());
+
+        let covered = ml_config_with(
+            &["price", "ext:funding_z"],
+            Some(vec![FeatureSpec::new(SeriesKind::Funding)]),
+        );
+        assert!(resolve_feature_keys(&covered).is_ok());
+
+        // Plain indicator sets stay valid with no specs at all.
+        let plain = ml_config_with(&["price", "rsi"], None);
+        assert!(resolve_feature_keys(&plain).is_ok());
+    }
+
+    fn candles(n: usize) -> Vec<MlCandleInput> {
+        (0..n)
+            .map(|i| {
+                let p = Decimal::from(100 + i as i64);
+                MlCandleInput::from_ohlcv(p, p, p, p, Decimal::from(10))
+                    .at_time((i as i64 + 1) * 300_000)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ext_columns_interleave_in_configured_order() {
+        let keys = vec![
+            "ext:funding_z".to_string(),
+            "price".to_string(),
+            "ext:ofi_z".to_string(),
+        ];
+        let mut by_time = HashMap::new();
+        for i in 0..10i64 {
+            by_time.insert((i + 1) * 300_000, vec![0.5 + i as f64, -0.25]);
+        }
+        let ext = ExtFeatures::for_test(
+            vec!["funding_z".to_string(), "ofi_z".to_string()],
+            by_time,
+        );
+        let (features, _labels, kept) = build_dataset_for_target_ext(
+            &candles(10),
+            &bot(),
+            &IndicatorConfig::default(),
+            &keys,
+            1,
+            0.2,
+            MlTarget::Direction,
+            Some(&ext),
+        );
+        assert!(!features.is_empty());
+        let row = &features[0];
+        let idx = kept[0] as f64;
+        assert_eq!(row.len(), 3);
+        assert!((row[0] - (0.5 + idx)).abs() < 1e-12, "slot 0 = funding_z");
+        assert!(row[1] >= 100.0, "slot 1 = price indicator");
+        assert!((row[2] + 0.25).abs() < 1e-12, "slot 2 = ofi_z");
+    }
+
+    #[test]
+    fn rows_without_ext_values_are_dropped_fail_closed() {
+        let keys = vec!["price".to_string(), "ext:funding_z".to_string()];
+        // Ext values only exist for the first 3 bars; bar 3 is NaN.
+        let mut by_time = HashMap::new();
+        by_time.insert(300_000, vec![1.0]);
+        by_time.insert(600_000, vec![2.0]);
+        by_time.insert(900_000, vec![f64::NAN]);
+        let ext = ExtFeatures::for_test(vec!["funding_z".to_string()], by_time);
+        let (features, _, kept) = build_dataset_for_target_ext(
+            &candles(10),
+            &bot(),
+            &IndicatorConfig::default(),
+            &keys,
+            1,
+            0.2,
+            MlTarget::Direction,
+            Some(&ext),
+        );
+        assert_eq!(features.len(), 2, "NaN and missing bars must drop");
+        assert_eq!(kept, vec![0, 1]);
+
+        // No table at all → every row drops (never a silent zero-fill).
+        let (features, _, _) = build_dataset_for_target_ext(
+            &candles(10),
+            &bot(),
+            &IndicatorConfig::default(),
+            &keys,
+            1,
+            0.2,
+            MlTarget::Direction,
+            None,
+        );
+        assert!(features.is_empty());
+    }
+
+    /// Full e2e on the real corpus: train + walk-forward-validate a model
+    /// mixing indicator features with `ext:funding_z`, then round-trip the
+    /// snapshot. `#[ignore]`d (needs past_data and ~a minute of CPU); run:
+    /// `cargo test --lib ext_funding_ml_trains -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn ext_funding_ml_trains_and_validates_e2e() {
+        let data_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/past_data");
+        let bot = bot();
+        if !std::path::Path::new(data_dir)
+            .join(&bot.symbol)
+            .join("funding")
+            .exists()
+        {
+            eprintln!("skipping: no funding CSV for {}", bot.symbol);
+            return;
+        }
+        let ml_config = MlConfig {
+            enabled: true,
+            feature_keys: vec![
+                "return".to_string(),
+                "rsi".to_string(),
+                "ext:funding_z".to_string(),
+            ],
+            feature_specs: Some(vec![FeatureSpec::new(SeriesKind::Funding)]),
+            data_timeframe: Some("1h".to_string()),
+            data_dir: Some(data_dir.to_string()),
+            horizon: Some(12),
+            min_samples: Some(300),
+            epochs: Some(30),
+            model_type: Some("linear".to_string()),
+            feature_importance: Some(false),
+            walk_forward_folds: Some(0),
+            ..MlConfig::default()
+        };
+        let (model, report) =
+            train_and_validate_for_bot(&bot, &IndicatorConfig::default(), &ml_config, 4)
+                .expect("ext-ML training + validation runs end-to-end");
+        assert!(model.has_ext_keys());
+        assert!(report.n_folds >= 3, "expected >=3 WF folds, got {}", report.n_folds);
+        eprintln!(
+            "e2e verdict: {} (median OOS R2 {:.4}, folds {})",
+            report.verdict, report.median_oos_r2, report.n_folds
+        );
+        // Snapshot round trip keeps the specs (live inference contract).
+        let restored =
+            MlModel::from_snapshot(model.to_snapshot()).expect("snapshot round-trips");
+        assert!(restored.feature_specs().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn snapshot_with_ext_keys_but_no_specs_refuses_to_load() {
+        let snapshot = MlModelSnapshot {
+            weights: vec![1.0, 1.0],
+            bias: 0.0,
+            feature_means: vec![0.0, 0.0],
+            feature_stds: vec![1.0, 1.0],
+            feature_keys: vec!["price".to_string(), "ext:funding_z".to_string()],
+            prediction_threshold: 0.0,
+            kind: None,
+            layers: None,
+            train_metrics: None,
+            feature_importance: None,
+            feature_specs: None,
+        };
+        assert!(MlModel::from_snapshot(snapshot.clone()).is_err());
+
+        let with_specs = MlModelSnapshot {
+            feature_specs: Some(vec![FeatureSpec::new(SeriesKind::Funding)]),
+            ..snapshot
+        };
+        let model = MlModel::from_snapshot(with_specs).expect("loads with specs");
+        assert!(model.has_ext_keys());
+
+        // Ext-keyed model with no live ext values fails closed on inference.
+        let calc = TechnicalIndicatorCalculator::default();
+        assert!(model
+            .predict_return_with_ext(
+                &calc,
+                Decimal::from(100),
+                &bot(),
+                &IndicatorConfig::default(),
+                None,
+            )
+            .is_none());
+    }
 }

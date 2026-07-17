@@ -60,6 +60,7 @@ pub async fn run_order_reconciliation(context: Arc<WorkerContext>) {
                 po.org_id,
                 &po.venue_symbol,
                 &po.venue_order_id,
+                po.client_order_id.as_deref(),
                 &po.side,
                 po.quantity,
             )

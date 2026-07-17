@@ -20,6 +20,13 @@ pub struct OrderRequest {
     /// Optional collateral amount (in quote asset) for on-chain perps where the
     /// position size is determined by collateral × leverage rather than `quantity`.
     pub collateral: Option<Decimal>,
+    /// Optional caller-generated client order id (Binance `newClientOrderId`).
+    /// Lets the order be found on the venue even when the submit response is
+    /// lost (timeout / 5xx) — the reconciliation worker queries by this id so an
+    /// ambiguous-but-executed order is never orphaned. Brokers that don't
+    /// support it ignore the field.
+    #[serde(default)]
+    pub client_order_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -222,7 +229,13 @@ pub struct AccountBalance {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Position {
     pub symbol: String,
+    /// Direction of the position. This is the ONLY source of sign — `size` is a
+    /// non-negative magnitude. Consumers computing signed exposure must derive
+    /// long/short from `side`, never from `size`.
     pub side: OrderSide,
+    /// Position magnitude (base units), always `>= 0`. Brokers return
+    /// `positionAmt.abs()`; a flat symbol is omitted, not reported as size 0
+    /// with a side. Callers that need signed size combine this with `side`.
     pub size: Decimal,
     pub entry_price: Decimal,
     pub mark_price: Decimal,
@@ -244,16 +257,48 @@ pub enum BrokerType {
     OKX,
     Bybit,
     Bitget,
+    BloFin,
     PancakeSwap,
     SushiSwap,
     OnChain,
     GmxV2,
 }
 
+/// A venue's order-sizing filters for one symbol, distilled from its
+/// exchange-info endpoint. Only the fields the order path enforces are kept.
+/// A `None`/zero field means "the venue didn't publish this constraint" and is
+/// skipped — never treated as reject-everything.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SymbolFilters {
+    /// LOT_SIZE stepSize — the quantity increment. Quantities must be an
+    /// integer multiple of this; the order path rounds DOWN to it.
+    pub step_size: Option<Decimal>,
+    /// LOT_SIZE minQty — the smallest quantity the venue will accept.
+    pub min_qty: Option<Decimal>,
+    /// MIN_NOTIONAL/NOTIONAL — the smallest `price * quantity` the venue accepts.
+    pub min_notional: Option<Decimal>,
+    /// PRICE_FILTER tickSize — the price increment (for limit orders).
+    pub tick_size: Option<Decimal>,
+}
+
 #[async_trait]
 pub trait Broker: Send + Sync {
     /// Get broker type
     fn get_type(&self) -> BrokerType;
+
+    /// Fetch the venue's order-sizing filters for `symbol` (LOT_SIZE stepSize,
+    /// minQty, minNotional, …), used to normalize a computed order quantity so
+    /// it won't be deterministically rejected (Binance `-1013 LOT_SIZE`). The
+    /// default returns `None` — a broker that hasn't published filters simply
+    /// skips normalization, exactly as before. Implementations should cache;
+    /// broker instances are cheap and short-lived, so the cache must be
+    /// process-global, not per-instance.
+    async fn get_symbol_filters(
+        &self,
+        _symbol: &str,
+    ) -> Result<Option<SymbolFilters>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(None)
+    }
 
     /// Get supported trading pairs
     async fn get_symbols(&self) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>>;
@@ -291,6 +336,18 @@ pub trait Broker: Send + Sync {
         symbol: &str,
         order_id: &str,
     ) -> Result<OrderResponse, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Look up an order by the CLIENT id we assigned at submit time (Binance
+    /// `origClientOrderId`). The reconciliation worker uses this to recover an
+    /// order whose submit ACK was lost — the venue order id is unknown, but the
+    /// client id we generated before sending is not. Default: unsupported.
+    async fn get_order_by_client_id(
+        &self,
+        _symbol: &str,
+        _client_order_id: &str,
+    ) -> Result<OrderResponse, Box<dyn std::error::Error + Send + Sync>> {
+        Err("get_order_by_client_id not supported for this broker".into())
+    }
 
     /// Get account balances
     async fn get_balances(

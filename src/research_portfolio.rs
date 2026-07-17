@@ -212,6 +212,12 @@ pub fn run_portfolio_backtest_on_klines(
     };
     let buy_hold_final_balance = request.initial_balance * (1.0 + buy_hold_return_pct / 100.0);
     let alpha_vs_hold_pct = return_pct - buy_hold_return_pct;
+    let cagr_pct = crate::research::cagr_pct_for_window(
+        request.initial_balance,
+        final_balance,
+        n_bars,
+        bars_per_year,
+    );
 
     Ok(BacktestReport {
         symbol: symbol_label,
@@ -237,6 +243,13 @@ pub fn run_portfolio_backtest_on_klines(
         take_profit_hits: 0,
         liquidations: 0,
         bars_per_year,
+        cagr_pct,
+        calmar_ratio: crate::research::calmar_ratio_from(cagr_pct, max_drawdown),
+        sortino_ratio: crate::research::sortino_from_portfolio_values(&equity_curve, bars_per_year),
+        // Per-position realized P&L isn't split into gross win/loss sums in
+        // the portfolio combiner yet, so these stay honestly absent.
+        profit_factor: None,
+        expectancy: None,
         equity_curve,
     })
 }

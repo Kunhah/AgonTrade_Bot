@@ -500,9 +500,12 @@ impl TradingBot {
     async fn update_ichimoku_from_data(&self, data: &tokio::sync::RwLockReadGuard<'_, ArrayDeque<f64, MAX_SIZE_PRICE_HISTORY>>) -> (f64, f64, f64, f64, f64) {
 
         let get_high_low_avg = |period: usize| -> f64 {
-            let slice = &data.iter().rev().take(period).collect::<Vec<_>>();
-            let high = slice.iter().cloned().fold(f64::NEG_INFINITY, |a, b| a.max(*b));
-            let low = slice.iter().cloned().fold(f64::INFINITY, |a, b| a.min(*b));
+            // Single allocation-free pass: fold high and low together instead of
+            // collecting a throwaway Vec and iterating it twice.
+            let (high, low) = data.iter().rev().take(period).fold(
+                (f64::NEG_INFINITY, f64::INFINITY),
+                |(hi, lo), &v| (hi.max(v), lo.min(v)),
+            );
             (high + low) / 2.0
         };
 

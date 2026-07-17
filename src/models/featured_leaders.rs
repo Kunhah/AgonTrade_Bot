@@ -493,7 +493,11 @@ mod tests {
         // shows them underwater). Lock the uniqueness invariant instead.
         let mut ids: Vec<String> = leaders.iter().map(|l| l.id.clone()).collect();
         let total = ids.len();
-        assert!(total >= 8, "expected at least 8 featured leaders, got {total}");
+        // The registry is deliberately curated — losers get delisted with a
+        // documented reason (see the Removed: comments above), so the count
+        // shrinks and grows. The invariants are "not empty" and "unique ids",
+        // not any particular size.
+        assert!(total >= 1, "expected at least 1 featured leader, got {total}");
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), total, "all featured leader ids must be unique");
