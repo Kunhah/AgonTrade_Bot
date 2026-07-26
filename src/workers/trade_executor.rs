@@ -162,6 +162,8 @@ async fn process_trade_execution_event(
                 "limit_order" => mark_limit_order_executed(pg_pool, request.source_id, execution.price, execution.filled_quantity).await,
                 "copy_trading" => update_copy_trading_after_success(context, &request, &execution, quantity).await,
                 "sniper" => update_sniper_after_success(context, &request).await,
+                "webhook" => clear_webhook_token_error(pg_pool, request.source_id).await,
+                "trigger" => clear_trigger_error(pg_pool, request.source_id).await,
                 _ => {}
             }
         }
@@ -172,6 +174,8 @@ async fn process_trade_execution_event(
                 "limit_order" => mark_limit_order_failed(pg_pool, request.source_id, &err.to_string()).await,
                 "copy_trading" => update_copy_trading_after_failure(context, &request).await,
                 "sniper" => update_sniper_after_failure(context, &request).await,
+                "webhook" => record_webhook_token_error(pg_pool, request.source_id, &err.to_string()).await,
+                "trigger" => record_trigger_error(pg_pool, request.source_id, &err.to_string()).await,
                 _ => {}
             }
         }
@@ -452,6 +456,69 @@ async fn mark_limit_order_failed(pg_pool: Option<&PgPool>, order_id: Uuid, error
     )
     .bind(order_id)
     .bind(error)
+    .execute(pg_pool)
+    .await;
+}
+
+/// Surface the execution outcome back on the webhook token.
+///
+/// The receiver returns 202 before the order is placed, so the HTTP response
+/// cannot carry a fill or a rejection. TradingView shows the user nothing
+/// either way. Without this write-back a webhook that queues fine but fails at
+/// the exchange every time looks identical to one that works, which is the
+/// worst possible failure mode for a fire-and-forget integration.
+async fn record_webhook_token_error(pg_pool: Option<&PgPool>, token_id: Uuid, error: &str) {
+    let Some(pg_pool) = pg_pool else {
+        return;
+    };
+    let _ = sqlx::query(
+        "UPDATE bot_webhook_tokens SET last_error = $2, updated_at = NOW() WHERE token_id = $1",
+    )
+    .bind(token_id)
+    .bind(error)
+    .execute(pg_pool)
+    .await;
+}
+
+/// Clear a stale `last_error` once a fire succeeds, so the panel shows the
+/// current state rather than the last thing that ever went wrong.
+async fn clear_webhook_token_error(pg_pool: Option<&PgPool>, token_id: Uuid) {
+    let Some(pg_pool) = pg_pool else {
+        return;
+    };
+    let _ = sqlx::query(
+        "UPDATE bot_webhook_tokens SET last_error = NULL, updated_at = NOW() WHERE token_id = $1 AND last_error IS NOT NULL",
+    )
+    .bind(token_id)
+    .execute(pg_pool)
+    .await;
+}
+
+/// Write a trigger-sourced execution outcome back onto the trigger row. Same
+/// rationale as the webhook write-back: the trigger fired asynchronously, so
+/// its `last_error` is the only place a user sees that the queued order failed
+/// at the exchange.
+async fn record_trigger_error(pg_pool: Option<&PgPool>, trigger_id: Uuid, error: &str) {
+    let Some(pg_pool) = pg_pool else {
+        return;
+    };
+    let _ = sqlx::query(
+        "UPDATE market_triggers SET last_error = $2, updated_at = NOW() WHERE trigger_id = $1",
+    )
+    .bind(trigger_id)
+    .bind(error)
+    .execute(pg_pool)
+    .await;
+}
+
+async fn clear_trigger_error(pg_pool: Option<&PgPool>, trigger_id: Uuid) {
+    let Some(pg_pool) = pg_pool else {
+        return;
+    };
+    let _ = sqlx::query(
+        "UPDATE market_triggers SET last_error = NULL, updated_at = NOW() WHERE trigger_id = $1 AND last_error IS NOT NULL",
+    )
+    .bind(trigger_id)
     .execute(pg_pool)
     .await;
 }

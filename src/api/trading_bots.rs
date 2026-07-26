@@ -156,6 +156,7 @@ struct TradingBotSummaryRow {
     broker: String,
     symbol: String,
     is_active: bool,
+    simulation_mode: bool,
     created_at: CqlTimestamp,
     /// Vault credential UUID. Added via ALTER TABLE so it's `Option` — null for
     /// legacy bots that pre-date the vault and stored encrypted keys inline.
@@ -555,6 +556,7 @@ fn bot_state_from_summary_row(row: &TradingBotSummaryRow) -> BotState {
         symbol: row.symbol.clone(),
         created_at: Some(row.created_at.0),
         is_active: row.is_active,
+        simulation_mode: row.simulation_mode,
         instance_id: None,
         heartbeat_at: None,
         lease_expires_at: None,
@@ -577,7 +579,7 @@ fn trading_bot_summary_from_row(
         broker: row.broker,
         symbol: row.symbol,
         is_active: row.is_active,
-        simulation_mode: false,
+        simulation_mode: row.simulation_mode,
         profit: Decimal::ZERO,
         total_trades: 0,
         winning_trades: 0,
@@ -2095,7 +2097,7 @@ pub async fn list_bots(
                         broker: b.broker,
                         symbol: b.symbol,
                         is_active: b.is_active,
-                        simulation_mode: false,
+                        simulation_mode: b.simulation_mode,
                         profit: Decimal::ZERO,
                         total_trades: 0,
                         winning_trades: 0,
@@ -2111,7 +2113,7 @@ pub async fn list_bots(
     }
 
     let mut query = String::from(
-        "SELECT id, user_id, name, broker, symbol, is_active, created_at, credential_id \
+        "SELECT id, user_id, name, broker, symbol, is_active, simulation_mode, created_at, credential_id \
          FROM trading_bots WHERE",
     );
     let mut clauses: Vec<String> = Vec::new();
@@ -2453,6 +2455,31 @@ pub async fn create_bot(
         })));
     }
 
+    // Tier gate on the strategy type. Checked after config validation so a
+    // malformed config still returns the specific validation error, but before
+    // any bot is written. Gates CREATION only — a bot of this type created on a
+    // higher plan keeps running if the user later downgrades. Internal-admin
+    // provisioning (target_user_id flows) is exempt: it acts on behalf of the
+    // account owner and already passed its own authorization.
+    if !internal_admin.0 {
+        if let Some(cfg) = request.indicator_config.as_ref() {
+            let bot_type = cfg.bot_type.as_deref().unwrap_or("signal");
+            crate::security::feature_gate::require_bot_type(&claims.tier, bot_type)?;
+        }
+
+        // Soft market gate: lower tiers create bots on the majors + large caps;
+        // Pro+ unlock the full long-tail. Checked at CREATION only — the
+        // bot's primary symbol and every watchlist market. An existing bot on a
+        // long-tail pair keeps running after a downgrade; manual/limit orders
+        // are intentionally not gated (creation-time only, by design).
+        crate::security::feature_gate::require_pair(&claims.tier, &request.symbol)?;
+        if let Some(watchlist) = request.watchlist.as_ref() {
+            for market in watchlist {
+                crate::security::feature_gate::require_pair(&claims.tier, market)?;
+            }
+        }
+    }
+
     let bot_id = Uuid::new_v4();
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
@@ -2472,6 +2499,12 @@ pub async fn create_bot(
         indicator_cfg_for_persist
             .get_or_insert_with(Default::default)
             .protective_exit = Some(pe);
+    }
+    // Volatility / volume trading filter — same splice.
+    if let Some(mf) = request.market_filter.clone() {
+        indicator_cfg_for_persist
+            .get_or_insert_with(Default::default)
+            .market_filter = Some(mf);
     }
     let indicator_config_json = indicator_cfg_for_persist
         .as_ref()
@@ -3207,6 +3240,11 @@ pub async fn update_bot(
                 merged
                     .get_or_insert_with(Default::default)
                     .protective_exit = Some(pe);
+            }
+            if let Some(mf) = update.market_filter.clone() {
+                merged
+                    .get_or_insert_with(Default::default)
+                    .market_filter = Some(mf);
             }
             merged.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok())
         },

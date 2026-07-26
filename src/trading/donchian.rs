@@ -181,6 +181,26 @@ pub struct DonchianQuote {
     /// ATR over the prior `atr_period` bars, when configured.
     pub atr: Option<f64>,
     pub now_ms: i64,
+    /// Whether a NEW breakout entry may be opened this bar. `false` means the
+    /// user's volatility / volume filter
+    /// ([`crate::trading::market_filter`]) has the market outside its trading
+    /// band: exits still run normally, but a breakout is ignored rather than
+    /// tracked, so the channel is re-tested on the next in-band bar. Default
+    /// `true` via [`DonchianQuote::allow_entries_default`] for callers that
+    /// don't use the filter.
+    pub allow_entries: bool,
+    /// Whether an open position may be CLOSED this bar. Only the opt-in
+    /// `block_exits` filter setting ever sets this false; the classic Turtle
+    /// behaviour is `true`.
+    pub allow_exits: bool,
+}
+
+impl DonchianQuote {
+    /// The unfiltered default for `allow_entries` / `allow_exits`: both true,
+    /// i.e. the classic Turtle state machine with no market-condition gate.
+    pub const fn allow_entries_default() -> bool {
+        true
+    }
 }
 
 /// Why a position closed — for the decision journal.
@@ -254,6 +274,12 @@ pub fn decide(
                 pos.stop_price.map_or(false, |s| q.price >= s),
             )
         };
+        if (channel_hit || stop_hit) && !q.allow_exits {
+            // Market filter with `block_exits` on — hold the position and
+            // re-test the exit next bar. The exit condition is derived from
+            // price alone, so nothing is lost by deferring it.
+            return actions;
+        }
         if channel_hit || stop_hit {
             // Stop takes reason priority (it's the tighter, earlier trigger).
             let reason = if stop_hit { ExitReason::Stop } else { ExitReason::Channel };
@@ -288,6 +314,14 @@ pub fn decide(
     }
 
     // 2. Flat → look for a breakout entry.
+    //
+    // The market filter gates entries only. We return BEFORE touching
+    // `state.last_trade_won` / `state.position`, so a breakout that happens
+    // while the filter is blocking is neither taken nor recorded as a phantom
+    // — the channel is simply re-tested on the next in-band bar.
+    if !q.allow_entries {
+        return actions;
+    }
     let long_bo = q.entry_high.is_finite() && q.price > q.entry_high;
     let short_bo = cfg.allow_short && q.entry_low.is_finite() && q.price < q.entry_low;
     let failsafe_long = q.failsafe_high.map_or(false, |h| h.is_finite() && q.price > h);
@@ -365,6 +399,8 @@ mod tests {
             failsafe_low: None,
             atr: None,
             now_ms: 0,
+            allow_entries: true,
+            allow_exits: true,
         }
     }
 
@@ -377,6 +413,60 @@ mod tests {
         assert_eq!(pos.dir, 1.0);
         assert!(!pos.phantom);
         assert_eq!(pos.entry_price, 105.0);
+    }
+
+    #[test]
+    fn market_filter_blocks_entry_without_recording_a_phantom() {
+        // Same breakout as `enters_long_on_break_above_entry_high`, but the
+        // volatility / volume filter has entries closed: nothing opens, and the
+        // trade-dependency reference must NOT move (a filtered-out bar is not a
+        // trade that happened).
+        let mut st = DonchianState::default();
+        let mut quote = q(105.0, 100.0, 90.0);
+        quote.allow_entries = false;
+        let acts = decide(&mut st, &cfg(), &quote);
+        assert!(acts.is_empty());
+        assert!(st.position.is_none());
+        assert_eq!(st.last_trade_won, None);
+
+        // Once the market is back in band the same breakout is taken.
+        let acts = decide(&mut st, &cfg(), &q(105.0, 100.0, 90.0));
+        assert_eq!(acts.len(), 1);
+        assert!(st.position.is_some());
+    }
+
+    #[test]
+    fn market_filter_leaves_exits_open_by_default() {
+        // Enter, then block entries (the default filter behaviour) and hit the
+        // exit channel: the position must still be allowed out.
+        let mut st = DonchianState::default();
+        decide(&mut st, &cfg(), &q(105.0, 100.0, 90.0));
+        assert!(st.position.is_some());
+
+        let mut quote = q(85.0, 200.0, 90.0); // below exit_low → exit
+        quote.allow_entries = false;
+        quote.allow_exits = true;
+        let acts = decide(&mut st, &cfg(), &quote);
+        assert_eq!(acts.len(), 1);
+        assert!(matches!(acts[0], DonchianAction::Close { .. }));
+        assert!(st.position.is_none());
+    }
+
+    #[test]
+    fn block_exits_defers_the_exit_to_the_next_in_band_bar() {
+        let mut st = DonchianState::default();
+        decide(&mut st, &cfg(), &q(105.0, 100.0, 90.0));
+
+        let mut quote = q(85.0, 200.0, 90.0);
+        quote.allow_exits = false;
+        let acts = decide(&mut st, &cfg(), &quote);
+        assert!(acts.is_empty());
+        assert!(st.position.is_some(), "position must be held, not silently dropped");
+
+        // Filter clears → the exit fires on the very next bar.
+        let acts = decide(&mut st, &cfg(), &q(85.0, 200.0, 90.0));
+        assert_eq!(acts.len(), 1);
+        assert!(st.position.is_none());
     }
 
     #[test]
@@ -641,6 +731,8 @@ mod tests {
                 failsafe_low: fl,
                 atr,
                 now_ms: klines[i].open_time,
+                allow_entries: true,
+                allow_exits: true,
             };
             let actions = decide(&mut state, cfg, &q);
 

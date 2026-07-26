@@ -452,6 +452,32 @@ fn choose_collateral_balance(balances: &[AccountBalance], quote_asset: Option<&s
         .max()
 }
 
+/// Strategy types that fully manage their OWN entries AND exits — and therefore
+/// their own drawdown control: `grid` + `market_making` (resting ladders with
+/// their own stop-bounds), `cash_carry` + `funding_fade` (perp legs opened and
+/// flattened by the strategy's own coordinator).
+///
+/// These are EXEMPTED from the two generic risk-layer rules that would otherwise
+/// break or fight the strategy:
+///   1. `require_stop_loss` — they carry no per-position stop by design, so
+///      requiring one would permanently block every entry.
+///   2. the protective-exit engine — flattening a leg out from under the
+///      strategy desyncs its own position tracking, and a naive % stop on a
+///      mean-reverting fade (e.g. Funding Fade, whose drawdown edge is the OFI
+///      divergence filter, not a fixed stop) tends to cut right before reversion.
+///
+/// The account-level ceilings (portfolio %-caps, equity-drawdown breakers,
+/// kill-switch, aggregate/correlation exposure) STILL apply — those are safety
+/// nets, not strategy mechanics.
+fn is_self_managed_strategy(bot: &BotExecRow) -> bool {
+    bot.indicator_config
+        .as_ref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|v| v.get("bot_type").and_then(|b| b.as_str()).map(str::to_string))
+        .map(|t| matches!(t.as_str(), "grid" | "market_making" | "cash_carry" | "funding_fade"))
+        .unwrap_or(false)
+}
+
 /// Map the drawdown-breaker thresholds out of a bot's effective `RiskLimits`.
 fn breaker_thresholds_from(limits: &crate::risk::RiskLimits) -> crate::risk::BreakerThresholds {
     crate::risk::BreakerThresholds {
@@ -519,7 +545,13 @@ async fn risk_management_entry_gates(
     notional: Decimal,
 ) -> Result<()> {
     // Mandatory stop-loss: refuse entries with no positive stop configured.
-    if effective_limits.require_stop_loss.unwrap_or(false) && stop_loss_pct(bot).is_err() {
+    // Self-managed strategies (grid / market-making / cash-carry / funding-fade)
+    // are exempt — they control drawdown intrinsically and carry no per-position
+    // stop, so requiring one would permanently block them.
+    if effective_limits.require_stop_loss.unwrap_or(false)
+        && stop_loss_pct(bot).is_err()
+        && !is_self_managed_strategy(bot)
+    {
         let reason =
             "Entry refused: a stop-loss is required by risk controls but none is configured".to_string();
         record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_require_stop", &reason).await;
@@ -1077,8 +1109,9 @@ async fn place_market_order_inner(
 
     // Drawdown "reduce" tier: shrink this entry while a soft breaker window is
     // open. Applied before LOT_SIZE normalization so the scaled size still snaps
-    // to the venue's step.
-    let quantity = if is_entry {
+    // to the venue's step. Self-managed strategies are exempt — scaling one leg
+    // of a delta-neutral / fixed-notional strategy would break its sizing model.
+    let quantity = if is_entry && !is_self_managed_strategy(&bot) {
         let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
         if mult < Decimal::ONE {
             let scaled = quantity * mult;
@@ -2507,6 +2540,12 @@ pub async fn run_protective_exit_for_bot(
     use rust_decimal::prelude::ToPrimitive;
 
     let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    // Never run the generic protective-exit engine on a strategy that manages its
+    // own positions/exits — it would flatten a leg out from under the strategy's
+    // own tracking and fight its drawdown logic (e.g. Funding Fade + OFI).
+    if is_self_managed_strategy(&bot) {
+        return Ok(false);
+    }
     let Some(cfg) = parse_protective_exit(&bot) else { return Ok(false) };
     let pool = exec_pg_pool()?;
 
@@ -2921,9 +2960,10 @@ pub async fn place_limit_order_for_bot(
         .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
         .await?;
 
-    // Drawdown "reduce" tier applies to resting entries too: a grid that keeps
-    // laddering buys through a drawdown must ladder SMALLER ones.
-    let quantity = if matches!(side, OrderSide::Buy) {
+    // Drawdown "reduce" tier: grid / market-making are self-managed and size
+    // their ladders themselves, so the generic reduce multiplier is NOT applied
+    // (it would fight the strategy's own inventory math). Exempt here.
+    let quantity = if matches!(side, OrderSide::Buy) && !is_self_managed_strategy(&bot) {
         let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
         if mult < Decimal::ONE {
             let scaled = quantity * mult;

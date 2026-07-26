@@ -1596,12 +1596,22 @@ impl TradingEngine {
         // exit pay for the position poll / broker build inside the entrypoint —
         // the in-memory `bot` already holds the parsed config, so bots without
         // one skip the whole thing at zero cost. ──
-        let has_protective_exit = bot
-            .indicator_config
-            .as_ref()
-            .and_then(|c| c.protective_exit.as_ref())
-            .map(|pe| pe.enabled && pe.has_any_trigger())
-            .unwrap_or(false);
+        // Self-managed strategies (grid / market-making / cash-carry /
+        // funding-fade) control their own exits and drawdown — the generic
+        // protective-exit engine is deliberately NOT run for them so it can't
+        // fight the strategy (e.g. flattening a Funding-Fade leg out from under
+        // its OFI-filtered logic). See `is_self_managed_strategy` in execution.
+        let self_managed = matches!(
+            bot_type_of(&bot),
+            Some("grid" | "market_making" | "cash_carry" | "funding_fade")
+        );
+        let has_protective_exit = !self_managed
+            && bot
+                .indicator_config
+                .as_ref()
+                .and_then(|c| c.protective_exit.as_ref())
+                .map(|pe| pe.enabled && pe.has_any_trigger())
+                .unwrap_or(false);
         if has_protective_exit {
         match crate::trading::execution::run_protective_exit_for_bot(
             &self.cassandra,
@@ -1709,6 +1719,57 @@ impl TradingEngine {
         self.backfill_stream_history_if_short(&bot, &stream_key, &signal.symbol, &signal.timeframe)
             .await;
 
+        // User-settable volatility / volume gate ("only trade when the market
+        // looks like this"). Measured off the shared stream calculator, which
+        // `process_websocket_signal` already updated with the bar that just
+        // closed — so this reads only closed bars, no look-ahead.
+        //
+        // The verdict gates ENTRIES; exits stay open unless the user opted into
+        // `block_exits`. Protective exits already ran above and are never
+        // affected. Self-managed strategies (grid / market-making / cash-carry /
+        // funding-fade) returned before this point and are not gated — their
+        // tick manages resting orders and inventory, so skipping it would
+        // strand quotes rather than pause trading. See
+        // `crate::trading::market_filter`.
+        let market_filter_cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.market_filter.clone())
+            .filter(|f| f.is_active());
+        let filter_verdict = match market_filter_cfg.as_ref() {
+            Some(cfg) => {
+                let bars_per_year =
+                    crate::trading::vol_targeting::bars_per_year(&signal.timeframe);
+                // Tight block: the DashMap guard must drop before any .await.
+                let verdict = self
+                    .calculators
+                    .get(&stream_key)
+                    .map(|c| {
+                        crate::trading::market_filter::check_calculator(cfg, &c, bars_per_year)
+                    })
+                    .unwrap_or_else(|| {
+                        crate::trading::market_filter::FilterVerdict::Warmup(
+                            "Warming up — no market-data history yet to measure the volatility / volume filter"
+                                .to_string(),
+                        )
+                    });
+                if let Some(reason) = verdict.reason() {
+                    tracing::debug!(
+                        %bot_id,
+                        symbol = %signal.symbol,
+                        "market filter holds entries: {reason}"
+                    );
+                }
+                verdict
+            }
+            None => crate::trading::market_filter::FilterVerdict::Pass,
+        };
+        let filter_allows_entry = filter_verdict.allows_entry();
+        let filter_allows_exit = market_filter_cfg
+            .as_ref()
+            .map(|cfg| filter_verdict.allows_exit(cfg))
+            .unwrap_or(true);
+
         // Two-sided slow-trend gate (the validated "Drawdown Shield"). When
         // `indicator_config.trend_filter_ma_bars` is set, the bot is driven
         // ENTIRELY by the trend: fully long (vol-target sized) above the SMA of
@@ -1770,6 +1831,33 @@ impl TradingEngine {
                         let pct = (k * 100.0).round() as i64;
                         if self.trend_gate_cash.get(&bot_id).map(|v| *v) != Some(now_below) {
                             let target = if above { 1.0 } else { k };
+                            // Market filter: re-risking up to a full position is
+                            // an ENTRY, de-risking down to `k` is an EXIT. When
+                            // the gate blocks the leg we're on, leave
+                            // `trend_gate_cash` untouched so the crossing is
+                            // re-detected (and retried) once conditions return.
+                            let blocked = if above {
+                                !filter_allows_entry
+                            } else {
+                                !filter_allows_exit
+                            };
+                            if blocked {
+                                if let Some(reason) = filter_verdict.reason() {
+                                    self.record_decision(
+                                        bot_id,
+                                        true,
+                                        DecisionRecord::new(
+                                            decision_log::action::FILTER_HOLD,
+                                            format!("{reason} — deferring the trend rebalance until it does"),
+                                            &signal.symbol,
+                                            signal.kline.close,
+                                        )
+                                        .with_trend(sma, above),
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
                             tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n, target,
                                 "balanced shield: trend crossing — rebalancing to target exposure");
                             let reason = if above {
@@ -1859,7 +1947,35 @@ impl TradingEngine {
                             }
                         },
                     };
-                    match trend_gate_action(above, in_cash) {
+                    let gate_action = trend_gate_action(above, in_cash);
+                    // Market filter vetoes the trend gate's ENTER (and its EXIT
+                    // only when the user opted into `block_exits`). The in-cash
+                    // flag is left as-is so the crossing is re-evaluated next
+                    // bar and the trade happens as soon as the market is back
+                    // inside the band.
+                    let filter_blocks_gate = match gate_action {
+                        TrendGateAction::Enter => !filter_allows_entry,
+                        TrendGateAction::Exit => !filter_allows_exit,
+                        TrendGateAction::Hold => false,
+                    };
+                    if filter_blocks_gate {
+                        if let Some(reason) = filter_verdict.reason() {
+                            self.record_decision(
+                                bot_id,
+                                true,
+                                DecisionRecord::new(
+                                    decision_log::action::FILTER_HOLD,
+                                    format!("{reason} — the trend crossing will be acted on once it does"),
+                                    &signal.symbol,
+                                    signal.kline.close,
+                                )
+                                .with_trend(sma, above),
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+                    match gate_action {
                         TrendGateAction::Enter => {
                             tracing::info!(%bot_id, close = %signal.kline.close, sma = %sma, bars = n,
                                 "trend gate: price above trend MA & flat — entering full (vol-target) position");
@@ -2142,7 +2258,28 @@ impl TradingEngine {
                 .map(|strategy| strategy.should_execute_trade(&trading_signal, &bot))
                 .unwrap_or(false);
 
+            // Volatility / volume gate on the signal that just fired.
+            //
+            // A long-only SPOT bot can only ever SELL to close, so the
+            // entry/exit split maps cleanly onto BUY/SELL. On a futures or perp
+            // bot the same SELL may instead OPEN a short, and nothing at this
+            // layer can tell the two apart from the recommendation alone — so
+            // both directions count as entries and are gated. That is the safe
+            // reading of "only trade when …": the protective exit runs BEFORE
+            // this gate and is never suppressed, so a filtered futures bot
+            // still has its stop-loss.
+            let is_buy = trading_signal.recommendation.starts_with("BUY")
+                || trading_signal.recommendation.starts_with("STRONG_BUY");
+            let signal_is_entry = is_buy
+                || !crate::trading::execution::is_long_only_spot(&bot.broker, bot.leverage);
+            let filter_gate_ok = if signal_is_entry {
+                filter_allows_entry
+            } else {
+                filter_allows_exit
+            };
+
             let symbol_gate_ok = strategy_says_execute
+                && filter_gate_ok
                 && self.should_execute_for_symbol(&bot, &signal.symbol, &trading_signal).await;
 
             tracing::info!(
@@ -2151,9 +2288,10 @@ impl TradingEngine {
                 recommendation = %trading_signal.recommendation,
                 confidence = %trading_signal.confidence,
                 strategy_says_execute,
+                filter_gate_ok,
                 symbol_gate_ok,
                 will_trade = symbol_gate_ok,
-                "process_signal_for_bot: trade decision — will_trade=true means execute_trade is invoked; false means the signal was generated but suppressed (recommendation HOLD, confidence too low, or only_best_signal gate)"
+                "process_signal_for_bot: trade decision — will_trade=true means execute_trade is invoked; false means the signal was generated but suppressed (recommendation HOLD, confidence too low, volatility/volume filter, or only_best_signal gate)"
             );
 
             // Record the signal + a plain-language verdict for the journal.
@@ -2174,6 +2312,16 @@ impl TradingEngine {
                     format!(
                         "{} signal too weak to act on (below the strategy's execution threshold)",
                         trading_signal.recommendation
+                    )
+                } else if !filter_gate_ok {
+                    // The filter, not the strategy, is what held this trade —
+                    // say so precisely and journal it under its own action so
+                    // the user can see how often their band is binding.
+                    strat_action = decision_log::action::FILTER_HOLD;
+                    format!(
+                        "{} signal held by your volatility / volume filter — {}",
+                        trading_signal.recommendation,
+                        filter_verdict.reason().unwrap_or("market outside the configured band")
                     )
                 } else {
                     format!(
@@ -3515,7 +3663,15 @@ impl TradingEngine {
         // uses), which always includes the latest closed bars.
         let broker = self.create_broker_for_bot(bot)?;
         let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
-        let need = cfg.max_lookback() + 2; // +1 current bar, +1 ATR prev-close
+        // +1 current bar, +1 ATR prev-close — and enough extra for the
+        // volatility / volume filter, which fails closed while short.
+        let filter_bars = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.market_filter.as_ref())
+            .map(|f| f.required_bars())
+            .unwrap_or(0);
+        let need = (cfg.max_lookback() + 2).max(filter_bars + 1);
         let limit = (need as u32).clamp(50, 1000);
         let klines = broker
             .get_klines(&venue_symbol, &bot.timeframe, Some(limit))
@@ -3580,6 +3736,40 @@ impl TradingEngine {
             _ => (None, None),
         };
 
+        // Volatility / volume gate, measured off the same freshly-fetched bars
+        // the channels come from (excluding the current bar's own future — the
+        // last kline IS the bar we're deciding on, and it has closed).
+        let (filter_allows_entry, filter_allows_exit, filter_reason) = match bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.market_filter.as_ref())
+            .filter(|f| f.is_active())
+        {
+            Some(mf) => {
+                let closes: Vec<f64> = klines.iter().map(cl).collect();
+                let highs: Vec<f64> = klines.iter().map(hi).collect();
+                let lows: Vec<f64> = klines.iter().map(lo).collect();
+                let volumes: Vec<f64> = klines
+                    .iter()
+                    .map(|k| k.volume.to_f64().unwrap_or(0.0))
+                    .collect();
+                let verdict = crate::trading::market_filter::check(
+                    mf,
+                    &closes,
+                    &highs,
+                    &lows,
+                    &volumes,
+                    crate::trading::vol_targeting::bars_per_year(&bot.timeframe),
+                );
+                (
+                    verdict.allows_entry(),
+                    verdict.allows_exit(mf),
+                    verdict.reason().map(str::to_string),
+                )
+            }
+            None => (true, true, None),
+        };
+
         let q = DonchianQuote {
             price: current_price.to_f64().unwrap_or(0.0),
             entry_high: win_high(cfg.entry_period),
@@ -3590,6 +3780,8 @@ impl TradingEngine {
             failsafe_low,
             atr,
             now_ms: now,
+            allow_entries: filter_allows_entry,
+            allow_exits: filter_allows_exit,
         };
 
         let acted;
@@ -3667,6 +3859,20 @@ impl TradingEngine {
                 DecisionRecord::new(
                     decision_log::action::TRADE,
                     format!("Donchian breakout acted this bar — {summary}"),
+                    &bot.symbol,
+                    current_price,
+                ),
+            )
+            .await;
+        } else if let Some(reason) = filter_reason {
+            // Nothing happened AND the market filter is holding — say which, so
+            // an idle filtered bot reads as "gated", not "broken".
+            self.record_decision(
+                bot.id,
+                true,
+                DecisionRecord::new(
+                    decision_log::action::FILTER_HOLD,
+                    format!("{reason} — {summary}"),
                     &bot.symbol,
                     current_price,
                 ),
@@ -4391,6 +4597,11 @@ fn required_history_bars_for(
     if let Some(c) = cfg {
         windows.extend(c.trend_filter_ma_bars);
         windows.extend(c.vol_lookback_bars);
+        // Volatility / volume filter: it fails closed during warm-up, so seed
+        // enough history or a filtered bot sits idle waiting for live bars.
+        if let Some(f) = c.market_filter.as_ref() {
+            windows.push(f.required_bars());
+        }
         if let Some(f) = c.regime_filter.as_ref() {
             if f.enabled {
                 windows.push(f.classification_window_bars as usize);

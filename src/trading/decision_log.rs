@@ -42,6 +42,9 @@ pub mod action {
     pub const SUPPRESSED: &str = "SUPPRESSED";
     /// The regime filter classified the market as non-trading — holding cash.
     pub const REGIME_HOLD: &str = "REGIME_HOLD";
+    /// The user's volatility / volume filter put the market outside its trading
+    /// band — no new entries until it comes back in.
+    pub const FILTER_HOLD: &str = "FILTER_HOLD";
     /// No signal could be produced (missing strategy/calculator for the stream).
     pub const NO_SIGNAL: &str = "NO_SIGNAL";
     /// An attempted action (entry/exit/rebalance) failed and will be retried.

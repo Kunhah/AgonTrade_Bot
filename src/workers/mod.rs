@@ -18,6 +18,7 @@ pub mod subscription_expiry;
 pub mod analytics_rollup;
 pub mod risk_monitor;
 pub mod stop_loss_monitor;
+pub mod trigger_evaluator;
 
 use std::sync::Arc;
 
@@ -204,6 +205,15 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let rollup_context = context.clone();
     tokio::spawn(async move {
         analytics_rollup::run_analytics_rollup(rollup_context).await;
+    });
+
+    // Spawn the event-based trigger evaluator (opt-in via
+    // MARKET_TRIGGERS_ENABLED; idle when unset). Consumes market.kline_closed
+    // and fires user-defined indicator triggers as notifications or trades
+    // through the normal execution bus.
+    let trigger_context = context.clone();
+    tokio::spawn(async move {
+        trigger_evaluator::run_trigger_evaluator(trigger_context).await;
     });
 
     tracing::info!("All background workers started");

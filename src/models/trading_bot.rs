@@ -199,6 +199,17 @@ pub struct IndicatorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
 
+    /// User-settable "only trade when …" market-condition gate: volatility
+    /// and/or volume bands the market must sit inside before the bot will open
+    /// a NEW position. Exits are unaffected unless `block_exits` is set, and
+    /// protective exits always run first. `None`/`enabled:false` (the legacy
+    /// default) → no gating. Rides on the `indicator_config` JSON column like
+    /// the other sub-configs, and the same evaluator drives the live engine and
+    /// the backtest so a filtered backtest matches live behaviour. See
+    /// [`crate::trading::market_filter`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
+
     /// Vol-target sizing: the annualized vol the position should contribute
     /// when `position_sizing_mode = "vol_targeted"`. Expressed as a decimal
     /// (0.20 = 20% annualized). The realized annual vol of the symbol is
@@ -531,6 +542,12 @@ pub struct CreateTradingBot {
     #[serde(default)]
     pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
 
+    /// Volatility / volume "only trade when …" gate. Sent as a top-level JSON
+    /// field by the frontend and spliced into `indicator_config.market_filter`
+    /// on insert, exactly like `regime_filter`. `None` = no gating.
+    #[serde(default)]
+    pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
+
     // EVM chain (e.g. "ethereum", "polygon", "bsc") - required for `broker == "onchain"`.
     pub chain: Option<String>,
 }
@@ -567,6 +584,11 @@ pub struct UpdateTradingBot {
     /// protective-exit block.
     #[serde(default)]
     pub protective_exit: Option<crate::trading::protective_exit::ProtectiveExitConfig>,
+    /// Sent as a top-level JSON field; on update, spliced into
+    /// `indicator_config.market_filter`. Supplying it overwrites the persisted
+    /// market-filter block.
+    #[serde(default)]
+    pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
     pub watchlist: Option<Vec<String>>,
     pub only_best_signal: Option<bool>,
     /// Toggle paper trading on/off for an existing bot. Some(true) = simulate,
