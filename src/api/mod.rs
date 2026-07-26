@@ -13,6 +13,7 @@ pub mod credentials;
 pub mod dca;
 pub mod evm_swaps;
 pub mod free_tier;
+pub mod inbound_webhooks;
 pub mod lead_scoring;
 pub mod limit_orders;
 pub mod monte_carlo;
@@ -33,11 +34,14 @@ pub mod rebalance;
 pub mod public_trading;
 pub mod reports;
 pub mod risk;
+pub mod scanner;
 pub mod sniper;
 pub mod solana_swaps;
 pub mod strategies;
 pub mod strategy_library;
 pub mod strategy_verification;
+pub mod triggers;
+pub mod trials;
 pub mod trading;
 pub mod trading_bots;
 pub mod api_keys;
@@ -200,6 +204,17 @@ pub fn create_router(
             "/api/strategy-library",
             get(strategy_library::list_strategy_library),
         )
+        // Inbound trade webhook receiver (TradingView / Pine Script alerts).
+        //
+        // Intentionally on the PUBLIC router: the sender is a third-party alert
+        // service that cannot hold a JWT. The URL token IS the credential, and
+        // the handler enforces its own per-token rate limit, replay guard and
+        // optional HMAC before publishing onto the normal execution bus. See
+        // `api::inbound_webhooks` — there is no execution shortcut here.
+        .route(
+            "/api/webhook/{token}",
+            post(inbound_webhooks::receive_webhook),
+        )
         .route("/api/public/quote", post(public_trading::get_quick_quote))
         .route(
             "/api/public/estimate",
@@ -285,6 +300,10 @@ pub fn create_router(
         .route(
             "/api/users/me/volume-addons/purchase",
             post(users::purchase_volume_addon),
+        )
+        .route(
+            "/api/users/me/volume-overage",
+            post(users::update_volume_overage),
         )
         .route("/api/admin/users", get(users::admin_list_users))
         .route("/api/admin/users/{id}", get(users::admin_get_user))
@@ -878,6 +897,33 @@ pub fn create_router(
             "/api/brokers/leverage",
             post(broker_endpoints::set_leverage),
         )
+        // Market scanner / screener. The scan endpoint fans out kline fetches
+        // across a tier-budgeted universe, so it is metered on the same
+        // data-heavy bucket as market-data reads; the universe descriptor is a
+        // cheap GET and is not metered.
+        .route(
+            "/api/scanner/scan",
+            post(scanner::scan_markets).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("get_market_data"),
+            )),
+        )
+        .route("/api/scanner/universe", get(scanner::get_scan_universe))
+        // Event-based triggers: "when <indicator condition>, notify or trade".
+        .route(
+            "/api/triggers",
+            post(triggers::create_trigger).get(triggers::list_triggers),
+        )
+        .route(
+            "/api/triggers/{trigger_id}",
+            put(triggers::update_trigger).delete(triggers::delete_trigger),
+        )
+        // Self-serve free trial (one per account; rides tier_expires_at).
+        .route("/api/trial/status", get(trials::get_trial_status))
+        .route("/api/trial/start", post(trials::start_trial))
+        // Per-user feature availability — the frontend reads this to render
+        // locked/unlocked states and upgrade badges for the gated features.
+        .route("/api/features", get(free_tier::get_my_features))
         .route(
             "/api/brokers/positions",
             get(broker_endpoints::get_positions),
@@ -915,6 +961,18 @@ pub fn create_router(
         .route(
             "/api/limit-orders/{id}",
             delete(limit_orders::delete_limit_order),
+        )
+        // Inbound trade webhooks — management side. The receiver itself lives
+        // on the public router; these endpoints mint, list and revoke the
+        // tokens that authenticate it.
+        .route(
+            "/api/bot-webhooks",
+            post(inbound_webhooks::create_webhook_token)
+                .get(inbound_webhooks::list_webhook_tokens),
+        )
+        .route(
+            "/api/bot-webhooks/{token_id}",
+            delete(inbound_webhooks::revoke_webhook_token),
         )
         // DCA Strategy endpoints with tier-based limits
         .route(

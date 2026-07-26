@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod crypto;
+pub mod feature_gate;
 pub mod key_scope;
 pub mod tenant_keys;
 pub mod validation;

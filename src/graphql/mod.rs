@@ -142,6 +142,11 @@ fn bot_state_from_graphql_row(row: &GraphqlTradingBotRow) -> BotState {
         symbol: row.symbol.clone(),
         created_at: row.created_at,
         is_active: row.is_active,
+        // The GraphQL row doesn't select simulation_mode; default to false
+        // here — the REST list_bots path repopulates the true value from
+        // Cassandra on the next read (same repopulation guarantee as
+        // credential_id below).
+        simulation_mode: false,
         instance_id: None,
         heartbeat_at: None,
         lease_expires_at: None,

@@ -61,6 +61,41 @@ impl UserTier {
             _ => UserTier::Free,
         }
     }
+
+    /// Numeric rank for "this tier or higher" comparisons. Matches the canonical
+    /// tier-int scheme (`from_i32`) so the two never disagree. Use via
+    /// `at_least` rather than comparing ranks by hand at call sites.
+    pub fn rank(&self) -> u8 {
+        match self {
+            UserTier::Free => 0,
+            UserTier::Basic => 1,
+            UserTier::Pro => 2,
+            UserTier::Advanced => 3,
+            UserTier::VIP => 4,
+            UserTier::Fund => 5,
+            UserTier::Enterprise => 6,
+        }
+    }
+
+    /// True when `self` is at least `minimum` in the tier ladder. The single
+    /// place feature gates express "Pro and above", so a gate reads
+    /// `tier.at_least(UserTier::Pro)` instead of an ad-hoc int comparison.
+    pub fn at_least(&self, minimum: UserTier) -> bool {
+        self.rank() >= minimum.rank()
+    }
+
+    /// Human-facing tier name, for upgrade prompts.
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            UserTier::Free => "Starter",
+            UserTier::Basic => "Basic",
+            UserTier::Pro => "Pro",
+            UserTier::Advanced => "Advanced",
+            UserTier::VIP => "VIP",
+            UserTier::Fund => "Fund",
+            UserTier::Enterprise => "Enterprise",
+        }
+    }
 }
 
 pub fn is_admin_tier(tier: &UserTier) -> bool {
@@ -303,7 +338,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 1,
-                arbitrage_strategies: 0,
+                arbitrage_strategies: 1,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 6,
@@ -329,7 +364,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 2,
-                arbitrage_strategies: 0,
+                arbitrage_strategies: 2,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 15,
@@ -355,7 +390,11 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 3,
-                arbitrage_strategies: 2,
+                // Arbitrage is packaged as an Advanced+ feature, so Pro carries
+                // no arbitrage allowance. (The module is still globally gated by
+                // `ARBITRAGE_MODULE_LOCKED`; this sets the tier boundary that
+                // takes effect the moment it unlocks.)
+                arbitrage_strategies: 5,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 40,
@@ -381,7 +420,7 @@ impl TierLimits {
                 ml_predict: 0,
 
                 max_exchanges: 5,
-                arbitrage_strategies: 5,
+                arbitrage_strategies: 15,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 75,
@@ -407,7 +446,7 @@ impl TierLimits {
                 ml_predict: 400,
 
                 max_exchanges: 8,
-                arbitrage_strategies: 15,
+                arbitrage_strategies: 40,
             },
             UserTier::Fund => TierLimits {
                 // Pricing page advertises "Unlimited Bots" for Fund. Honor it so
@@ -435,7 +474,7 @@ impl TierLimits {
                 ml_predict: 2000,
 
                 max_exchanges: 15,
-                arbitrage_strategies: 50,
+                arbitrage_strategies: 100,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label

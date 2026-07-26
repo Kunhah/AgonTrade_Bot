@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::api::billing_tiers::STARTER_PERFORMANCE_FEE_BPS;
+use crate::api::billing_tiers::STARTER_VOLUME_FEE_BPS;
 use crate::security::auth::UserInfo;
 use crate::web3::chains::{ChainRegistry, ExecuteRequest, QuoteRequest};
 use std::sync::{Mutex, OnceLock};
@@ -45,8 +45,8 @@ fn lookup_quote(quote_id: &str) -> Option<serde_json::Value> {
         .map(|(_, raw)| raw.clone())
 }
 
-pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
-    STARTER_PERFORMANCE_FEE_BPS
+pub const USER_VOLUME_FEE_BPS: u16 = if crate::api::billing_tiers::VOLUME_FEES_ENABLED {
+    STARTER_VOLUME_FEE_BPS
 } else {
     0
 };
@@ -172,7 +172,7 @@ pub async fn get_swap_quote(
         amount_out: quote.amount_out,
         price_impact: quote.price_impact,
         route,
-        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_bps: USER_VOLUME_FEE_BPS,
         fee_amount: quote.fee_amount,
         quote_id,
         expires_at,
@@ -204,7 +204,7 @@ pub async fn execute_swap(
             amount_in: request.amount_in.clone(),
             min_amount_out: request.min_amount_out.clone(),
             user_address,
-            fee_bps: USER_PERFORMANCE_FEE_BPS,
+            fee_bps: USER_VOLUME_FEE_BPS,
             raw,
         })
         .await

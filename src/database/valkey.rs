@@ -282,6 +282,12 @@ pub struct BotState {
     /// active-bot fast path.
     #[serde(default)]
     pub credential_id: Option<Uuid>,
+    /// Paper (`true`) vs live (`false`). `#[serde(default)]` so cache entries
+    /// written before this field existed still deserialize — they default to
+    /// `false`, and the next REST `list_bots` refresh repopulates the true
+    /// value from the `trading_bots` row.
+    #[serde(default)]
+    pub simulation_mode: bool,
 }
 
 impl BotState {
@@ -294,6 +300,7 @@ impl BotState {
             symbol: bot.symbol.clone(),
             created_at: Some(bot.created_at.timestamp_millis()),
             is_active: bot.is_active,
+            simulation_mode: bot.simulation_mode,
             instance_id,
             heartbeat_at: bot.heartbeat_at.map(|ts| ts.timestamp_millis()),
             lease_expires_at: bot.lease_expires_at.map(|ts| ts.timestamp_millis()),

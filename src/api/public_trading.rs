@@ -9,14 +9,14 @@ use std::str::FromStr;
 
 use super::AppState;
 use super::billing_tiers::{
-    STARTER_PERFORMANCE_FEE_BPS, effective_performance_fee_percent_for_tier,
-    effective_tiered_performance_summary,
+    STARTER_VOLUME_FEE_BPS, effective_tiered_volume_summary,
+    effective_volume_fee_percent_for_tier,
 };
 
 /// Default fee surfaced by unauthenticated quote endpoints. Authenticated
-/// callers get the bps for their actual tier via `performance_fee_bps_for_tier`.
-pub const USER_PERFORMANCE_FEE_BPS: u16 = if crate::api::billing_tiers::PERFORMANCE_FEES_ENABLED {
-    STARTER_PERFORMANCE_FEE_BPS
+/// callers get the bps for their actual tier via `volume_fee_bps_for_tier`.
+pub const USER_VOLUME_FEE_BPS: u16 = if crate::api::billing_tiers::VOLUME_FEES_ENABLED {
+    STARTER_VOLUME_FEE_BPS
 } else {
     0
 };
@@ -98,13 +98,13 @@ static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> =
     Lazy::new(|| serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes"));
 
 pub async fn get_fee_info() -> Json<FeeInfo> {
-    let starter_pct = effective_performance_fee_percent_for_tier(0);
+    let starter_pct = effective_volume_fee_percent_for_tier(0);
     Json(FeeInfo {
-        fee_bps: USER_PERFORMANCE_FEE_BPS,
+        fee_bps: USER_VOLUME_FEE_BPS,
         fee_percent: starter_pct.to_string(),
-        description: effective_tiered_performance_summary().to_string(),
-        authenticated_users: effective_tiered_performance_summary().to_string(),
-        unauthenticated_users: format!("Public starter access uses {starter_pct} performance billing."),
+        description: effective_tiered_volume_summary().to_string(),
+        authenticated_users: effective_tiered_volume_summary().to_string(),
+        unauthenticated_users: format!("Public starter access uses {starter_pct} volume-based billing."),
     })
 }
 
@@ -134,7 +134,7 @@ pub async fn get_quick_quote(
     }
 
     let gross_out = (amount_in * from_price_dec) / to_price_dec;
-    let fee_bps = USER_PERFORMANCE_FEE_BPS;
+    let fee_bps = USER_VOLUME_FEE_BPS;
     let fee_amount = gross_out * Decimal::from(fee_bps) / Decimal::from(10_000u32);
     let estimated_out = gross_out - fee_amount;
     let trade_notional_usd = amount_in * from_price_dec;
@@ -197,13 +197,13 @@ pub async fn estimate_transaction_cost(
     };
 
     Ok(Json(json!({
-        "performance_fee": "0",
-        "performance_fee_bps": USER_PERFORMANCE_FEE_BPS,
-        "performance_fee_percent": effective_performance_fee_percent_for_tier(0),
+        "volume_fee": "0",
+        "volume_fee_bps": USER_VOLUME_FEE_BPS,
+        "volume_fee_percent": effective_volume_fee_percent_for_tier(0),
         "estimated_gas_usd": gas_cost_usd.to_string(),
         "total_estimated_cost_usd": gas_cost_usd.to_string(),
         "breakdown": {
-            "performance_fee_description": effective_tiered_performance_summary(),
+            "volume_fee_description": effective_tiered_volume_summary(),
             "gas_description": "Network gas fees (varies by congestion)"
         }
     })))

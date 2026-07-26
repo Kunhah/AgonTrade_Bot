@@ -337,7 +337,7 @@ impl CassandraClient {
                 timestamp timestamp,
 
                 -- What the engine did this bar and why.
-                action text,        -- WARMUP | HOLD | ENTER | EXIT | REBALANCE | TRADE | SUPPRESSED | REGIME_HOLD | NO_SIGNAL | ERROR
+                action text,        -- WARMUP | HOLD | ENTER | EXIT | REBALANCE | TRADE | SUPPRESSED | REGIME_HOLD | FILTER_HOLD | NO_SIGNAL | ERROR
                 reason text,        -- plain-language explanation shown to the user
                 symbol text,
                 price decimal,

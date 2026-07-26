@@ -97,14 +97,15 @@ impl UserRateLimiter {
         let mut limits = self.limits.write().await;
         let now = std::time::Instant::now();
         
-        // Calculate tier-based multiplier (6-tier system)
+        // Calculate tier-based multiplier (canonical scheme: Fund=5, Enterprise=6)
         let tier_multiplier = match tier {
             0 => 1.0,     // Free tier
             1 => 3.0,     // Basic tier
             2 => 10.0,    // Pro tier
             3 => 25.0,    // Advanced tier
             4 => 50.0,    // VIP tier
-            5 => 999.0,   // Enterprise tier (virtually unlimited)
+            5 => 500.0,   // Fund tier
+            6 => 999.0,   // Enterprise tier (virtually unlimited)
             _ => 1.0,
         };
         

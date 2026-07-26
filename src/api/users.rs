@@ -14,7 +14,7 @@ use sqlx::FromRow;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::api::billing_tiers::performance_fee_bps_for_tier;
+use crate::api::billing_tiers::volume_fee_bps_for_tier;
 use crate::api::{AppState, lead_scoring};
 use crate::models::CreateUser;
 use crate::security::auth::{Claims, InternalAdminAccess, require_internal_admin};
@@ -368,7 +368,7 @@ pub(crate) fn billing_profile_for_tier(tier: i32) -> (&'static str, &'static str
     let payment_mode = default_payment_mode_for_billing_model(billing_model);
     let default_payment_method = default_payment_method_for_billing_model(billing_model);
     let allowed_payment_methods = default_allowed_payment_methods_for_billing_model(billing_model);
-    let performance_fee_bps = performance_fee_bps_for_tier(tier);
+    let performance_fee_bps = volume_fee_bps_for_tier(tier);
     let enterprise_config = default_enterprise_config_for_tier(tier);
     (
         billing_model,
@@ -615,8 +615,8 @@ pub async fn get_current_user(
             crate::security::auth::UserTier::Pro => 2,
             crate::security::auth::UserTier::Advanced => 3,
             crate::security::auth::UserTier::VIP => 4,
-            crate::security::auth::UserTier::Enterprise => 5,
-            crate::security::auth::UserTier::Fund => 6,
+            crate::security::auth::UserTier::Fund => 5,
+            crate::security::auth::UserTier::Enterprise => 6,
         }),
         "billing_model": billing_model,
         "payment_mode": payment_mode,
@@ -698,6 +698,64 @@ pub async fn purchase_volume_addon(
     Ok(Json(json!({
         "success": false,
         "error": "Volume add-on checkout requires a verified payment session and is temporarily unavailable."
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateVolumeOverageRequest {
+    /// Turn opt-in overage on or off.
+    pub enabled: bool,
+    /// Ceiling on extra notional past the monthly cap. Required (and must be
+    /// > 0) when enabling — overage without a bound is exactly the surprise we
+    /// refuse to create.
+    pub overage_limit_usd: Option<Decimal>,
+}
+
+/// Configure opt-in monthly-volume overage.
+///
+/// This is what turns the hard volume wall into a soft, user-bounded ceiling:
+/// with overage on, a trade that would cross the cap is allowed up to
+/// `overage_limit_usd` of extra notional instead of being rejected mid-position.
+/// Both fields default to off/zero, so an account is only ever affected after an
+/// explicit, bounded opt-in.
+pub async fn update_volume_overage(
+    Extension(app_state): Extension<AppState>,
+    Extension(claims): Extension<Claims>,
+    JsonBody(payload): JsonBody<UpdateVolumeOverageRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
+
+    let limit = if payload.enabled {
+        // Enabling demands a positive ceiling — refuse an unbounded overage.
+        match payload.overage_limit_usd {
+            Some(limit) if limit > Decimal::ZERO => limit,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        }
+    } else {
+        // Disabling clears the ceiling so a later re-enable can't silently
+        // resurrect a stale, forgotten limit.
+        Decimal::ZERO
+    };
+
+    sqlx::query(
+        "UPDATE users SET volume_auto_overage_enabled = $2, volume_overage_limit_usd = $3, updated_at = NOW() WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(payload.enabled)
+    .bind(limit)
+    .execute(&app_state.pg_pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(json!({
+        "success": true,
+        "volume_auto_overage_enabled": payload.enabled,
+        "volume_overage_limit_usd": limit,
+        "message": if payload.enabled {
+            format!("Volume overage enabled with a ceiling of {limit} extra notional past your monthly cap.")
+        } else {
+            "Volume overage disabled — trades that would exceed the monthly cap are blocked.".to_string()
+        },
     })))
 }
 
@@ -1240,7 +1298,7 @@ pub async fn admin_update_user(
     };
     let performance_fee_bps_update =
         if performance_fee_bps_update.is_none() && tier_update.is_some() {
-            Some(performance_fee_bps_for_tier(target_tier))
+            Some(volume_fee_bps_for_tier(target_tier))
         } else {
             performance_fee_bps_update
         };

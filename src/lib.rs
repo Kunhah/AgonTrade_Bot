@@ -25,6 +25,7 @@ pub mod strategy_search;
 pub mod walk_forward_kernel;
 pub mod validation_stats;
 pub mod backtest_regime;
+pub mod backtest_futures;
 pub mod param_search_common;
 pub mod copytrade;
 pub mod data;

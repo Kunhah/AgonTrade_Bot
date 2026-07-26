@@ -21,7 +21,7 @@ use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
 use crate::database::cassandra_helpers::from_cassandra_decimal;
 
-use crate::api::billing_tiers::effective_performance_fee_bps;
+use crate::api::billing_tiers::effective_volume_fee_bps;
 use crate::api::{AppState, lead_scoring};
 use crate::brokers::{
     factory::{BrokerConfig, BrokerFactory},
@@ -109,10 +109,15 @@ pub(crate) struct UserBillingSnapshot {
     pub(crate) amount_tradeable: Decimal,
     pub(crate) monthly_volume_addon: Decimal,
     pub(crate) reset_timestamp: DateTime<Utc>,
+    /// Opt-in: allow trading past the monthly cap up to `volume_overage_limit`.
+    pub(crate) volume_auto_overage_enabled: bool,
+    /// User-set ceiling on extra notional past the cap. Bounds the overage so it
+    /// can never be an unbounded surprise.
+    pub(crate) volume_overage_limit: Decimal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PerformanceFeeComputation {
+pub(crate) struct VolumeFeeComputation {
     pub(crate) fee_cost: Decimal,
     pub(crate) next_net_realized_pnl: Decimal,
     pub(crate) next_high_water_mark: Decimal,
@@ -1034,7 +1039,7 @@ fn default_monthly_trade_volume_cap_for_tier(tier: i32) -> Option<Decimal> {
     }
 }
 
-fn monthly_volume_cap_for_snapshot(snapshot: &UserBillingSnapshot) -> Option<Decimal> {
+pub(crate) fn monthly_volume_cap_for_snapshot(snapshot: &UserBillingSnapshot) -> Option<Decimal> {
     // Tier 6+ OR enterprise billing model: no cap. Some accounts run on
     // enterprise contracts at lower tier numbers (custom deals), so honoring
     // the billing model here matters as much as the tier.
@@ -1053,16 +1058,45 @@ pub(crate) fn should_enforce_monthly_trade_volume_cap(snapshot: &UserBillingSnap
     !is_performance_billing_model(snapshot.billing_model.as_str())
 }
 
-pub(crate) fn monthly_volume_would_be_exceeded(
+/// What to do with a trade relative to the monthly volume cap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum VolumeCapDecision {
+    /// Under the base cap — proceed normally.
+    Allow,
+    /// Over the base cap but within the opt-in overage ceiling. Proceed, but
+    /// the caller should surface that overage is being consumed.
+    Overage { cap: Decimal, projected: Decimal, ceiling: Decimal },
+    /// Over everything available — block.
+    Block { cap: Decimal, projected: Decimal },
+}
+
+/// The full cap decision, folding in opt-in overage.
+///
+/// Overage is deliberately BOUNDED and OPT-IN: a user must both flip
+/// `volume_auto_overage_enabled` and set a non-zero `volume_overage_limit`.
+/// Absent that, this collapses to the historical hard wall, so no existing
+/// account can be silently pushed past its cap. The ceiling means overage can
+/// never be an unbounded, surprise extension either.
+pub(crate) fn evaluate_volume_cap(
     snapshot: &UserBillingSnapshot,
     trade_notional: Decimal,
-) -> Option<(Decimal, Decimal)> {
-    let cap = monthly_volume_cap_for_snapshot(snapshot)?;
+) -> VolumeCapDecision {
+    let Some(cap) = monthly_volume_cap_for_snapshot(snapshot) else {
+        return VolumeCapDecision::Allow; // uncapped billing model
+    };
     let projected = snapshot.amount_traded + trade_notional.max(Decimal::ZERO);
-    if projected > cap {
-        Some((cap, projected))
+    if projected <= cap {
+        return VolumeCapDecision::Allow;
+    }
+    let ceiling = if snapshot.volume_auto_overage_enabled {
+        cap + snapshot.volume_overage_limit.max(Decimal::ZERO)
     } else {
-        None
+        cap
+    };
+    if projected <= ceiling && ceiling > cap {
+        VolumeCapDecision::Overage { cap, projected, ceiling }
+    } else {
+        VolumeCapDecision::Block { cap, projected }
     }
 }
 
@@ -1070,8 +1104,8 @@ pub(crate) async fn load_user_billing_snapshot(
     pg_pool: &PgPool,
     user_id: Uuid,
 ) -> Result<UserBillingSnapshot, AxumStatusCode> {
-    let row: Option<(i32, String, i32, Decimal, Decimal, Decimal, Decimal, Decimal, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT tier, billing_model, performance_fee_bps, performance_net_realized_pnl, performance_fee_high_water_mark, amount_traded, amount_tradeable, monthly_volume_addon, reset_timestamp FROM users WHERE id = $1",
+    let row: Option<(i32, String, i32, Decimal, Decimal, Decimal, Decimal, Decimal, DateTime<Utc>, bool, Decimal)> = sqlx::query_as(
+        "SELECT tier, billing_model, performance_fee_bps, performance_net_realized_pnl, performance_fee_high_water_mark, amount_traded, amount_tradeable, monthly_volume_addon, reset_timestamp, volume_auto_overage_enabled, volume_overage_limit_usd FROM users WHERE id = $1",
     )
     .bind(user_id)
     .fetch_optional(pg_pool)
@@ -1089,6 +1123,8 @@ pub(crate) async fn load_user_billing_snapshot(
             amount_tradeable,
             monthly_volume_addon,
             reset_timestamp,
+            volume_auto_overage_enabled,
+            volume_overage_limit,
         )) => UserBillingSnapshot {
             tier,
             billing_model,
@@ -1099,6 +1135,8 @@ pub(crate) async fn load_user_billing_snapshot(
             amount_tradeable,
             monthly_volume_addon,
             reset_timestamp,
+            volume_auto_overage_enabled,
+            volume_overage_limit,
         },
         None => UserBillingSnapshot {
             tier: 0,
@@ -1110,6 +1148,8 @@ pub(crate) async fn load_user_billing_snapshot(
             amount_tradeable: Decimal::ZERO,
             monthly_volume_addon: Decimal::ZERO,
             reset_timestamp: Utc::now() + chrono::Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
         },
     })
 }
@@ -1160,40 +1200,40 @@ async fn increment_monthly_traded_amount(
     Ok(())
 }
 
-pub(crate) fn calculate_performance_fee_state(
-    net_before_performance_fee: Decimal,
+/// Compute the platform **volume fee** for a realizing (closing) CEX fill.
+///
+/// The fee is charged on the trade *notional* (`trade_notional`), not on
+/// profit, so it applies whether the fill won or lost — that is the whole
+/// point of a volume-based model, and it is why the rate is kept tiny (see
+/// `billing_tiers::volume_fee_bps_for_tier`). `next_net_realized_pnl` still
+/// tracks cumulative realized P&L (net of the fee) for reporting; the
+/// high-water-mark field is retained for `users`-column compatibility and now
+/// simply follows that running P&L peak — it no longer gates the fee.
+pub(crate) fn calculate_volume_fee_state(
+    trade_notional: Decimal,
+    net_before_fee: Decimal,
     current_net_realized_pnl: Decimal,
     current_high_water_mark: Decimal,
     effective_bps: i32,
-    performance_mode_selected: bool,
+    volume_mode_selected: bool,
     is_cex: bool,
-) -> PerformanceFeeComputation {
-    let provisional_net_realized_pnl = current_net_realized_pnl + net_before_performance_fee;
-    if !(performance_mode_selected && is_cex) {
-        return PerformanceFeeComputation {
+) -> VolumeFeeComputation {
+    let gross_net_realized_pnl = current_net_realized_pnl + net_before_fee;
+    if !(volume_mode_selected && is_cex) {
+        return VolumeFeeComputation {
             fee_cost: Decimal::ZERO,
-            next_net_realized_pnl: provisional_net_realized_pnl,
+            next_net_realized_pnl: gross_net_realized_pnl,
             next_high_water_mark: current_high_water_mark,
         };
     }
 
-    let incremental_gain_above_hwm =
-        (provisional_net_realized_pnl - current_high_water_mark).max(Decimal::ZERO);
-    if incremental_gain_above_hwm <= Decimal::ZERO {
-        return PerformanceFeeComputation {
-            fee_cost: Decimal::ZERO,
-            next_net_realized_pnl: provisional_net_realized_pnl,
-            next_high_water_mark: current_high_water_mark,
-        };
-    }
-
-    let fee_cost = incremental_gain_above_hwm
+    let fee_cost = trade_notional.max(Decimal::ZERO)
         * (Decimal::from_i32(effective_bps).unwrap_or(Decimal::ZERO)
             / Decimal::from_i32(10_000).unwrap_or(Decimal::ONE));
-    let next_net_realized_pnl = provisional_net_realized_pnl - fee_cost;
+    let next_net_realized_pnl = gross_net_realized_pnl - fee_cost;
     let next_high_water_mark = current_high_water_mark.max(next_net_realized_pnl);
 
-    PerformanceFeeComputation {
+    VolumeFeeComputation {
         fee_cost,
         next_net_realized_pnl,
         next_high_water_mark,
@@ -1349,19 +1389,32 @@ pub async fn buy_order(
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
                 if should_enforce_monthly_trade_volume_cap(&user_billing) {
-                    if let Some((cap, projected)) =
-                        monthly_volume_would_be_exceeded(&user_billing, notional)
-                    {
-                        return Ok(Json(TradeOrderResponse {
-                            success: false,
-                            message: format!(
-                                "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
-                                projected, cap
-                            ),
-                            trade_id: None,
-                            executed_price: None,
-                            executed_quantity: None,
-                        }));
+                    match evaluate_volume_cap(&user_billing, notional) {
+                        VolumeCapDecision::Allow => {}
+                        VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                            // Opt-in, user-bounded relief: the trade runs past
+                            // the base cap but stays within the ceiling the user
+                            // set, so a bot never halts mid-position for someone
+                            // who explicitly enabled overage. Logged for billing
+                            // reconciliation and so the behaviour is auditable.
+                            tracing::info!(
+                                user = %bot_row.user_id,
+                                %cap, %projected, %ceiling,
+                                "monthly volume cap exceeded within opt-in overage ceiling — allowing"
+                            );
+                        }
+                        VolumeCapDecision::Block { cap, projected } => {
+                            return Ok(Json(TradeOrderResponse {
+                                success: false,
+                                message: format!(
+                                    "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Enable volume overage (with a limit) or switch to a fee-based plan to trade past the monthly volume cap.",
+                                    projected, cap
+                                ),
+                                trade_id: None,
+                                executed_price: None,
+                                executed_quantity: None,
+                            }));
+                        }
                     }
                 }
                 let risk_service = RiskService::new(app_state.cassandra.clone());
@@ -1503,19 +1556,23 @@ pub async fn buy_order(
         );
         if should_enforce_monthly_trade_volume_cap(&user_billing) {
             let simulated_notional = executed_quantity * executed_price;
-            if let Some((cap, projected)) =
-                monthly_volume_would_be_exceeded(&user_billing, simulated_notional)
-            {
-                return Ok(Json(TradeOrderResponse {
-                    success: false,
-                    message: format!(
-                        "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
-                        projected, cap
-                    ),
-                    trade_id: None,
-                    executed_price: None,
-                    executed_quantity: None,
-                }));
+            match evaluate_volume_cap(&user_billing, simulated_notional) {
+                VolumeCapDecision::Allow => {}
+                VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                    tracing::info!(%cap, %projected, %ceiling, "monthly volume cap exceeded within opt-in overage ceiling — allowing");
+                }
+                VolumeCapDecision::Block { cap, projected } => {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message: format!(
+                            "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Enable volume overage (with a limit) or switch to a fee-based plan to trade past the monthly volume cap.",
+                            projected, cap
+                        ),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
             }
         }
     }
@@ -1821,19 +1878,32 @@ pub async fn sell_order(
                     .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
                 let notional = request.quantity * market_data.price;
                 if should_enforce_monthly_trade_volume_cap(&user_billing) {
-                    if let Some((cap, projected)) =
-                        monthly_volume_would_be_exceeded(&user_billing, notional)
-                    {
-                        return Ok(Json(TradeOrderResponse {
-                            success: false,
-                            message: format!(
-                                "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
-                                projected, cap
-                            ),
-                            trade_id: None,
-                            executed_price: None,
-                            executed_quantity: None,
-                        }));
+                    match evaluate_volume_cap(&user_billing, notional) {
+                        VolumeCapDecision::Allow => {}
+                        VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                            // Opt-in, user-bounded relief: the trade runs past
+                            // the base cap but stays within the ceiling the user
+                            // set, so a bot never halts mid-position for someone
+                            // who explicitly enabled overage. Logged for billing
+                            // reconciliation and so the behaviour is auditable.
+                            tracing::info!(
+                                user = %bot_row.user_id,
+                                %cap, %projected, %ceiling,
+                                "monthly volume cap exceeded within opt-in overage ceiling — allowing"
+                            );
+                        }
+                        VolumeCapDecision::Block { cap, projected } => {
+                            return Ok(Json(TradeOrderResponse {
+                                success: false,
+                                message: format!(
+                                    "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Enable volume overage (with a limit) or switch to a fee-based plan to trade past the monthly volume cap.",
+                                    projected, cap
+                                ),
+                                trade_id: None,
+                                executed_price: None,
+                                executed_quantity: None,
+                            }));
+                        }
                     }
                 }
                 let risk_service = RiskService::new(app_state.cassandra.clone());
@@ -1976,19 +2046,23 @@ pub async fn sell_order(
         );
         if should_enforce_monthly_trade_volume_cap(&user_billing) {
             let simulated_notional = executed_quantity * executed_price;
-            if let Some((cap, projected)) =
-                monthly_volume_would_be_exceeded(&user_billing, simulated_notional)
-            {
-                return Ok(Json(TradeOrderResponse {
-                    success: false,
-                    message: format!(
-                        "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Use performance billing to trade without volume cap.",
-                        projected, cap
-                    ),
-                    trade_id: None,
-                    executed_price: None,
-                    executed_quantity: None,
-                }));
+            match evaluate_volume_cap(&user_billing, simulated_notional) {
+                VolumeCapDecision::Allow => {}
+                VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                    tracing::info!(%cap, %projected, %ceiling, "monthly volume cap exceeded within opt-in overage ceiling — allowing");
+                }
+                VolumeCapDecision::Block { cap, projected } => {
+                    return Ok(Json(TradeOrderResponse {
+                        success: false,
+                        message: format!(
+                            "Monthly trade volume cap exceeded. Projected: {:.2}, cap: {:.2}. Enable volume overage (with a limit) or switch to a fee-based plan to trade past the monthly volume cap.",
+                            projected, cap
+                        ),
+                        trade_id: None,
+                        executed_price: None,
+                        executed_quantity: None,
+                    }));
+                }
             }
         }
     }
@@ -1998,25 +2072,26 @@ pub async fn sell_order(
     let entry_cost_basis = consume_cost_basis_lots(&mut open_lots, executed_quantity)
         .map_err(|_| AxumStatusCode::BAD_REQUEST)?;
     let net_sell_proceeds = trade_net_proceeds(total_amount, execution_fee_cost, network_cost);
-    let net_before_performance_fee = net_sell_proceeds - entry_cost_basis;
+    let net_before_fee = net_sell_proceeds - entry_cost_basis;
 
     let effective_bps =
-        effective_performance_fee_bps(user_billing.performance_fee_bps, user_billing.tier);
+        effective_volume_fee_bps(user_billing.performance_fee_bps, user_billing.tier);
 
-    let performance_mode_selected =
+    let volume_mode_selected =
         effective_bps > 0 && is_performance_billing_model(user_billing.billing_model.as_str());
 
-    let performance_fee_state = calculate_performance_fee_state(
-        net_before_performance_fee,
+    let volume_fee_state = calculate_volume_fee_state(
+        total_amount,
+        net_before_fee,
         user_billing.performance_net_realized_pnl,
         user_billing.performance_fee_high_water_mark,
         effective_bps,
-        performance_mode_selected,
+        volume_mode_selected,
         is_cex_broker(&broker_type),
     );
-    let performance_fee_cost = performance_fee_state.fee_cost;
+    let volume_fee_cost = volume_fee_state.fee_cost;
 
-    let profit_loss = net_before_performance_fee - performance_fee_cost;
+    let profit_loss = net_before_fee - volume_fee_cost;
 
     sqlx::query(
         r#"
@@ -2028,9 +2103,9 @@ pub async fn sell_order(
         WHERE id = $4
         "#,
     )
-    .bind(performance_fee_cost)
-    .bind(performance_fee_state.next_net_realized_pnl)
-    .bind(performance_fee_state.next_high_water_mark)
+    .bind(volume_fee_cost)
+    .bind(volume_fee_state.next_net_realized_pnl)
+    .bind(volume_fee_state.next_high_water_mark)
     .bind(bot_row.user_id)
     .execute(&app_state.pg_pool)
     .await
@@ -2185,7 +2260,7 @@ pub async fn sell_order(
         "execution_fee_cost": execution_fee_cost.to_string(),
         "network_cost": network_cost.to_string(),
         "net_profit_loss": profit_loss.to_string(),
-        "performance_fee_cost": performance_fee_cost.to_string(),
+        "volume_fee_cost": volume_fee_cost.to_string(),
         "exit_reason": exit_reason,
         "exit_event": exit_event,
         "is_stop_loss": exit_reason == Some("stop_loss"),
@@ -2218,13 +2293,13 @@ pub async fn sell_order(
         success: true,
         message: if simulation_mode {
             format!(
-                "Simulated sell order executed. Net P&L after execution costs/performance-fee: {:.4} (performance fee: {:.4})",
-                profit_loss, performance_fee_cost
+                "Simulated sell order executed. Net P&L after execution costs/volume-fee: {:.4} (volume fee: {:.4})",
+                profit_loss, volume_fee_cost
             )
         } else {
             format!(
-                "Sell order executed successfully. Net P&L after execution costs/performance-fee: {:.4} (performance fee: {:.4})",
-                profit_loss, performance_fee_cost
+                "Sell order executed successfully. Net P&L after execution costs/volume-fee: {:.4} (volume fee: {:.4})",
+                profit_loss, volume_fee_cost
             )
         },
         trade_id: Some(trade_id),
@@ -2783,41 +2858,62 @@ mod tests {
     }
 
     #[test]
-    fn performance_fee_cost_matches_hwm_formula() {
-        let pnl = Decimal::new(2500, 0); // 2500
-        let fee_state =
-            calculate_performance_fee_state(pnl, Decimal::ZERO, Decimal::ZERO, 1590, true, true);
-        assert_eq!(fee_state.fee_cost, Decimal::new(39750, 2)); // 397.50
-        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(210250, 2));
-        assert_eq!(fee_state.next_high_water_mark, Decimal::new(210250, 2));
+    fn volume_fee_cost_matches_notional_formula() {
+        // 2500 notional at the Starter volume rate (25 bps) = 6.25, charged on
+        // volume regardless of the 2500 realized P&L.
+        let notional = Decimal::new(2500, 0);
+        let pnl = Decimal::new(2500, 0);
+        let fee_state = calculate_volume_fee_state(
+            notional,
+            pnl,
+            Decimal::ZERO,
+            Decimal::ZERO,
+            25,
+            true,
+            true,
+        );
+        assert_eq!(fee_state.fee_cost, Decimal::new(625, 2)); // 6.25
+        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(249375, 2)); // 2493.75
+        assert_eq!(fee_state.next_high_water_mark, Decimal::new(249375, 2));
     }
 
     #[test]
-    fn performance_fee_cost_is_zero_for_losses_or_disabled_mode() {
-        let losing = Decimal::new(-2500, 0);
-        assert_eq!(
-            calculate_performance_fee_state(losing, Decimal::ZERO, Decimal::ZERO, 1590, true, true)
-                .fee_cost,
-            Decimal::ZERO
+    fn volume_fee_still_charges_on_losing_closes_but_not_when_disabled() {
+        // A losing close STILL pays the volume fee — the fee is on notional,
+        // not profit. 1000 notional at 25 bps = 2.50.
+        let losing = calculate_volume_fee_state(
+            Decimal::new(1000, 0),
+            Decimal::new(-500, 0),
+            Decimal::ZERO,
+            Decimal::ZERO,
+            25,
+            true,
+            true,
         );
+        assert_eq!(losing.fee_cost, Decimal::new(250, 2)); // 2.50
+
+        // Non-performance billing model → no fee.
         assert_eq!(
-            calculate_performance_fee_state(
+            calculate_volume_fee_state(
+                Decimal::new(1000, 0),
                 Decimal::new(1000, 0),
                 Decimal::ZERO,
                 Decimal::ZERO,
-                1590,
+                25,
                 false,
                 true,
             )
             .fee_cost,
             Decimal::ZERO
         );
+        // Non-CEX broker → no fee.
         assert_eq!(
-            calculate_performance_fee_state(
+            calculate_volume_fee_state(
+                Decimal::new(1000, 0),
                 Decimal::new(1000, 0),
                 Decimal::ZERO,
                 Decimal::ZERO,
-                1590,
+                25,
                 true,
                 false,
             )
@@ -2827,19 +2923,22 @@ mod tests {
     }
 
     #[test]
-    fn performance_fee_only_charges_new_gains_above_high_water_mark() {
-        let fee_state = calculate_performance_fee_state(
-            Decimal::new(600, 0),
-            Decimal::new(300, 0),
-            Decimal::new(800, 0),
-            2000,
+    fn volume_fee_ignores_high_water_mark() {
+        // Prior gains / HWM do not affect a volume fee: it is purely notional.
+        let fee_state = calculate_volume_fee_state(
+            Decimal::new(600, 0), // notional
+            Decimal::new(600, 0), // net_before_fee
+            Decimal::new(300, 0), // current cumulative realized pnl
+            Decimal::new(800, 0), // current HWM (ignored for the fee)
+            25,
             true,
             true,
         );
 
-        assert_eq!(fee_state.fee_cost, Decimal::new(20, 0));
-        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(880, 0));
-        assert_eq!(fee_state.next_high_water_mark, Decimal::new(880, 0));
+        assert_eq!(fee_state.fee_cost, Decimal::new(150, 2)); // 600 * 25/10000 = 1.50
+        // 300 + 600 - 1.50 = 898.50
+        assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(89850, 2));
+        assert_eq!(fee_state.next_high_water_mark, Decimal::new(89850, 2));
     }
 
     #[test]
@@ -2854,6 +2953,8 @@ mod tests {
             amount_tradeable: Decimal::from(5000),
             monthly_volume_addon: Decimal::ZERO,
             reset_timestamp: Utc::now() + Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
         };
         let performance = UserBillingSnapshot {
             billing_model: "performance_tiered".to_string(),
@@ -2876,10 +2977,19 @@ mod tests {
             amount_tradeable: Decimal::from(10000),
             monthly_volume_addon: Decimal::ZERO,
             reset_timestamp: Utc::now() + Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
         };
 
-        let exceed = monthly_volume_would_be_exceeded(&snapshot, Decimal::from(2000));
-        assert_eq!(exceed, Some((Decimal::from(10000), Decimal::from(11000))));
+        // Base cap comes from the user override (amount_tradeable = 10_000);
+        // 9_000 already traded + 2_000 crosses it.
+        match evaluate_volume_cap(&snapshot, Decimal::from(2000)) {
+            VolumeCapDecision::Block { cap, projected } => {
+                assert_eq!(cap, Decimal::from(10000));
+                assert_eq!(projected, Decimal::from(11000));
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2894,6 +3004,8 @@ mod tests {
             amount_tradeable: Decimal::from(1000),
             monthly_volume_addon: Decimal::ZERO,
             reset_timestamp: Utc::now() + Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
         };
 
         assert_eq!(monthly_volume_cap_for_snapshot(&snapshot), None);
@@ -2911,14 +3023,126 @@ mod tests {
             amount_tradeable: Decimal::from(5000),
             monthly_volume_addon: Decimal::from(10000),
             reset_timestamp: Utc::now() + Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
         };
+        // Cap = tier-1 override 5_000 + 10_000 addon = 15_000. 12_000 traded.
         assert_eq!(
-            monthly_volume_would_be_exceeded(&snapshot, Decimal::from(2000)),
-            None
+            evaluate_volume_cap(&snapshot, Decimal::from(2000)),
+            VolumeCapDecision::Allow
         );
+        match evaluate_volume_cap(&snapshot, Decimal::from(4000)) {
+            VolumeCapDecision::Block { cap, projected } => {
+                assert_eq!(cap, Decimal::from(15000));
+                assert_eq!(projected, Decimal::from(16000));
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    fn capped_snapshot(amount_traded: i64) -> UserBillingSnapshot {
+        // Tier 1 base cap is 25_000 with no override/addon.
+        UserBillingSnapshot {
+            tier: 1,
+            billing_model: "monthly".to_string(),
+            performance_fee_bps: 1390,
+            performance_net_realized_pnl: Decimal::ZERO,
+            performance_fee_high_water_mark: Decimal::ZERO,
+            amount_traded: Decimal::from(amount_traded),
+            amount_tradeable: Decimal::ZERO,
+            monthly_volume_addon: Decimal::ZERO,
+            reset_timestamp: Utc::now() + Duration::days(30),
+            volume_auto_overage_enabled: false,
+            volume_overage_limit: Decimal::ZERO,
+        }
+    }
+
+    #[test]
+    fn cap_decision_allows_under_the_cap() {
+        let snapshot = capped_snapshot(20_000);
         assert_eq!(
-            monthly_volume_would_be_exceeded(&snapshot, Decimal::from(4000)),
-            Some((Decimal::from(15000), Decimal::from(16000)))
+            evaluate_volume_cap(&snapshot, Decimal::from(1000)),
+            VolumeCapDecision::Allow
+        );
+    }
+
+    #[test]
+    fn cap_decision_blocks_over_cap_without_overage_optin() {
+        // The historical hard-wall behaviour must be exactly preserved when the
+        // user has not opted in.
+        let snapshot = capped_snapshot(24_000);
+        match evaluate_volume_cap(&snapshot, Decimal::from(5000)) {
+            VolumeCapDecision::Block { cap, projected } => {
+                assert_eq!(cap, Decimal::from(25_000));
+                assert_eq!(projected, Decimal::from(29_000));
+            }
+            other => panic!("expected Block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cap_decision_allows_overage_within_the_opt_in_ceiling() {
+        let mut snapshot = capped_snapshot(24_000);
+        snapshot.volume_auto_overage_enabled = true;
+        snapshot.volume_overage_limit = Decimal::from(10_000);
+        // Projected 29_000: over the 25_000 cap, under the 35_000 ceiling.
+        match evaluate_volume_cap(&snapshot, Decimal::from(5000)) {
+            VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                assert_eq!(cap, Decimal::from(25_000));
+                assert_eq!(projected, Decimal::from(29_000));
+                assert_eq!(ceiling, Decimal::from(35_000));
+            }
+            other => panic!("expected Overage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cap_decision_blocks_past_the_overage_ceiling() {
+        let mut snapshot = capped_snapshot(24_000);
+        snapshot.volume_auto_overage_enabled = true;
+        snapshot.volume_overage_limit = Decimal::from(2_000);
+        // Ceiling 27_000; projected 29_000 blows past it.
+        match evaluate_volume_cap(&snapshot, Decimal::from(5000)) {
+            VolumeCapDecision::Block { cap, projected } => {
+                assert_eq!(cap, Decimal::from(25_000));
+                assert_eq!(projected, Decimal::from(29_000));
+            }
+            other => panic!("expected Block past ceiling, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overage_flag_without_a_limit_is_still_a_hard_wall() {
+        // Opting in but leaving the limit at zero must NOT silently allow
+        // unbounded overage — the ceiling equals the cap, so it blocks.
+        let mut snapshot = capped_snapshot(24_000);
+        snapshot.volume_auto_overage_enabled = true;
+        snapshot.volume_overage_limit = Decimal::ZERO;
+        assert!(matches!(
+            evaluate_volume_cap(&snapshot, Decimal::from(5000)),
+            VolumeCapDecision::Block { .. }
+        ));
+    }
+
+    #[test]
+    fn performance_billing_skips_the_cap_gate_entirely() {
+        // The billing-model exemption lives in `should_enforce_...`, which every
+        // caller checks BEFORE `evaluate_volume_cap`. So a performance-billed
+        // account is never volume-gated regardless of what evaluate would say.
+        let mut snapshot = capped_snapshot(20_000);
+        snapshot.billing_model = "performance_tiered".to_string();
+        assert!(!should_enforce_monthly_trade_volume_cap(&snapshot));
+    }
+
+    #[test]
+    fn evaluate_allows_any_size_for_uncapped_tiers() {
+        // Enterprise/tier-6+ has no cap, so `evaluate_volume_cap` itself returns
+        // Allow for an arbitrarily large trade.
+        let mut snapshot = capped_snapshot(999_999);
+        snapshot.tier = 6;
+        assert_eq!(
+            evaluate_volume_cap(&snapshot, Decimal::from(1_000_000)),
+            VolumeCapDecision::Allow
         );
     }
 

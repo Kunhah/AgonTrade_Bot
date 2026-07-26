@@ -85,9 +85,10 @@ pub struct ExecuteRequest {
     pub amount_in: String,
     pub min_amount_out: String,
     pub user_address: String,
-    /// Per-user performance fee in basis points, resolved off-chain via
-    /// `api::billing_tiers::performance_fee_bps_for_tier`. The chain impl
-    /// passes this along to its on-chain contract / aggregator program.
+    /// Per-user volume fee in basis points (charged on trade notional),
+    /// resolved off-chain via `api::billing_tiers::volume_fee_bps_for_tier`.
+    /// The chain impl passes this along to its on-chain contract / aggregator
+    /// program.
     pub fee_bps: u16,
     /// Opaque payload from `Quote.raw`.
     pub raw: serde_json::Value,

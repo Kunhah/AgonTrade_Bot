@@ -352,12 +352,15 @@ pub async fn extract_user_from_token(
 }
 
 fn tier_to_label(tier: i32) -> &'static str {
+    // Canonical tier-int scheme (see security::auth::UserTier::from_i32):
+    // Fund=5, Enterprise=6. Enterprise is the top tier.
     match tier {
         1 => "basic",
         2 => "pro",
         3 => "advanced",
         4 => "vip",
-        5 => "enterprise",
+        5 => "fund",
+        6 => "enterprise",
         _ => "free",
     }
 }

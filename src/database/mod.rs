@@ -370,6 +370,30 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_fees_accrued DECIMAL(15,2) NOT NULL DEFAULT 0.00")
         .execute(pool)
         .await?;
+    // Self-serve trial: one per account, ever. `trial_used_at` is the durable
+    // dedupe key — set the first time a user starts a trial and never cleared,
+    // so a downgrade back to free at trial end cannot be exploited to loop
+    // another trial. The trial itself rides the existing `tier_expires_at`
+    // machinery, so the subscription-expiry worker downgrades it with no
+    // trial-specific code path.
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_used_at TIMESTAMPTZ")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_tier INTEGER")
+        .execute(pool)
+        .await?;
+    // Volume overage: opt-in, user-bounded relief from the hard monthly-volume
+    // wall. When `volume_auto_overage_enabled` is true, trades are allowed to
+    // run past the tier cap up to `volume_overage_limit_usd` of extra notional
+    // rather than being blocked mid-position. Both default to OFF/0 so the
+    // existing hard-wall behaviour is unchanged until a user explicitly opts in
+    // AND sets a ceiling — there is never a surprise, unbounded overage.
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS volume_auto_overage_enabled BOOLEAN NOT NULL DEFAULT FALSE")
+        .execute(pool)
+        .await?;
+    sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS volume_overage_limit_usd NUMERIC NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await?;
     sqlx::query("ALTER TABLE users ADD COLUMN IF NOT EXISTS performance_net_realized_pnl DECIMAL(15,2) NOT NULL DEFAULT 0.00")
         .execute(pool)
         .await?;
@@ -742,6 +766,101 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
         .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_limit_orders_active_user_bot_partial ON limit_orders(user_id, bot_id) WHERE is_active = TRUE",
+    )
+    .execute(pool)
+    .await?;
+
+    // Inbound trade webhooks (TradingView / Pine Script alert receiver).
+    //
+    // `token_hash` is a SHA-256 of the plaintext URL token and is the ONLY
+    // representation stored — the plaintext is shown once at creation and is
+    // unrecoverable afterwards, so a dump of this table yields no working
+    // trigger URLs. `allowed_actions` and `max_quantity` bound the blast radius
+    // of a leaked token; see `api::inbound_webhooks` for the full threat model.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS bot_webhook_tokens (
+            token_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            bot_id UUID NOT NULL,
+            name TEXT NOT NULL DEFAULT 'TradingView alert',
+            token_hash TEXT NOT NULL UNIQUE,
+            token_prefix TEXT NOT NULL,
+            signing_secret_encrypted TEXT,
+            shared_secret_encrypted TEXT,
+            require_signature BOOLEAN NOT NULL DEFAULT FALSE,
+            allowed_actions TEXT[] NOT NULL DEFAULT ARRAY['buy','sell','close']::TEXT[],
+            max_quantity NUMERIC,
+            default_quantity NUMERIC,
+            rate_limit_per_minute INTEGER NOT NULL DEFAULT 12,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            fire_count BIGINT NOT NULL DEFAULT 0,
+            last_fired_at TIMESTAMPTZ,
+            last_error TEXT,
+            revoked_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    // The receiver looks a token up by hash on every fire and it is an
+    // unauthenticated path, so this lookup must never degrade to a scan.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_bot_webhook_tokens_hash_active ON bot_webhook_tokens(token_hash) WHERE is_active = TRUE AND revoked_at IS NULL",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_bot_webhook_tokens_user ON bot_webhook_tokens(user_id, created_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
+    // Event-based triggers: "when <indicator condition> on <symbol/timeframe>,
+    // do <action>". The condition is a scanner `ScanFilter` and the action is a
+    // `trading::triggers::TriggerAction`, both stored as JSONB so the vocabulary
+    // can grow without a migration.
+    //
+    // `state` is the edge-trigger machine (armed/fired) and is PERSISTED on
+    // purpose: if it lived only in memory, every worker restart would re-arm
+    // every trigger and re-fire on the next matching bar. See
+    // `trading::triggers` for why edge-triggering is the whole point.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS market_triggers (
+            trigger_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL DEFAULT 'Trigger',
+            symbol TEXT NOT NULL,
+            timeframe TEXT NOT NULL DEFAULT '1h',
+            condition JSONB NOT NULL,
+            action JSONB NOT NULL,
+            state TEXT NOT NULL DEFAULT 'armed',
+            cooldown_seconds INTEGER NOT NULL DEFAULT 3600,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            fire_count BIGINT NOT NULL DEFAULT 0,
+            last_fired_at TIMESTAMPTZ,
+            last_evaluated_at TIMESTAMPTZ,
+            last_error TEXT,
+            expires_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    // The worker selects active triggers by (symbol, timeframe) on every kline
+    // event, so that lookup must be indexed.
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_market_triggers_symbol_tf_active ON market_triggers(symbol, timeframe) WHERE is_active = TRUE",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_market_triggers_user ON market_triggers(user_id, created_at DESC)",
     )
     .execute(pool)
     .await?;
