@@ -27,10 +27,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::api::billing_tiers::effective_performance_fee_bps;
+use crate::api::billing_tiers::effective_volume_fee_bps;
 use crate::api::trading::{
-    calculate_performance_fee_state, is_performance_billing_model, load_user_billing_snapshot,
-    monthly_volume_would_be_exceeded, should_enforce_monthly_trade_volume_cap,
+    calculate_volume_fee_state, is_performance_billing_model, load_user_billing_snapshot,
+    VolumeCapDecision, evaluate_volume_cap, should_enforce_monthly_trade_volume_cap,
 };
 use crate::risk::{RiskDecision, RiskService};
 use crate::security::vault::VaultService;
@@ -229,6 +229,24 @@ async fn resolve_org_id(state: &AppState, user_id: Uuid) -> Option<Uuid> {
     .flatten()
 }
 
+/// Count a user's currently-open option positions (net quantity != 0). A row
+/// exists per instrument; a closed leg nets to zero and does not count against
+/// the tier cap. Fails OPEN (returns 0) on a read error — a capacity meter must
+/// never wrongly block a legitimate trade during a transient DB blip; the other
+/// risk checks in `risk_gate` still apply.
+async fn count_open_option_positions(state: &AppState, user_id: &str) -> u32 {
+    match read_positions(&state.cassandra, user_id).await {
+        Ok(rows) => rows
+            .iter()
+            .filter(|r| from_cassandra_decimal(r.net_quantity.clone()).unwrap_or(Decimal::ZERO) != Decimal::ZERO)
+            .count() as u32,
+        Err(err) => {
+            tracing::warn!(user = %user_id, error = %err, "options position count failed; allowing (fail-open)");
+            0
+        }
+    }
+}
+
 /// Pre-trade risk gate for OPENING orders — runs the same checks the
 /// spot/futures path uses: the monthly trade-volume cap (tier/billing) and
 /// `RiskService::check_pre_trade` (kill-switch, pause, position size, per-order
@@ -250,14 +268,42 @@ async fn risk_gate(
     let billing = load_user_billing_snapshot(state.pg_reader(), uid)
         .await
         .map_err(|s| (s, "billing snapshot load failed".to_string()))?;
-    if should_enforce_monthly_trade_volume_cap(&billing) {
-        if let Some((cap, projected)) = monthly_volume_would_be_exceeded(&billing, notional) {
+
+    // Tier CAPACITY gate: options are available on every tier, but the number
+    // of concurrent open positions scales with the plan. Lives in `risk_gate`
+    // on purpose — it is the shared chokepoint for OPENING a position, and
+    // close/hedge deliberately skip it, so a user at their cap (or who dropped a
+    // tier) can always still manage and exit what they hold, only not open more.
+    let tier = crate::security::auth::UserTier::from_i32(billing.tier);
+    if let Some(cap) = crate::security::feature_gate::options_position_cap(&tier) {
+        let open = count_open_option_positions(state, user_id).await;
+        if open >= cap {
             return Err((
-                StatusCode::FORBIDDEN,
+                StatusCode::PAYMENT_REQUIRED,
                 format!(
-                    "Monthly trade volume cap exceeded. Projected {projected:.2}, cap {cap:.2}. Use performance billing to trade without a volume cap."
+                    "Your plan allows {cap} open options positions and you're at the limit. Close one or upgrade for more."
                 ),
             ));
+        }
+    }
+
+    if should_enforce_monthly_trade_volume_cap(&billing) {
+        match evaluate_volume_cap(&billing, notional) {
+            VolumeCapDecision::Allow => {}
+            VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                // Same opt-in, bounded relief as the spot path — an options
+                // order shouldn't be the one place a bot still hits a hard wall
+                // after the user enabled overage.
+                tracing::info!(user = %uid, %cap, %projected, %ceiling, "options: monthly volume cap exceeded within opt-in overage ceiling — allowing");
+            }
+            VolumeCapDecision::Block { cap, projected } => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "Monthly trade volume cap exceeded. Projected {projected:.2}, cap {cap:.2}. Enable volume overage (with a limit) or use performance billing to trade past the volume cap."
+                    ),
+                ));
+            }
         }
     }
 
@@ -277,8 +323,8 @@ async fn risk_gate(
 
 /// Book a fill's economics after it is recorded: (1) USD notional + realized PnL
 /// into the daily risk metrics (so `max_daily_notional`/`max_daily_loss`
-/// accumulate, including on closes), and (2) a performance fee on realized
-/// profit, reusing the exact high-water-mark state machine the spot/futures sell
+/// accumulate, including on closes), and (2) the platform volume fee on the
+/// fill notional, reusing the same `users` ledger columns the spot/futures sell
 /// path uses. `realized_coin` is the premium-currency PnL from
 /// [`record_option_fill`]; it is converted to USD via `spot`. Best-effort.
 async fn book_fill_economics(
@@ -303,30 +349,36 @@ async fn book_fill_economics(
         warn!(user_id = %user_id, "failed to record daily risk metrics: {e}");
     }
 
-    // Performance fee on realized PnL (Deribit is a CEX). Only meaningful on a
-    // closing/reducing fill (realized != 0); reuses the same HWM machine + the
-    // same `users` ledger columns as the spot/futures path for consistency.
+    // Volume fee on the closing fill's notional (Deribit is a CEX). Charged on
+    // realizing fills (realized != 0); reuses the same `users` ledger columns
+    // as the spot/futures path for consistency.
     if !realized_usd.is_zero() {
-        accrue_options_performance_fee(state, uid, realized_usd).await;
+        accrue_options_volume_fee(state, uid, notional, realized_usd).await;
     }
 }
 
-/// Accrue a performance fee on an options realized-PnL event, mirroring the
-/// spot/futures sell path (`api::trading`). No-op for non-performance billing
-/// models. Best-effort.
-async fn accrue_options_performance_fee(state: &AppState, uid: Uuid, realized_usd: Decimal) {
+/// Accrue the platform volume fee on an options realizing fill, mirroring the
+/// spot/futures sell path (`api::trading`). Charged on the fill notional, not
+/// on profit. No-op for non-performance (non-fee) billing models. Best-effort.
+async fn accrue_options_volume_fee(
+    state: &AppState,
+    uid: Uuid,
+    notional: Decimal,
+    realized_usd: Decimal,
+) {
     let Ok(billing) = load_user_billing_snapshot(state.pg_reader(), uid).await else {
         return;
     };
-    let effective_bps = effective_performance_fee_bps(billing.performance_fee_bps, billing.tier);
-    let performance_mode_selected =
+    let effective_bps = effective_volume_fee_bps(billing.performance_fee_bps, billing.tier);
+    let volume_mode_selected =
         effective_bps > 0 && is_performance_billing_model(billing.billing_model.as_str());
-    let fee = calculate_performance_fee_state(
+    let fee = calculate_volume_fee_state(
+        notional,
         realized_usd,
         billing.performance_net_realized_pnl,
         billing.performance_fee_high_water_mark,
         effective_bps,
-        performance_mode_selected,
+        volume_mode_selected,
         true, // Deribit is a CEX
     );
     if let Err(e) = sqlx::query(
@@ -346,7 +398,7 @@ async fn accrue_options_performance_fee(state: &AppState, uid: Uuid, realized_us
     .execute(state.pg_writer())
     .await
     {
-        warn!(user_id = %uid, "failed to accrue options performance fee: {e}");
+        warn!(user_id = %uid, "failed to accrue options volume fee: {e}");
     }
 }
 

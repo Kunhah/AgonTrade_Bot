@@ -1418,18 +1418,40 @@ fn build_runner_config_from_bot_object(
         // buying_exponent + ADX filters from catalog seeds are silently
         // discarded, and every backtest runs the default strategy on the
         // symbol — which produced spurious losses on the catalog page.
-        indicator_config: bot
-            .get("indicator_config")
-            .and_then(|v| {
-                if v.is_object() {
-                    serde_json::from_value::<crate::research::HistoricalIndicatorConfig>(v.clone()).ok()
-                } else if let Some(s) = v.as_str() {
-                    serde_json::from_str::<crate::research::HistoricalIndicatorConfig>(s).ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(defaults.indicator_config),
+        indicator_config: {
+            let mut ic = bot
+                .get("indicator_config")
+                .and_then(|v| {
+                    if v.is_object() {
+                        serde_json::from_value::<crate::research::HistoricalIndicatorConfig>(v.clone()).ok()
+                    } else if let Some(s) = v.as_str() {
+                        serde_json::from_str::<crate::research::HistoricalIndicatorConfig>(s).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(defaults.indicator_config);
+            // The volatility / volume filter has the same two upstream shapes as
+            // `regime_filter` below: the FORM preview emits it at the top level
+            // of the bot object, while a SAVED bot carries it nested under
+            // `indicator_config.market_filter` (where the deserialize above
+            // already picked it up). Splice the top-level copy in when present,
+            // otherwise a previewed backtest would silently run the filter OFF
+            // and show trades the live bot would never take.
+            if let Some(mf) = bot
+                .get("market_filter")
+                .filter(|v| !v.is_null())
+                .and_then(|v| {
+                    serde_json::from_value::<crate::trading::market_filter::MarketFilterConfig>(
+                        v.clone(),
+                    )
+                    .ok()
+                })
+            {
+                ic.market_filter = Some(mf);
+            }
+            ic
+        },
         // Two upstream sources:
         //   - Form preview path: `bot_payload_from_form` emits `regime_filter`
         //     at the top level of the bot object.
@@ -1990,5 +2012,71 @@ mod tests {
         );
         assert_eq!(cfg2.bot.indicator_config.strategy_mode.as_deref(), Some("trend_follow"));
         assert!((cfg2.bot.indicator_config.buying_exponent - 1.8).abs() < 1e-9);
+    }
+
+    /// The volatility / volume filter reaches the backtest from BOTH upstream
+    /// shapes: the form preview puts `market_filter` at the top level of the
+    /// bot object, a saved bot nests it under `indicator_config`. If either is
+    /// dropped, the preview shows trades the filtered live bot would never
+    /// take — the exact class of dishonest backtest this platform exists to
+    /// avoid. Also asserts the no-filter case stays `None`.
+    #[test]
+    fn build_runner_config_carries_the_market_filter_from_both_shapes() {
+        let filter = serde_json::json!({
+            "enabled": true,
+            "volatility_metric": "atr_percent",
+            "volatility_lookback_bars": 14,
+            "min_volatility": 0.005,
+            "volume_metric": "relative",
+            "min_volume": 0.8,
+        });
+
+        // Form-preview shape: top-level key.
+        let mut bot = serde_json::Map::new();
+        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot.insert("market_filter".to_string(), filter.clone());
+        let cfg = build_runner_config_from_bot_object(
+            &bot, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        let mf = cfg
+            .bot
+            .indicator_config
+            .market_filter
+            .clone()
+            .expect("top-level market_filter reaches the runner config");
+        assert!(mf.is_active());
+        assert_eq!(
+            mf.volatility_metric,
+            crate::trading::market_filter::VolatilityMetric::AtrPercent
+        );
+        assert_eq!(mf.min_volatility, Some(0.005));
+        assert_eq!(mf.min_volume, Some(0.8));
+
+        // Saved-bot shape: nested under indicator_config.
+        let mut bot_nested = serde_json::Map::new();
+        bot_nested.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot_nested.insert(
+            "indicator_config".to_string(),
+            serde_json::json!({ "market_filter": filter }),
+        );
+        let cfg = build_runner_config_from_bot_object(
+            &bot_nested, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        let mf = cfg
+            .bot
+            .indicator_config
+            .market_filter
+            .clone()
+            .expect("nested market_filter reaches the runner config");
+        assert!(mf.is_active());
+        assert_eq!(mf.min_volatility, Some(0.005));
+
+        // No filter anywhere → stays off.
+        let mut plain = serde_json::Map::new();
+        plain.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        let cfg = build_runner_config_from_bot_object(
+            &plain, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+        );
+        assert!(cfg.bot.indicator_config.market_filter.is_none());
     }
 }

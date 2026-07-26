@@ -28,7 +28,8 @@
 use anyhow::Result;
 use epochalquant::data::{load_klines_full, resample_klines_full, KlineFull};
 use epochalquant::trading::grid::{
-    bootstrap, check_stops, on_fill, GridConfig, GridOrderStatus, GridSide, GridSpacing, GridState,
+    bootstrap, check_stops, compute_levels, on_fill, GridConfig, GridOrderStatus, GridSide,
+    GridSpacing, GridState,
 };
 use epochalquant::validation_stats::{deflated_sharpe, series_sharpe};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
@@ -188,6 +189,107 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
     }
 }
 
+/// Per-bar funding rates for a symbol (zeros if unavailable).
+fn funding_for(symbol: &str, klines: &[KlineFull]) -> Vec<f64> {
+    use epochalquant::backtest_futures::{load_funding, per_bar_funding};
+    match load_funding("past_data", symbol) {
+        Ok(f) => {
+            let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+            per_bar_funding(&f, &times, DAY_MS)
+        }
+        Err(_) => vec![0.0; klines.len()],
+    }
+}
+
+/// FUTURES (perp) grid — the two-sided version the spot grid can't do.
+///
+/// The spot grid is long-only: it buys dips and sells them back, and when price
+/// leaves the range it just bag-holds. On a perp you can run the SYMMETRIC grid:
+/// crossing a level DOWNWARD buys (accumulating long below the centre), crossing
+/// one UPWARD sells (accumulating SHORT above it). That makes the grid genuinely
+/// market-neutral in shape — the interesting question is whether being able to
+/// short the rallies rescues the strategy's fatal uptrend weakness.
+///
+/// Position is capped at ±`CAP_UNITS` levels and sized so max notional = 1.0 unit
+/// of capital (unlevered), so returns are directly comparable to the spot grid.
+/// Funding is charged on the signed notional every bar; fees on every fill.
+fn simulate_futures(klines: &[KlineFull], half_width: f64, maker_fee: f64, funding: &[f64]) -> GridRun {
+    const CAP_UNITS: f64 = 10.0;
+    let capital = 1.0f64;
+    let mut position = 0.0f64; // signed base units
+    let mut pnl = 0.0f64;
+    let mut fee_paid = 0.0;
+    let mut fills = 0u64;
+    let mut breaches = 0u32;
+    let mut per_bar_returns: Vec<f64> = Vec::new();
+
+    let mut center = klines[0].close;
+    let mut cfg = grid_cfg(center, half_width, capital);
+    let mut levels: Vec<f64> = compute_levels(&cfg).iter().map(|d| f64_of(*d)).collect();
+    let mut qty = (capital / CAP_UNITS) / center.max(1e-12);
+
+    for i in 1..klines.len() {
+        let bar = &klines[i];
+        let prev = klines[i - 1].close;
+        let mut bar_pnl = 0.0f64;
+        let fee_before = fee_paid;
+
+        // Mark the position to market on the close-to-close move.
+        bar_pnl += position * (bar.close - prev);
+        // Funding on the signed notional (long pays a positive rate).
+        let fr = funding.get(i).copied().unwrap_or(0.0);
+        bar_pnl -= position * bar.close * fr;
+
+        // Stop breach → flatten at the close (taker) and re-centre a fresh grid.
+        if check_stops(&GridState::default(), &cfg, dec(bar.close)).is_some() {
+            if position != 0.0 {
+                fee_paid += position.abs() * bar.close * TAKER_FEE;
+                position = 0.0;
+            }
+            breaches += 1;
+            center = bar.close;
+            cfg = grid_cfg(center, half_width, capital);
+            levels = compute_levels(&cfg).iter().map(|d| f64_of(*d)).collect();
+            qty = (capital / CAP_UNITS) / center.max(1e-12);
+        } else {
+            // Fill every level the bar crossed. Down-cross = buy, up-cross = sell.
+            for &lv in &levels {
+                let crossed_down = prev > lv && bar.low <= lv;
+                let crossed_up = prev < lv && bar.high >= lv;
+                if crossed_down && position + qty <= (CAP_UNITS * qty) + 1e-12 {
+                    position += qty;
+                    fee_paid += lv * qty * maker_fee;
+                    fills += 1;
+                } else if crossed_up && position - qty >= -(CAP_UNITS * qty) - 1e-12 {
+                    position -= qty;
+                    fee_paid += lv * qty * maker_fee;
+                    fills += 1;
+                }
+            }
+        }
+
+        // Charge this bar's fees inside the bar so per-bar returns are NET.
+        bar_pnl -= fee_paid - fee_before;
+        pnl += bar_pnl;
+        per_bar_returns.push(bar_pnl / capital);
+    }
+
+    // Flatten at the end.
+    let last = klines.last().unwrap().close;
+    if position != 0.0 {
+        let t = position.abs() * last * TAKER_FEE;
+        fee_paid += t;
+        pnl -= t;
+    }
+    GridRun {
+        net_return: pnl / capital,
+        per_bar_returns,
+        fills,
+        breaches,
+        fee_paid,
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mut symbols: Vec<String> = Vec::new();
@@ -202,8 +304,11 @@ fn main() -> Result<()> {
         }
     }
     if symbols.is_empty() {
+        // 18 coins with both 5m klines and funding (funding used by the FUT grid).
         symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-                   "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT"]
+                   "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT",
+                   "ATOMUSDT", "DOTUSDT", "ETCUSDT", "FILUSDT", "NEARUSDT",
+                   "TRXUSDT", "UNIUSDT", "XLMUSDT"]
             .iter().map(|s| s.to_string()).collect();
     }
     let maker_fee = maker_fee_bps / 10_000.0;
@@ -279,6 +384,42 @@ fn main() -> Result<()> {
         // Regime breakdown at the winning width: does the grid ever beat
         // buy&hold under specific conditions (a range, calm vol, a given year)?
         regime_breakdown(&symbols, w, maker_fee);
+        per_coin_regime(&symbols, w, maker_fee);
+    }
+
+    // ── FUTURES (perp) two-sided grid ──────────────────────────────────────
+    // The spot grid is long-only and dies in an uptrend (it sells out and sits in
+    // cash). On a perp the grid can accumulate SHORT above the centre. Does that
+    // fix it? Net of real funding on the signed notional.
+    println!("\n\n######## FUTURES two-sided grid (long+short, net of funding) ########");
+    for &w in WIDTH_GRID {
+        println!("──────────── FUT grid half-width ±{:.0}% ────────────", w * 100.0);
+        println!("{:>10} {:>10} {:>10} {:>9} {:>9} {:>8}",
+                 "symbol", "fut_ret%", "buyhold%", "trades", "breaches", "fee");
+        let mut pooled: Vec<f64> = Vec::new();
+        let mut sum_ret = 0.0;
+        let mut sum_bh = 0.0;
+        let mut n = 0;
+        let mut beat = 0;
+        for sym in &symbols {
+            let Ok(base) = load_klines_full("past_data", sym, "5m", None) else { continue };
+            let Ok(daily) = resample_klines_full(&base, FIVE_MIN_MS, DAY_MS) else { continue };
+            if daily.len() < 200 { continue; }
+            let fund = funding_for(sym, &daily);
+            let run = simulate_futures(&daily, w, maker_fee, &fund);
+            let bh = daily.last().unwrap().close / daily[0].close - 1.0;
+            pooled.extend_from_slice(&run.per_bar_returns);
+            sum_ret += run.net_return;
+            sum_bh += bh;
+            if run.net_return > bh { beat += 1; }
+            n += 1;
+            println!("{:>10} {:>10.2} {:>10.2} {:>9} {:>9} {:>8.3}",
+                     sym, run.net_return * 100.0, bh * 100.0, run.fills, run.breaches, run.fee_paid);
+        }
+        if n == 0 { continue; }
+        let pool_sharpe = series_sharpe(&pooled) * (365.0f64).sqrt();
+        println!("  MEAN fut_grid={:.2}%  buyhold={:.2}%  beat_b&h={}/{}  pooled_ann_sharpe={:.2}\n",
+                 sum_ret / n as f64 * 100.0, sum_bh / n as f64 * 100.0, beat, n, pool_sharpe);
     }
     Ok(())
 }
@@ -286,6 +427,42 @@ fn main() -> Result<()> {
 /// Slice grid-vs-buy&hold by calendar year and by market regime (trend + vol),
 /// at a fixed width, to expose condition-dependent performance the pooled
 /// verdict hides.
+/// Per-coin regime table for the spot grid: annualized mean return in downtrend
+/// / range / uptrend for each coin, `*` = beats buy&hold in that regime.
+fn per_coin_regime(symbols: &[String], w: f64, maker_fee: f64) {
+    use epochalquant::backtest_regime::{trend_label, Bucket};
+    const PPY: f64 = 365.0;
+    println!("\n######## PER-COIN by trend regime — spot grid ±{:.0}% (ann mean return; * = beats buy&hold) ########", w * 100.0);
+    println!("  {:<9} {:>14} {:>14} {:>14}", "coin", "downtrend", "range", "uptrend");
+    for sym in symbols {
+        let Ok(base) = load_klines_full("past_data", sym, "5m", None) else { continue };
+        let Ok(daily) = resample_klines_full(&base, FIVE_MIN_MS, DAY_MS) else { continue };
+        if daily.len() < 200 { continue; }
+        let closes: Vec<f64> = daily.iter().map(|k| k.close).collect();
+        let run = simulate(&daily, w, maker_fee);
+        let (mut down, mut range, mut up) = (Bucket::default(), Bucket::default(), Bucket::default());
+        for (k, &sr) in run.per_bar_returns.iter().enumerate() {
+            let i = k + 1;
+            if i >= daily.len() || closes[i - 1] <= 0.0 { continue; }
+            let bh = closes[i] / closes[i - 1] - 1.0;
+            match trend_label(&closes, i, 60, 0.15) {
+                "downtrend" => down.push(sr, bh),
+                "range" => range.push(sr, bh),
+                "uptrend" => up.push(sr, bh),
+                _ => {}
+            }
+        }
+        let cell = |b: &Bucket| -> String {
+            if b.bars == 0 { return "     —".to_string(); }
+            let s = b.strat_ann(PPY) * 100.0;
+            let beat = if b.strat_ann(PPY) > b.bh_ann(PPY) { "*" } else { " " };
+            format!("{:>+9.0}%{}", s, beat)
+        };
+        println!("  {:<9} {:>14} {:>14} {:>14}",
+                 sym.trim_end_matches("USDT"), cell(&down), cell(&range), cell(&up));
+    }
+}
+
 fn regime_breakdown(symbols: &[String], w: f64, maker_fee: f64) {
     use epochalquant::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
     use std::collections::BTreeMap;

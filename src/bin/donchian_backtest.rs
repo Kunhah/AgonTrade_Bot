@@ -41,10 +41,27 @@ fn load_daily(symbol: &str) -> Option<Vec<KlineFull>> {
     resample_klines_full(&base, FIVE_MIN_MS, DAY_MS).ok()
 }
 
+/// Per-bar funding rates for a symbol (empty if the symbol has no funding data).
+/// A long pays `rate`, a short receives it — charged in `backtest` when `futures`.
+fn funding_for(symbol: &str, klines: &[KlineFull]) -> Vec<f64> {
+    use epochalquant::backtest_futures::{load_funding, per_bar_funding};
+    match load_funding("past_data", symbol) {
+        Ok(f) => {
+            let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+            per_bar_funding(&f, &times, DAY_MS)
+        }
+        Err(_) => vec![0.0; klines.len()],
+    }
+}
+
 /// Faithful port of the module's in-test backtest driver (kept identical so this
 /// verdict matches the self-check), plus it returns the per-bar return series so
 /// the caller can deflate the Sharpe across the config×symbol trials.
-fn backtest(symbol: &str, klines: &[KlineFull], cfg: &DonchianConfig) -> Option<BtResult> {
+///
+/// `funding` is the per-bar funding rate (all zeros for the spot/long-only test).
+/// When trading the perp, a held position of direction `held` pays `held * rate`
+/// each bar — so a long bleeds when funding is positive and a short earns it.
+fn backtest(symbol: &str, klines: &[KlineFull], cfg: &DonchianConfig, funding: &[f64]) -> Option<BtResult> {
     let warmup = cfg.max_lookback() + 1;
     if klines.len() < warmup + 30 {
         return None;
@@ -64,7 +81,10 @@ fn backtest(symbol: &str, klines: &[KlineFull], cfg: &DonchianConfig) -> Option<
 
     for i in warmup..n {
         if held != 0.0 {
-            let r = held * (klines[i].close / klines[i - 1].close - 1.0);
+            // Price move, minus the funding a perp position pays (long pays a
+            // positive rate; a short is credited it).
+            let fr = funding.get(i).copied().unwrap_or(0.0);
+            let r = held * (klines[i].close / klines[i - 1].close - 1.0) - held * fr;
             equity *= 1.0 + r;
             daily_rets.push(r);
         } else {
@@ -98,6 +118,8 @@ fn backtest(symbol: &str, klines: &[KlineFull], cfg: &DonchianConfig) -> Option<
             failsafe_low: fl,
             atr,
             now_ms: klines[i].open_time,
+            allow_entries: true,
+            allow_exits: true,
         };
         let actions = decide(&mut state, cfg, &q);
         for a in &actions {
@@ -142,25 +164,46 @@ fn dec(x: f64) -> Decimal {
 }
 
 fn main() -> Result<()> {
+    // The 18 coins that have BOTH 5m klines and funding history (so the futures
+    // long/short variants can charge real funding on every one).
     let symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT",
-                   "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT"];
+                   "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "LTCUSDT",
+                   "ATOMUSDT", "DOTUSDT", "ETCUSDT", "FILUSDT", "NEARUSDT",
+                   "TRXUSDT", "UNIUSDT", "XLMUSDT"];
 
-    let configs: Vec<(&str, DonchianConfig)> = vec![
-        ("classic 20/10", DonchianConfig {
+    // (label, config, futures?) — futures variants allow SHORTS and pay/receive
+    // real perp funding; spot variants are long-only with no funding.
+    let configs: Vec<(&str, DonchianConfig, bool)> = vec![
+        ("SPOT classic 20/10", DonchianConfig {
             entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
             allow_short: false, trade_dependency: false, failsafe_period: None,
             atr_period: None, stop_atr_mult: None, quantity_scale: None,
-        }),
-        ("+trade-dep +55 failsafe", DonchianConfig {
+        }, false),
+        ("SPOT +trade-dep +55", DonchianConfig {
             entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
             allow_short: false, trade_dependency: true, failsafe_period: Some(55),
             atr_period: None, stop_atr_mult: None, quantity_scale: None,
-        }),
-        ("+2N ATR stop", DonchianConfig {
+        }, false),
+        ("SPOT +2N ATR stop", DonchianConfig {
             entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
             allow_short: false, trade_dependency: false, failsafe_period: None,
             atr_period: Some(20), stop_atr_mult: Some(dec(2.0)), quantity_scale: None,
-        }),
+        }, false),
+        ("FUT L/S 20/10", DonchianConfig {
+            entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
+            allow_short: true, trade_dependency: false, failsafe_period: None,
+            atr_period: None, stop_atr_mult: None, quantity_scale: None,
+        }, true),
+        ("FUT L/S +trade-dep", DonchianConfig {
+            entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
+            allow_short: true, trade_dependency: true, failsafe_period: Some(55),
+            atr_period: None, stop_atr_mult: None, quantity_scale: None,
+        }, true),
+        ("FUT L/S +2N ATR stop", DonchianConfig {
+            entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
+            allow_short: true, trade_dependency: false, failsafe_period: None,
+            atr_period: Some(20), stop_atr_mult: Some(dec(2.0)), quantity_scale: None,
+        }, true),
     ];
 
     println!("== Donchian (Turtle breakout) — committed offline verdict ==");
@@ -171,13 +214,14 @@ fn main() -> Result<()> {
     let mut best: Option<(String, f64, Vec<f64>, f64, f64, usize, usize)> = None;
     // (name, pooled_sharpe, pooled_returns, avg_strat, avg_bh, beat, n)
 
-    for (name, cfg) in &configs {
+    for (name, cfg, futures) in &configs {
         println!("──────────── {name} ────────────");
         println!("  {:<10} {:>9} {:>9} {:>7} {:>6} {:>7}", "symbol", "strat", "buy&hold", "trades", "win%", "Sharpe");
         let mut rows: Vec<BtResult> = Vec::new();
         for sym in &symbols {
             let Some(kl) = load_daily(sym) else { continue };
-            let Some(r) = backtest(sym, &kl, cfg) else { continue };
+            let fund = if *futures { funding_for(sym, &kl) } else { vec![0.0; kl.len()] };
+            let Some(r) = backtest(sym, &kl, cfg, &fund) else { continue };
             println!("  {:<10} {:>8.1}% {:>8.1}% {:>7} {:>5.0}% {:>7.2}",
                      r.symbol, r.total_return * 100.0, r.buyhold_return * 100.0,
                      r.trades, r.win_rate * 100.0, r.sharpe);
@@ -222,23 +266,70 @@ fn main() -> Result<()> {
         println!("  {verdict}");
     }
 
-    // Regime breakdown (classic 20/10 — most trades → cleanest per-regime read):
-    // in which conditions does the breakout beat buy&hold?
-    let classic = DonchianConfig {
+    // Regime breakdown, 20/10 (most trades → cleanest per-regime read). Run BOTH
+    // long-only spot and long/short futures: the decisive question is whether the
+    // short side turns "loses less in a downtrend" into "actually profits".
+    let long_only = DonchianConfig {
         entry_period: 20, exit_period: 10, order_size_base: dec(1.0),
         allow_short: false, trade_dependency: false, failsafe_period: None,
         atr_period: None, stop_atr_mult: None, quantity_scale: None,
     };
-    regime_breakdown(&symbols, &classic);
+    let long_short = DonchianConfig { allow_short: true, ..long_only.clone() };
+    regime_breakdown(&symbols, &long_only, false, "SPOT long-only");
+    regime_breakdown(&symbols, &long_short, true, "FUTURES long+short (net of funding)");
+
+    // Per-coin: in which regime does each coin profit, and does the short side help?
+    per_coin_regime(&symbols, &long_only, false, "SPOT long-only");
+    per_coin_regime(&symbols, &long_short, true, "FUTURES long+short");
     Ok(())
+}
+
+/// Per-coin regime table: for each coin, the annualized mean return in downtrend
+/// / range / uptrend, each marked `*` when it beats buy&hold in that regime.
+/// Directly answers "which coins does this profit on, and when?".
+fn per_coin_regime(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label: &str) {
+    use epochalquant::backtest_regime::{trend_label, Bucket};
+    const PPY: f64 = 365.0;
+    let warmup = cfg.max_lookback() + 1;
+    println!("\n######## PER-COIN by trend regime — {label} (ann mean return in-regime; * = beats buy&hold) ########");
+    println!("  {:<9} {:>14} {:>14} {:>14}", "coin", "downtrend", "range", "uptrend");
+    for &sym in symbols {
+        let Some(daily) = load_daily(sym) else { continue };
+        let fund = if futures { funding_for(sym, &daily) } else { vec![0.0; daily.len()] };
+        let Some(r) = backtest(sym, &daily, cfg, &fund) else { continue };
+        let closes: Vec<f64> = daily.iter().map(|k| k.close).collect();
+        let mut down = Bucket::default();
+        let mut range = Bucket::default();
+        let mut up = Bucket::default();
+        for (j, &sr) in r.per_bar.iter().enumerate() {
+            let i = warmup + j;
+            if i >= daily.len() || i == 0 || closes[i - 1] <= 0.0 { continue; }
+            let bh = closes[i] / closes[i - 1] - 1.0;
+            match trend_label(&closes, i, 60, 0.15) {
+                "downtrend" => down.push(sr, bh),
+                "range" => range.push(sr, bh),
+                "uptrend" => up.push(sr, bh),
+                _ => {}
+            }
+        }
+        let cell = |b: &Bucket| -> String {
+            if b.bars == 0 { return "     —".to_string(); }
+            let s = b.strat_ann(PPY) * 100.0;
+            let beat = if b.strat_ann(PPY) > b.bh_ann(PPY) { "*" } else { " " };
+            format!("{:>+9.0}%{}", s, beat)
+        };
+        println!("  {:<9} {:>14} {:>14} {:>14}",
+                 sym.trim_end_matches("USDT"), cell(&down), cell(&range), cell(&up));
+    }
 }
 
 /// Slice Donchian-vs-buy&hold by year and market regime (trend + vol) to expose
 /// when a long-only trend follower actually helps. Uses the classic 20/10 config.
-fn regime_breakdown(symbols: &[&str], cfg: &DonchianConfig) {
+fn regime_breakdown(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label: &str) {
     use epochalquant::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
     use std::collections::BTreeMap;
 
+    println!("\n\n######## REGIME BREAKDOWN — {label} ########");
     let warmup = cfg.max_lookback() + 1;
     let mut by_year: BTreeMap<i32, Bucket> = BTreeMap::new();
     let mut by_trend: BTreeMap<&'static str, Bucket> = BTreeMap::new();
@@ -246,7 +337,8 @@ fn regime_breakdown(symbols: &[&str], cfg: &DonchianConfig) {
 
     for &sym in symbols {
         let Some(daily) = load_daily(sym) else { continue };
-        let Some(r) = backtest(sym, &daily, cfg) else { continue };
+        let fund = if futures { funding_for(sym, &daily) } else { vec![0.0; daily.len()] };
+        let Some(r) = backtest(sym, &daily, cfg, &fund) else { continue };
         let closes: Vec<f64> = daily.iter().map(|k| k.close).collect();
         let vol = vol_labels(&closes, 30);
         // r.per_bar[j] is the strat return over bar i = warmup + j.

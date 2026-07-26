@@ -298,3 +298,82 @@ Profitability here is **not backtestable offline** (no historical order-book sna
 `src/bin/market_making_backtest.rs`, `src/bin/grid_backtest.rs`, `src/bin/donchian_backtest.rs`, `src/bin/options_offline_verdict.rs` (all offline, reproducible from `past_data/`). Arbitrage repo: `exchanges/polymarket_exec.rs` fail-closed fill detection + reordered execution.
 
 _Discipline note: five sleeves audited, zero new ratified return edges — one hard "no" (market making), two "drawdown-tools-not-alpha" (grid, Donchian), one "promising-but-unprovable" (options VRP), and one "detector-fine-but-fix-the-executor" (Polymarket). Consistent with everything above: the edge lives in the risk/portfolio layer and in orthogonal non-price signals, not in more entry strategies._
+
+---
+
+## 8. Options structures + FUTURES long/short (2026-07-23)
+
+Full write-up: `docs/OPTIONS_AND_FUTURES_RESULTS_2026-07-23.md`. Two gaps in §7 were closed: options
+was tested on only *one* structure, and **every** backtest in the entire program had been long-only.
+
+> **UPDATE 2026-07-23 — crash-inclusive re-test (`docs/OPTIONS_CRASH_INCLUSIVE_RETEST_2026-07-23.md`).**
+> Extended DVOL back to 2021-03 (now includes LUNA + FTX). Adding the crashes **halved the edge**
+> (strangle +25.5→+12.6%/yr, condor +19.9→+7.4%/yr) and **collapsed the headline t=25.52 to t=0.70**
+> — confirming it was a small-sample artifact. The ATM/OTM "sign flip" mostly **dissolved** (−48→−8.7%/yr):
+> it was the crash-free *window*, not a gamma truth — the ATM straddle just stops out 4× as often
+> (29% vs 8%) because its fat premium makes the 200% stop a −25% event. **Stress test:** a naked seller
+> loses **−25% to −48% in a single −40% month**, erasing 3–4 years of premium; only defined-risk
+> condors survive (capped at ~−9%, but then barely out-earn zero). Tail stats: skew −0.8 to −3.0, fat
+> tails, "1 loss = 4–7 wins". **Still UNRATIFIED — now for a measured reason.** The one thing that got
+> *stronger* is the entry rule: sell only rich IV, ideally after a vol spike. Numbers below are the
+> original 2.45y run; the tables above supersede them.
+
+### 8.1 Options — six-structure sweep ⚠️ still UNRATIFIED, and now visibly fragile
+
+Generalized the offline verdict bin to a leg-list engine and swept six structures (offline, local
+DVOL, non-overlapping 30-day trades, per-leg costs), pooled BTC+ETH:
+
+| structure | n | ann NET |
+|---|---:|---:|
+| short strangle 25Δ | 15 | **+25.5%/yr** |
+| put-skew condor | 14 | **+19.9%/yr** |
+| symmetric condor 20Δ / short put 30Δ | 15 / 15 | +6.3% / +5.9% |
+| LONG straddle ATM (control) | 12 | −43.8% |
+| **short straddle ATM** | 12 | **−48.1%** |
+
+- ✅ **The entry rule is validated:** high-IV entries beat low-IV on both underlyings and across the
+  winning structures (BTC strangle +1.62 vs +0.35 %/trade; short put +1.97 vs −0.60). *Sell vol only
+  when vol is rich* — exactly what the live z-gate does.
+- ✅ **The long-vol control loses** (−43.8%/yr), the mirror image you'd expect if a real premium is
+  being collected.
+- ❌ **But short ATM straddle loses −48%/yr while short 25Δ strangle makes +25%/yr.** A robust VRP
+  should not flip sign between two adjacent short-vol structures (likely: ATM gamma triggers the
+  200% stop on ordinary moves). **Structure-fragile = fragile finding.**
+- Best cell (ETH strangle) shows t=+25.52 on **6 trades** — deflated Sharpe PSR 0.936 < 0.95, so the
+  haircut correctly refuses it. Still no vol-crash in the 2.45y window ⇒ the left tail is unmeasured.
+
+**Verdict: mechanism real and theory-consistent; strategy unratified and structure-fragile. Do not size on it.**
+
+### 8.2 Futures long/short — the short side profits in a bear, but ranges eat it 🔑
+
+New `src/backtest_futures.rs` charges **real historical funding** per bar on the signed notional
+(long pays a positive rate, short is credited). Donchian re-run with `allow_short`, grid re-run as a
+symmetric two-sided perp grid.
+
+**Donchian, classic 20/10, annualized mean return in-regime:**
+
+| regime | SPOT long-only | **FUT long+short** | buy&hold | bars |
+|---|---:|---:|---:|---:|
+| **downtrend** | −44.2 | **+31.4** ✅ | −194.0 | 4,664 |
+| **range** | −44.6 | **−91.3** ❌ | +14.2 | 6,187 |
+| uptrend | +164.9 | +102.0 | +281.9 | 4,049 |
+
+**This qualifies the program's central thesis.** For the first time, a strategy *profits* in a bear
+(+31.4%/yr) rather than merely losing less — the "defense only" conclusion was partly an artifact of
+never testing shorts. But the short side doubles the whipsaw in **ranges** (−91.3%/yr), and there are
+more range bars than downtrend bars, so overall long/short is **worse** (−57.9% vs +21.0% mean; every
+L/S variant underperforms its long-only twin). Funding is not the culprit — shorts were *credited*
+funding most of the sample and still lost; crypto downside breaks V-reverse and squeeze shorts.
+
+**Grid (spot → futures two-sided):** ±10% −70.8% → **−16.5%**; ±20% −41.2% → **+5.1%**; but ±40%
++22.4% → **−8.1%**, and futures Sharpes are ≈0 at every width. The wide spot grid's "beats b&h 9/10"
+was **directional** (bag-holding through a bearish sample), not a grid edge — making the grid genuinely
+market-neutral reveals ~zero edge. A useful false-positive catch.
+
+**Market making** needed no re-test: it already carries signed inventory (two-sided by construction).
+Verdict unchanged — negative in every regime, before fees.
+
+**Net:** no verdict from §7 is overturned. The one real update is that **the short side is where the
+unrealized upside lives**, gated behind a reliable regime classifier — which §2.2 (regime throttle =
+timing drag) and §2.4 (bandit ≤ equal-weight) both say this program has not yet built. Treat a
+regime-gated short sleeve as a **hypothesis**, not a result.

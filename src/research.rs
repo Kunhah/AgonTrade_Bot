@@ -389,6 +389,12 @@ pub struct HistoricalIndicatorConfig {
     /// silently ignoring the gate. None = gate off (default).
     #[serde(default)]
     pub trend_filter_ma_bars: Option<usize>,
+    /// Volatility / volume trading filter, carried through so a backtest of a
+    /// filtered bot reproduces its live gating instead of silently running the
+    /// filter OFF (which would show trades the live bot would never take).
+    /// `None`/`enabled:false` = no gating (default).
+    #[serde(default)]
+    pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
     pub ml_config: HistoricalMlConfig,
 }
 
@@ -615,6 +621,7 @@ impl Default for HistoricalIndicatorConfig {
             cmf_period: Some(20),
             support_resistance_lookback: Some(50),
             trend_filter_ma_bars: None,
+            market_filter: None,
             ml_config: HistoricalMlConfig::default(),
         }
     }
@@ -2412,6 +2419,46 @@ fn run_strategy_backtest_on_klines_inner(
         Some(rolling_sma(&closes, n))
     });
 
+    // Volatility / volume trading filter (`indicator_config.market_filter`).
+    // Precompute the per-bar verdict from the SAME evaluator the live engine
+    // uses, so a filtered backtest reproduces what the live bot will do rather
+    // than flattering it. Each bar is judged on bars `[0..=i]` — the bar itself
+    // has closed, nothing later is visible, so there's no look-ahead.
+    //
+    // Like live, the gate holds ENTRIES only (unless the user set `block_exits`)
+    // and never suppresses the SL/TP/liquidation branches above — those are risk
+    // management, and a filter that trapped a position would be worse than no
+    // filter at all.
+    let market_filter_cfg = bot
+        .indicator_config
+        .as_ref()
+        .and_then(|c| c.market_filter.clone())
+        .filter(|f| f.is_active());
+    let market_filter_gate: Option<Vec<(bool, bool)>> = market_filter_cfg.as_ref().map(|cfg| {
+        let closes: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
+        let highs: Vec<f64> = klines.iter().map(|k| k.high.to_f64().unwrap_or(0.0)).collect();
+        let lows: Vec<f64> = klines.iter().map(|k| k.low.to_f64().unwrap_or(0.0)).collect();
+        let volumes: Vec<f64> = klines.iter().map(|k| k.volume.to_f64().unwrap_or(0.0)).collect();
+        let bpy = crate::trading::vol_targeting::bars_per_year(timeframe);
+        // Only the trailing `need` bars matter for any single verdict, so slice
+        // a bounded window instead of re-scanning the whole series each bar.
+        let need = cfg.required_bars().max(2);
+        (0..klines.len())
+            .map(|i| {
+                let start = (i + 1).saturating_sub(need);
+                let verdict = crate::trading::market_filter::check(
+                    cfg,
+                    &closes[start..=i],
+                    &highs[start..=i],
+                    &lows[start..=i],
+                    &volumes[start..=i],
+                    bpy,
+                );
+                (verdict.allows_entry(), verdict.allows_exit(cfg))
+            })
+            .collect()
+    });
+
     // Realism additions:
     //   * half-spread = slippage portion of `costs.rate`. We split the rate
     //     into a slippage component (treated as half-spread on entry/exit
@@ -2818,6 +2865,13 @@ fn run_strategy_backtest_on_klines_inner(
         // slow MA) liquidate any long and don't open/add this bar — go to cash.
         // Re-enters automatically once price reclaims the average. Reactive risk
         // management, applied on top of the normal strategy signal.
+        // Volatility / volume filter verdict for this bar. Absent filter → both
+        // true (unchanged behaviour).
+        let (filter_allows_entry, filter_allows_exit) = market_filter_gate
+            .as_ref()
+            .and_then(|v| v.get(trace_bar).copied())
+            .unwrap_or((true, true));
+
         let trend_risk_off = trend_ma
             .as_ref()
             .and_then(|v| v.get(trace_bar).copied().flatten())
@@ -2870,7 +2924,7 @@ fn run_strategy_backtest_on_klines_inner(
         // in cash (the liquidate above already flattened us). This makes a fund
         // manager's backtest match what the live bot will actually do.
         if effective_trend_ma_bars.is_some() {
-            signal = if halted || trend_risk_off {
+            signal = if halted || trend_risk_off || !filter_allows_entry {
                 None
             } else if lots.is_empty() {
                 let mut s = crate::trading::strategies::TradingSignal::new();
@@ -2936,6 +2990,11 @@ fn run_strategy_backtest_on_klines_inner(
             let total = buy + sell;
             let diff = buy - sell;
             let triggered = total > 0.0 && diff.abs() > total * bot_threshold;
+            // Volatility / volume gate. In this long-only lot engine a BUY
+            // always opens/adds (an entry) and a SELL always closes (an exit),
+            // so the split is exact — matching the live spot semantics.
+            let triggered = triggered
+                && if diff > 0.0 { filter_allows_entry } else { filter_allows_exit };
             if triggered {
                 if diff > 0.0 && lots.len() < MAX_LOTS {
                     // BUY: pyramid one lot at the close, sized per the bot's
@@ -3466,10 +3525,13 @@ impl HistoricalIndicatorConfig {
             // Carry the slow-trend exit-to-cash gate so the backtest applies it
             // (live ↔ backtest parity for the Drawdown-Shield mechanism).
             trend_filter_ma_bars: cfg.trend_filter_ma_bars,
+            // Carry the volatility / volume filter so a regime-override backtest
+            // gates the same way the live bot does.
+            market_filter: cfg.market_filter.clone(),
         }
     }
 
-    fn to_model(&self) -> Result<IndicatorConfig> {
+    pub(crate) fn to_model(&self) -> Result<IndicatorConfig> {
         Ok(IndicatorConfig {
             sma_weight: dec(self.sma_weight)?,
             ema_weight: dec(self.ema_weight)?,
@@ -3569,6 +3631,10 @@ impl HistoricalIndicatorConfig {
             // both read IndicatorConfig::trend_filter_ma_bars). Without this the
             // user-facing backtest silently ran the gate OFF.
             trend_filter_ma_bars: self.trend_filter_ma_bars,
+            // Same rationale as trend_filter_ma_bars: the backtest reads the
+            // filter off `IndicatorConfig::market_filter`, so it has to survive
+            // the research -> persisted-model conversion.
+            market_filter: self.market_filter.clone(),
             // Balanced-Shield partial exposure is a live-only concern for now;
             // the backtest's pure-hold override is full/cash. Carry None until the
             // backtest learns fractional target weights.
@@ -4318,6 +4384,157 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Synthetic klines: a QUIET first half (tiny zig-zag) followed by a
+    /// VOLATILE second half (large zig-zag), both drifting the same way, with
+    /// volume proportional to the move. Lets a volatility/volume filter be
+    /// asserted against a known "trade here, not there" split.
+    fn quiet_then_volatile(quiet_bars: usize, loud_bars: usize) -> Vec<Kline> {
+        let mut out = Vec::with_capacity(quiet_bars + loud_bars);
+        let mut price = 100.0_f64;
+        let mut t = 1_600_000_000_000_i64;
+        for i in 0..(quiet_bars + loud_bars) {
+            let amp = if i < quiet_bars { 0.0004 } else { 0.05 };
+            let up = i % 2 == 0;
+            let open = price;
+            price *= if up { 1.0 + amp } else { 1.0 / (1.0 + amp) };
+            let (high, low) = if up { (price, open) } else { (open, price) };
+            let d = |v: f64| Decimal::from_f64(v).unwrap_or(Decimal::ZERO);
+            out.push(Kline {
+                open_time: t,
+                open: d(open),
+                high: d(high * 1.001),
+                low: d(low * 0.999),
+                close: d(price),
+                // Volume tracks the regime so the volume leg is testable too.
+                volume: d(if i < quiet_bars { 10.0 } else { 100.0 }),
+                close_time: t + 3_600_000 - 1,
+            });
+            t += 3_600_000;
+        }
+        out
+    }
+
+    fn bot_with_market_filter(
+        mf: Option<crate::trading::market_filter::MarketFilterConfig>,
+    ) -> TradingBot {
+        let mut cfg = HistoricalRunnerConfig::default();
+        cfg.symbol = "BTCUSDT".to_string();
+        cfg.timeframe = "1h".to_string();
+        // Loose threshold + percent-of-equity sizing so the unfiltered run
+        // actually produces trades to be filtered.
+        cfg.bot.threshold = 0.0001;
+        cfg.bot.position_sizing_mode = "percent_of_equity".to_string();
+        cfg.bot.balance_allocation_pct = Some(0.10);
+        let mut bot = build_trading_bot(&cfg).expect("build bot");
+        let mut ic = bot.indicator_config.clone().unwrap_or_default();
+        ic.market_filter = mf;
+        bot.indicator_config = Some(ic);
+        bot
+    }
+
+    fn backtest_trades(bot: &TradingBot, klines: &[Kline]) -> u32 {
+        run_strategy_backtest_on_klines(
+            "BTCUSDT",
+            "1h",
+            klines,
+            bot,
+            10_000.0,
+            ExecutionCosts::from_bps(10.0, 0.0),
+        )
+        .expect("backtest")
+        .total_trades
+    }
+
+    #[test]
+    fn backtest_honors_the_market_filter_and_gates_quiet_bars() {
+        use crate::trading::market_filter::MarketFilterConfig;
+        let klines = quiet_then_volatile(300, 300);
+
+        let unfiltered = backtest_trades(&bot_with_market_filter(None), &klines);
+        assert!(unfiltered > 0, "control run must trade to be a valid baseline");
+
+        // Require a high realized vol → only the loud half qualifies.
+        let filtered = backtest_trades(
+            &bot_with_market_filter(Some(MarketFilterConfig {
+                enabled: true,
+                volatility_lookback_bars: 20,
+                min_volatility: Some(3.0), // 300% annualized: quiet half can't clear it
+                ..Default::default()
+            })),
+            &klines,
+        );
+        assert!(
+            filtered < unfiltered,
+            "filter must reduce trading: filtered={filtered} unfiltered={unfiltered}"
+        );
+        assert!(filtered > 0, "the volatile half should still trade");
+    }
+
+    #[test]
+    fn an_unreachable_market_filter_band_stops_the_backtest_trading() {
+        use crate::trading::market_filter::MarketFilterConfig;
+        let klines = quiet_then_volatile(200, 200);
+        let filtered = backtest_trades(
+            &bot_with_market_filter(Some(MarketFilterConfig {
+                enabled: true,
+                volatility_lookback_bars: 20,
+                // A band no bar can satisfy → no entries at all. Exits are still
+                // permitted, but nothing was ever opened, so trades == 0.
+                min_volatility: Some(500.0),
+                ..Default::default()
+            })),
+            &klines,
+        );
+        assert_eq!(filtered, 0);
+    }
+
+    #[test]
+    fn a_disabled_market_filter_changes_nothing() {
+        use crate::trading::market_filter::MarketFilterConfig;
+        let klines = quiet_then_volatile(200, 200);
+        let baseline = backtest_trades(&bot_with_market_filter(None), &klines);
+        // `enabled: false` and "enabled with no bounds" must both be no-ops.
+        let off = backtest_trades(
+            &bot_with_market_filter(Some(MarketFilterConfig {
+                min_volatility: Some(3.0),
+                ..Default::default()
+            })),
+            &klines,
+        );
+        let unbounded = backtest_trades(
+            &bot_with_market_filter(Some(MarketFilterConfig {
+                enabled: true,
+                ..Default::default()
+            })),
+            &klines,
+        );
+        assert_eq!(baseline, off);
+        assert_eq!(baseline, unbounded);
+    }
+
+    #[test]
+    fn volume_leg_of_the_market_filter_gates_the_backtest() {
+        use crate::trading::market_filter::{MarketFilterConfig, VolumeMetric};
+        let klines = quiet_then_volatile(300, 300);
+        let baseline = backtest_trades(&bot_with_market_filter(None), &klines);
+        // Quiet half trades 10 units/bar, loud half 100 — a 50-unit floor on
+        // absolute base volume admits only the loud half.
+        let filtered = backtest_trades(
+            &bot_with_market_filter(Some(MarketFilterConfig {
+                enabled: true,
+                volume_metric: VolumeMetric::BaseVolume,
+                volume_lookback_bars: 20,
+                min_volume: Some(50.0),
+                ..Default::default()
+            })),
+            &klines,
+        );
+        assert!(
+            filtered < baseline,
+            "volume filter must reduce trading: filtered={filtered} baseline={baseline}"
+        );
+    }
 
     #[test]
     fn cagr_doubles_in_one_year_of_daily_bars() {

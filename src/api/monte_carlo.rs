@@ -267,13 +267,14 @@ fn monte_carlo_research_policy_for_tier(tier: &UserTier) -> MonteCarloResearchPo
             max_parameter_search_depth: 500,
             allow_walk_forward: true,
         },
-        UserTier::Enterprise => MonteCarloResearchPolicy {
+        UserTier::Fund => MonteCarloResearchPolicy {
             max_iterations: 1_000_000,
             max_strategy_iterations: 10_000,
             max_parameter_search_depth: 5_000,
             allow_walk_forward: true,
         },
-        UserTier::Fund => MonteCarloResearchPolicy {
+        // Enterprise is the top tier — must rank at or above Fund on every axis.
+        UserTier::Enterprise => MonteCarloResearchPolicy {
             max_iterations: 2_000_000,
             max_strategy_iterations: 20_000,
             max_parameter_search_depth: 10_000,
