@@ -96,7 +96,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
         "tiers": [
             {
                 "name": "Starter",
-                "price_usd": "Performance percentage",
+                "price_usd": "Volume percentage",
                 "active_bots": 3,
                 "api_calls_per_day": 50,
                 "backtests_per_day": 10,
@@ -124,7 +124,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 4,
                 "dca_strategies": 2,
                 "sniper_configs": 1,
-                "performance_fee_bps": 1690,
+                "performance_fee_bps": 20,
                 "monthly_volume_cap_usd": 25000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -133,8 +133,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                         "description": "Fixed monthly price."
                     },
                     "performance_tiered": {
-                        "label": "Performance Percentage",
-                        "description": "Pay 16.9% of realized profits."
+                        "label": "Volume Percentage",
+                        "description": "Pay 0.20% of trade volume."
                     }
                 }
             },
@@ -148,7 +148,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 16,
                 "dca_strategies": 8,
                 "sniper_configs": 2,
-                "performance_fee_bps": 1390,
+                "performance_fee_bps": 15,
                 "monthly_volume_cap_usd": 100000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -157,8 +157,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                         "description": "Fixed monthly price."
                     },
                     "performance_tiered": {
-                        "label": "Performance Percentage",
-                        "description": "Pay 13.9% of realized profits."
+                        "label": "Volume Percentage",
+                        "description": "Pay 0.15% of trade volume."
                     }
                 }
             },
@@ -172,7 +172,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 40,
                 "dca_strategies": 20,
                 "sniper_configs": 4,
-                "performance_fee_bps": 990,
+                "performance_fee_bps": 10,
                 "monthly_volume_cap_usd": 250000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -181,8 +181,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                         "description": "Fixed monthly price."
                     },
                     "performance_tiered": {
-                        "label": "Performance Percentage",
-                        "description": "Pay 9.9% of realized profits."
+                        "label": "Volume Percentage",
+                        "description": "Pay 0.10% of trade volume."
                     }
                 }
             },
@@ -196,7 +196,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 150,
                 "dca_strategies": 80,
                 "sniper_configs": 8,
-                "performance_fee_bps": 590,
+                "performance_fee_bps": 6,
                 "monthly_volume_cap_usd": 750000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -205,8 +205,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                         "description": "Fixed monthly price."
                     },
                     "performance_tiered": {
-                        "label": "Performance Percentage",
-                        "description": "Pay 5.9% of realized profits."
+                        "label": "Volume Percentage",
+                        "description": "Pay 0.06% of trade volume."
                     }
                 }
             },
@@ -220,7 +220,7 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "limit_orders": 500,
                 "dca_strategies": 200,
                 "sniper_configs": 20,
-                "performance_fee_bps": 290,
+                "performance_fee_bps": 3,
                 "monthly_volume_cap_usd": 1000000.0,
                 "billing_options": ["monthly", "performance_tiered"],
                 "billing_option_details": {
@@ -229,8 +229,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                         "description": "Fixed monthly price."
                     },
                     "performance_tiered": {
-                        "label": "Performance Percentage",
-                        "description": "Pay 2.9% of realized profits."
+                        "label": "Volume Percentage",
+                        "description": "Pay 0.03% of trade volume."
                     }
                 }
             },
@@ -248,18 +248,18 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                 "billing_option_details": {
                     "enterprise_custom": {
                         "label": "Custom Billing Terms",
-                        "description": "Negotiated monthly and/or performance terms."
+                        "description": "Negotiated monthly and/or volume-fee terms."
                     },
                     "performance_custom": {
-                        "label": "Negotiated Performance",
-                        "description": "Negotiated performance fee, typically in the 5% to 15% range."
+                        "label": "Negotiated Volume",
+                        "description": "Negotiated volume fee, typically in the 0.01% to 0.10% range."
                     },
                     "hybrid": {
                         "label": "Hybrid Billing",
-                        "description": "Combination of monthly + negotiated performance percentage."
+                        "description": "Combination of monthly + negotiated volume percentage."
                     }
                 },
-                "negotiated_performance_fee_bps_range": { "min": 500, "max": 1500 },
+                "negotiated_volume_fee_bps_range": { "min": 1, "max": 10 },
                 "hybrid_billing_supported": true,
                 "infrastructure_options": [
                     "Custom infrastructure",
@@ -270,8 +270,8 @@ pub async fn get_all_tiers_info() -> Json<Value> {
                     "Custom infrastructure",
                     "Private RPC option",
                     "Dedicated execution stack",
-                    "Negotiated 5% to 15% performance",
-                    "Optional hybrid monthly + performance"
+                    "Negotiated 0.01% to 0.10% volume fee",
+                    "Optional hybrid monthly + volume fee"
                 ],
                 "billing_note": "Enterprise pricing, limits, infra, and billing are negotiated per account and configured by admins."
             }
@@ -281,6 +281,71 @@ pub async fn get_all_tiers_info() -> Json<Value> {
 
 pub async fn get_tier_capabilities_matrix() -> Json<Value> {
     Json(tier_capabilities_matrix())
+}
+
+/// Per-user feature availability. The frontend reads this once and uses it to
+/// show a feature as usable, or as locked-with-an-upgrade-badge — the single
+/// source of truth so the UI never hardcodes a tier gate that could drift from
+/// the backend.
+///
+/// Locked features are returned *visible* (not hidden): a user who can see what
+/// they'd get by upgrading converts; a hidden feature just looks absent.
+pub async fn get_my_features(Extension(user): Extension<UserInfo>) -> Json<Value> {
+    use crate::security::feature_gate::{
+        Feature, allows, arbitrage_strategy_cap, options_position_cap,
+    };
+
+    let tier = user.tier;
+    let feature = |f: Feature| {
+        json!({
+            "available": allows(&tier, f),
+            "required_tier": f.min_tier().display_name().to_lowercase(),
+            "label": f.label(),
+        })
+    };
+    // Capacity features: available to everyone, the number scales with tier.
+    // `None` cap renders as `null` = unlimited.
+    let capacity = |label: &str, cap: Option<u32>| {
+        json!({
+            "available": true,
+            "required_tier": "starter",
+            "label": label,
+            "limit": cap,
+        })
+    };
+
+    Json(json!({
+        "tier": tier.display_name(),
+        "features": {
+            "inbound_webhooks": feature(Feature::InboundWebhooks),
+            "market_triggers": feature(Feature::MarketTriggers),
+            "trade_triggers": feature(Feature::TradeTriggers),
+            // Options and arbitrage are available on every tier; capacity scales.
+            "options_trading": capacity("Options trading", options_position_cap(&tier)),
+            "arbitrage": capacity("Arbitrage strategies", arbitrage_strategy_cap(&tier)),
+            // The scanner is available to everyone; what scales with tier is how
+            // many markets one scan can cover.
+            "market_scanner": {
+                "available": true,
+                "required_tier": "starter",
+                "label": "Market scanner",
+            },
+            // A trial is available only to a brand-new free account. `/api/trial/status`
+            // is the authority; this is just a hint for the nav.
+            "free_trial": {
+                "available": matches!(tier, UserTier::Free),
+                "required_tier": "starter",
+                "label": "Free Pro trial",
+            },
+            // Overage is relief, not a locked feature — available to anyone on a
+            // volume-capped plan.
+            "volume_overage": {
+                "available": true,
+                "required_tier": "basic",
+                "label": "Volume overage",
+            },
+        },
+    }))
 }
 
 fn tier_capabilities_matrix() -> Value {
@@ -319,7 +384,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Basic",
-                "performance_fee_bps": 1690,
+                "performance_fee_bps": 20,
                 "strategy_access": {
                     "live": ["All core strategies", "Limited strategy stacking"],
                     "roadmap": ["Cross-pair strategies", "Custom strategy uploads"]
@@ -343,7 +408,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Pro",
-                "performance_fee_bps": 1390,
+                "performance_fee_bps": 15,
                 "strategy_access": {
                     "live": ["Advanced strategy set", "Expanded stacking and tuning"],
                     "roadmap": ["Custom strategy upload pipeline"]
@@ -367,7 +432,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Advanced",
-                "performance_fee_bps": 990,
+                "performance_fee_bps": 10,
                 "strategy_access": {
                     "live": ["All standard strategies", "Expanded multi-market controls"],
                     "roadmap": ["Arbitrage modules", "Restricted custom uploads"]
@@ -391,7 +456,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "VIP",
-                "performance_fee_bps": 590,
+                "performance_fee_bps": 6,
                 "strategy_access": {
                     "live": ["Priority access to advanced and experimental strategy set"],
                     "roadmap": ["Marketplace and model fine-tuning workflows"]
@@ -415,7 +480,7 @@ fn tier_capabilities_matrix() -> Value {
             },
             {
                 "name": "Enterprise",
-                "performance_fee_bps": "Negotiated (typically 500-1500 bps)",
+                "performance_fee_bps": "Negotiated (typically 1-10 bps)",
                 "strategy_access": {
                     "live": ["Custom strategy policy", "Custom limits and controls"],
                     "roadmap": []
@@ -879,6 +944,15 @@ pub async fn get_free_tier_usage(
         "active_sniper_configs",
         "buy_trade",
         "sell_trade",
+        // Every remaining metered action, so the panel accounts for the whole tier rather
+        // than a subset. All of these are already enforced by `check_rate_limit`; leaving
+        // them off the snapshot meant a user could hit a wall the UI never warned about.
+        "monte_carlo_simulations",
+        "get_market_data",
+        "websocket_connections",
+        "portfolio_sources",
+        "ml_train",
+        "ml_predict",
     ];
     for action in tracked_actions {
         let count = state
@@ -889,6 +963,50 @@ pub async fn get_free_tier_usage(
             .unwrap_or(0);
         usage_map.insert(action.to_string(), count as i32);
     }
+
+    // Connected exchanges: a concurrent cap, not a daily counter — `in_use` is the number
+    // of distinct brokers with an active credential right now.
+    let exchange_status = crate::security::exchange_cap::status_for_user(
+        &state.pg_pool,
+        user_id,
+        tier.clone(),
+    )
+    .await
+    .ok();
+
+    // Uploaded research datasets: also concurrent (count of rows the user holds).
+    let (max_datasets, _) = crate::api::research_data::dataset_caps_for_tier(&tier);
+    let dataset_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM user_datasets WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&state.pg_pool)
+            .await
+            .unwrap_or(0);
+
+    // Monthly traded notional. This is the headline number on the pricing page and the one
+    // limit with its own (rolling 30-day) window, so it carries its own reset timestamp
+    // rather than sharing the daily one. Cap resolution goes through the same helpers the
+    // trade path enforces with, so the panel can never disagree with what actually blocks
+    // an order (per-user `amount_tradeable` override, volume add-ons, enterprise = no cap).
+    let volume = match crate::api::trading::load_user_billing_snapshot(&state.pg_pool, user_id)
+        .await
+    {
+        Ok(snapshot) => {
+            let enforced = crate::api::trading::should_enforce_monthly_trade_volume_cap(&snapshot);
+            let cap = if enforced {
+                crate::api::trading::monthly_volume_cap_for_snapshot(&snapshot)
+            } else {
+                None
+            };
+            Some((
+                snapshot.amount_traded,
+                cap,
+                snapshot.reset_timestamp,
+                enforced,
+            ))
+        }
+        Err(_) => None,
+    };
 
     lead_scoring::track_user_event_best_effort(
         &state,
@@ -907,20 +1025,77 @@ pub async fn get_free_tier_usage(
         .map(|dt| format!("{}Z", dt.format("%Y-%m-%dT%H:%M:%S")))
         .unwrap_or_else(|| "unknown".to_string());
 
+    // Each entry carries a `window`, because the three kinds of limit reset differently and
+    // a single page-level "resets at" line was wrong for two of them:
+    //   * "daily"    — a rolling 24h counter, reset time is the top-level `resets_at`
+    //   * "monthly"  — the traded-volume window, reset time is `volume_resets_at`
+    //   * "concurrent" — a standing cap (bots, exchanges, datasets). Never resets; it frees
+    //     up when the user deletes something. Clients must not print a reset date for these.
+    let daily = |used: i32, limit: u32| {
+        json!({ "used": used, "limit": limit as i32, "window": "daily" })
+    };
+    let concurrent = |used: i32, limit: i64| {
+        json!({ "used": used, "limit": limit, "window": "concurrent" })
+    };
+
+    let mut usage = json!({
+        "active_bots": concurrent(active_bot_count, limits.active_bots as i64),
+        "api_calls_today": daily(usage_map.get("api_calls_per_day").copied().unwrap_or(0), limits.api_calls_per_day),
+        "backtests_today": daily(usage_map.get("backtests").copied().unwrap_or(0), limits.backtests),
+        "monte_carlo_today": daily(usage_map.get("monte_carlo_simulations").copied().unwrap_or(0), limits.monte_carlo_simulations),
+        "market_data_today": daily(usage_map.get("get_market_data").copied().unwrap_or(0), limits.get_market_data),
+        "websocket_connections": daily(usage_map.get("websocket_connections").copied().unwrap_or(0), limits.websocket_connections),
+        "copy_trading_wallets": daily(usage_map.get("copy_trading_wallets").copied().unwrap_or(0), limits.copy_trading_wallets),
+        "limit_orders": daily(usage_map.get("active_limit_orders").copied().unwrap_or(0), limits.active_limit_orders),
+        "dca_strategies": daily(usage_map.get("active_dca_strategies").copied().unwrap_or(0), limits.active_dca_strategies),
+        "sniper_configs": daily(usage_map.get("active_sniper_configs").copied().unwrap_or(0), limits.active_sniper_configs),
+        "portfolio_sources": daily(usage_map.get("portfolio_sources").copied().unwrap_or(0), limits.portfolio_sources),
+        "ml_train_today": daily(usage_map.get("ml_train").copied().unwrap_or(0), limits.ml_train),
+        "ml_predict_today": daily(usage_map.get("ml_predict").copied().unwrap_or(0), limits.ml_predict),
+        "trading_calls": daily(
+            usage_map.get("buy_trade").copied().unwrap_or(0) + usage_map.get("sell_trade").copied().unwrap_or(0),
+            limits.trading_calls_per_day,
+        ),
+        "datasets": concurrent(dataset_count as i32, max_datasets),
+    });
+
+    if let Some(status) = exchange_status.as_ref() {
+        usage["exchanges"] = concurrent(status.in_use as i32, status.cap as i64);
+    }
+
+    // Volume is a money amount, not a count, so it ships as `used_usd`/`limit_usd` under its
+    // own key rather than being squeezed into the integer `used`/`limit` shape. A `None` cap
+    // means genuinely uncapped (enterprise billing or tier 6+) — reported as `null`, which
+    // clients render as "unlimited", NOT as zero remaining.
+    let mut volume_resets_at = Value::Null;
+    if let Some((traded, cap, reset_at, enforced)) = volume {
+        volume_resets_at = json!(reset_at.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        // Warn before the wall, not just at it. `approaching_limit` flips at 80%
+        // so the panel can prompt the user to enable overage or upgrade before a
+        // bot is blocked mid-position rather than after.
+        let pct_used = cap.and_then(|cap| {
+            if cap > Decimal::ZERO {
+                (traded / cap).to_string().parse::<f64>().ok()
+            } else {
+                None
+            }
+        });
+        usage["monthly_volume_usd"] = json!({
+            "used_usd": traded.to_string(),
+            "limit_usd": cap.map(|c| c.to_string()),
+            "enforced": enforced,
+            "pct_used": pct_used,
+            "approaching_limit": pct_used.map(|p| p >= 0.8).unwrap_or(false),
+            "window": "monthly",
+        });
+    }
+
     let payload = json!({
         "tier": tier_name,
         "usage_date": today,
-        "usage": {
-            "active_bots": { "used": active_bot_count, "limit": limits.active_bots as i32 },
-            "api_calls_today": { "used": usage_map.get("api_calls_per_day").copied().unwrap_or(0), "limit": limits.api_calls_per_day as i32 },
-            "backtests_today": { "used": usage_map.get("backtests").copied().unwrap_or(0), "limit": limits.backtests as i32 },
-            "copy_trading_wallets": { "used": usage_map.get("copy_trading_wallets").copied().unwrap_or(0), "limit": limits.copy_trading_wallets as i32 },
-            "limit_orders": { "used": usage_map.get("active_limit_orders").copied().unwrap_or(0), "limit": limits.active_limit_orders as i32 },
-            "dca_strategies": { "used": usage_map.get("active_dca_strategies").copied().unwrap_or(0), "limit": limits.active_dca_strategies as i32 },
-            "sniper_configs": { "used": usage_map.get("active_sniper_configs").copied().unwrap_or(0), "limit": limits.active_sniper_configs as i32 },
-            "trading_calls": { "used": usage_map.get("buy_trade").copied().unwrap_or(0) + usage_map.get("sell_trade").copied().unwrap_or(0), "limit": limits.trading_calls_per_day as i32 }
-        },
-        "resets_at": resets_at
+        "usage": usage,
+        "resets_at": resets_at,
+        "volume_resets_at": volume_resets_at,
     });
 
     if let Ok(mut conn) = state.auth_service.valkey.get_conn().await {
