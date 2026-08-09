@@ -813,17 +813,9 @@ fn funding_fade_majors(params: &serde_json::Value) -> IndicatorConfig {
         gate_quantile: None,       // → 0.50 top-half conviction gate (validated)
         hold_hours: None,          // → 24h non-overlapping holds (validated)
         quantity_scale: None,      // → 3dp (BTC/ETH USDT-perp lot size)
-        // Default the recommended order-flow divergence filter ON (research
-        // `--ofilter`: only fade when live flow opposes the crowd — turned the
-        // worst year from ~−74% to ~−9%). Callers can override to false.
-        ofi_divergence_filter: Some(
-            params
-                .get("ofi_divergence_filter")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-        ),
-        // Also default the persistence filter ON (research `--fstack`: stacks with
-        // the divergence filter — higher per-trade edge + better worst year).
+        // The order-flow divergence filter was REMOVED 2026-08-08 (its supporting
+        // result did not survive an execution-faithful re-audit). An
+        // `ofi_divergence_filter` key in `params` is now ignored.
         persistence_filter: Some(
             params
                 .get("persistence_filter")

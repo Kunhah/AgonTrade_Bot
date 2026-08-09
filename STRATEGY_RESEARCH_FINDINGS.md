@@ -11,10 +11,10 @@ _Last updated: 2026-06-27. Scope: the strategy/regime/allocation work done in re
 | 1 | **Funding fade** (fade crowded BTC/ETH funding) | ✅ **Real, validated edge** (t=3.36, net Sharpe ~1.15) | **LIVE-WIRED** + now a catalog preset. Live orders need an operator flag |
 | 2 | **Regime throttle** on the Drawdown-Shield (vol-blowoff + trend-slope cut) | ❌ **Timing drag** — doesn't beat the plain shield | Tested, **not shipped**. Harness kept as tooling |
 | 3 | **Order-Flow Imbalance (OFI)** as a directional signal | ⚠️ **Real + orthogonal, but SUB-COST** — can't pay fees as a standalone trade | Vetted **feature**, not a tradeable sleeve |
-| 3b | **OFI as a _divergence filter_ on the funding fade** | ✅ **Real** (t=2.75 pooled, 6/6 folds, per-coin corroborated) **— and it rescues the funding fade's 2025 loss (−74% → −9%)** | **WIRED** into the live funding-fade bot (opt-in, paper-first) |
+| 3b | **OFI as a _divergence filter_ on the funding fade** | ❌ **REJECTED 2026-08-08** — the t=2.75 came from fold-boundary sampling, not an edge; traded continuously it adds nothing and it is flat-to-negative on untouched Apr–Jul 2026 data | **REMOVED** from the bot, form, preset and chat bots (§2.3b) |
 | 4 | **Bandit allocator** (let P&L allocate capital, don't classify the regime) | ⚠️ **Works as designed, but premature** — can't beat equal-weight robustly yet | Validated **infrastructure**, not live |
 
-**One-sentence summary:** the only deployable, fee-clearing edge is the **funding fade** (already live) — and the most promising new lead is **using OFI to filter it** (trade the fade only when live order flow is *diverging* from the crowd, not confirming it).
+**One-sentence summary:** after the 2026-08-08 audit there is **no validated new edge** — the OFI divergence filter was withdrawn (§2.3b), and the funding fade itself is now only *unrefuted*, not confirmed, pending a `--fpool` re-audit under an execution-faithful protocol.
 
 ---
 
@@ -92,45 +92,89 @@ OFI has a **larger and more stable** information coefficient than funding, on BT
 
 **Verdict: ⚠️ a real, orthogonal microstructure edge that a fee-paying taker cannot capture** — the classic fate of order-flow signals. You'd need to be a **maker** (earning the spread instead of paying it), or use OFI as an **execution-timing / entry filter** layered on another strategy, not as a standalone signal.
 
-**Status:** vetted **feature**, not tradeable on its own. But see §2.3b — used as a *filter* on funding, it earns its keep.
+**Status:** vetted **feature**, not tradeable on its own. It does **not** work as a filter on funding either — see §2.3b (rejected 2026-08-08).
 
 ---
 
-### 2.3b OFI as a divergence filter on the funding fade — the best new lead ✅
+### 2.3b OFI as a divergence filter on the funding fade — REJECTED (withdrawn 2026-08-08) ❌
 
-**The honest use of a real-but-sub-cost signal.** OFI can't be traded directly (§2.3), but it carries information that's *independent* of funding. So the question: does the live order flow improve the funding fade? We split each validated funding-fade trade by the contemporaneous order flow:
-- **AGREE** — funding positioning and live flow are crowded the *same* way.
-- **DISAGREE** — live flow is going the *opposite* way to the crowded funding side.
+> **This section previously reported a validated edge (t=2.75, 6/6 folds) and the filter was wired
+> into the live `funding_fade` bot. An independent re-audit on 2026-08-08 — recomputed from the raw
+> CSVs, with no reliance on the prior binaries or conclusions — found the result was an artifact of
+> the research harness. The filter has been REMOVED from the bot, the create-bot form, the strategy
+> library preset, and both chat bots. The original claim is preserved below as a post-mortem.**
 
-**The result was the opposite of the naive hypothesis — and it's the divergence that matters:**
+**What was claimed.** OFI can't be traded directly (§2.3), but it is independent of funding, so the
+hope was that it could filter the fade: take the trade only when live order flow is turning *against*
+the crowded funding side (`sign(ofi_z) != sign(funding_z)`), and skip the "fade into momentum" entries.
+The reported result at a 2-day hold on 1h bars was **+0.63%/trade, t=+2.75, 6/6 folds**, plus a
+per-year table showing the 2025 loss cut from −74% to −9%.
 
-| hold | variant | net/trade | t-stat | net Sharpe | folds positive |
-|---|---|---|---|---|---|
-| 2d | baseline (funding alone) | +0.19% | +1.06 | 0.42 | 5/6 |
-| 2d | **disagree (flow diverges)** | **+0.63%** | **+2.75** | **1.09** | **6/6 ✅ real** |
-| 2d | agree (flow confirms) | −0.15% | −0.54 | −0.21 | 2/6 |
+**Why it was wrong — the harness, not the market.** `run_ofilter` never simulated trading. Inside each
+of 8 chronological folds it advanced `i += hold` from the fold's boundary, sampling **one bar per
+holding period starting at an arbitrary offset**. Re-running the identical protocol across every
+possible offset shows the reported cell was a high-percentile draw from a lottery:
 
-It passes the project's real-edge bar (|t|≥2 **and** ≥75% sign-stable), it's the only one of 12 cells that does, and it's **corroborated on each coin alone** (BTC: t=1.92, 6/6; ETH: t=2.03, 5/6 — pooling tightens it, exactly like the original funding edge). The pattern is coherent: `disagree` strengthens monotonically with holding horizon (12h→1d→2d: t = 0.30 → 1.75 → 2.75), while `agree` goes negative.
+| protocol | archived offset | median offset | max | offsets reaching t≥2 | archived percentile |
+|---|---:|---:|---:|---:|---:|
+| 1h bars / 48h hold | **t=+2.57** | t=+0.78 | +4.06 | 10 of 48 | **90th** |
+| 5m bars / 288-bar hold | **t=+2.51** | t=+0.66 | +3.00 | 34 of 288 | **96th** |
 
-**Why it makes sense (and why it might fix the funding fade's worst failure).** The funding fade bets crowded positioning reverts. The live order flow tells you *whether the reversal has started yet*:
-- **Flow still confirms the crowd** (agree) → the crowd is *still actively piling in* → the move has momentum → fading it gets run over. **This is exactly the 2025 failure mode** (fading funding into a trend).
-- **Flow diverges from the crowd** (disagree) → the unwind/squeeze is already underway → the fade works.
+(The audit's own reimplementation reproduces the archived number to within 0.2 t — the +2.57 above vs
+the +2.75 on record — and matches `--ofilter-locked` exactly, so this is a protocol effect, not a
+reimplementation difference.)
 
-So OFI is the live-flow signal that funding positioning alone can't see: "is the squeeze starting?"
+**Component ladder (pre-cutoff corpus, DISAGREE variant):**
 
-**The decisive test — does it rescue 2025?** The funding fade's one bad year was 2025 (it lost fading into a trend that never reverted). Per-year net returns (sum, 1× notional, pooled BTC+ETH) at the **validated 1-day hold**:
+| | 1h/48h | 5m/288 |
+|---|---:|---:|
+| 1. fold reset + per-fold threshold refit (as archived) | t=+2.57 | t=+2.51 |
+| 2. fold reset, single fixed pre-cutoff threshold | t=+2.62 | t=+2.49 |
+| 3. **continuous event-driven, same threshold** | **t=+1.83** | **t=+0.48** |
 
-| variant | 2023 | 2024 | **2025** | 2026 |
-|---|---|---|---|---|
-| baseline (funding alone) | +38% | +97% | **−74%** | −8% |
-| **disagree (divergence filter)** | +29% | +99% | **−9%** | −11% |
-| agree (confirmation) | +8% | −2% | **−65%** | +3% |
+Per-fold threshold re-fitting contributes essentially nothing (rows 1→2). The damage is entirely the
+sampling cadence plus the ~4× loss of sample size it causes.
 
-**Yes — decisively.** The divergence filter cuts the 2025 loss from **−74% to −9%** while keeping the bull years almost untouched (2024: +97% → +99%). And it confirms the mechanism: the **`agree` trades are where the 2025 loss lives** (−65%) — the filter works by discarding exactly the "fade into momentum" trades that caused the failure. At the 2-day hold, `disagree` beats baseline in *every* year, 2025 included (+35% vs +19%).
+**Four independent failures:**
 
-**Honest caveats:** the 2025 rescue is in-sample to the hypothesis (one 2022–2026 epoch) — but it's corroborated by 6/6 fold sign-stability, by BTC and ETH *independently*, by a monotone horizon dose-response, and by the mechanism (the `agree` side concentrating the losses) being exactly what was predicted *before* looking at the per-year split. The filter keeps ~44% of trades; the cadence-honest net Sharpe still beats baseline. Not yet wired to a bot.
+1. **Traded continuously** (evaluate every completed bar while flat, hold, repeat) the edge collapses —
+   see row 3 above.
+2. **On untouched data** (2026-04-01 → 2026-07-31, never used for any fitting): 1h/24h **−0.0249%/trade,
+   t=−0.14** (n=165); 1h/48h **+0.0636%, t=+0.19** (n=100); 5m/288 **−0.1609%, t=−1.00** (n=170).
+   Honest caveat: this window is underpowered — it would need +0.35%/trade (24h) or +0.67% (48h) to
+   reach t=2 — so it cannot *confirm* a small edge either. It simply provides no support.
+3. **The filter never beat the unfiltered fade.** 1h/48h pre-cutoff: unfiltered +0.2801% (t=+2.13) vs
+   filtered +0.2484% (t=+1.85). Holdout: unfiltered +0.217% vs filtered +0.064%. At 5m the filter makes
+   2025 *worse* (−84.8% → −106.5%), reversing the headline "rescues 2025" claim. The entire premise was
+   that the filter *adds* something.
+4. **Venue mismatch.** The research computed OFI from `past_data/{SYM}/5m`, which is Binance **spot**
+   (`download_past_data.py` → `data.binance.vision/data/spot`), while the live filter read **perp**
+   klines from `fapi.binance.com`. The claim that live was "byte-identical to `--ofilter`" was false.
+   Re-run on perp price + perp flow (pre-cutoff, 1h/48h): fold stability 6/6 → **4/6**, t 2.57 → **2.03**,
+   and the filter's margin over the unfiltered fade disappears (+0.2958% vs +0.2854%).
 
-**Status: WIRED (opt-in, paper-first).** It's now an optional **"Order-flow divergence filter"** on the live `funding_fade` bot — config `ofi_divergence_filter` (default off), a checkbox in the create-bot form, with live `ofi_z` computed from Binance perp klines via the *same* aligner as the research (byte-identical to `--ofilter`). When on, the bot opens a fade only if `sign(ofi_z) ≠ sign(funding_z)`, and fail-closes (no entry) if live flow is unavailable. Inherits the funding-fade live gate (`FUNDING_FADE_LIVE_ENABLED`), so a filtered bot paper-trades until an operator enables real orders. Not yet validated live. It **fixes the funding fade's worst failure mode for free** (on-disk/live taker volume, no OI/liquidation data needed).
+**It also already failed its own bar.** Running the unmodified `ml_test --ofilter --timeframe 1h` today,
+with the four extra months now on disk, reports the 2d disagree row at **t=+1.25, 5/7 folds** — below the
+`|t|≥2 AND ≥75% sign-stable` gate the tool prints beneath its own table. No reinterpretation needed.
+
+**A second defect this exposed.** The archived headline is the **2-day** hold, but the shipped bot
+defaults to `DEFAULT_HOLD_HOURS = 24`. At the 24h hold the archived protocol itself only reaches
+t=+1.09 — the deployed configuration never cleared the bar even under the flattering harness. And
+contrary to the "default off" note in the old text, both creation paths (`strategy_library.rs` preset
+and the create-bot form) defaulted the checkbox **ON**.
+
+**What survives.** OFI remains a vetted *feature* (§2.3) — it is simply not a filter that improves the
+fade. The unfiltered funding fade at a 2-day hold is the one thing left with a pulse (pre-cutoff
++0.28%/trade t=+2.11; holdout +0.217% t=+0.66, n=101), but its pre-cutoff 95% block-bootstrap CI is
+**[−0.008%, +0.570%]** — it is *not disproven*, which is not the same as validated. Paper data, not
+capital.
+
+**Process change adopted:** every candidate must be re-run across **all** sampling offsets before it is
+believed. If it only survives at a handful of them, it is not real. This check costs seconds and would
+have caught this before it reached a bot.
+
+**Status: REJECTED — removed from the product 2026-08-08.** The `--ofilter` research tool is kept
+deliberately, so this rejection stays reproducible.
 
 ---
 
@@ -171,16 +215,16 @@ It has the two safeguards the advice (correctly) insisted on: **exponential deca
 | Drawdown-Shield (MA gate + vol-target) | ✅ yes (drawdown reducer, not alpha) | ✅ robust at daily rebalance | engine gate exists; backtest-faithful; bot-only |
 | Regime throttle on the shield | ❌ no (redundant) | — | not shipped |
 | OFI — standalone directional fade | ✅ yes (as a feature) | ❌ no (sub-cost as a taker) | not tradeable on its own |
-| OFI — divergence filter on funding | ✅ yes (t=2.75, 6/6 folds) | ✅ improves funding's net (Sharpe 0.42→1.09) | research-validated; **best next to wire** |
+| OFI — divergence filter on funding | ❌ no (t=2.75 was a sampling artifact) | ❌ does not beat the unfiltered fade | **REJECTED 2026-08-08**, removed from the product |
 | Bandit allocator | ⚠️ as-designed | — | infrastructure only |
 
 ---
 
 ## 4. Open questions / honest next steps
 
-1. **Validate the wired OFI divergence filter live (paper-first).** The filter is now wired into the `funding_fade` bot (opt-in checkbox; §2.3b). Remaining: run a filtered funding-fade bot in paper mode and confirm the live `ofi_z` and entry decisions track the research, then consider enabling it on the live gate. The decisive forward test is whether it keeps avoiding "fade into a trend" losses on *new* data.
-2. **A genuine third positive sleeve** is the gate for the bandit going live. Candidates: the cash-and-carry funding-yield (market-neutral, already validated), or the OFI-filtered funding fade as a distinctly-better sleeve.
-3. **Open-interest / liquidation data** is being collected live (multi-month wait, no free historical source) — was the hoped-for fix for the 2025 failure mode; the OFI divergence filter may get there first and for free.
+1. **Re-audit the funding fade itself (`--fpool`, t≈3.36) under an execution-faithful protocol.** It is the one remaining claimed edge, and it was validated by the same family of harness that produced the withdrawn OFI result (§2.3b). Until that is done, treat the fade as unconfirmed. Same for the `--fstack` persistence filter, which still ships defaulted ON.
+2. **A genuine third positive sleeve** is the gate for the bandit going live. The OFI-filtered fade was the leading candidate and is now rejected; the cash-and-carry funding-yield (market-neutral) is what remains.
+3. **Open-interest / liquidation data** is being collected live (multi-month wait, no free historical source) — still the outstanding hope for the 2025 failure mode, now that the OFI divergence filter has been withdrawn.
 4. **Maker-side execution** would also change the standalone-OFI verdict — a 3bp edge matters a lot if you earn the spread instead of paying it. Untested.
 
 ---
@@ -193,7 +237,7 @@ All in the research harness `src/bin/ml_test.rs` (run from `EpochalQuant_Bot/`):
 |---|---|
 | `ml_test BTCUSDT --timeframe 1h --horizon 12 --ic --permtest` | Information-coefficient screen with permutation test. Now includes the `ofi`/`ofi_z`/`ofi_cum` and funding columns. The "does this predict at all?" gate. |
 | `ml_test --osweep --timeframe 1h` | **NEW.** OFI cost-aware holding × conviction sweep (both `ofi_cum` and mean-zero `ofi_z` forms) + combine-gain-vs-funding test. The "can you actually trade it net of fees?" gate. |
-| `ml_test --ofilter --timeframe 1h` | **NEW.** OFI-as-a-filter on the funding fade: splits the validated fade by whether live order flow agrees/disagrees with the crowd, with per-fold sign-stability. The "does this orthogonal signal improve a real edge?" test. |
+| `ml_test --ofilter --timeframe 1h` | OFI-as-a-filter on the funding fade. **Kept only to keep the §2.3b rejection reproducible — its fold-boundary sampling is exactly the defect that manufactured the false positive. Do not use it to validate anything.** |
 | `ml_test --ddwf` | Drawdown-Shield walk-forward vs buy&hold across the universe. Now also reports the **regime-throttle** A/B comparison. |
 | `ml_test --bandit --timeframe 1h` | **NEW.** Reconstructs a multi-strategy basket on one instrument and walk-forwards each allocation policy (equal-weight / softmax / Thompson) vs the single best arm and buy&hold. |
 | `ml_test --fsweep` / `--fpool` / `--fequity` | The original funding-fade vetting (holding sweep / pooled significance / equity curve). |

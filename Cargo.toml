@@ -101,6 +101,9 @@ rand = "0.10.0"
 
 # QR code generation for admin marketing/conversion-tracking routes (SVG only — no heavy image deps)
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Photo decoder used by the in-process chart reader and its synthetic training
+# generator. No upload is written to disk.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 
 # Time and utility
 chrono = { version = "0.4.40", features = ["serde"] }

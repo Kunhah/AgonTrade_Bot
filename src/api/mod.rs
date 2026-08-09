@@ -16,6 +16,7 @@ pub mod free_tier;
 pub mod inbound_webhooks;
 pub mod lead_scoring;
 pub mod limit_orders;
+pub mod market_intelligence;
 pub mod monte_carlo;
 pub mod research_data;
 pub mod research_report;
@@ -46,6 +47,7 @@ pub mod trading;
 pub mod trading_bots;
 pub mod api_keys;
 pub mod branding;
+pub mod chart_reader;
 pub mod desks;
 pub mod funds;
 pub mod saml;
@@ -134,6 +136,21 @@ pub fn create_router(
     let public_routes = Router::new()
         .route("/health", get(health_check))
         .route("/api/auth/register", post(free_tier::register_free_tier))
+        // Login belongs on the PUBLIC router.
+        //
+        // It was previously registered on `protected_routes`, which applies
+        // `jwt_auth_middleware` to every route in the group — so signing in
+        // required already being signed in, and a client with no token got
+        // "Authentication required" instead of a session. The handler does its
+        // own credential check and keeps its own per-fingerprint attempt
+        // limiter, so nothing is loosened by moving it here.
+        .route(
+            "/api/auth/login",
+            post(auth::login).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                auth::login_rate_limit_middleware,
+            )),
+        )
         // Fee and tier information (public)
         .route("/api/fees", get(public_trading::get_fee_info))
         .route("/api/tiers", get(free_tier::get_all_tiers_info))
@@ -255,13 +272,7 @@ pub fn create_router(
 
     // Create protected routes with JWT authentication and tier-based rate limiting
     let protected_routes = Router::new()
-        .route(
-            "/api/auth/login",
-            post(auth::login).route_layer(middleware::from_fn_with_state(
-                auth_service.clone(),
-                auth::login_rate_limit_middleware,
-            )),
-        )
+        // NOTE: /api/auth/login lives on `public_routes` — see the comment there.
         .route(
             "/api/internal/users/subscription-tier",
             post(users::internal_sync_subscription_tier),
@@ -908,7 +919,55 @@ pub fn create_router(
                 create_rate_limit_middleware("get_market_data"),
             )),
         )
+        // Evidence-first setup detector. It uses the same bounded public-data
+        // fan-out and tier universe as the indicator screener.
+        .route(
+            "/api/setup-scanner/scan",
+            post(scanner::scan_setups).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("get_market_data"),
+            )),
+        )
         .route("/api/scanner/universe", get(scanner::get_scan_universe))
+        // Chart-photo reader. The body is decoded, measured and dropped in
+        // memory; neither the photo, its metadata, nor the extracted series is
+        // persisted anywhere (see api::chart_reader).
+        //
+        // `analyze` is the expensive one — it decodes an image and runs the
+        // extraction pipeline — so it carries the per-tier meter. `scan`
+        // re-runs indicators on a series the client already holds and is
+        // metered on the ordinary market-data bucket. `capabilities` is a
+        // static descriptor and is not metered.
+        .route(
+            "/api/chart-reader/analyze",
+            post(chart_reader::analyze_chart_photo)
+                .route_layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    create_rate_limit_middleware("chart_reader"),
+                ))
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/chart-reader/scan",
+            post(chart_reader::scan_chart_series).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("get_market_data"),
+            )),
+        )
+        .route(
+            "/api/chart-reader/capabilities",
+            get(chart_reader::get_capabilities),
+        )
+        // Recorded OI/liquidation context for the market-intelligence workspace.
+        // This reads only the collector's local files and reports coverage and
+        // staleness explicitly rather than manufacturing a market-data feed.
+        .route(
+            "/api/market-intelligence/overview",
+            get(market_intelligence::get_overview).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("get_market_data"),
+            )),
+        )
         // Event-based triggers: "when <indicator condition>, notify or trade".
         .route(
             "/api/triggers",

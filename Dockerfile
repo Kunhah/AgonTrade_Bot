@@ -101,10 +101,11 @@ COPY migrations ./migrations
 RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=backend-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=backend-target,target=/app/target,sharing=locked \
-    cargo build --release --bin main --bin live_collector --bin l2_collector \
+    cargo build --release --bin main --bin live_collector --bin l2_collector --bin options_surface_collector \
  && cp /app/target/release/main /app/epochalquant \
  && cp /app/target/release/live_collector /app/live_collector \
- && cp /app/target/release/l2_collector /app/l2_collector
+ && cp /app/target/release/l2_collector /app/l2_collector \
+ && cp /app/target/release/options_surface_collector /app/options_surface_collector
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -140,6 +141,7 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/live_collector /app/l
 # L2 order-book + trade collector (maker-side research dataset; separate compose
 # service, same shared volume; self-bounding via gzip + distill-then-expire).
 COPY --from=builder --chown=epochalquant:epochalquant /app/l2_collector /app/l2_collector
+COPY --from=builder --chown=epochalquant:epochalquant /app/options_surface_collector /app/options_surface_collector
 
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations
@@ -149,6 +151,12 @@ COPY --chown=epochalquant:epochalquant migrations /app/migrations
 # below runs download_past_data.py once on first deploy to seed the
 # volume; subsequent deploys see a non-empty volume and skip the
 # download. Volume is declared in the compose files.
+# Trained chart-reader model (~250KB of JSON). Unlike past_data this IS baked
+# into the image: the API refuses every chart-reader request without it, and it
+# is small enough that a volume would add operational risk for no size saving.
+# Regenerate with `cargo run --release --bin train_chart_reader -- models/chart_reader_model.json`.
+COPY --chown=epochalquant:epochalquant models /app/models
+
 COPY --chown=epochalquant:epochalquant download_past_data.py /app/download_past_data.py
 COPY --chown=epochalquant:epochalquant docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh \
@@ -172,6 +180,9 @@ ENV GRPC_PORT=5001
 # Tell the featured-leaders recompute worker where past_data CSVs live
 # inside the container. Override at deploy time if mounted elsewhere.
 ENV EPOCHALQUANT_PAST_DATA_DIR=/app/past_data
+# Chart-photo reader model. Unset it to disable the endpoints entirely — they
+# return 503 rather than guessing.
+ENV CHART_READER_MODEL_PATH=/app/models/chart_reader_model.json
 
 # Entrypoint seeds /app/past_data if empty, then execs the binary.
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

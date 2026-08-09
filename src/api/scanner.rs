@@ -26,18 +26,54 @@ use crate::api::AppState;
 use crate::brokers::{BrokerFactory, factory::BrokerConfig, parse_broker_type};
 use crate::security::auth::{UserInfo, UserTier};
 use crate::trading::scanner::{
-    MIN_BARS, ScanFilter, ScanMetric, ScanRow, evaluate_symbol, rank_rows,
+    MIN_BARS, ScanFilter, ScanMetric, ScanRow, SetupDetection, detect_setups,
+    evaluate_symbol, rank_rows,
 };
 
 /// The scannable universe. Kept broad and liquid on purpose — a screener is
 /// only as good as the markets it can see, but every symbol added here is a
 /// kline fetch on every scan, so this is capped rather than "all pairs".
 const SCAN_UNIVERSE: &[&str] = &[
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "ADAUSDT", "DOGEUSDT", "AVAXUSDT",
-    "DOTUSDT", "MATICUSDT", "LINKUSDT", "LTCUSDT", "BCHUSDT", "ATOMUSDT", "UNIUSDT", "ETCUSDT",
-    "XLMUSDT", "NEARUSDT", "APTUSDT", "FILUSDT", "ARBUSDT", "OPUSDT", "INJUSDT", "SUIUSDT",
-    "TIAUSDT", "SEIUSDT", "RUNEUSDT", "AAVEUSDT", "GALAUSDT", "SANDUSDT", "AXSUSDT", "FTMUSDT",
-    "ALGOUSDT", "EGLDUSDT", "FLOWUSDT", "CHZUSDT", "MANAUSDT", "GRTUSDT", "SNXUSDT", "CRVUSDT",
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "ADAUSDT",
+    "DOGEUSDT",
+    "AVAXUSDT",
+    "DOTUSDT",
+    "MATICUSDT",
+    "LINKUSDT",
+    "LTCUSDT",
+    "BCHUSDT",
+    "ATOMUSDT",
+    "UNIUSDT",
+    "ETCUSDT",
+    "XLMUSDT",
+    "NEARUSDT",
+    "APTUSDT",
+    "FILUSDT",
+    "ARBUSDT",
+    "OPUSDT",
+    "INJUSDT",
+    "SUIUSDT",
+    "TIAUSDT",
+    "SEIUSDT",
+    "RUNEUSDT",
+    "AAVEUSDT",
+    "GALAUSDT",
+    "SANDUSDT",
+    "AXSUSDT",
+    "FTMUSDT",
+    "ALGOUSDT",
+    "EGLDUSDT",
+    "FLOWUSDT",
+    "CHZUSDT",
+    "MANAUSDT",
+    "GRTUSDT",
+    "SNXUSDT",
+    "CRVUSDT",
 ];
 
 /// Concurrent kline fetches. Above this we would hammer the upstream exchange
@@ -121,6 +157,117 @@ const SCAN_DISCLAIMER: &str = "A scan is a shortlist of markets matching your cr
 not a signal, a recommendation, or a validated edge. Screening on an indicator selects for \
 in-sample coincidences; confirm anything you find with a walk-forward backtest before trading it.";
 
+const SETUP_SCAN_DISCLAIMER: &str = "Setup detections describe a deterministic condition in current OHLCV data — not a signal, recommendation, probability of profit, or validated edge. Validate the rule on unseen data and include fees, slippage, and liquidity before trading.";
+
+/// A deliberately small first setup-scanner contract. More setup families can
+/// share this response shape without changing the dashboard integration.
+#[derive(Debug, Deserialize)]
+pub struct SetupScanRequest {
+    #[serde(default)]
+    pub timeframe: Option<String>,
+    #[serde(default)]
+    pub symbols: Option<Vec<String>>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetupScanRow {
+    pub symbol: String,
+    pub setup: SetupDetection,
+    pub bars_used: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SetupScanResponse {
+    pub success: bool,
+    pub timeframe: String,
+    pub universe_scanned: usize,
+    pub symbols_with_data: usize,
+    pub matches: usize,
+    pub results: Vec<SetupScanRow>,
+    pub skipped_symbols: Vec<String>,
+    pub disclaimer: String,
+}
+
+/// Scan the tier-budgeted universe for explainable, deterministic setups.
+/// This first endpoint intentionally exposes one carefully specified setup
+/// rather than an uncalibrated collection of classic chart-pattern labels.
+pub async fn scan_setups(
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<SetupScanRequest>,
+) -> Result<Json<SetupScanResponse>, Response> {
+    let timeframe = request
+        .timeframe
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("1h")
+        .to_string();
+    let universe = resolve_universe(&user.tier, request.symbols.as_deref());
+    if universe.is_empty() {
+        return Err(bad_request(
+            "None of the requested symbols are in the supported scan universe.",
+        ));
+    }
+    let broker_type =
+        parse_broker_type("binance_spot").ok_or_else(|| internal("scanner broker unavailable"))?;
+
+    let mut pending = FuturesUnordered::new();
+    let mut queue = universe.iter().cloned();
+    for _ in 0..FETCH_CONCURRENCY {
+        if let Some(symbol) = queue.next() {
+            pending.push(fetch_klines(broker_type, symbol, timeframe.clone()));
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut symbols_with_data = 0usize;
+    let mut skipped_symbols = Vec::new();
+    while let Some((symbol, result)) = pending.next().await {
+        if let Some(next) = queue.next() {
+            pending.push(fetch_klines(broker_type, next, timeframe.clone()));
+        }
+        match result {
+            Some(klines) if klines.len() >= MIN_BARS => {
+                symbols_with_data += 1;
+                for setup in detect_setups(&klines) {
+                    rows.push(SetupScanRow {
+                        symbol: symbol.clone(),
+                        setup,
+                        bars_used: klines.len(),
+                    });
+                }
+            }
+            Some(_) => {}
+            None => skipped_symbols.push(symbol),
+        }
+    }
+
+    rows.sort_by(|left, right| {
+        right
+            .setup
+            .score
+            .partial_cmp(&left.setup.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.symbol.cmp(&right.symbol))
+    });
+    let matches = rows.len();
+    rows.truncate(request.limit.unwrap_or(50).clamp(1, MAX_RESULT_LIMIT));
+    skipped_symbols.sort();
+
+    Ok(Json(SetupScanResponse {
+        success: true,
+        timeframe,
+        universe_scanned: universe.len(),
+        symbols_with_data,
+        matches,
+        results: rows,
+        skipped_symbols,
+        disclaimer: SETUP_SCAN_DISCLAIMER.to_string(),
+    }))
+}
+
 pub async fn scan_markets(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
@@ -180,8 +327,8 @@ pub async fn scan_markets(
         ));
     }
 
-    let broker_type = parse_broker_type("binance_spot")
-        .ok_or_else(|| internal("scanner broker unavailable"))?;
+    let broker_type =
+        parse_broker_type("binance_spot").ok_or_else(|| internal("scanner broker unavailable"))?;
 
     // Fetch klines concurrently, but bounded — see FETCH_CONCURRENCY.
     let mut pending = FuturesUnordered::new();
@@ -361,9 +508,7 @@ mod tests {
 
     #[test]
     fn universe_budget_grows_with_tier() {
-        assert!(
-            universe_limit_for_tier(&UserTier::Free) < universe_limit_for_tier(&UserTier::Pro)
-        );
+        assert!(universe_limit_for_tier(&UserTier::Free) < universe_limit_for_tier(&UserTier::Pro));
         assert!(
             universe_limit_for_tier(&UserTier::Pro) <= universe_limit_for_tier(&UserTier::Advanced)
         );

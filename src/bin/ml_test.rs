@@ -32,6 +32,8 @@
 //!   --carry         cash-and-carry funding-harvest yield
 //!   --fmodel / --fsweep / --fpool / --fequity / --fdiag / --ftrend / --fpersist
 //!                   funding-signal model / sweeps / pooled book / diagnostics
+//!   --ofilter-locked  one-shot Apr-2026+ check of an event-driven
+//!                     funding-fade + OFI-divergence candidate
 //!
 //! Mode knobs: --horizon N (forward bars), --trend-bars N (MA length; days for
 //!   --ddwf, bars elsewhere), --ml-weight F, --threshold F, --epochs N, --year Y.
@@ -77,6 +79,7 @@ RESEARCH MODES (pick one):\n\
   --carry      cash-and-carry funding-harvest yield\n\
   --fmodel --fsweep --fpool --fequity --fdiag --ftrend --fpersist\n\
                funding-signal model / sweeps / pooled book / diagnostics\n\
+  --ofilter-locked  one-shot Apr-2026+ event-driven funding-fade + OFI-divergence check\n\
 \n\
 MODE KNOBS:\n\
   --horizon N      forward-return horizon in bars\n\
@@ -219,6 +222,7 @@ fn main() -> Result<()> {
     let mut bandit = false;
     let mut osweep = false;
     let mut ofilter = false;
+    let mut ofilter_locked = false;
     let mut fregime = false;
     let mut book = false;
     let mut fstack = false;
@@ -293,6 +297,7 @@ fn main() -> Result<()> {
             "--bandit" => bandit = true,
             "--osweep" => osweep = true,
             "--ofilter" => ofilter = true,
+            "--ofilter-locked" => ofilter_locked = true,
             "--fregime" => fregime = true,
             "--book" => book = true,
             "--fstack" => fstack = true,
@@ -702,6 +707,32 @@ fn main() -> Result<()> {
         match run_ofilter(&configs) {
             Ok(()) => {}
             Err(err) => println!("OFILTER SKIPPED: {err:#}"),
+        }
+        return Ok(());
+    }
+
+    if ofilter_locked {
+        let universe: Vec<String> = if user_syms {
+            symbols.clone()
+        } else {
+            ["BTCUSDT", "ETHUSDT"].iter().map(|s| s.to_string()).collect()
+        };
+        let configs: Vec<HistoricalRunnerConfig> = universe
+            .iter()
+            .map(|s| {
+                let mut c = base_config.clone();
+                c.symbol = s.clone();
+                c.timeframe = timeframe.clone();
+                c.data_timeframe = Some("5m".to_string());
+                // This evaluation needs all of the historical prefix plus the
+                // sealed post-March window, not the usual trailing 20k bars.
+                c.max_candles = None;
+                c
+            })
+            .collect();
+        match run_ofilter_locked(&configs) {
+            Ok(()) => {}
+            Err(err) => println!("OFILTER LOCKED SKIPPED: {err:#}"),
         }
         return Ok(());
     }
@@ -1875,6 +1906,127 @@ fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 /// A filter only helps if AGREE lifts BOTH net/trade and the cadence-honest net
 /// Sharpe over baseline (fewer trades = more idle capital = lower annualised
 /// Sharpe, so per-trade alone is not enough), and DISAGREE is clearly worse.
+///
+/// `run_ofilter_locked` below is deliberately narrower than this exploratory
+/// sweep: it evaluates the execution-faithful rule — evaluate every completed
+/// bar, then lock a position for its 24-hour holding period. The exploratory
+/// sweep instead inherited its decision cadence from fold boundaries.
+fn run_ofilter_locked(configs: &[HistoricalRunnerConfig]) -> Result<()> {
+    use epochalquant::research::ic;
+    use rust_decimal::prelude::ToPrimitive;
+
+    // The prior corpus ends on 2026-03-31. This checks the event-driven rule,
+    // so entry timing is driven by the signal rather than a fold boundary.
+    const CUTOFF_MS: i64 = 1_775_001_600_000; // 2026-04-01T00:00:00Z
+    const HOLD_BARS: usize = 288; // 1 day at 5 minutes
+    const TAKER_ROUND_TRIP: f64 = 0.0010;
+
+    struct ResultRow {
+        name: String,
+        returns: Vec<f64>,
+        days: f64,
+    }
+    let mut rows = Vec::new();
+
+    for config in configs {
+        let klines = load_klines_from_runner_config(config)
+            .with_context(|| format!("loading {}", config.symbol))?;
+        let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
+        let close: Vec<f64> = klines
+            .iter()
+            .map(|k| k.close.to_f64().unwrap_or(0.0))
+            .collect();
+        let funding = epochalquant::data_sources::binance_funding::load_funding_csv(
+            &config.data_dir,
+            &config.symbol,
+        )?;
+        let fz = ic::align_funding(&times, &funding, 30, 8).zscore;
+        let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe);
+        let flow = ic::load_taker_flow_csv(
+            &config.data_dir,
+            &config.symbol,
+            base_tf,
+            epochalquant::research::bar_duration_ms(&config.timeframe),
+        )?;
+        let ofi_z = ic::align_taker_flow(
+            &times,
+            &flow,
+            epochalquant::data::spec::DEFAULT_Z_WINDOW,
+            epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+        )
+        .ofi_z;
+
+        // The conviction threshold is fitted strictly on the historical prefix.
+        let mut prefix: Vec<f64> = times
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t < CUTOFF_MS)
+            .filter_map(|(i, _)| fz[i].is_finite().then_some(fz[i].abs()))
+            .collect();
+        prefix.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if prefix.len() < 100 {
+            anyhow::bail!("{} has insufficient pre-cutoff funding history", config.symbol);
+        }
+        let threshold = quantile(&prefix, 0.50);
+        let start = times.iter().position(|&t| t >= CUTOFF_MS)
+            .with_context(|| format!("{} has no sealed-period bars", config.symbol))?;
+        let end = close.len().saturating_sub(HOLD_BARS);
+        let mut returns = Vec::new();
+        let mut i = start;
+        while i < end {
+            let z = fz[i];
+            let o = ofi_z[i];
+            if z.is_finite() && o.is_finite() && z != 0.0 && o != 0.0
+                && z.abs() >= threshold && z.signum() != o.signum()
+                && close[i] > 0.0 && close[i + HOLD_BARS] > 0.0
+            {
+                returns.push(-z.signum() * (close[i + HOLD_BARS] / close[i] - 1.0) - TAKER_ROUND_TRIP);
+                // A filled trade locks the book for its complete holding period.
+                i += HOLD_BARS;
+            } else {
+                // Signal is observed at every completed bar while flat.
+                i += 1;
+            }
+        }
+        let days = (times[end.saturating_sub(1)] - times[start]) as f64 / 86_400_000.0;
+        rows.push(ResultRow { name: config.symbol.clone(), returns, days });
+    }
+
+    println!("=== LOCKED OFI-DIVERGENCE FUNDING FADE ===");
+    println!("  sealed period: 2026-04-01 through the last available 5m bar");
+    println!("  rule: BTC+ETH, event-driven 1-day hold, top-50% pre-cutoff |funding_z|,");
+    println!("  fade funding only when OFI_z disagrees, 10bps taker round trip, no overlap.");
+    println!("  NOTE: price leg uses the existing spot-kline proxy; perp-mark execution remains a deployment check.");
+    println!("  {:>7} {:>7} {:>11} {:>8} {:>7} {:>8}", "symbol", "trades", "net/trade", "t_stat", "win%", "sum net");
+    let mut pooled = Vec::new();
+    let mut days = 0.0_f64;
+    for row in &rows {
+        let m = mean(&row.returns);
+        let sd = stdev(&row.returns);
+        let t = if sd > 0.0 { m / (sd / (row.returns.len() as f64).sqrt()) } else { 0.0 };
+        let wins = row.returns.iter().filter(|r| **r > 0.0).count();
+        println!(
+            "  {:>7} {:>7} {:>+10.4}% {:>+8.2} {:>6.1}% {:>+7.2}%",
+            row.name.trim_end_matches("USDT"), row.returns.len(), 100.0 * m, t,
+            100.0 * wins as f64 / row.returns.len().max(1) as f64,
+            100.0 * row.returns.iter().sum::<f64>(),
+        );
+        pooled.extend_from_slice(&row.returns);
+        days = days.max(row.days);
+    }
+    let m = mean(&pooled);
+    let sd = stdev(&pooled);
+    let t = if sd > 0.0 { m / (sd / (pooled.len() as f64).sqrt()) } else { 0.0 };
+    let wins = pooled.iter().filter(|r| **r > 0.0).count();
+    let trades_per_year = if days > 0.0 { pooled.len() as f64 / (days / 365.0) } else { 0.0 };
+    let sharpe = if sd > 0.0 { m / sd * trades_per_year.sqrt() } else { 0.0 };
+    println!("  {:>7} {:>7} {:>+10.4}% {:>+8.2} {:>6.1}% {:>+7.2}%", "POOLED", pooled.len(),
+        100.0 * m, t, 100.0 * wins as f64 / pooled.len().max(1) as f64,
+        100.0 * pooled.iter().sum::<f64>());
+    println!("  cadence-honest annualized Sharpe={sharpe:+.2}; this is a one-shot result, not a new optimization surface.");
+    Ok(())
+}
+
 fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
     use epochalquant::research::ic;

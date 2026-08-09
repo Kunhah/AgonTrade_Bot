@@ -43,12 +43,17 @@ use crate::security::auth::UserInfo;
 
 /// Which tier a trial grants. Pro is the sweet spot — it unlocks the features
 /// worth paying for (walk-forward depth, the strategies, the risk layer)
-/// without giving away the top tier for a week.
+/// without giving away the top tier for a fortnight.
 const TRIAL_TIER: i32 = 2; // Pro
 
-/// Trial length. Matches the shorter end of the competitor range; long enough
-/// to run a strategy paper→live cycle, short enough to drive a decision.
-const TRIAL_DAYS: i64 = 7;
+/// Trial length. Long enough to run a full Idea→Backtest→Walk-forward→Paper
+/// cycle and still watch the paper bot trade for a few days before deciding —
+/// a week only covers the research half.
+///
+/// This number is quoted verbatim on the marketing pages (`home.*` /
+/// `freebies.*` i18n keys, the trial e-mail sequence). Changing it here means
+/// changing it there too, or the site starts promising a trial we don't grant.
+const TRIAL_DAYS: i64 = 14;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct StartTrialRequest {
@@ -100,8 +105,12 @@ pub async fn start_trial(
     body: Option<Json<StartTrialRequest>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _ = body; // reserved; see StartTrialRequest::tier
-    let user_id = Uuid::parse_str(&user.id)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid user" }))))?;
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid user" })),
+        )
+    })?;
 
     let row = load_trial_user(&app_state, user_id)
         .await
@@ -229,10 +238,7 @@ pub async fn start_trial(
     })))
 }
 
-async fn load_trial_user(
-    app_state: &AppState,
-    user_id: Uuid,
-) -> Result<TrialUserRow, StatusCode> {
+async fn load_trial_user(app_state: &AppState, user_id: Uuid) -> Result<TrialUserRow, StatusCode> {
     sqlx::query_as::<_, TrialUserRow>(
         "SELECT tier, tier_expires_at, trial_used_at, trial_tier FROM users WHERE id = $1",
     )
@@ -258,7 +264,10 @@ fn build_status(row: &TrialUserRow) -> TrialStatus {
             .unwrap_or(false);
 
     let (eligible, reason) = if trial_used {
-        (false, Some("This account has already used its free trial.".to_string()))
+        (
+            false,
+            Some("This account has already used its free trial.".to_string()),
+        )
     } else if row.tier > 0 {
         (false, Some("You already have a paid plan.".to_string()))
     } else {
@@ -334,22 +343,38 @@ mod tests {
     fn paid_account_is_not_eligible() {
         let status = build_status(&row(3, None, None, None));
         assert!(!status.eligible);
-        assert_eq!(status.reason.as_deref(), Some("You already have a paid plan."));
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("You already have a paid plan.")
+        );
     }
 
     #[test]
     fn active_trial_is_reported_active_with_expiry() {
         let expiry = Utc::now() + Duration::days(5);
-        let status = build_status(&row(TRIAL_TIER, Some(expiry), Some(Utc::now()), Some(TRIAL_TIER)));
+        let status = build_status(&row(
+            TRIAL_TIER,
+            Some(expiry),
+            Some(Utc::now()),
+            Some(TRIAL_TIER),
+        ));
         assert!(status.active);
         assert_eq!(status.expires_at, Some(expiry));
-        assert!(!status.eligible, "cannot start a second trial while one runs");
+        assert!(
+            !status.eligible,
+            "cannot start a second trial while one runs"
+        );
     }
 
     #[test]
     fn expired_trial_window_is_not_active() {
         let past = Utc::now() - Duration::hours(1);
-        let status = build_status(&row(TRIAL_TIER, Some(past), Some(Utc::now()), Some(TRIAL_TIER)));
+        let status = build_status(&row(
+            TRIAL_TIER,
+            Some(past),
+            Some(Utc::now()),
+            Some(TRIAL_TIER),
+        ));
         assert!(!status.active, "past expiry means the trial is over");
     }
 

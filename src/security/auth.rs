@@ -304,6 +304,21 @@ pub struct TierLimits {
     /// page / `/api/tiers` yet — they exist so enforcement is ready the moment
     /// the module is unlocked.
     pub arbitrage_strategies: u32,
+
+    /// Chart-photo readings per day (`/api/chart-reader/analyze`).
+    ///
+    /// This is the free acquisition product, so the Free allowance is
+    /// deliberately generous enough to be genuinely useful on its own — a
+    /// reader that runs out after two photos is an advert, not a tool. It is
+    /// still metered because each call decodes an image and runs the
+    /// extraction pipeline, which is the most CPU-expensive request the API
+    /// serves per byte.
+    ///
+    /// NOTE: a limit of 0 means *denied*, not unlimited — `check_rate_limit`
+    /// returns false when `get_limit` yields 0, which is also what happens for
+    /// an action missing from `get_limit`. Any new metered action must be added
+    /// in both places or its endpoint is dead on arrival.
+    pub chart_reader: u32,
 }
 
 impl TierLimits {
@@ -339,6 +354,7 @@ impl TierLimits {
 
                 max_exchanges: 1,
                 arbitrage_strategies: 1,
+                chart_reader: 20,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 6,
@@ -365,6 +381,7 @@ impl TierLimits {
 
                 max_exchanges: 2,
                 arbitrage_strategies: 2,
+                chart_reader: 60,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 15,
@@ -395,6 +412,7 @@ impl TierLimits {
                 // `ARBITRAGE_MODULE_LOCKED`; this sets the tier boundary that
                 // takes effect the moment it unlocks.)
                 arbitrage_strategies: 5,
+                chart_reader: 250,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 40,
@@ -421,6 +439,7 @@ impl TierLimits {
 
                 max_exchanges: 5,
                 arbitrage_strategies: 15,
+                chart_reader: 1000,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 75,
@@ -447,6 +466,7 @@ impl TierLimits {
 
                 max_exchanges: 8,
                 arbitrage_strategies: 40,
+                chart_reader: 4000,
             },
             UserTier::Fund => TierLimits {
                 // Pricing page advertises "Unlimited Bots" for Fund. Honor it so
@@ -475,6 +495,7 @@ impl TierLimits {
 
                 max_exchanges: 15,
                 arbitrage_strategies: 100,
+                chart_reader: 20000,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
@@ -501,6 +522,7 @@ impl TierLimits {
 
                 max_exchanges: 999999,  // org-level override is the real cap
                 arbitrage_strategies: 999999,
+                chart_reader: 999999,
             },
         }
     }
@@ -530,6 +552,7 @@ impl TierLimits {
             "ml_predict" => self.ml_predict,
             "max_exchanges" => self.max_exchanges,
             "arbitrage_strategies" => self.arbitrage_strategies,
+            "chart_reader" => self.chart_reader,
             _ => 0, // Unknown actions have no limit
         }
     }

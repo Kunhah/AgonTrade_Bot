@@ -4063,31 +4063,15 @@ impl TradingEngine {
                 }
             };
 
-            // Live order-flow z for the divergence filter — only fetched when the
-            // filter is on (an extra klines call per symbol). On failure leave it
-            // None; `decide` then fail-closes that symbol's entry (no fade without
-            // flow confirmation). The 1h timeframe matches the validated research.
-            // Served by the data service (same `align_taker_flow` + default
-            // 96/8 windows as `ml_test --ofilter`, per-bar cadence cache).
-            let ofi_z = if cfg.ofi_divergence_filter() {
-                let flow_spec = crate::data::FeatureSpec::new(crate::data::SeriesKind::TakerFlow);
-                match self.data_service.ext_values(&[flow_spec], sym, "1h", now).await {
-                    Ok(vals) => vals.get("ofi_z").copied().filter(|v| v.is_finite()),
-                    Err(e) => {
-                        tracing::debug!("funding_fade ofi_z fetch failed for {sym}: {e}");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
+            // NOTE: the per-symbol live `ofi_z` fetch that fed the order-flow
+            // divergence filter was removed with the filter itself (2026-08-08,
+            // see funding_fade.rs). That also drops one klines call per symbol
+            // per tick.
             observations.push(SymbolObs {
                 symbol: sym.clone(),
                 z,
                 gate,
                 price,
-                ofi_z,
                 cum: cum_now,
                 persist_gate,
             });

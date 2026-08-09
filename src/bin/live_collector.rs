@@ -49,6 +49,7 @@ use tokio_tungstenite::tungstenite::Message;
 use epochalquant::research::HistoricalRunnerConfig;
 
 const OI_URL: &str = "https://fapi.binance.com/fapi/v1/openInterest";
+const OI_MAX_ATTEMPTS: u8 = 4;
 // Connect to the bare `/ws` endpoint and send an explicit SUBSCRIBE frame rather
 // than embedding the stream in the path (`/ws/!forceOrder@arr`). The explicit
 // method is the canonical, most reliable form — in testing it was the variant
@@ -167,6 +168,7 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 /// Poll current open interest for each symbol on a fixed interval, forever.
 async fn oi_poll_loop(symbols: Vec<String>, data_dir: String, interval_secs: u64) {
     let client = Client::builder()
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .user_agent("epochalquant-bot/live-collector")
         .build()
@@ -174,11 +176,13 @@ async fn oi_poll_loop(symbols: Vec<String>, data_dir: String, interval_secs: u64
     let interval = Duration::from_secs(interval_secs.max(60));
     loop {
         for sym in &symbols {
-            match fetch_oi(&client, sym).await {
+            match fetch_oi_with_retry(&client, sym).await {
                 Ok((time_ms, oi)) => {
                     let line = format!("{time_ms},{oi}\n");
                     if let Err(e) = append_line(&oi_live_path(&data_dir, sym), &line) {
                         eprintln!("oi append failed for {sym}: {e:#}");
+                    } else {
+                        println!("oi snapshot written for {sym}: {time_ms}");
                     }
                 }
                 Err(e) => eprintln!("oi fetch failed for {sym}: {e:#}"),
@@ -186,6 +190,28 @@ async fn oi_poll_loop(symbols: Vec<String>, data_dir: String, interval_secs: u64
         }
         tokio::time::sleep(interval).await;
     }
+}
+
+/// A transient CDN or route failure must not create a full interval-sized hole
+/// in the forward dataset. Retry a small, bounded number of times before the
+/// next scheduled poll, using a fresh request each time.
+async fn fetch_oi_with_retry(client: &Client, symbol: &str) -> Result<(i64, f64)> {
+    let mut last_error = None;
+    for attempt in 1..=OI_MAX_ATTEMPTS {
+        match fetch_oi(client, symbol).await {
+            Ok(point) => return Ok(point),
+            Err(error) => {
+                eprintln!(
+                    "oi fetch attempt {attempt}/{OI_MAX_ATTEMPTS} failed for {symbol}: {error:#}"
+                );
+                last_error = Some(error);
+                if attempt < OI_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_secs(2_u64.pow((attempt - 1) as u32))).await;
+                }
+            }
+        }
+    }
+    Err(last_error.expect("at least one OI attempt"))
 }
 
 async fn fetch_oi(client: &Client, symbol: &str) -> Result<(i64, f64)> {
@@ -251,10 +277,10 @@ async fn run_liquidation_stream(symbols: &HashSet<String>, data_dir: &str) -> Re
     // Heartbeat so an operator can tell "working" from "silently broken" from the
     // logs — the exact ambiguity that left this writing header-only with no clue
     // why. Every 60s: how many all-market force-orders the stream delivered, and
-    // how many matched our watched symbols. ZERO received = the stream is being
-    // blocked/throttled upstream (e.g. some sandboxes drop this high-rate stream
-    // while a plain connect still succeeds) — NOT a parsing problem.
-    let (mut received, mut written) = (0u64, 0u64);
+    // how many matched our watched symbols. Sustained zero delivery means either
+    // the route or the subscription path is unhealthy, so reconnect and expose
+    // that condition rather than silently retaining header-only files.
+    let (mut received, mut written, mut zero_heartbeat_streak) = (0u64, 0u64, 0u8);
     let mut hb = tokio::time::interval(Duration::from_secs(60));
     hb.tick().await; // drop the immediate first tick
     loop {
@@ -264,10 +290,16 @@ async fn run_liquidation_stream(symbols: &HashSet<String>, data_dir: &str) -> Re
                     "liq heartbeat: {received} all-market force-orders seen, {written} written for watched symbols (last 60s)"
                 );
                 if received == 0 {
+                    zero_heartbeat_streak += 1;
                     eprintln!(
-                        "liq WARNING: connected but received ZERO force-order frames in 60s — \
-                         the stream is being blocked/throttled on this network, not a code fault"
+                        "liq WARNING: connected but received ZERO frames for {zero_heartbeat_streak} consecutive minute(s); \
+                         the upstream route or subscription is not delivering data"
                     );
+                    if zero_heartbeat_streak >= 5 {
+                        return Err(anyhow!("liquidation stream delivered no frames for 5 minutes"));
+                    }
+                } else {
+                    zero_heartbeat_streak = 0;
                 }
                 received = 0;
                 written = 0;

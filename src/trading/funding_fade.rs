@@ -22,6 +22,14 @@
 // SAFETY: live order placement is intentionally gated off in the engine handler
 // (mirrors `cash_carry`). A `funding_fade` bot runs as a faithful paper
 // simulation until the live-execution integration gate is cleared.
+//
+// WITHDRAWN 2026-08-08: the optional order-flow (OFI) divergence filter was
+// removed. An independent re-audit straight from the raw CSVs showed its
+// supporting result came from the research harness sampling one bar per day off
+// an arbitrary fold boundary; traded continuously it adds nothing, and it is
+// negative on the untouched Apr-Jul 2026 data. See STRATEGY_RESEARCH_FINDINGS.md
+// §2.3b. The `t≈3.36` figure quoted above is from `--fpool`, a protocol that has
+// NOT yet had the same audit — treat it as unconfirmed.
 
 use std::collections::HashMap;
 
@@ -77,25 +85,23 @@ pub struct FundingFadeConfig {
     /// (live execution only). `None` → 3 (fits BTC/ETH USDT-perp 0.001 lot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity_scale: Option<u32>,
-    /// Order-flow DIVERGENCE filter (research `ml_test --ofilter`): when `true`,
-    /// only open a fade if the live order flow is turning AGAINST the crowded
-    /// funding side — i.e. `sign(ofi_z) != sign(funding_z)`. This skips the
-    /// "fade into momentum" entries (flow still confirming the crowd) that caused
-    /// the funding fade's 2025 loss year. Validated to cut that year from ~−74%
-    /// to ~−9% (1d hold) while keeping the bull years. `None`/`false` → off
-    /// (baseline behaviour, fully backward-compatible). When on but the live OFI
-    /// is unavailable for a symbol, that symbol does NOT open (fail-closed:
-    /// require confirmation to enter).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ofi_divergence_filter: Option<bool>,
+    // REMOVED 2026-08-08: `ofi_divergence_filter`. An independent re-audit from
+    // the raw CSVs found the supporting result was an artifact of the research
+    // harness, not an edge — see STRATEGY_RESEARCH_FINDINGS.md §2.3b. Stored
+    // configs may still carry the key; serde ignores unknown fields, so old bots
+    // deserialize fine and simply stop filtering.
     /// Funding PERSISTENCE filter (research `ml_test --fstack`/`--fpersist`): when
     /// `true`, skip the fade when the trailing ~7-day CUMULATIVE funding is still
     /// piled up in the crowded direction beyond its typical magnitude — i.e.
     /// structural, sustained crowding (a trend) rather than a fresh transient
-    /// spike (which reverts). Stacks with the OFI divergence filter: lifts the
-    /// per-trade edge and the worst-year return further, at the cost of fewer
-    /// trades. `None`/`false` → off. Needs the live cumulative funding + its
-    /// historical gate; when unavailable it FAILS OPEN (does not block the fade).
+    /// spike (which reverts). `None`/`false` → off. Needs the live cumulative
+    /// funding + its historical gate; when unavailable it FAILS OPEN (does not
+    /// block the fade).
+    ///
+    /// NOTE: this filter has NOT been re-audited under an execution-faithful
+    /// protocol. It was validated by the same fold-boundary-sampling harness that
+    /// produced the withdrawn OFI result, so treat its backing evidence as
+    /// unverified until `--fstack` gets the same treatment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistence_filter: Option<bool>,
 }
@@ -118,10 +124,6 @@ impl FundingFadeConfig {
     /// Decimal places for live order-quantity rounding (venue lot precision).
     pub fn quantity_scale(&self) -> u32 {
         self.quantity_scale.unwrap_or(3)
-    }
-    /// Whether the order-flow divergence filter is enabled (default off).
-    pub fn ofi_divergence_filter(&self) -> bool {
-        self.ofi_divergence_filter.unwrap_or(false)
     }
     /// Whether the funding persistence filter is enabled (default off).
     pub fn persistence_filter(&self) -> bool {
@@ -182,10 +184,6 @@ pub struct SymbolObs {
     pub gate: f64,
     /// Current mark/last price (quote per base).
     pub price: f64,
-    /// Current live order-flow z-score (`ofi_z` from `align_taker_flow`), used by
-    /// the divergence filter. `None` when the filter is off or live flow is
-    /// unavailable for this symbol.
-    pub ofi_z: Option<f64>,
     /// Current trailing ~7d cumulative funding (from `align_funding`), for the
     /// persistence filter. `None` when the filter is off / unavailable.
     pub cum: Option<f64>,
@@ -343,16 +341,6 @@ pub fn decide(
             && obs.gate.is_finite()
             && obs.z != 0.0
             && obs.z.abs() >= obs.gate;
-        // Order-flow divergence filter: only enter when live flow OPPOSES the
-        // crowded funding side. Off → always passes. On but flow missing →
-        // fail-closed (don't enter; we can't confirm divergence).
-        let flow_ok = if cfg.ofi_divergence_filter() {
-            obs.ofi_z
-                .filter(|o| o.is_finite() && *o != 0.0)
-                .map_or(false, |o| o.signum() != obs.z.signum())
-        } else {
-            true
-        };
         // Persistence filter: skip when trailing cumulative funding is still piled
         // up in the crowded direction beyond its typical magnitude (sustained
         // crowding / trend). Off → always passes. On but data missing → fail-open
@@ -367,7 +355,7 @@ pub fn decide(
         } else {
             true
         };
-        if flat && gated && flow_ok && persist_ok && obs.price > 0.0 && sleeve > 0.0 {
+        if flat && gated && persist_ok && obs.price > 0.0 && sleeve > 0.0 {
             let dir = -obs.z.signum();
             state.positions.push(FadePosition {
                 symbol: obs.symbol.clone(),
@@ -400,14 +388,13 @@ mod tests {
             gate_quantile: None,
             hold_hours: None,
             quantity_scale: None,
-            ofi_divergence_filter: None,
             persistence_filter: None,
         }
     }
 
     /// Test helper: a SymbolObs with no live order flow (filter-off default).
     fn obs(symbol: &str, z: f64, gate: f64, price: f64) -> SymbolObs {
-        SymbolObs { symbol: symbol.into(), z, gate, price, ofi_z: None, cum: None, persist_gate: None }
+        SymbolObs { symbol: symbol.into(), z, gate, price, cum: None, persist_gate: None }
     }
 
     #[test]
@@ -475,65 +462,25 @@ mod tests {
         assert_eq!(st.positions[0].entry_price, 90.0);
     }
 
-    fn cfg_filtered() -> FundingFadeConfig {
-        let mut c = cfg();
-        c.ofi_divergence_filter = Some(true);
-        c
-    }
-
+    /// The withdrawn OFI divergence filter (removed 2026-08-08) left its key in
+    /// stored `indicator_config` JSON. Old bots must still load, and must now
+    /// trade UNFILTERED — the entry that the filter used to suppress is taken.
     #[test]
-    fn divergence_filter_opens_when_flow_opposes_the_crowd() {
-        // z=+2 (longs crowded → fade SHORT). Flow z negative (aggressive selling,
-        // opposite sign) → DIVERGENCE → the entry is allowed.
+    fn retired_ofi_divergence_key_is_ignored_and_no_longer_filters() {
+        let stored = serde_json::json!({
+            "symbols": ["BTCUSDT"],
+            "total_quote": "10000",
+            "ofi_divergence_filter": true,
+        });
+        let c: FundingFadeConfig =
+            serde_json::from_value(stored).expect("legacy config must still deserialize");
+        assert_eq!(c.symbols, vec!["BTCUSDT".to_string()]);
+        // z=+2 is a gated fade signal; under the old filter a confirming flow
+        // would have blocked it. There is no flow input any more, so it opens.
         let mut st = FundingFadeState::default();
-        let o = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 2.0,
-            gate: 1.0,
-            price: 100.0,
-            ofi_z: Some(-1.5),
-            cum: None,
-            persist_gate: None,
-        }];
-        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
-        assert_eq!(acts.len(), 1);
+        let o = vec![obs("BTCUSDT", 2.0, 1.0, 100.0)];
+        assert_eq!(decide(&mut st, &c, &o, 0).len(), 1);
         assert_eq!(st.positions[0].dir, -1.0);
-    }
-
-    #[test]
-    fn divergence_filter_blocks_when_flow_confirms_the_crowd() {
-        // z=+2 and flow z ALSO positive (still aggressive buying = fading into
-        // momentum, the 2025 failure mode) → AGREE → entry suppressed.
-        let mut st = FundingFadeState::default();
-        let o = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 2.0,
-            gate: 1.0,
-            price: 100.0,
-            ofi_z: Some(1.2),
-            cum: None,
-            persist_gate: None,
-        }];
-        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
-        assert!(acts.is_empty());
-        assert!(st.positions.is_empty());
-    }
-
-    #[test]
-    fn divergence_filter_fails_closed_when_flow_unavailable() {
-        // Filter on but no live OFI → can't confirm divergence → don't enter.
-        let mut st = FundingFadeState::default();
-        let o = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 2.0,
-            gate: 1.0,
-            price: 100.0,
-            ofi_z: None,
-            cum: None,
-            persist_gate: None,
-        }];
-        let acts = decide(&mut st, &cfg_filtered(), &o, 0);
-        assert!(acts.is_empty());
     }
 
     #[test]
@@ -549,7 +496,6 @@ mod tests {
             z: 2.0,
             gate: 1.0,
             price: 100.0,
-            ofi_z: None,
             cum: Some(0.02),
             persist_gate: Some(0.01),
         }];
@@ -561,28 +507,10 @@ mod tests {
             z: 2.0,
             gate: 1.0,
             price: 100.0,
-            ofi_z: None,
             cum: Some(0.001),
             persist_gate: Some(0.01),
         }];
         assert_eq!(decide(&mut st2, &cfg_p, &o2, 0).len(), 1);
-    }
-
-    #[test]
-    fn filter_off_ignores_flow_entirely() {
-        // Same agreeing flow that would block above, but filter off → still trades.
-        let mut st = FundingFadeState::default();
-        let o = vec![SymbolObs {
-            symbol: "BTCUSDT".into(),
-            z: 2.0,
-            gate: 1.0,
-            price: 100.0,
-            ofi_z: Some(1.2),
-            cum: None,
-            persist_gate: None,
-        }];
-        let acts = decide(&mut st, &cfg(), &o, 0);
-        assert_eq!(acts.len(), 1);
     }
 
     #[test]

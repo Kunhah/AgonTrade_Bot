@@ -125,6 +125,13 @@ pub struct MarketFilterConfig {
     /// Upper bound, inclusive. `None` = no ceiling.
     pub max_volume: Option<f64>,
 
+    /// Require the current bar to satisfy the deterministic
+    /// range-compression-breakout setup before allowing a new entry.
+    /// This is deliberately an entry-only confirmation; it never blocks risk
+    /// exits. It reuses the exact rule shown by the market setup scanner.
+    #[serde(default)]
+    pub require_range_compression_breakout: bool,
+
     /// Also suppress EXITS while the market is outside the band, not just
     /// entries. Default `false`, deliberately: blocking exits can strand a
     /// position in a regime the user explicitly asked not to trade in. Only
@@ -145,6 +152,7 @@ impl Default for MarketFilterConfig {
             volume_lookback_bars: 20,
             min_volume: None,
             max_volume: None,
+            require_range_compression_breakout: false,
             block_exits: false,
         }
     }
@@ -159,7 +167,8 @@ impl MarketFilterConfig {
             && (self.min_volatility.is_some()
                 || self.max_volatility.is_some()
                 || self.min_volume.is_some()
-                || self.max_volume.is_some())
+                || self.max_volume.is_some()
+                || self.require_range_compression_breakout)
     }
 
     fn wants_volatility(&self) -> bool {
@@ -195,6 +204,11 @@ impl MarketFilterConfig {
         }
         if self.wants_volume() {
             need = need.max(self.volume_bars() + 1);
+        }
+        if self.require_range_compression_breakout {
+            // 20 prior bars plus the current completed bar, and the scanner's
+            // global 30-bar noise floor.
+            need = need.max(30);
         }
         need
     }
@@ -452,7 +466,56 @@ pub fn check(
         return FilterVerdict::Pass;
     }
     let snap = snapshot(cfg, closes, highs, lows, volumes, bars_per_year);
-    evaluate(cfg, &snap)
+    let verdict = evaluate(cfg, &snap);
+    if !verdict.allows_entry() || !cfg.require_range_compression_breakout {
+        return verdict;
+    }
+    match has_range_compression_breakout(closes, highs, lows, volumes) {
+        Some(true) => FilterVerdict::Pass,
+        Some(false) => FilterVerdict::Block(
+            "No confirmed range-compression breakout on the latest closed bar; holding new entries"
+                .to_string(),
+        ),
+        None => FilterVerdict::Warmup(
+            "Warming up — need 30 completed bars to confirm the range-compression breakout filter"
+                .to_string(),
+        ),
+    }
+}
+
+/// Pure f64 implementation of the scanner's range-compression-breakout rule.
+/// Arrays are oldest → newest and must contain completed bars only.
+fn has_range_compression_breakout(
+    closes: &[f64], highs: &[f64], lows: &[f64], volumes: &[f64],
+) -> Option<bool> {
+    const LOOKBACK: usize = 20;
+    const COMPRESSION_BARS: usize = 5;
+    const MAX_COMPRESSION_RATIO: f64 = 0.65;
+    const MIN_VOLUME_RATIO: f64 = 1.2;
+    let n = closes.len();
+    if n < 30 || highs.len() != n || lows.len() != n || volumes.len() != n {
+        return None;
+    }
+    let prior = n - LOOKBACK - 1..n - 1;
+    let compressed = n - COMPRESSION_BARS - 1..n - 1;
+    let prior_high = highs[prior.clone()].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let prior_low = lows[prior.clone()].iter().copied().fold(f64::INFINITY, f64::min);
+    let compact_high = highs[compressed.clone()].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let compact_low = lows[compressed].iter().copied().fold(f64::INFINITY, f64::min);
+    let prior_range = prior_high - prior_low;
+    if !prior_range.is_finite() || prior_range <= 0.0 {
+        return None;
+    }
+    let compression_ratio = (compact_high - compact_low) / prior_range;
+    let average_volume = volumes[prior].iter().sum::<f64>() / LOOKBACK as f64;
+    let volume_ratio = *volumes.last()? / average_volume;
+    Some(
+        compression_ratio.is_finite()
+            && compression_ratio <= MAX_COMPRESSION_RATIO
+            && closes.last().is_some_and(|close| *close > prior_high)
+            && volume_ratio.is_finite()
+            && volume_ratio >= MIN_VOLUME_RATIO,
+    )
 }
 
 /// Measure + evaluate directly off a live [`TechnicalIndicatorCalculator`]
@@ -493,6 +556,40 @@ mod tests {
             max_volatility: max,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn setup_confirmation_blocks_entries_until_the_same_scanner_rule_is_present() {
+        let mut closes = Vec::new();
+        let mut highs = Vec::new();
+        let mut lows = Vec::new();
+        let mut volumes = Vec::new();
+        for i in 0..30 {
+            let price = 100.0 + i as f64;
+            closes.push(price);
+            highs.push(price + 1.0);
+            lows.push(price - 1.0);
+            volumes.push(1_000.0);
+        }
+        for i in 24..29 {
+            closes[i] = 110.0;
+            highs[i] = 110.5;
+            lows[i] = 109.5;
+        }
+        closes[29] = 131.5;
+        highs[29] = 132.0;
+        lows[29] = 130.5;
+        volumes[29] = 2_000.0;
+
+        let cfg = MarketFilterConfig {
+            enabled: true,
+            require_range_compression_breakout: true,
+            ..Default::default()
+        };
+        assert!(check(&cfg, &closes, &highs, &lows, &volumes, 365.0).allows_entry());
+
+        volumes[29] = 1_000.0;
+        assert!(!check(&cfg, &closes, &highs, &lows, &volumes, 365.0).allows_entry());
     }
 
     /// Closes with a constant per-bar move of `pct` (alternating up/down) →
