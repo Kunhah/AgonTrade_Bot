@@ -564,21 +564,25 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             name: "Funding Fade (BTC + ETH)",
             family: "Market-neutral",
             category: "Market-neutral / non-price edge",
-            summary: "What it does: ignores price indicators entirely and trades the ONE \
-                      non-price edge that survived honest validation — crowded perpetual \
-                      funding. When the funding rate gets extreme (one side is paying a lot \
-                      to hold its position) it fades the crowd: shorts when longs are \
-                      over-crowded, longs when shorts are, on BTC and ETH only, holding \
-                      ~24h. What it's trying to do: harvest the small, repeatable reversion \
-                      that follows over-crowded positioning — an edge independent of whether \
-                      the market goes up or down. This is the 'diversify your information' \
-                      lesson made concrete: a signal orthogonal to every price indicator.",
-            honest_caveat: "Majors only (BTC/ETH) — the signal is noise on smaller alts. \
-                            It's a small, steady edge, NOT a market-beater: over a bull run plain \
-                            buy-and-hold still out-returns it. Its value is being direction-agnostic \
-                            (makes money up or down) and uncorrelated to holding. Includes the \
-                            recommended order-flow divergence filter (only fade when live flow \
-                            opposes the crowd). A 'Live' bot runs as PAPER until the operator \
+            summary: "What it does: ignores price indicators entirely and trades crowded \
+                      perpetual funding. When the funding rate gets extreme (one side is \
+                      paying a lot to hold its position) it fades the crowd: shorts when \
+                      longs are over-crowded, longs when shorts are, on BTC and ETH only, \
+                      holding ~24h. What it's trying to do: harvest the small, repeatable \
+                      reversion that follows over-crowded positioning — an effect that would \
+                      be independent of whether the market goes up or down. This is the \
+                      'diversify your information' lesson made concrete: a signal orthogonal \
+                      to every price indicator.",
+            honest_caveat: "NOT a confirmed edge. As of 2026-08-08 this is UNREFUTED, not \
+                            validated: its supporting walk-forward came from the same family \
+                            of research harness that produced a false positive we withdrew \
+                            (the order-flow divergence filter, removed 2026-08-08 — if you \
+                            used it before, it no longer does anything). The fade itself is \
+                            awaiting a re-audit under an execution-faithful protocol. Treat \
+                            any figure below as unconfirmed. Majors only (BTC/ETH) — the \
+                            signal is noise on smaller alts. Even taken at face value it is \
+                            NOT a market-beater: over a bull run plain buy-and-hold still \
+                            out-returns it. A 'Live' bot runs as PAPER until the operator \
                             enables live perpetual orders (FUNDING_FADE_LIVE_ENABLED).",
             best_when: "You want a return stream that DOESN'T depend on market direction — \
                         it makes its money from crowded funding, up or down. Best as a \
@@ -586,18 +590,18 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             avoid_when: "You want to bet on price, or to run it on alts — funding_z is noise \
                          off the majors. And it will NOT out-return simply holding through a \
                          bull; it's a diversifier, not a replacement for a long.",
-            in_regime: "Fades extreme funding on BTC/ETH (24h holds, order-flow divergence \
-                        filter on), earning a small, steady reversion uncorrelated with the \
-                        market — pooled net Sharpe ≈1.15 after costs.",
+            in_regime: "Fades extreme funding on BTC/ETH (24h holds), aiming at a small \
+                        reversion uncorrelated with the market. The pooled net Sharpe ≈1.15 \
+                        reported for it after costs is from the harness now under re-audit.",
             out_of_regime: "When funding is calm there's nothing to fade, so it mostly sits \
                             out; it's not a wrong-regime blow-up so much as a \
                             small-and-uncorrelated stream a bull run will out-return.",
             is_variant: false,
-            validation: "Validated NON-PRICE edge — pooled BTC+ETH walk-forward t≈3.36, net of 10bps taker (Tier-1)",
+            validation: "UNCONFIRMED — pooled BTC+ETH walk-forward t≈3.36 net of 10bps taker, but from a harness under re-audit since 2026-08-08",
             metrics: vec![
                 stat("Tested on", "BTC + ETH · walk-forward · 10bps taker round-trip"),
-                stat("Net Sharpe", "≈1.15 (pooled majors, after costs)"),
-                stat("Signal", "fade top-50% |funding z|, 24h holds, order-flow divergence filter"),
+                stat("Net Sharpe", "≈1.15 claimed (pooled majors, after costs) — unconfirmed"),
+                stat("Signal", "fade top-50% |funding z|, 24h holds"),
                 stat("vs. buy & hold", "does NOT beat it in a bull; direction-agnostic + uncorrelated"),
             ],
             fund_deployable: false,
@@ -783,14 +787,16 @@ fn drawdown_shield_fast(params: &serde_json::Value) -> IndicatorConfig {
     cfg
 }
 
-/// Funding-Fade (majors): the single deployable NON-PRICE edge we found. Not an
-/// IndicatorConfig strategy — it rides the dedicated `funding_fade` bot type
-/// (own engine handler), so the config only carries `bot_type` plus a validated
+/// Funding-Fade (majors): our best non-price CANDIDATE, not a confirmed edge.
+/// Not an IndicatorConfig strategy — it rides the dedicated `funding_fade` bot
+/// type (own engine handler), so the config only carries `bot_type` plus a
 /// default `FundingFadeConfig`. Fade |funding_z| in the top half, 24h
 /// non-overlapping holds, pooled across BTC + ETH, net of 10bps taker
-/// (walk-forward t≈3.36, Sharpe≈1.15). Majors only — funding_z is noise on
-/// smaller alts. Live order placement additionally requires the operator flag
-/// `FUNDING_FADE_LIVE_ENABLED`; until then a "live" bot runs as paper.
+/// (walk-forward t≈3.36, Sharpe≈1.15 — figures from the harness under re-audit
+/// since 2026-08-08; see STRATEGY_RESEARCH_FINDINGS.md §2.3b). Majors only —
+/// funding_z is noise on smaller alts. Live order placement additionally
+/// requires the operator flag `FUNDING_FADE_LIVE_ENABLED`; until then a "live"
+/// bot runs as paper.
 fn funding_fade_majors(params: &serde_json::Value) -> IndicatorConfig {
     use crate::trading::funding_fade::FundingFadeConfig;
     let total_quote = params
@@ -816,11 +822,16 @@ fn funding_fade_majors(params: &serde_json::Value) -> IndicatorConfig {
         // The order-flow divergence filter was REMOVED 2026-08-08 (its supporting
         // result did not survive an execution-faithful re-audit). An
         // `ofi_divergence_filter` key in `params` is now ignored.
+        // Defaulted OFF 2026-08-08. It was validated by the same fold-boundary
+        // sampling harness that manufactured the withdrawn OFI result and has
+        // NOT been re-audited (STRATEGY_RESEARCH_FINDINGS.md §2.3b), so shipping
+        // it enabled would apply unverified evidence by default. Opt in
+        // explicitly with `persistence_filter: true` until the re-audit lands.
         persistence_filter: Some(
             params
                 .get("persistence_filter")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true),
+                .unwrap_or(false),
         ),
     });
     cfg

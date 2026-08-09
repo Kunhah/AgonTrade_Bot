@@ -21,6 +21,7 @@ use crate::trading::strategies::{EnhancedTradingStrategy, IndicatorParams};
 
 pub mod gbrt;
 pub mod ic;
+pub mod l2_store;
 
 #[derive(Debug, Clone)]
 pub struct HistoricalDataConfig<'a> {

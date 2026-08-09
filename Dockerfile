@@ -101,11 +101,12 @@ COPY migrations ./migrations
 RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=backend-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=backend-target,target=/app/target,sharing=locked \
-    cargo build --release --bin main --bin live_collector --bin l2_collector --bin options_surface_collector \
+    cargo build --release --bin main --bin live_collector --bin l2_collector --bin options_surface_collector --bin bybit_l2_collector \
  && cp /app/target/release/main /app/epochalquant \
  && cp /app/target/release/live_collector /app/live_collector \
  && cp /app/target/release/l2_collector /app/l2_collector \
- && cp /app/target/release/options_surface_collector /app/options_surface_collector
+ && cp /app/target/release/options_surface_collector /app/options_surface_collector \
+ && cp /app/target/release/bybit_l2_collector /app/bybit_l2_collector
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -142,6 +143,8 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/live_collector /app/l
 # service, same shared volume; self-bounding via gzip + distill-then-expire).
 COPY --from=builder --chown=epochalquant:epochalquant /app/l2_collector /app/l2_collector
 COPY --from=builder --chown=epochalquant:epochalquant /app/options_surface_collector /app/options_surface_collector
+# Second venue (Bybit) for cross-venue confirmation; shares the L2 distiller.
+COPY --from=builder --chown=epochalquant:epochalquant /app/bybit_l2_collector /app/bybit_l2_collector
 
 # Copy migrations
 COPY --chown=epochalquant:epochalquant migrations /app/migrations
