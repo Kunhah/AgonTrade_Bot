@@ -11,7 +11,7 @@ use scylla::value::CqlTimestamp;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::api::AppState;
 use crate::brokers::{
@@ -28,7 +28,8 @@ use crate::models::{
     OnChainInvestmentMetrics, OnChainInvestmentRiskSummary, OnChainInvestmentSummary,
     OnChainInvestmentsByChain, OnChainInvestmentsByProtocol, OnChainInvestmentsByType,
     PortfolioBySourceType, PortfolioHolding, PortfolioResponse, PortfolioSummary, SyncResponse,
-    UpdateHoldingOverride, UpdateOnChainInvestment, UpdatePortfolioSource,
+    SimulatePortfolioOpportunity, UpdateHoldingOverride, UpdateOnChainInvestment,
+    UpdatePortfolioSource,
 };
 use crate::portfolio::fetch_positions_from_source;
 use crate::security::auth::UserInfo;
@@ -121,6 +122,30 @@ fn stablecoin_price_usd(symbol: &str) -> Option<Decimal> {
     let s = symbol.to_uppercase();
     matches!(s.as_str(), "USDT" | "USDC" | "BUSD" | "DAI" | "TUSD" | "USD" | "USDP" | "FDUSD")
         .then_some(Decimal::ONE)
+}
+
+/// Portfolio-source credentials must never be stored as plaintext.  We keep
+/// the existing Cassandra columns for backwards compatibility, but new values
+/// are envelope-encrypted under the owner's tenant DEK (the same KMS path used
+/// for inline bot credentials).
+async fn encrypt_source_secret(user_id: Uuid, value: &str) -> Result<String, StatusCode> {
+    crate::security::tenant_keys::tenant_encrypt_default(
+        crate::security::tenant_keys::KeyScope::for_owner(user_id, None),
+        value,
+    )
+    .await
+    .map_err(|err| {
+        tracing::error!(%user_id, error = ?err, "failed to encrypt portfolio source credential");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })
+}
+
+async fn decrypt_source_secret(user_id: Uuid, value: &str) -> Result<String, anyhow::Error> {
+    crate::security::tenant_keys::tenant_decrypt_default(
+        crate::security::tenant_keys::KeyScope::for_owner(user_id, None),
+        value,
+    )
+    .await
 }
 
 fn ratio_percentage(numerator: Decimal, denominator: Decimal) -> Option<Decimal> {
@@ -332,16 +357,6 @@ pub async fn get_portfolio_summary(
         });
     }
 
-    let mut by_source_type = Vec::with_capacity(by_source.len());
-    for (source_type, (value, pnl, count)) in by_source {
-        by_source_type.push(PortfolioBySourceType {
-            source_type,
-            total_value_usd: value,
-            total_pnl: pnl,
-            holdings_count: count,
-        });
-    }
-
     let mut onchain_total_invested_usd = Decimal::ZERO;
     let mut onchain_total_current_value_usd = Decimal::ZERO;
     let mut onchain_total_rewards_earned_usd = Decimal::ZERO;
@@ -529,6 +544,29 @@ pub async fn get_portfolio_summary(
     });
     let top_holdings: Vec<PortfolioHolding> = holding_models.into_iter().take(5).collect();
 
+    // The headline is deliberately a *unified* value: CEX holdings plus the
+    // current value of DeFi positions.  The original implementation exposed
+    // the two values side-by-side but excluded on-chain value from the total,
+    // which made the dashboard materially misleading for multi-source users.
+    total_value += onchain_total_current_value_usd;
+    total_unrealized_pnl += onchain_total_yield_usd;
+    if !onchain_investments.is_empty() {
+        let entry = by_source
+            .entry("onchain".to_string())
+            .or_insert((Decimal::ZERO, Decimal::ZERO, 0));
+        entry.0 += onchain_total_current_value_usd;
+        entry.1 += onchain_total_yield_usd;
+        entry.2 += onchain_investments.len() as i32;
+    }
+    let mut by_source_type = Vec::with_capacity(by_source.len());
+    for (source_type, (value, pnl, count)) in by_source {
+        by_source_type.push(PortfolioBySourceType {
+            source_type,
+            total_value_usd: value,
+            total_pnl: pnl,
+            holdings_count: count,
+        });
+    }
     let total_pnl = total_unrealized_pnl + total_realized_pnl;
     let total_pnl_percentage = if total_value > Decimal::ZERO {
         (total_pnl / total_value) * Decimal::new(100, 0)
@@ -548,6 +586,7 @@ pub async fn get_portfolio_summary(
         total_unrealized_pnl,
         total_realized_pnl,
         total_pnl_percentage,
+        pnl_is_complete: holdings_count == 0,
         holdings_count,
         sources_count,
         by_source_type,
@@ -587,24 +626,188 @@ pub async fn get_portfolio_summary(
     }))
 }
 
+/// Scan the currently synced portfolio for actionable, non-executing
+/// opportunities.  These are deliberately portfolio-level recommendations
+/// (risk, concentration, idle cash and DeFi health), not trade signals or an
+/// invitation to place an order.
+pub async fn scan_portfolio_opportunities(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+) -> Result<Json<Value>, StatusCode> {
+    let Json(summary) = get_portfolio_summary(State(app_state), Extension(user)).await?;
+    let mut opportunities = Vec::new();
+    let total = summary.total_value_usd;
+
+    if total <= Decimal::ZERO {
+        opportunities.push(json!({
+            "kind": "setup",
+            "severity": "info",
+            "title": "Sync a source before scanning",
+            "detail": "No valued holdings are available yet. Add a read-only exchange or DeFi source, then sync it.",
+        }));
+    }
+
+    for holding in &summary.top_holdings {
+        let weight = if total > Decimal::ZERO { holding.value_usd / total } else { Decimal::ZERO };
+        if weight >= Decimal::new(40, 2) {
+            opportunities.push(json!({
+                "kind": "concentration",
+                "severity": if weight >= Decimal::new(60, 2) { "high" } else { "medium" },
+                "asset": holding.token_symbol,
+                "weight_pct": weight * Decimal::new(100, 0),
+                "title": format!("{} is concentrated", holding.token_symbol),
+                "detail": format!("It represents {:.1}% of the tracked portfolio. Review the position cap or use a rebalance plan before adding exposure.", weight * Decimal::new(100, 0)),
+            }));
+        }
+        if stablecoin_price_usd(&holding.token_symbol).is_some() && weight >= Decimal::new(20, 2) {
+            opportunities.push(json!({
+                "kind": "idle_cash",
+                "severity": "info",
+                "asset": holding.token_symbol,
+                "weight_pct": weight * Decimal::new(100, 0),
+                "title": format!("{} is available as a reserve", holding.token_symbol),
+                "detail": "Treat this as optional dry powder: compare a proposed allocation with your risk limits and rebalance targets before deploying it.",
+            }));
+        }
+    }
+
+    let risk = &summary.on_chain_investments.risk;
+    if risk.near_liquidation_positions > 0 {
+        opportunities.push(json!({
+            "kind": "defi_health",
+            "severity": "high",
+            "title": "DeFi positions need attention",
+            "detail": format!("{} tracked position(s) are near liquidation. Consider reducing debt or adding collateral; this scanner never executes that action.", risk.near_liquidation_positions),
+        }));
+    } else if risk.high_risk_positions > 0 {
+        opportunities.push(json!({
+            "kind": "defi_health",
+            "severity": "medium",
+            "title": "Review high-risk DeFi exposure",
+            "detail": format!("{} tracked position(s) have elevated risk scores.", risk.high_risk_positions),
+        }));
+    }
+    if !summary.pnl_is_complete {
+        opportunities.push(json!({
+            "kind": "data_quality",
+            "severity": "info",
+            "title": "CEX P&L is not yet cost-basis complete",
+            "detail": "Opportunity ranking excludes exchange P&L until trade-history ingestion is available.",
+        }));
+    }
+
+    Ok(Json(json!({
+        "generated_at": Utc::now(),
+        "execution": "none",
+        "opportunities": opportunities,
+    })))
+}
+
+/// Test a proposed reallocation without sending an order or assuming a price
+/// return.  This is the safe first step for an opportunity surfaced by the
+/// scanner: users see its impact on allocation and concentration only.
+pub async fn simulate_portfolio_opportunity(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<SimulatePortfolioOpportunity>,
+) -> Result<Json<Value>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let from = request.from_symbol.trim().to_uppercase();
+    let to = request.to_symbol.trim().to_uppercase();
+    if from.is_empty() || to.is_empty() || from == to || request.amount_usd <= Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let rows: Vec<PortfolioHoldingRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT * FROM portfolio_holdings WHERE user_id = ?",
+            (user_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut values: HashMap<String, Decimal> = HashMap::new();
+    for row in rows {
+        let value = from_cassandra_decimal(row.total_value_usd)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        *values.entry(row.symbol.to_uppercase()).or_default() += value;
+    }
+    let total: Decimal = values.values().copied().sum();
+    let available = values.get(&from).copied().unwrap_or(Decimal::ZERO);
+    if total <= Decimal::ZERO || request.amount_usd > available {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let before_max_weight = values
+        .values()
+        .copied()
+        .map(|value| value / total)
+        .max()
+        .unwrap_or(Decimal::ZERO);
+    *values.entry(from.clone()).or_default() -= request.amount_usd;
+    *values.entry(to.clone()).or_default() += request.amount_usd;
+    let after_max_weight = values
+        .values()
+        .copied()
+        .map(|value| value / total)
+        .max()
+        .unwrap_or(Decimal::ZERO);
+    let mut allocation_values: Vec<(String, Decimal)> = values
+        .into_iter()
+        .filter(|(_, value)| *value > Decimal::ZERO)
+        .collect();
+    allocation_values.sort_by(|a, b| b.1.cmp(&a.1));
+    let allocation: Vec<Value> = allocation_values
+        .into_iter()
+        .map(|(symbol, value)| json!({
+            "symbol": symbol,
+            "value_usd": value,
+            "weight_pct": (value / total) * Decimal::new(100, 0),
+        }))
+        .collect();
+    Ok(Json(json!({
+        "execution": "none",
+        "assumptions": [
+            "Latest synced CEX valuations are unchanged during the hypothetical transfer.",
+            "Fees, slippage, taxes, and future returns are excluded.",
+            "On-chain positions are not transferable through this simulator."
+        ],
+        "transfer": { "from_symbol": from, "to_symbol": to, "amount_usd": request.amount_usd },
+        "total_value_usd": total,
+        "from_available_usd": available,
+        "max_concentration_before_pct": before_max_weight * Decimal::new(100, 0),
+        "max_concentration_after_pct": after_max_weight * Decimal::new(100, 0),
+        "allocation": allocation,
+    })))
+}
+
 pub async fn sync_portfolio(
     State(app_state): State<AppState>,
     Extension(user): Extension<UserInfo>,
 ) -> Result<Json<SyncResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(sync_portfolio_for_user(app_state.cassandra.as_ref(), user_id).await?))
+}
+
+/// Synchronize every configured source for one user. This is deliberately
+/// independent of HTTP authentication so the background worker can perform
+/// periodic refreshes through the exact same reconciliation path as a manual
+/// sync.
+pub async fn sync_portfolio_for_user(
+    cassandra: &crate::database::cassandra::CassandraClient,
+    user_id: Uuid,
+) -> Result<SyncResponse, StatusCode> {
     let now = Utc::now().timestamp_millis();
     let mut errors = Vec::new();
 
     let sources_query = "SELECT * FROM portfolio_sources WHERE user_id = ?";
-    let sources: Vec<PortfolioSourceRow> = app_state
-        .cassandra
+    let sources: Vec<PortfolioSourceRow> = cassandra
         .execute_typed(sources_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let onchain_query = "SELECT * FROM portfolio_onchain_investments WHERE user_id = ?";
-    let existing_onchain_rows: Vec<PortfolioOnChainInvestmentRow> = app_state
-        .cassandra
+    let existing_onchain_rows: Vec<PortfolioOnChainInvestmentRow> = cassandra
         .execute_typed(onchain_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -622,8 +825,7 @@ pub async fn sync_portfolio(
     }
 
     let holdings_pre_query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
-    let existing_holding_rows: Vec<PortfolioHoldingRow> = app_state
-        .cassandra
+    let existing_holding_rows: Vec<PortfolioHoldingRow> = cassandra
         .execute_typed(holdings_pre_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -639,7 +841,7 @@ pub async fn sync_portfolio(
     let mut synced_cex_holdings = 0;
     for source in &sources {
         synced_onchain_positions += process_source_for_sync(
-            &app_state,
+            cassandra,
             user_id,
             source,
             now,
@@ -648,7 +850,7 @@ pub async fn sync_portfolio(
         )
         .await;
         synced_cex_holdings += process_cex_source_for_sync(
-            &app_state,
+            cassandra,
             user_id,
             source,
             now,
@@ -659,13 +861,12 @@ pub async fn sync_portfolio(
     }
 
     let holdings_query = "SELECT * FROM portfolio_holdings WHERE user_id = ?";
-    let holdings: Vec<PortfolioHoldingRow> = app_state
-        .cassandra
+    let holdings: Vec<PortfolioHoldingRow> = cassandra
         .execute_typed(holdings_query, (user_id,), Consistency::One)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    Ok(Json(SyncResponse {
+    Ok(SyncResponse {
         success: true,
         message: format!(
             "Portfolio sync complete for user {} ({} on-chain positions, {} CEX holdings refreshed)",
@@ -674,7 +875,7 @@ pub async fn sync_portfolio(
         synced_sources: sources.len() as i32,
         synced_holdings: holdings.len() as i32,
         errors,
-    }))
+    })
 }
 
 pub async fn add_portfolio_source(
@@ -684,6 +885,15 @@ pub async fn add_portfolio_source(
 ) -> Result<Json<PortfolioResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let now = Utc::now().timestamp_millis();
+
+    let encrypted_api_key = match request.api_key.as_deref() {
+        Some(value) => Some(encrypt_source_secret(user_id, value).await?),
+        None => None,
+    };
+    let encrypted_api_secret = match request.api_secret.as_deref() {
+        Some(value) => Some(encrypt_source_secret(user_id, value).await?),
+        None => None,
+    };
 
     let insert_q = r#"
         INSERT INTO portfolio_sources (
@@ -704,8 +914,8 @@ pub async fn add_portfolio_source(
                 request.wallet_address.as_deref(),
                 request.exchange_name.as_deref(),
                 request.protocol_name.as_deref(),
-                request.api_key.as_deref(),
-                request.api_secret.as_deref(),
+                encrypted_api_key.as_deref(),
+                encrypted_api_secret.as_deref(),
                 None::<i64>,
                 now,
                 now,
@@ -1189,22 +1399,24 @@ pub async fn update_portfolio_source(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     if let Some(api_key) = &request.api_key {
+        let encrypted = encrypt_source_secret(user_id, api_key).await?;
         app_state
             .cassandra
             .execute_void(
                 "UPDATE portfolio_sources SET api_key = ?, updated_at = ? WHERE user_id = ? AND source_id = ?",
-                (api_key.as_str(), now, user_id, source_id.as_str()),
+                (encrypted.as_str(), now, user_id, source_id.as_str()),
                 Consistency::One,
             )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     if let Some(api_secret) = &request.api_secret {
+        let encrypted = encrypt_source_secret(user_id, api_secret).await?;
         app_state
             .cassandra
             .execute_void(
                 "UPDATE portfolio_sources SET api_secret = ?, updated_at = ? WHERE user_id = ? AND source_id = ?",
-                (api_secret.as_str(), now, user_id, source_id.as_str()),
+                (encrypted.as_str(), now, user_id, source_id.as_str()),
                 Consistency::One,
             )
             .await
@@ -1300,7 +1512,7 @@ pub async fn sync_one_portfolio_source(
 
     let mut errors = Vec::new();
     let synced_onchain = process_source_for_sync(
-        &app_state,
+        app_state.cassandra.as_ref(),
         user_id,
         &source,
         now,
@@ -1309,7 +1521,7 @@ pub async fn sync_one_portfolio_source(
     )
     .await;
     let synced_cex = process_cex_source_for_sync(
-        &app_state,
+        app_state.cassandra.as_ref(),
         user_id,
         &source,
         now,
@@ -1334,15 +1546,14 @@ pub async fn sync_one_portfolio_source(
 /// extracted so the per-source endpoint can call it. Updates `last_synced_at`,
 /// fetches DeFi positions, and upserts them; non-DeFi sources are a no-op.
 async fn process_source_for_sync(
-    app_state: &AppState,
+    cassandra: &crate::database::cassandra::CassandraClient,
     user_id: Uuid,
     source: &PortfolioSourceRow,
     now: i64,
     existing_onchain_ids: &mut HashMap<String, Uuid>,
     errors: &mut Vec<String>,
 ) -> i32 {
-    let _ = app_state
-        .cassandra
+    let _ = cassandra
         .execute_void(
             "UPDATE portfolio_sources SET last_synced_at = ?, updated_at = ? WHERE user_id = ? AND source_id = ?",
             (now, now, user_id, source.source_id.as_str()),
@@ -1473,8 +1684,7 @@ async fn process_source_for_sync(
             .ok()
             .flatten();
 
-        if let Err(err) = app_state
-            .cassandra
+        if let Err(err) = cassandra
             .execute_void(
                 upsert_q,
                 InsertOnChainInvestmentParams {
@@ -1520,26 +1730,48 @@ async fn process_source_for_sync(
 
 /// Sync logic for one CEX source — fetches account balances via the broker
 /// API and upserts each non-zero balance into `portfolio_holdings`.
-/// Sources that aren't recognised CEX brokers, or that lack credentials,
-/// are a no-op (returns 0 without pushing an error). Brokers that need a
-/// passphrase (Coinbase / KuCoin / OKX) currently can't sync via this path
-/// because `portfolio_sources` has no passphrase column — they are skipped
-/// with an informative error.
+///
+/// A successful balance response is authoritative for that source: holdings
+/// absent from it are deleted after the upsert.  This prevents a sold asset
+/// from remaining in the user's portfolio indefinitely. Sources that aren't
+/// recognised CEX brokers, or that lack credentials, are a no-op. Brokers that
+/// need a passphrase (Coinbase / KuCoin / OKX) currently can't sync via this
+/// path because `portfolio_sources` has no passphrase column.
 async fn process_cex_source_for_sync(
-    app_state: &AppState,
+    cassandra: &crate::database::cassandra::CassandraClient,
     user_id: Uuid,
     source: &PortfolioSourceRow,
     now: i64,
     existing_holding_ids: &mut HashMap<String, Uuid>,
     errors: &mut Vec<String>,
 ) -> i32 {
-    let api_key = match source.api_key.as_deref() {
+    let encrypted_api_key = match source.api_key.as_deref() {
         Some(k) if !k.is_empty() => k,
         _ => return 0,
     };
-    let api_secret = match source.api_secret.as_deref() {
+    let encrypted_api_secret = match source.api_secret.as_deref() {
         Some(k) if !k.is_empty() => k,
         _ => return 0,
+    };
+    let api_key = match decrypt_source_secret(user_id, encrypted_api_key).await {
+        Ok(value) => value,
+        Err(err) => {
+            errors.push(format!(
+                "source '{}' credentials cannot be decrypted; re-save the source credentials: {}",
+                source.source_id, err
+            ));
+            return 0;
+        }
+    };
+    let api_secret = match decrypt_source_secret(user_id, encrypted_api_secret).await {
+        Ok(value) => value,
+        Err(err) => {
+            errors.push(format!(
+                "source '{}' credentials cannot be decrypted; re-save the source credentials: {}",
+                source.source_id, err
+            ));
+            return 0;
+        }
     };
 
     let broker_hint = source
@@ -1568,8 +1800,8 @@ async fn process_cex_source_for_sync(
 
     let broker = match BrokerFactory::create_broker(BrokerConfig {
         broker_type,
-        api_key: api_key.to_string(),
-        secret_key: api_secret.to_string(),
+        api_key,
+        secret_key: api_secret,
         passphrase: None,
         is_testnet: false,
         onchain: None,
@@ -1613,6 +1845,7 @@ async fn process_cex_source_for_sync(
         .unwrap_or(source.source_type.as_str());
 
     let mut count = 0;
+    let mut observed_symbols = HashSet::new();
     for balance in balances {
         let qty = balance.free + balance.locked;
         if qty <= Decimal::ZERO {
@@ -1620,6 +1853,7 @@ async fn process_cex_source_for_sync(
         }
 
         let symbol = balance.asset.to_uppercase();
+        observed_symbols.insert(symbol.clone());
         let price = if let Some(stable) = stablecoin_price_usd(&symbol) {
             stable
         } else {
@@ -1674,8 +1908,7 @@ async fn process_cex_source_for_sync(
             Err(_) => continue,
         };
 
-        if let Err(err) = app_state
-            .cassandra
+        if let Err(err) = cassandra
             .execute_void(
                 upsert_q,
                 InsertHoldingParams {
@@ -1711,6 +1944,50 @@ async fn process_cex_source_for_sync(
             continue;
         }
         count += 1;
+    }
+
+    // Reconcile only after `get_balances` succeeded.  A transient broker error
+    // must never erase a previously known portfolio.
+    let existing: Vec<PortfolioHoldingRow> = match cassandra
+        .execute_typed(
+            "SELECT * FROM portfolio_holdings WHERE user_id = ?",
+            (user_id,),
+            Consistency::One,
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            errors.push(format!(
+                "source '{}' could not reconcile stale holdings: {}",
+                source.source_id, err
+            ));
+            return count;
+        }
+    };
+    for holding in existing.into_iter().filter(|holding| {
+        holding.source_type == source.source_type
+            && holding.source_id == source.source_id
+            && !observed_symbols.contains(&holding.symbol.to_uppercase())
+    }) {
+        if let Err(err) = cassandra
+            .execute_void(
+                "DELETE FROM portfolio_holdings WHERE user_id = ? AND source_type = ? AND source_id = ? AND symbol = ?",
+                (
+                    user_id,
+                    holding.source_type.as_str(),
+                    holding.source_id.as_str(),
+                    holding.symbol.as_str(),
+                ),
+                Consistency::One,
+            )
+            .await
+        {
+            errors.push(format!(
+                "source '{}' could not delete stale holding '{}': {}",
+                source.source_id, holding.symbol, err
+            ));
+        }
     }
     count
 }

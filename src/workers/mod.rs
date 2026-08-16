@@ -4,6 +4,7 @@ pub mod limit_order_evaluator;
 pub mod dca_scheduler;
 pub mod trade_executor;
 pub mod rebalance_scheduler;
+pub mod portfolio_sync;
 pub mod featured_leaders_recompute;
 pub mod webhook_dispatcher;
 pub mod audit_archiver;
@@ -127,6 +128,13 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let rebalance_context = context.clone();
     tokio::spawn(async move {
         rebalance_scheduler::run_rebalance_scheduler(rebalance_context).await;
+    });
+
+    // Refresh CEX/DeFi portfolio sources on a bounded cadence. This is
+    // read-only at connected venues and reconciles sold CEX assets.
+    let portfolio_sync_context = context.clone();
+    tokio::spawn(async move {
+        portfolio_sync::run_portfolio_sync(portfolio_sync_context).await;
     });
 
     // Spawn featured leaders recompute worker

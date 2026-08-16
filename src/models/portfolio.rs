@@ -42,6 +42,15 @@ pub struct AddPortfolioSource {
     pub api_secret: Option<String>,
 }
 
+/// A hypothetical, non-executing portfolio reallocation. Values are measured
+/// against the latest synced holdings and are not price forecasts.
+#[derive(Debug, Deserialize)]
+pub struct SimulatePortfolioOpportunity {
+    pub from_symbol: String,
+    pub to_symbol: String,
+    pub amount_usd: Decimal,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateOnChainInvestment {
     pub chain: String,
@@ -167,6 +176,9 @@ pub struct PortfolioSummary {
     pub total_unrealized_pnl: Decimal,
     pub total_realized_pnl: Decimal,
     pub total_pnl_percentage: Decimal,
+    /// CEX balance APIs do not provide cost basis or closed-trade history.
+    /// `false` means the displayed P&L excludes that unknown CEX P&L.
+    pub pnl_is_complete: bool,
     
     pub holdings_count: i32,
     pub sources_count: i32,

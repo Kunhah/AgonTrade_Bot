@@ -1047,6 +1047,14 @@ pub fn create_router(
         .route("/api/dca/{id}", delete(dca::delete_dca_strategy))
         // Portfolio Management endpoints
         .route("/api/portfolio", get(portfolio::get_portfolio_summary))
+        .route(
+            "/api/portfolio/opportunities",
+            get(portfolio::scan_portfolio_opportunities),
+        )
+        .route(
+            "/api/portfolio/opportunities/simulate",
+            post(portfolio::simulate_portfolio_opportunity),
+        )
         .route("/api/portfolio/sync", post(portfolio::sync_portfolio))
         .route(
             "/api/portfolio/sources",
