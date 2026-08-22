@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use tracing::{error, info};
 use tracing_subscriber::fmt;
 

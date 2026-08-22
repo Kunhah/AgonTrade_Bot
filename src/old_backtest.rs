@@ -3,7 +3,7 @@ use tokio::sync::RwLock;
 use tokio::signal;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use std::collections::VecDeque;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;

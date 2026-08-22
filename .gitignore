@@ -3,6 +3,7 @@
 debug/
 target/
 target-local/
+target-reversal/
 .env
 
 # Keep Cargo.lock committed for binaries/apps

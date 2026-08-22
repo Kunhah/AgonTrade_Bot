@@ -8,7 +8,7 @@ use axum::{
     Router,
 };
 use axum::http::{HeaderValue, Method};
-use dotenv::dotenv;
+use dotenvy::dotenv;
 use std::{env, sync::Arc};
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
