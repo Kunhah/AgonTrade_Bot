@@ -1,6 +1,7 @@
 pub mod solana_state;
 pub mod solana_treasury;
 pub mod solana_user_actions;
+pub mod alpha;
 pub mod audit;
 pub mod auth;
 pub mod backtest;
@@ -161,6 +162,15 @@ pub fn create_router(
         .route("/api/tiers/free", get(free_tier::get_free_tier_info))
         .route("/api/tiers/starter", get(free_tier::get_free_tier_info))
         .route("/api/products/catalog", get(product_api::list_products))
+        // The chart reader's glossary. Public deliberately: it is static
+        // reference text with no market data in it, the app caches it so the
+        // education screen works offline, and gating it would only stop
+        // someone looking up what a shape is while they are looking at one.
+        //
+        // It belongs on THIS router, not the protected one — that group
+        // applies `jwt_auth_middleware` to everything in it, which is the same
+        // trap that once put `/api/auth/login` behind a token.
+        .route("/api/chart-reader/education", get(chart_reader::get_education))
         // Business access request intake
         .route(
             "/api/business/request",
@@ -271,6 +281,15 @@ pub fn create_router(
         );
 
     // Create protected routes with JWT authentication and tier-based rate limiting
+    // One meter for the whole market-analytics surface. Built once rather than
+    // per route: `create_rate_limit_middleware` returns a fresh limiter each
+    // call, and forty independent limiters on one feature would mean a user
+    // could spend forty times their allowance by clicking around.
+    let market_meter = middleware::from_fn_with_state(
+        auth_service.clone(),
+        create_rate_limit_middleware("market_analytics"),
+    );
+
     let protected_routes = Router::new()
         // NOTE: /api/auth/login lives on `public_routes` — see the comment there.
         .route(
@@ -669,6 +688,36 @@ pub fn create_router(
             "/api/funds/{fund_id}/accounting",
             post(funds::record_period),
         )
+        // Fee settlement: accrue → invoice → settle. The platform is the system
+        // of record here, never the payment rail — see api/funds.rs.
+        .route(
+            "/api/funds/payment-methods",
+            get(funds::payment_methods),
+        )
+        .route(
+            "/api/funds/{fund_id}/accounts/{managed_account_id}/ledger",
+            get(funds::account_ledger),
+        )
+        .route(
+            "/api/funds/{fund_id}/accounts/{managed_account_id}/invoices",
+            post(funds::issue_invoice),
+        )
+        .route(
+            "/api/funds/{fund_id}/invoices",
+            get(funds::list_invoices),
+        )
+        .route(
+            "/api/funds/{fund_id}/invoices/{invoice_id}",
+            get(funds::invoice_detail),
+        )
+        .route(
+            "/api/funds/{fund_id}/invoices/{invoice_id}/payments",
+            post(funds::record_payment),
+        )
+        .route(
+            "/api/funds/{fund_id}/invoices/{invoice_id}/void",
+            post(funds::void_invoice),
+        )
         // Client-side consent/revoke (not Fund-tier gated; the client is any user).
         .route(
             "/api/managed-accounts/{managed_account_id}/consent",
@@ -958,6 +1007,63 @@ pub fn create_router(
             "/api/chart-reader/capabilities",
             get(chart_reader::get_capabilities),
         )
+        // ------------------------------------------------------------------
+        // Market analytics (`crate::market`).
+        //
+        // Every one of these is a read of public venue data. They share one
+        // meter (`market_analytics`) because they share one cost driver — the
+        // upstream fan-out — and the TTL cache in `market::cache` is what
+        // keeps a heatmap over 200 symbols from becoming 200 requests per
+        // viewer.
+        // ------------------------------------------------------------------
+        .route("/api/market/capabilities", get(alpha::capabilities))
+        .route("/api/market/heatmap/rsi", get(alpha::rsi_heatmap).route_layer(market_meter.clone()))
+        .route("/api/market/heatmap/ema", get(alpha::ema_heatmap).route_layer(market_meter.clone()))
+        .route("/api/market/heatmap/funding", get(alpha::funding_heatmap).route_layer(market_meter.clone()))
+        .route("/api/market/heatmap/funding-zscore", get(alpha::funding_zscore_heatmap).route_layer(market_meter.clone()))
+        .route("/api/market/heatmap/long-short", get(alpha::long_short_heatmap).route_layer(market_meter.clone()))
+        .route("/api/market/whale-retail", get(alpha::whale_retail_delta).route_layer(market_meter.clone()))
+        .route("/api/market/correlation", get(alpha::correlation_matrix).route_layer(market_meter.clone()))
+        .route("/api/market/altcoin-index", get(alpha::altcoin_index).route_layer(market_meter.clone()))
+        .route("/api/market/sessions", get(alpha::session_analysis).route_layer(market_meter.clone()))
+        .route("/api/market/distribution", get(alpha::return_distribution).route_layer(market_meter.clone()))
+        .route("/api/market/open-interest", get(alpha::open_interest).route_layer(market_meter.clone()))
+        .route("/api/market/funding", get(alpha::funding).route_layer(market_meter.clone()))
+        .route("/api/market/funding/prediction", get(alpha::funding_prediction).route_layer(market_meter.clone()))
+        .route("/api/market/funding/venues", get(alpha::funding_venues).route_layer(market_meter.clone()))
+        .route("/api/market/taker-flow", get(alpha::taker_flow).route_layer(market_meter.clone()))
+        .route("/api/market/cvd", get(alpha::cvd).route_layer(market_meter.clone()))
+        .route("/api/market/volume-profile", get(alpha::volume_profile).route_layer(market_meter.clone()))
+        .route("/api/market/footprint", get(alpha::footprint).route_layer(market_meter.clone()))
+        .route("/api/market/depth", get(alpha::depth).route_layer(market_meter.clone()))
+        .route("/api/market/orderflow-screener", get(alpha::orderflow_screener).route_layer(market_meter.clone()))
+        .route("/api/market/liquidations/levels", get(alpha::liquidation_levels).route_layer(market_meter.clone()))
+        .route("/api/market/liquidations/cascade", get(alpha::liquidation_cascade).route_layer(market_meter.clone()))
+        .route("/api/market/liquidations/observed", get(alpha::liquidations_observed).route_layer(market_meter.clone()))
+        .route("/api/market/liquidations/leaderboard", get(alpha::liquidation_leaderboard).route_layer(market_meter.clone()))
+        .route("/api/market/whales/radar", get(alpha::whale_radar).route_layer(market_meter.clone()))
+        .route("/api/market/whales/xray", get(alpha::position_xray).route_layer(market_meter.clone()))
+        .route("/api/market/onchain", get(alpha::onchain).route_layer(market_meter.clone()))
+        .route("/api/market/sentiment", get(alpha::sentiment).route_layer(market_meter.clone()))
+        .route("/api/market/news", get(alpha::market_news).route_layer(market_meter.clone()))
+        // POST because the body is arbitrary text the caller chose. It exists so
+        // the tone classifier can be checked against text a reader picks rather
+        // than only against the feed.
+        .route("/api/market/news/tone", post(alpha::score_headlines).route_layer(market_meter.clone()))
+        .route("/api/market/listings", get(alpha::new_listings).route_layer(market_meter.clone()))
+        .route("/api/market/trending", get(alpha::trending).route_layer(market_meter.clone()))
+        .route("/api/market/oi-momentum", get(alpha::oi_momentum).route_layer(market_meter.clone()))
+        .route("/api/market/tools/stop-target", get(alpha::stop_target_finder).route_layer(market_meter.clone()))
+        // POST, because the body carries account equity, which has no business
+        // in a URL, a proxy log or a browser history.
+        .route("/api/market/tools/position-size", post(alpha::position_sizing).route_layer(market_meter.clone()))
+        .route("/api/market/tools/stop-hunt", get(alpha::stop_hunt).route_layer(market_meter.clone()))
+        .route("/api/market/tools/exchange-race", get(alpha::exchange_race).route_layer(market_meter.clone()))
+        .route("/api/market/tools/lead-lag", get(alpha::lead_lag).route_layer(market_meter.clone()))
+        .route("/api/market/signals", get(alpha::quant_signals).route_layer(market_meter.clone()))
+        .route("/api/market/reports/daily", get(alpha::daily_brief).route_layer(market_meter.clone()))
+        .route("/api/market/reports/weekly", get(alpha::weekly_brief).route_layer(market_meter.clone()))
+        .route("/api/market/alerts", get(alpha::alert_catalogue))
         // Recorded OI/liquidation context for the market-intelligence workspace.
         // This reads only the collector's local files and reports coverage and
         // staleness explicitly rather than manufacturing a market-data feed.

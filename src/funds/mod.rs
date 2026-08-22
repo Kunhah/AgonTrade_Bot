@@ -16,10 +16,12 @@
 
 pub mod accounting;
 pub mod service;
+pub mod settlement;
 pub mod strategies;
 
 pub use service::{
-    AccountBotSpec, AccountStatement, ConsentGrant, Fund, FundAccountingEntry, FundDeployment,
-    FundError, FundPerformance, FundService, InvestorSummary, ManagedAccount, NewDeployment,
-    NewFund, NewManagedAccount,
+    AccountBotSpec, AccountStatement, ConsentGrant, FeeInvoice, FeeInvoiceLine, FeePayment,
+    FeePosition, Fund, FundAccountingEntry, FundDeployment, FundError, FundPerformance,
+    FundService, InvestorSummary, InvoiceDetail, ManagedAccount, NewDeployment, NewFund,
+    NewManagedAccount, NewPayment, PAYMENT_METHODS,
 };

@@ -3636,6 +3636,9 @@ impl HistoricalIndicatorConfig {
             // filter off `IndicatorConfig::market_filter`, so it has to survive
             // the research -> persisted-model conversion.
             market_filter: self.market_filter.clone(),
+            // The confluence overlay is live-only until the historical runner
+            // gains the same target-exposure transition semantics.
+            confluence_risk: None,
             // Balanced-Shield partial exposure is a live-only concern for now;
             // the backtest's pure-hold override is full/cash. Carry None until the
             // backtest learns fractional target weights.

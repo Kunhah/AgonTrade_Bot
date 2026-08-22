@@ -32,6 +32,9 @@ use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 
 use crate::brokers::traits::Kline;
+use crate::trading::education::{self, Entry as GlossaryEntry};
+use crate::trading::patterns::{self, PatternReport};
+use crate::trading::playbook::{self, PlanInputs, TradePlan};
 use crate::trading::scanner::{
     MIN_BARS, MetricReading, SERIES_SUMMARY_METRICS, ScanMetric, SetupDetection,
     detect_setups_for_series, summarize_series,
@@ -120,6 +123,13 @@ pub struct AnalyzeQuery {
     /// indicators, they are simply not sent back.
     #[serde(default)]
     pub include_bars: Option<bool>,
+    /// Account equity, in the chart's currency, so the plan can work its
+    /// sizing example. Never stored; used only to format one sentence.
+    #[serde(default)]
+    pub account_equity: Option<f64>,
+    /// Fraction of equity to risk on one position. Defaults to 1%.
+    #[serde(default)]
+    pub risk_fraction: Option<f64>,
 }
 
 impl AnalyzeQuery {
@@ -131,6 +141,16 @@ impl AnalyzeQuery {
             price_low: self.price_low,
             logarithmic: self.logarithmic.unwrap_or(false),
             line_buckets: self.line_buckets,
+        }
+    }
+
+    fn plan_inputs(&self) -> PlanInputs {
+        PlanInputs {
+            account_equity: self.account_equity.filter(|value| value.is_finite() && *value > 0.0),
+            risk_fraction: self
+                .risk_fraction
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(0.01),
         }
     }
 }
@@ -152,11 +172,30 @@ pub struct ScannerReport {
     pub note: Option<String>,
 }
 
+/// Everything computed from one recovered series.
+///
+/// Three layers, deliberately kept separate in the response rather than
+/// flattened into one verdict: the indicator panel (`scanner`), the geometry
+/// (`patterns`), and what a rules-based reading of both would do (`plan`). A
+/// client can render any one of them alone, and a reader can disagree with the
+/// plan while still trusting the measurements underneath it.
+#[derive(Debug, Serialize)]
+pub struct SeriesAnalysis {
+    pub scanner: ScannerReport,
+    pub patterns: PatternReport,
+    pub plan: TradePlan,
+}
+
 #[derive(Debug, Serialize)]
 pub struct AnalyzeResponse {
     pub success: bool,
     pub reading: ChartReading,
     pub scanner: ScannerReport,
+    pub patterns: PatternReport,
+    pub plan: TradePlan,
+    /// Glossary entries for every label used above, so a client can explain
+    /// its own screen without a second round trip.
+    pub education: Vec<&'static GlossaryEntry>,
     /// Always false. See the module docs.
     pub retained: bool,
     pub disclaimer: String,
@@ -198,16 +237,22 @@ pub async fn analyze_chart_photo(
     };
 
     let include_bars = query.include_bars.unwrap_or(true);
+    let plan_inputs = query.plan_inputs();
     let options = query.into_options();
     let outcome = tokio::task::spawn_blocking(move || {
         let reading = vision::read_chart(&model, &body, &options)?;
         let klines = reading.to_klines();
-        let report = scan_series(&klines, reading.is_calibrated(), &SERIES_SUMMARY_METRICS);
-        Ok::<_, String>((reading, report))
+        let analysis = analyze_series(
+            &klines,
+            reading.is_calibrated(),
+            &SERIES_SUMMARY_METRICS,
+            plan_inputs,
+        );
+        Ok::<_, String>((reading, analysis))
     })
     .await;
 
-    let (mut reading, scanner) = match outcome {
+    let (mut reading, analysis) = match outcome {
         Ok(Ok(result)) => result,
         Ok(Err(message)) => return error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         Err(join_error) => {
@@ -219,14 +264,80 @@ pub async fn analyze_chart_photo(
         reading.bars.clear();
     }
 
+    let education = glossary_for(&analysis);
     Json(AnalyzeResponse {
         success: true,
         reading,
-        scanner,
+        scanner: analysis.scanner,
+        patterns: analysis.patterns,
+        plan: analysis.plan,
+        education,
         retained: false,
         disclaimer: DISCLAIMER.to_string(),
     })
     .into_response()
+}
+
+/// Run every layer over one series. Shared by `/analyze` and `/scan` so both
+/// paths report identically — a user who calibrates after the fact must get
+/// the same patterns and the same plan they would have got up front.
+fn analyze_series(
+    klines: &[Kline],
+    absolute_prices: bool,
+    metrics: &[ScanMetric],
+    plan_inputs: PlanInputs,
+) -> SeriesAnalysis {
+    let scanner = scan_series(klines, absolute_prices, metrics);
+    let bars = patterns::bars_from_klines(klines);
+    let pattern_report = patterns::analyze(&bars, absolute_prices);
+    let plan = playbook::build_plan(&bars, &pattern_report, &scanner.metrics, plan_inputs);
+    SeriesAnalysis { scanner, patterns: pattern_report, plan }
+}
+
+/// Collect the glossary entries for everything the analysis actually
+/// mentioned, deduplicated and in a stable order.
+///
+/// Shipping the whole glossary on every response would be simpler and would
+/// also be 40 KB of text the client did not ask for; shipping none of it would
+/// mean a label the app cannot explain offline.
+fn glossary_for(analysis: &SeriesAnalysis) -> Vec<&'static GlossaryEntry> {
+    let mut keys: Vec<String> = Vec::new();
+    keys.extend(analysis.patterns.chart_patterns.iter().map(|pattern| pattern.kind.clone()));
+    keys.extend(analysis.patterns.candlesticks.iter().map(|candle| candle.kind.clone()));
+    keys.extend(analysis.patterns.levels.iter().map(|level| level.role.clone()));
+    if !analysis.patterns.trendlines.is_empty() {
+        keys.push("trendline".to_string());
+    }
+    if analysis.plan.targets.iter().any(|target| target.basis == "measured_move") {
+        keys.push("measured_move".to_string());
+    }
+    if analysis.plan.reward_risk.is_some() {
+        keys.push("reward_risk".to_string());
+    }
+    if analysis.plan.bias == playbook::Bias::StandAside {
+        keys.push("stand_aside".to_string());
+    }
+    if analysis.scanner.price_basis == PriceBasis::PanelRelative {
+        keys.push("panel_units".to_string());
+    }
+
+    let mut entries: Vec<&'static GlossaryEntry> = Vec::new();
+    let mut push = |entry: Option<&'static GlossaryEntry>, into: &mut Vec<&'static GlossaryEntry>| {
+        if let Some(entry) = entry {
+            if !into.iter().any(|existing| existing.key == entry.key) {
+                into.push(entry);
+            }
+        }
+    };
+    for key in keys {
+        push(education::lookup(&key), &mut entries);
+    }
+    // `pivot` is a level role with no entry of its own — it is a level that
+    // has acted as both, so both explanations apply.
+    for metric in &analysis.scanner.metrics {
+        push(education::lookup_metric(&metric.key), &mut entries);
+    }
+    entries
 }
 
 /// Run the scanner over a series. Shared by `/analyze` and `/scan` so both
@@ -283,12 +394,21 @@ pub struct ScanSeriesRequest {
     pub price_high: Option<f64>,
     #[serde(default)]
     pub price_low: Option<f64>,
+    /// Account equity, for the plan's sizing example. Never stored.
+    #[serde(default)]
+    pub account_equity: Option<f64>,
+    /// Fraction of equity to risk per position. Defaults to 1%.
+    #[serde(default)]
+    pub risk_fraction: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ScanSeriesResponse {
     pub success: bool,
     pub scanner: ScannerReport,
+    pub patterns: PatternReport,
+    pub plan: TradePlan,
+    pub education: Vec<&'static GlossaryEntry>,
     /// True when `price_high`/`price_low` were applied.
     pub rescaled: bool,
     pub retained: bool,
@@ -358,9 +478,21 @@ pub async fn scan_chart_series(JsonBody(request): JsonBody<ScanSeriesRequest>) -
         request.metrics
     };
 
+    let plan_inputs = PlanInputs {
+        account_equity: request.account_equity.filter(|value| value.is_finite() && *value > 0.0),
+        risk_fraction: request
+            .risk_fraction
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .unwrap_or(0.01),
+    };
+    let analysis = analyze_series(&klines, absolute_prices, &metrics, plan_inputs);
+    let education = glossary_for(&analysis);
     Json(ScanSeriesResponse {
         success: true,
-        scanner: scan_series(&klines, absolute_prices, &metrics),
+        scanner: analysis.scanner,
+        patterns: analysis.patterns,
+        plan: analysis.plan,
+        education,
         rescaled,
         retained: false,
         disclaimer: DISCLAIMER.to_string(),
@@ -477,6 +609,30 @@ Real screenshots and camera photos are a wider distribution, so treat these as a
         "min_image_side_px": crate::vision::image_ops::MIN_DIMENSION,
         "min_bars_required": MIN_BARS,
         "default_metrics": metrics,
+        "chart_patterns": education::by_category("chart_pattern")
+            .iter()
+            .map(|entry| json!({ "key": entry.key, "title": entry.title }))
+            .collect::<Vec<_>>(),
+        "candlestick_patterns": education::by_category("candlestick")
+            .iter()
+            .map(|entry| json!({ "key": entry.key, "title": entry.title }))
+            .collect::<Vec<_>>(),
+        "pattern_detection": {
+            "scale_invariant": true,
+            "statement": "Every pattern tolerance is a fraction of the chart's own high-low range rather than of price, \
+so shapes are detected identically with and without a price scale. Calibration changes what the reported levels mean, not which patterns were found.",
+            "min_bars": crate::trading::patterns::MIN_PATTERN_BARS,
+        },
+        "trade_plan": {
+            "outcomes": ["long", "short", "stand_aside"],
+            "statement": "The plan is rules-based and deterministic: the same bars always produce the same plan, every observation that moved the decision is listed with its weight, and the disconfirming case is published alongside the supporting one. \
+It carries no probability, because none has been measured.",
+            "gates": {
+                "net_agreement": "at least 2 points of net observation weight",
+                "stop_outside_noise": "stop at least 0.9x the median bar range from the entry",
+                "reward_risk": "best available target at least 1:1 against the stop",
+            },
+        },
         "calibration": {
             "how": "Enter the highest and lowest price the chart shows (top of the tallest wick, bottom of the lowest), or let the reader OCR the price axis itself.",
             "why": "Without a price scale, only indicators that are invariant to an affine change of price can be computed. \
@@ -496,6 +652,54 @@ Nothing about it is stored or used to train anything.",
         },
         "disclaimer": DISCLAIMER,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/chart-reader/education
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+pub struct EducationQuery {
+    /// One key, e.g. `head_and_shoulders`. Metric keys carrying a period
+    /// (`rsi_14`) resolve to their base entry.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// `chart_pattern`, `candlestick`, `metric`, `level` or `plan`.
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// The glossary behind every label the reader prints.
+///
+/// Unauthenticated and unmetered on purpose: it is static reference text with
+/// no market data in it, and the app caches it so an education screen works
+/// offline. Gating it would only mean a user cannot look up what a shape is
+/// while they are looking at one.
+pub async fn get_education(Query(query): Query<EducationQuery>) -> Response {
+    let entries: Vec<&'static GlossaryEntry> = match (&query.key, &query.category) {
+        (Some(key), _) => match education::lookup_metric(key).or_else(|| education::lookup(key)) {
+            Some(entry) => vec![entry],
+            None => {
+                return error(
+                    StatusCode::NOT_FOUND,
+                    "No glossary entry for that key. Call this endpoint without parameters to list them all.",
+                );
+            }
+        },
+        (None, Some(category)) => education::by_category(category),
+        (None, None) => education::GLOSSARY.iter().collect(),
+    };
+
+    Json(json!({
+        "success": true,
+        "count": entries.len(),
+        "entries": entries,
+        "categories": ["chart_pattern", "candlestick", "metric", "level", "plan"],
+        "note": "Every entry states how this platform measures the thing, what it is not, and how it usually fails. \
+The middle two are the parts a label on its own leaves out.",
+        "disclaimer": DISCLAIMER,
+    }))
+    .into_response()
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -618,6 +822,8 @@ mod tests {
             logarithmic: Some(true),
             line_buckets: Some(80),
             include_bars: Some(false),
+            account_equity: None,
+            risk_fraction: None,
         };
         let options = query.into_options();
         assert_eq!(options.symbol.as_deref(), Some("BTCUSDT"));
@@ -643,6 +849,8 @@ mod tests {
             metrics: Vec::new(),
             price_high: None,
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         let response = scan_chart_series(JsonBody(request)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -656,6 +864,8 @@ mod tests {
             metrics: Vec::new(),
             price_high: None,
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         assert_eq!(scan_chart_series(JsonBody(empty)).await.status(), StatusCode::BAD_REQUEST);
 
@@ -665,6 +875,8 @@ mod tests {
             metrics: Vec::new(),
             price_high: None,
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         assert_eq!(scan_chart_series(JsonBody(huge)).await.status(), StatusCode::BAD_REQUEST);
     }
@@ -677,6 +889,8 @@ mod tests {
             metrics: Vec::new(),
             price_high: Some(100.0),
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::BAD_REQUEST);
     }
@@ -689,6 +903,8 @@ mod tests {
             metrics: vec![ScanMetric::Rsi { period: 0 }],
             price_high: None,
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::BAD_REQUEST);
     }
@@ -701,6 +917,8 @@ mod tests {
             metrics: Vec::new(),
             price_high: None,
             price_low: None,
+            account_equity: None,
+            risk_fraction: None,
         };
         assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::OK);
     }

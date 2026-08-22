@@ -37,4 +37,5 @@ pub mod desks;
 pub mod funds;
 pub mod saml;
 pub mod api_keys;
+pub mod market;
 pub mod vision;

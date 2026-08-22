@@ -98,7 +98,9 @@ pub fn tier_label(tier: i32) -> &'static str {
         3 => "Advanced",
         4 => "VIP",
         5 => "Fund",
-        _ => "Enterprise",
+        6 => "Enterprise",
+        // Unknown/out-of-range ints are untrusted input, not the top tier.
+        _ => "Starter",
     }
 }
 

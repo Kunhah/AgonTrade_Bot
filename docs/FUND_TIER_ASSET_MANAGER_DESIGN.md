@@ -116,7 +116,15 @@ POST   /api/funds/{id}/deployments              deploy a VALIDATED strategy to N
 GET    /api/funds/{id}/deployments              list deployments
 POST   /api/funds/{id}/deployments/{d}/rebalance cross-account reallocation (within consent scope)
 GET    /api/funds/{id}/performance              aggregate: AUM, TWR, per-client P&L, drawdown
-GET    /api/funds/{id}/accounting               fee ledger per client + payout schedule
+POST   /api/funds/{id}/accounting               record one accounting period (accrue fees)
+GET    /api/funds/{id}/accounts/{a}/ledger      fee accrual ledger for one client
+GET    /api/funds/{id}/accounts/{a}/statement   exportable investor statement (json|csv|html)
+POST   /api/funds/{id}/accounts/{a}/invoices    bill everything accrued and not yet invoiced
+GET    /api/funds/{id}/invoices                 invoices in the fund (?managed_account_id= filter)
+GET    /api/funds/{id}/invoices/{inv}           invoice + billed periods + payments + balance
+POST   /api/funds/{id}/invoices/{inv}/payments  record an off-platform settlement
+POST   /api/funds/{id}/invoices/{inv}/void      void an invoice raised in error
+GET    /api/funds/payment-methods               settlement methods the UI may offer
 ```
 
 ---
@@ -131,6 +139,30 @@ GET    /api/funds/{id}/accounting               fee ledger per client + payout s
   manager keeps the rest. Never charge the CLIENT a platform fee directly —
   the client's relationship is with the manager.
 - All fees are accrued in the append-only `fund_accounting` ledger, auditable.
+
+### Settlement (implemented 2026-08-18)
+Accrual alone says what the manager *earned*, not what they *collected*. The
+lifecycle is now `accrue → invoice → settle`:
+
+- `fund_fee_invoices` + `fund_fee_invoice_lines` — a manager bills accrued fees.
+  `UNIQUE(fund_fee_invoice_lines.entry_id)` means an accrual can appear on at
+  most one invoice, which is what makes "uninvoiced" a well-defined set rather
+  than a race. Voiding an invoice does NOT release its accruals for rebilling.
+- `fund_fee_payments` — append-only record of an out-of-band settlement.
+- **The platform is a SYSTEM OF RECORD, not a payment rail.** The client's
+  credential is withdrawal-disabled by hard gate, so the platform *cannot* move
+  client money — and deliberately does not custody or remit it, which would make
+  it a money transmitter. Recording a payment states that a settlement happened
+  between client and manager; it never causes one. This is why there is no
+  Stripe/PayPal path here, unlike the marketplace's creator payouts.
+- The platform's slice is snapshotted per invoice (`platform_fee_bps`,
+  `platform_fee_usd`) so a later rate change never rewrites issued invoices. It
+  defaults to **zero** and only activates via `FUND_PLATFORM_FEE_BPS` — taking a
+  cut of a manager's fee is a pricing decision with contractual consequences for
+  existing Fund subscribers, not something that switches on when invoicing ships.
+- Accrual is now idempotent: `uq_acct_account_period` plus a per-account advisory
+  lock in `record_period`. Previously two concurrent calls could both read the
+  same prior HWM and both charge a performance fee on the same profit.
 
 ---
 
@@ -177,6 +209,12 @@ GET    /api/funds/{id}/accounting               fee ledger per client + payout s
 6. **Tier/billing wiring** (gate on Fund; platform fee slice).
 
 MVP = phases 1-3 + a minimal version of 4 (~4-6 weeks).
+
+**Status 2026-08-18:** phases 1-4 done, including settlement (§4). Phase 5 is
+done for the manager dashboard, deploy flow and consent screen; the fee-ledger
+and invoicing views are API-complete but not yet surfaced in the Dioxus page.
+Phase 6: the Fund tier gate is enforced (`require_fund_tier`); the platform fee
+slice is wired but deliberately off by default (`FUND_PLATFORM_FEE_BPS`).
 
 ---
 

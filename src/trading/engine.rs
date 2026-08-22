@@ -214,6 +214,10 @@ pub struct TradingEngine {
     /// only on above→below transitions (one liquidation, then suppress) instead
     /// of fetching balances / re-selling every bar.
     pub trend_gate_cash: Arc<dashmap::DashMap<Uuid, bool>>,
+    /// Last applied state of the confluence risk overlay. This makes a
+    /// risk-off period issue one protective exit rather than an exit attempt
+    /// on every closed candle.
+    pub confluence_risk_off: Arc<dashmap::DashMap<Uuid, bool>>,
     /// Heartbeat throttle for the decision journal. Maps bot_id → (instant of
     /// the last journal row we wrote, the action it recorded). Lets
     /// `record_decision` collapse long runs of an unchanged "resting" decision
@@ -323,6 +327,7 @@ impl TradingEngine {
             regime_states: Arc::new(dashmap::DashMap::new()),
             execution_lease_checked: Arc::new(dashmap::DashMap::new()),
             trend_gate_cash: Arc::new(dashmap::DashMap::new()),
+            confluence_risk_off: Arc::new(dashmap::DashMap::new()),
             decision_last: Arc::new(dashmap::DashMap::new()),
             data_service: Arc::new(crate::trading::data_service::EngineDataService::new(
                 std::env::var("PAST_DATA_DIR").unwrap_or_else(|_| "past_data".to_string()),
@@ -908,6 +913,7 @@ impl TradingEngine {
         // re-classify from the next bar, not inherit the previous bot's
         // active regime / streak.
         self.regime_states.remove(&bot_id);
+        self.confluence_risk_off.remove(&bot_id);
 
         // Release the execution lease so the bot's new owner can start trading
         // immediately rather than waiting for the TTL to lapse. Best-effort:
@@ -2088,6 +2094,65 @@ impl TradingEngine {
                     // Gate-driven bot: the indicator strategy never runs.
                     return Ok(());
                 }
+            }
+        }
+
+        // Confluence risk overlay. Unlike the user-selected market filter it
+        // is allowed to exit immediately: a protective de-risk must never be
+        // blocked by a participation gate. It is intentionally evaluated after
+        // the dedicated trend shield (which is already a stricter gate) and
+        // before the ordinary indicator strategy can open a new position.
+        if let Some(cfg) = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.confluence_risk.clone())
+            .filter(|c| c.is_active())
+        {
+            let verdict = self.calculators.get_mut(&stream_key).map(|mut c| {
+                crate::trading::confluence_risk::check(
+                    &cfg,
+                    &mut c,
+                    signal.kline.close,
+                    bot.ema_short_period.max(2) as usize,
+                    bot.ema_long_period.max(3) as usize,
+                    bot.signal_period.max(2) as usize,
+                    bot.tenkan_period.max(2) as usize,
+                    bot.kijun_period.max(2) as usize,
+                    bot.senkou_span_b_period.max(2) as usize,
+                )
+            });
+            if let Some(verdict) = verdict {
+                if verdict.is_risk_off() {
+                    let was_risk_off = self.confluence_risk_off.get(&bot_id).map(|v| *v).unwrap_or(false);
+                    if !was_risk_off {
+                        match crate::trading::execute_full_exit_for_bot(
+                            &self.cassandra, bot.user_id, bot.id,
+                        ).await {
+                            Ok(_) => self.confluence_risk_off.insert(bot_id, true),
+                            Err(err) => {
+                                self.record_decision(
+                                    bot_id, false,
+                                    DecisionRecord::new(
+                                        decision_log::action::ERROR,
+                                        format!("{}; protective exit failed ({err}) and will retry", verdict.summary()),
+                                        &signal.symbol, signal.kline.close,
+                                    ),
+                                ).await;
+                                return Ok(());
+                            }
+                        };
+                    }
+                    self.record_decision(
+                        bot_id, true,
+                        DecisionRecord::new(
+                            decision_log::action::REGIME_HOLD,
+                            format!("{} — holding cash and suppressing new entries", verdict.summary()),
+                            &signal.symbol, signal.kline.close,
+                        ),
+                    ).await;
+                    return Ok(());
+                }
+                self.confluence_risk_off.insert(bot_id, false);
             }
         }
 
@@ -4580,6 +4645,13 @@ fn required_history_bars_for(
 
     if let Some(c) = cfg {
         windows.extend(c.trend_filter_ma_bars);
+        if let Some(overlay) = c.confluence_risk.as_ref().filter(|o| o.is_active()) {
+            // IndicatorConfig does not own the bot's Ichimoku periods; use the
+            // standard defaults here. The normal bot periods are already in
+            // `periods` above, so this only ensures the overlay's own EMA/ADX
+            // lookbacks are available during the initial seed.
+            windows.push(overlay.required_bars(26, 52));
+        }
         windows.extend(c.vol_lookback_bars);
         // Volatility / volume filter: it fails closed during warm-up, so seed
         // enough history or a filtered bot sits idle waiting for live bars.
@@ -4646,6 +4718,7 @@ impl Clone for TradingEngine {
             regime_states: Arc::clone(&self.regime_states),
             execution_lease_checked: Arc::clone(&self.execution_lease_checked),
             trend_gate_cash: Arc::clone(&self.trend_gate_cash),
+            confluence_risk_off: Arc::clone(&self.confluence_risk_off),
             decision_last: Arc::clone(&self.decision_last),
             data_service: Arc::clone(&self.data_service),
             stream_last_close: Arc::clone(&self.stream_last_close),

@@ -210,6 +210,13 @@ pub struct IndicatorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
 
+    /// Multi-indicator risk-off overlay. When its EMA/MACD/VWAP/Ichimoku
+    /// confluence confirms a strong downtrend, the live engine exits spot
+    /// longs and suppresses new entries until the condition clears. It is a
+    /// capital-preservation control, not a directional alpha signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confluence_risk: Option<crate::trading::confluence_risk::ConfluenceRiskConfig>,
+
     /// Vol-target sizing: the annualized vol the position should contribute
     /// when `position_sizing_mode = "vol_targeted"`. Expressed as a decimal
     /// (0.20 = 20% annualized). The realized annual vol of the symbol is

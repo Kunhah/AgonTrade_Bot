@@ -112,10 +112,9 @@ RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registr
 FROM debian:bookworm-slim
 
 # Install runtime dependencies.
-# python3 + python3-requests are used only by the past_data seed
-# entrypoint (download_past_data.py). They add ~50 MB but let us remove
-# the ~742 MB past_data CSV bake from the image — net image size drops
-# by ~690 MB.
+# python3 + python3-requests support an explicit, operator-requested past_data
+# seed. The entrypoint never launches that download during an ordinary deploy.
+# They add ~50 MB but keep the ~742 MB historical CSVs out of the image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libpq5 \
@@ -150,10 +149,10 @@ COPY --from=builder --chown=epochalquant:epochalquant /app/bybit_l2_collector /a
 COPY --chown=epochalquant:epochalquant migrations /app/migrations
 
 # past_data CSVs live in a named docker volume mounted at /app/past_data,
-# NOT baked into the image (that used to add ~742MB). The entrypoint
-# below runs download_past_data.py once on first deploy to seed the
-# volume; subsequent deploys see a non-empty volume and skip the
-# download. Volume is declared in the compose files.
+# NOT baked into the image (that used to add ~742MB). The entrypoint only runs
+# download_past_data.py when EPOCHALQUANT_SEED_PAST_DATA=1 is explicitly set;
+# normal container starts leave an empty volume empty. Volume is declared in
+# the compose files.
 # Trained chart-reader model (~250KB of JSON). Unlike past_data this IS baked
 # into the image: the API refuses every chart-reader request without it, and it
 # is small enough that a volume would add operational risk for no size saving.
@@ -187,6 +186,6 @@ ENV EPOCHALQUANT_PAST_DATA_DIR=/app/past_data
 # return 503 rather than guessing.
 ENV CHART_READER_MODEL_PATH=/app/models/chart_reader_model.json
 
-# Entrypoint seeds /app/past_data if empty, then execs the binary.
+# Entrypoint can explicitly seed /app/past_data, then execs the binary.
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["./epochalquant"]

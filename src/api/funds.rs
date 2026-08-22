@@ -22,8 +22,9 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::funds::{
-    ConsentGrant, Fund, FundDeployment, FundError, FundService, ManagedAccount, NewDeployment,
-    NewFund, NewManagedAccount,
+    ConsentGrant, FeeInvoice, Fund, FundAccountingEntry, FundDeployment, FundError, FundService,
+    InvoiceDetail, ManagedAccount, NewDeployment, NewFund, NewManagedAccount, NewPayment,
+    PAYMENT_METHODS,
 };
 use crate::security::auth::{UserInfo, UserTier};
 use crate::security::key_scope::{self, WithdrawalScope};
@@ -56,6 +57,10 @@ fn map_fund_err(err: FundError) -> Response {
         FundError::NotAuthorized => (StatusCode::FORBIDDEN, "not_authorized"),
         FundError::ConsentMissing => (StatusCode::CONFLICT, "consent_missing"),
         FundError::ConsentAllowsWithdrawal => (StatusCode::BAD_REQUEST, "consent_allows_withdrawal"),
+        FundError::DuplicatePeriod => (StatusCode::CONFLICT, "duplicate_period"),
+        FundError::InvoiceNotFound => (StatusCode::NOT_FOUND, "invoice_not_found"),
+        FundError::InvoiceNotOpen => (StatusCode::CONFLICT, "invoice_not_open"),
+        FundError::NothingToInvoice => (StatusCode::CONFLICT, "nothing_to_invoice"),
         FundError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
     };
     (code, Json(json!({ "error": key, "message": err.to_string() }))).into_response()
@@ -391,6 +396,182 @@ pub async fn record_period(
     .map_err(map_fund_err)
 }
 
+// ── Fee settlement: accrue → invoice → settle ────────────────────────────
+//
+// The platform is the SYSTEM OF RECORD, not the payment rail. A client's
+// credential is withdrawal-disabled by hard gate (see `grant_consent`), and the
+// platform deliberately never custodies or remits client money — recording a
+// payment states that a settlement happened between client and manager, off
+// this platform. These endpoints therefore never touch a payment provider.
+
+/// GET /api/funds/{fund_id}/accounts/{managed_account_id}/ledger — the raw fee
+/// accrual ledger for one client, oldest first.
+pub async fn account_ledger(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, managed_account_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<FundAccountingEntry>>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    svc.account_ledger(uid, fund_id, managed_account_id)
+        .await
+        .map(Json)
+        .map_err(map_fund_err)
+}
+
+#[derive(serde::Deserialize)]
+pub struct IssueInvoiceRequest {
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// POST /api/funds/{fund_id}/accounts/{managed_account_id}/invoices — bill every
+/// accrued fee not already on an invoice. Returns 409 `nothing_to_invoice` when
+/// there is nothing billable, so calling it twice cannot double-bill.
+pub async fn issue_invoice(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, managed_account_id)): Path<(Uuid, Uuid)>,
+    JsonBody(req): JsonBody<IssueInvoiceRequest>,
+) -> Result<Json<InvoiceDetail>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    match svc
+        .issue_invoice(uid, fund_id, managed_account_id, req.notes)
+        .await
+    {
+        Ok(detail) => {
+            info!(
+                manager = %uid,
+                fund = %fund_id,
+                account = %managed_account_id,
+                invoice = %detail.invoice.invoice_id,
+                total_usd = %detail.invoice.total_fee_usd,
+                periods = detail.lines.len(),
+                "issue_invoice: raised fee invoice",
+            );
+            Ok(Json(detail))
+        }
+        Err(e) => Err(map_fund_err(e)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct InvoiceListQuery {
+    #[serde(default)]
+    pub managed_account_id: Option<Uuid>,
+}
+
+/// GET /api/funds/{fund_id}/invoices — every invoice in the fund, newest first.
+/// Optionally filtered to one client via `?managed_account_id=`.
+pub async fn list_invoices(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path(fund_id): Path<Uuid>,
+    axum::extract::Query(params): axum::extract::Query<InvoiceListQuery>,
+) -> Result<Json<Vec<FeeInvoice>>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    svc.list_invoices(uid, fund_id, params.managed_account_id)
+        .await
+        .map(Json)
+        .map_err(map_fund_err)
+}
+
+/// GET /api/funds/{fund_id}/invoices/{invoice_id} — one invoice with the
+/// accrual periods it bills, its recorded payments, and the balance.
+pub async fn invoice_detail(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, invoice_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<InvoiceDetail>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    svc.invoice_detail(uid, fund_id, invoice_id)
+        .await
+        .map(Json)
+        .map_err(map_fund_err)
+}
+
+/// POST /api/funds/{fund_id}/invoices/{invoice_id}/payments — record that the
+/// client settled (part of) this invoice with the manager off-platform.
+///
+/// This does NOT move money. It is a bookkeeping entry the manager makes after
+/// a settlement they arranged themselves, with `external_ref` carrying the
+/// bank/exchange reference that makes it auditable outside the platform.
+pub async fn record_payment(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, invoice_id)): Path<(Uuid, Uuid)>,
+    JsonBody(req): JsonBody<NewPayment>,
+) -> Result<Json<InvoiceDetail>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    match svc.record_payment(uid, fund_id, invoice_id, req).await {
+        Ok(detail) => {
+            info!(
+                manager = %uid,
+                fund = %fund_id,
+                invoice = %invoice_id,
+                status = %detail.invoice.status,
+                outstanding_usd = %detail.outstanding_usd,
+                "record_payment: recorded off-platform settlement",
+            );
+            Ok(Json(detail))
+        }
+        Err(e) => Err(map_fund_err(e)),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct VoidInvoiceRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// POST /api/funds/{fund_id}/invoices/{invoice_id}/void — void an invoice
+/// raised in error. The accruals it covered stay billed (voiding does not
+/// release them for rebilling) and any recorded payments are kept, so the
+/// mistake and its correction both stay visible.
+pub async fn void_invoice(
+    State(app): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Path((fund_id, invoice_id)): Path<(Uuid, Uuid)>,
+    JsonBody(req): JsonBody<VoidInvoiceRequest>,
+) -> Result<Json<FeeInvoice>, Response> {
+    require_fund_tier(&user)?;
+    let uid = user_id(&user).map_err(|s| s.into_response())?;
+    let svc = FundService::new(app.pg_pool.clone());
+    match svc.void_invoice(uid, fund_id, invoice_id, req.reason).await {
+        Ok(invoice) => {
+            warn!(
+                manager = %uid,
+                fund = %fund_id,
+                invoice = %invoice_id,
+                "void_invoice: invoice voided",
+            );
+            Ok(Json(invoice))
+        }
+        Err(e) => Err(map_fund_err(e)),
+    }
+}
+
+/// GET /api/funds/payment-methods — the settlement methods a manager may
+/// record, so the UI never has to hardcode the DB's CHECK constraint.
+pub async fn payment_methods() -> Json<serde_json::Value> {
+    Json(json!({
+        "methods": PAYMENT_METHODS,
+        "note": "EpochalQuant records fee settlements; it does not process them. \
+                 Client funds stay in the client's own exchange account and the \
+                 platform never custodies or remits them.",
+    }))
+}
+
 // ── Investor accounting (statements + attribution) ───────────────────────
 
 /// GET /api/funds/{fund_id}/investors — per-investor P&L attribution: one row
@@ -441,7 +622,9 @@ pub async fn account_statement(
     // fee it can't be derived from this equity statement (no volume figure
     // here), so we surface the rate only. Informational until the master
     // switch (billing_tiers::VOLUME_FEES_ENABLED) turns on.
-    let tier_number = user.tier.clone() as i32;
+    // `rank()` is the canonical tier→int mapping. Casting the enum with `as`
+    // would silently depend on declaration order instead.
+    let tier_number = user.tier.rank() as i32;
     let platform_bps = crate::api::billing_tiers::volume_fee_bps_for_tier(tier_number);
 
     let format = params
@@ -573,6 +756,15 @@ fn render_statement_html(
  <div><div class="label">High-water mark</div>${hwm}</div>
  <div><div class="label">Periods recorded</div>{periods}</div>
 </div>
+<h2>Fee billing</h2>
+<div class="grid">
+ <div><div class="label">Total fees accrued</div>${fees_accrued}</div>
+ <div><div class="label">Invoiced</div>${fees_invoiced}</div>
+ <div><div class="label">Paid</div>${fees_paid}</div>
+ <div><div class="label">Outstanding</div>${fees_outstanding}</div>
+ <div><div class="label">Accrued, not yet invoiced</div>${fees_uninvoiced}</div>
+ <div><div class="label">Open invoices</div>{open_invoices}</div>
+</div>
 <h2>Accounting periods</h2>
 <table>
 <thead><tr><th>Period</th><th>Start equity</th><th>End equity</th><th>Net flow</th><th>P&amp;L</th><th>Mgmt fee</th><th>Perf fee</th></tr></thead>
@@ -580,6 +772,8 @@ fn render_statement_html(
 </table>
 <h2>Fee terms</h2>
 <p>Management fee {base_bps} bps per annum, pro-rated per period on average capital. Performance fee {perf_bps} bps, charged only on profit above the account's prior high-water mark — never twice on the same gains. Returns are time-weighted: deposits and withdrawals never count as performance. Platform volume fee at the manager's tier: {platform_bps} bps of traded notional, charged per trade at execution — not derivable from this equity statement and informational while platform volume billing is disabled.</p>
+<h2>Settlement</h2>
+<p>Fees are settled directly between you and your fund manager. EpochalQuant records what was accrued, invoiced and paid — it does not process these payments, never holds your funds, and cannot move them: your assets remain in your own exchange account under a trade-only credential that cannot withdraw, and your authorization is revocable by you at any time.</p>
 <footer>Generated by EpochalQuant fund accounting. This statement reflects ledgered accounting periods as recorded by the fund manager; it is not investment advice, and past performance does not guarantee future results.</footer>
 </div></body></html>
 "#,
@@ -592,6 +786,12 @@ fn render_statement_html(
         perf = s.total_perf_fee_usd.round_dp(2),
         hwm = s.high_water_mark_usd.round_dp(2),
         periods = s.periods,
+        fees_accrued = s.fees.accrued_usd.round_dp(2),
+        fees_invoiced = s.fees.invoiced_usd.round_dp(2),
+        fees_paid = s.fees.paid_usd.round_dp(2),
+        fees_outstanding = s.fees.outstanding_usd.round_dp(2),
+        fees_uninvoiced = s.fees.uninvoiced_usd.round_dp(2),
+        open_invoices = s.fees.open_invoices,
         base_bps = statement.fund.base_fee_bps,
         perf_bps = statement.fund.perf_fee_bps,
     )

@@ -29,8 +29,59 @@ pub enum FundError {
     ConsentMissing,
     #[error("consent scope must explicitly disable withdrawals (allow_withdrawal=false)")]
     ConsentAllowsWithdrawal,
+    /// This client-period is already in the ledger. Recording it again would
+    /// charge a second performance fee on the same gains.
+    #[error("an accounting entry already exists for this account and period")]
+    DuplicatePeriod,
+    #[error("fee invoice not found")]
+    InvoiceNotFound,
+    /// Payments and voids only apply to an invoice that is still open.
+    #[error("fee invoice is not open (already settled or voided)")]
+    InvoiceNotOpen,
+    /// Every accrued fee in range is already billed, or the periods accrued no
+    /// fee at all. Either way there is nothing to raise an invoice for.
+    #[error("no uninvoiced fees to bill for this account")]
+    NothingToInvoice,
     #[error("invalid input: {0}")]
     Invalid(String),
+}
+
+/// Map a DB error, promoting the constraint violations we rely on into typed
+/// errors. Without this, a duplicate-period insert surfaces as a raw Postgres
+/// string in a 400 instead of a 409.
+fn map_db_err(e: sqlx::Error) -> FundError {
+    if let sqlx::Error::Database(db) = &e {
+        match db.constraint() {
+            Some("uq_acct_account_period") => return FundError::DuplicatePeriod,
+            // An accrual can only ever appear on one invoice.
+            Some("fund_fee_invoice_lines_entry_id_key") => {
+                return FundError::Invalid(
+                    "one or more of these accrual entries is already invoiced".into(),
+                )
+            }
+            _ => {}
+        }
+    }
+    FundError::Invalid(e.to_string())
+}
+
+/// The platform's slice of a manager's fee, in bps, snapshotted onto each
+/// invoice at issue time.
+///
+/// Defaults to ZERO and stays there unless `FUND_PLATFORM_FEE_BPS` is set
+/// deliberately. Taking a cut of a manager's fee is a pricing decision with
+/// contractual consequences for existing Fund subscribers, so it is opt-in
+/// rather than something that switches on the moment invoicing ships. The
+/// snapshot means changing it later never rewrites invoices already issued.
+///
+/// Note this is charged to the MANAGER (it comes out of their fee), never to
+/// the client — the client's relationship is with the manager.
+fn platform_fee_bps_for_manager(_fund: &Fund) -> i32 {
+    std::env::var("FUND_PLATFORM_FEE_BPS")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|bps| *bps > 0)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Serialize, FromRow)]
@@ -176,6 +227,109 @@ pub struct FundAccountingEntry {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FeeInvoice {
+    pub invoice_id: Uuid,
+    pub fund_id: Uuid,
+    pub managed_account_id: Uuid,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+    pub mgmt_fee_usd: rust_decimal::Decimal,
+    pub perf_fee_usd: rust_decimal::Decimal,
+    /// What the client owes the manager.
+    pub total_fee_usd: rust_decimal::Decimal,
+    /// Snapshot of the platform's rate when the invoice was issued.
+    pub platform_fee_bps: i32,
+    /// The platform's slice of the manager's fee — NOT added to the client's
+    /// bill. See funds/settlement.rs.
+    pub platform_fee_usd: rust_decimal::Decimal,
+    pub status: String,
+    pub notes: Option<String>,
+    pub issued_at: DateTime<Utc>,
+    pub voided_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FeeInvoiceLine {
+    pub line_id: Uuid,
+    pub invoice_id: Uuid,
+    pub entry_id: Uuid,
+    pub period_start: DateTime<Utc>,
+    pub period_end: DateTime<Utc>,
+    pub mgmt_fee_usd: rust_decimal::Decimal,
+    pub perf_fee_usd: rust_decimal::Decimal,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct FeePayment {
+    pub payment_id: Uuid,
+    pub invoice_id: Uuid,
+    pub fund_id: Uuid,
+    pub managed_account_id: Uuid,
+    pub amount_usd: rust_decimal::Decimal,
+    pub method: String,
+    pub external_ref: Option<String>,
+    pub notes: Option<String>,
+    pub recorded_by: Option<Uuid>,
+    pub settled_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Settlement methods a manager may record. There is no `card` or `stripe`
+/// here on purpose: the platform does not process these payments, it records
+/// that they happened between client and manager.
+pub const PAYMENT_METHODS: [&str; 5] = [
+    "bank_transfer",
+    "crypto_transfer",
+    "exchange_transfer",
+    "offset",
+    "adjustment",
+];
+
+/// A client's recorded settlement request.
+#[derive(Debug, Clone, Deserialize)]
+pub struct NewPayment {
+    pub amount_usd: rust_decimal::Decimal,
+    pub method: String,
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Defaults to now when the manager is recording a settlement as it happens.
+    #[serde(default)]
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+/// An invoice plus its lines, payments, and derived balance.
+#[derive(Debug, Clone, Serialize)]
+pub struct InvoiceDetail {
+    pub invoice: FeeInvoice,
+    pub lines: Vec<FeeInvoiceLine>,
+    pub payments: Vec<FeePayment>,
+    pub paid_usd: rust_decimal::Decimal,
+    pub outstanding_usd: rust_decimal::Decimal,
+    pub overpaid_usd: rust_decimal::Decimal,
+}
+
+/// Where one client stands on fees: accrued → billed → paid.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct FeePosition {
+    /// Lifetime accrued fees (mgmt + perf) from the ledger.
+    pub accrued_usd: rust_decimal::Decimal,
+    /// Accrued but not yet on any invoice.
+    pub uninvoiced_usd: rust_decimal::Decimal,
+    /// Billed on non-void invoices.
+    pub invoiced_usd: rust_decimal::Decimal,
+    pub paid_usd: rust_decimal::Decimal,
+    /// Billed and not yet paid. Never negative — an overpayment on one invoice
+    /// must not silently cancel arrears on another.
+    pub outstanding_usd: rust_decimal::Decimal,
+    pub open_invoices: i64,
+}
+
 /// Per-investor attribution row (see `investor_summaries`).
 #[derive(Debug, Clone, Serialize)]
 pub struct InvestorSummary {
@@ -195,6 +349,9 @@ pub struct InvestorSummary {
     pub high_water_mark_usd: rust_decimal::Decimal,
     /// Compounded time-weighted return over all periods, in percent.
     pub cumulative_twr_pct: f64,
+    /// Billing position: what of the accrued fee has been invoiced and paid.
+    /// Accrual alone says what the manager earned, not what they collected.
+    pub fees: FeePosition,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -206,10 +363,13 @@ pub struct AccountStatement {
 }
 
 /// Fold an account's ledger into its attribution summary. Pure — unit-tested
-/// without a database.
+/// without a database. `fees` is the account's billing position, which the
+/// caller loads separately (the ledger records what was earned; the invoice and
+/// payment tables record what was billed and collected).
 pub fn summarize_account(
     account: &ManagedAccount,
     entries: &[FundAccountingEntry],
+    fees: FeePosition,
 ) -> InvestorSummary {
     use rust_decimal::prelude::ToPrimitive;
     let z = rust_decimal::Decimal::ZERO;
@@ -245,6 +405,7 @@ pub fn summarize_account(
             .max()
             .unwrap_or(z),
         cumulative_twr_pct: (cumulative - 1.0) * 100.0,
+        fees,
     }
 }
 
@@ -587,14 +748,43 @@ impl FundService {
             return Err(FundError::Invalid("period_end before period_start".into()));
         }
 
+        // Read-then-write on the high-water mark, so it must be serialized per
+        // account. Two concurrent calls would otherwise both read the same
+        // prior HWM and both charge a performance fee on the same profit.
+        // Transaction-scoped, so the lock releases on commit or rollback.
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(managed_account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+        // Recording the same client-period twice double-charges. The unique
+        // index is the real guard (it holds even against a caller that bypasses
+        // this service); this check just turns the violation into a clean 409
+        // instead of a constraint error, and is cheap under the lock we hold.
+        let already: Option<Uuid> = sqlx::query_scalar(
+            "SELECT entry_id FROM fund_accounting \
+             WHERE managed_account_id = $1 AND period_start = $2 AND period_end = $3",
+        )
+        .bind(managed_account_id)
+        .bind(period_start)
+        .bind(period_end)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        if already.is_some() {
+            return Err(FundError::DuplicatePeriod);
+        }
+
         // Prior HWM = the max hwm_usd recorded for this account so far (0 if none).
         let prior_hwm: rust_decimal::Decimal = sqlx::query_scalar::<_, Option<rust_decimal::Decimal>>(
             "SELECT MAX(hwm_usd) FROM fund_accounting WHERE managed_account_id = $1",
         )
         .bind(managed_account_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| FundError::Invalid(e.to_string()))?
+        .map_err(map_db_err)?
         .unwrap_or(rust_decimal::Decimal::ZERO);
 
         let period_days = (period_end - period_start).num_seconds() as f64 / 86_400.0;
@@ -631,10 +821,431 @@ impl FundService {
         .bind(cash_out)
         .bind(result.mgmt_fee)
         .bind(result.perf_fee)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(row)
+    }
+
+    // ── Fee settlement: accrue → invoice → settle ─────────────────────────
+    //
+    // The platform is the system of record, NOT the payment rail. Client
+    // credentials are withdrawal-disabled by hard gate and the platform never
+    // custodies or remits client money — recording a payment states that a
+    // settlement happened between client and manager, off this platform.
+
+    /// The raw fee ledger for one account, oldest first.
+    pub async fn account_ledger(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        managed_account_id: Uuid,
+    ) -> Result<Vec<FundAccountingEntry>, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+        let account = self.get_account(managed_account_id).await?;
+        if account.fund_id != fund_id {
+            return Err(FundError::AccountNotFound);
+        }
+        sqlx::query_as::<_, FundAccountingEntry>(
+            "SELECT * FROM fund_accounting WHERE managed_account_id = $1 ORDER BY period_start ASC",
+        )
+        .bind(managed_account_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)
+    }
+
+    /// Accrued fees not yet on any invoice — including ones on a VOID invoice,
+    /// which stay billed. Voiding does not release an accrual for rebilling;
+    /// correcting a bad invoice is a deliberate adjustment, not a silent
+    /// re-invoice of the same periods.
+    async fn uninvoiced_entries(
+        &self,
+        managed_account_id: Uuid,
+        executor: &mut sqlx::PgConnection,
+    ) -> Result<Vec<FundAccountingEntry>, FundError> {
+        sqlx::query_as::<_, FundAccountingEntry>(
+            r#"
+            SELECT a.* FROM fund_accounting a
+            LEFT JOIN fund_fee_invoice_lines l ON l.entry_id = a.entry_id
+            WHERE a.managed_account_id = $1 AND l.line_id IS NULL
+            ORDER BY a.period_start ASC
+            "#,
+        )
+        .bind(managed_account_id)
+        .fetch_all(executor)
+        .await
+        .map_err(map_db_err)
+    }
+
+    /// Raise an invoice for everything accrued and not yet billed on one
+    /// account. Idempotent in the sense that matters: each accrual can only be
+    /// billed once (`UNIQUE(fund_fee_invoice_lines.entry_id)`), so calling this
+    /// twice in a row raises one invoice and then fails with `NothingToInvoice`.
+    pub async fn issue_invoice(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        managed_account_id: Uuid,
+        notes: Option<String>,
+    ) -> Result<InvoiceDetail, FundError> {
+        let fund = self.get_fund_owned(manager_user_id, fund_id).await?;
+        let account = self.get_account(managed_account_id).await?;
+        if account.fund_id != fund_id {
+            return Err(FundError::AccountNotFound);
+        }
+
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        // Serialize with any concurrent invoice for this account, so two calls
+        // cannot both read the same uninvoiced set.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(managed_account_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+        let entries = self.uninvoiced_entries(managed_account_id, &mut tx).await?;
+        let draft = crate::funds::settlement::build_invoice_draft(
+            &entries,
+            platform_fee_bps_for_manager(&fund),
+        )
+        .ok_or(FundError::NothingToInvoice)?;
+
+        let invoice = sqlx::query_as::<_, FeeInvoice>(
+            r#"
+            INSERT INTO fund_fee_invoices
+                (fund_id, managed_account_id, period_start, period_end,
+                 mgmt_fee_usd, perf_fee_usd, total_fee_usd,
+                 platform_fee_bps, platform_fee_usd, notes)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            RETURNING *
+            "#,
+        )
+        .bind(fund_id)
+        .bind(managed_account_id)
+        .bind(draft.period_start)
+        .bind(draft.period_end)
+        .bind(draft.mgmt_fee_usd)
+        .bind(draft.perf_fee_usd)
+        .bind(draft.total_fee_usd)
+        .bind(draft.platform_fee_bps)
+        .bind(draft.platform_fee_usd)
+        .bind(notes.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        for entry in &entries {
+            sqlx::query(
+                r#"
+                INSERT INTO fund_fee_invoice_lines
+                    (invoice_id, entry_id, period_start, period_end, mgmt_fee_usd, perf_fee_usd)
+                VALUES ($1,$2,$3,$4,$5,$6)
+                "#,
+            )
+            .bind(invoice.invoice_id)
+            .bind(entry.entry_id)
+            .bind(entry.period_start)
+            .bind(entry.period_end)
+            .bind(entry.mgmt_fee_usd)
+            .bind(entry.perf_fee_usd)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+        }
+
+        let lines = sqlx::query_as::<_, FeeInvoiceLine>(
+            "SELECT * FROM fund_fee_invoice_lines WHERE invoice_id = $1 ORDER BY period_start ASC",
+        )
+        .bind(invoice.invoice_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(map_db_err)?;
+
+        let state = crate::funds::settlement::settlement_state(invoice.total_fee_usd, &[]);
+        Ok(InvoiceDetail {
+            invoice,
+            lines,
+            payments: Vec::new(),
+            paid_usd: state.paid_usd,
+            outstanding_usd: state.outstanding_usd,
+            overpaid_usd: state.overpaid_usd,
+        })
+    }
+
+    pub async fn list_invoices(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        managed_account_id: Option<Uuid>,
+    ) -> Result<Vec<FeeInvoice>, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+        match managed_account_id {
+            Some(account_id) => sqlx::query_as::<_, FeeInvoice>(
+                "SELECT * FROM fund_fee_invoices \
+                 WHERE fund_id = $1 AND managed_account_id = $2 ORDER BY issued_at DESC",
+            )
+            .bind(fund_id)
+            .bind(account_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_db_err),
+            None => sqlx::query_as::<_, FeeInvoice>(
+                "SELECT * FROM fund_fee_invoices WHERE fund_id = $1 ORDER BY issued_at DESC",
+            )
+            .bind(fund_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_db_err),
+        }
+    }
+
+    pub async fn invoice_detail(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        invoice_id: Uuid,
+    ) -> Result<InvoiceDetail, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+        let invoice = self.get_invoice_in_fund(fund_id, invoice_id).await?;
+        let lines = sqlx::query_as::<_, FeeInvoiceLine>(
+            "SELECT * FROM fund_fee_invoice_lines WHERE invoice_id = $1 ORDER BY period_start ASC",
+        )
+        .bind(invoice_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+        let payments = sqlx::query_as::<_, FeePayment>(
+            "SELECT * FROM fund_fee_payments WHERE invoice_id = $1 ORDER BY settled_at ASC",
+        )
+        .bind(invoice_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let amounts: Vec<rust_decimal::Decimal> = payments.iter().map(|p| p.amount_usd).collect();
+        let state = crate::funds::settlement::settlement_state(invoice.total_fee_usd, &amounts);
+        Ok(InvoiceDetail {
+            invoice,
+            lines,
+            payments,
+            paid_usd: state.paid_usd,
+            outstanding_usd: state.outstanding_usd,
+            overpaid_usd: state.overpaid_usd,
+        })
+    }
+
+    /// Record that the client settled (part of) an invoice with the manager,
+    /// off this platform. Appends a payment and flips the invoice to 'settled'
+    /// once the recorded payments cover it.
+    pub async fn record_payment(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        invoice_id: Uuid,
+        req: NewPayment,
+    ) -> Result<InvoiceDetail, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+
+        let method = req.method.trim().to_ascii_lowercase();
+        if !PAYMENT_METHODS.contains(&method.as_str()) {
+            return Err(FundError::Invalid(format!(
+                "unknown payment method '{method}' (expected one of {PAYMENT_METHODS:?})"
+            )));
+        }
+        if req.amount_usd.is_zero() {
+            return Err(FundError::Invalid("payment amount must be non-zero".into()));
+        }
+        // Only an explicit adjustment may reduce a balance. A plain payment
+        // going negative is far more likely a sign error than an intent.
+        if req.amount_usd < rust_decimal::Decimal::ZERO && method != "adjustment" {
+            return Err(FundError::Invalid(
+                "a negative amount must use method 'adjustment'".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(map_db_err)?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))")
+            .bind(invoice_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+
+        let invoice = sqlx::query_as::<_, FeeInvoice>(
+            "SELECT * FROM fund_fee_invoices WHERE invoice_id = $1 AND fund_id = $2",
+        )
+        .bind(invoice_id)
+        .bind(fund_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?
+        .ok_or(FundError::InvoiceNotFound)?;
+
+        // A voided invoice is not a bill. An already-settled one may still take
+        // an 'adjustment' (a correction that reopens it), but not a new payment.
+        if invoice.status == "void" || (invoice.status == "settled" && method != "adjustment") {
+            return Err(FundError::InvoiceNotOpen);
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO fund_fee_payments
+                (invoice_id, fund_id, managed_account_id, amount_usd, method,
+                 external_ref, notes, recorded_by, settled_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9, NOW()))
+            "#,
+        )
+        .bind(invoice_id)
+        .bind(fund_id)
+        .bind(invoice.managed_account_id)
+        .bind(req.amount_usd)
+        .bind(&method)
+        .bind(req.external_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(req.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(manager_user_id)
+        .bind(req.settled_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        let amounts: Vec<rust_decimal::Decimal> = sqlx::query_scalar(
+            "SELECT amount_usd FROM fund_fee_payments WHERE invoice_id = $1",
+        )
+        .bind(invoice_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        // An adjustment can push a settled invoice back under its total, so the
+        // status is recomputed from the payments rather than latched forward.
+        let state = crate::funds::settlement::settlement_state(invoice.total_fee_usd, &amounts);
+        let next_status = if state.is_fully_paid { "settled" } else { "issued" };
+        sqlx::query(
+            "UPDATE fund_fee_invoices SET status = $2, updated_at = NOW() WHERE invoice_id = $1",
+        )
+        .bind(invoice_id)
+        .bind(next_status)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+
+        tx.commit().await.map_err(map_db_err)?;
+        self.invoice_detail(manager_user_id, fund_id, invoice_id).await
+    }
+
+    /// Void an invoice raised in error. The covered accruals stay billed — see
+    /// `uninvoiced_entries`. Payments already recorded against it are kept, so
+    /// the mistake and its correction both remain visible.
+    pub async fn void_invoice(
+        &self,
+        manager_user_id: Uuid,
+        fund_id: Uuid,
+        invoice_id: Uuid,
+        reason: Option<String>,
+    ) -> Result<FeeInvoice, FundError> {
+        self.get_fund_owned(manager_user_id, fund_id).await?;
+        let invoice = self.get_invoice_in_fund(fund_id, invoice_id).await?;
+        if invoice.status == "void" {
+            return Err(FundError::InvoiceNotOpen);
+        }
+        sqlx::query_as::<_, FeeInvoice>(
+            r#"
+            UPDATE fund_fee_invoices
+            SET status = 'void',
+                voided_at = NOW(),
+                updated_at = NOW(),
+                notes = COALESCE($2, notes)
+            WHERE invoice_id = $1
+            RETURNING *
+            "#,
+        )
+        .bind(invoice_id)
+        .bind(reason.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| FundError::Invalid(e.to_string()))?;
-        Ok(row)
+        .map_err(map_db_err)
+    }
+
+    /// Accrued → uninvoiced / invoiced → paid / outstanding, for one account.
+    async fn fee_position(&self, managed_account_id: Uuid) -> Result<FeePosition, FundError> {
+        let z = rust_decimal::Decimal::ZERO;
+
+        let accrued: Option<rust_decimal::Decimal> = sqlx::query_scalar(
+            "SELECT SUM(mgmt_fee_usd + perf_fee_usd) FROM fund_accounting \
+             WHERE managed_account_id = $1",
+        )
+        .bind(managed_account_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        let uninvoiced: Option<rust_decimal::Decimal> = sqlx::query_scalar(
+            r#"
+            SELECT SUM(a.mgmt_fee_usd + a.perf_fee_usd) FROM fund_accounting a
+            LEFT JOIN fund_fee_invoice_lines l ON l.entry_id = a.entry_id
+            WHERE a.managed_account_id = $1 AND l.line_id IS NULL
+            "#,
+        )
+        .bind(managed_account_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_db_err)?;
+
+        // Per-invoice so an overpayment on one cannot mask arrears on another.
+        let rows: Vec<(rust_decimal::Decimal, Option<rust_decimal::Decimal>, String)> =
+            sqlx::query_as(
+                r#"
+                SELECT i.total_fee_usd,
+                       (SELECT SUM(p.amount_usd) FROM fund_fee_payments p
+                         WHERE p.invoice_id = i.invoice_id),
+                       i.status
+                FROM fund_fee_invoices i
+                WHERE i.managed_account_id = $1 AND i.status <> 'void'
+                "#,
+            )
+            .bind(managed_account_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_db_err)?;
+
+        let mut position = FeePosition {
+            accrued_usd: accrued.unwrap_or(z),
+            uninvoiced_usd: uninvoiced.unwrap_or(z),
+            ..Default::default()
+        };
+        for (total, paid, status) in rows {
+            let state = crate::funds::settlement::settlement_state(
+                total,
+                &[paid.unwrap_or(z)],
+            );
+            position.invoiced_usd += state.invoiced_usd;
+            position.paid_usd += state.paid_usd;
+            position.outstanding_usd += state.outstanding_usd;
+            if status == "issued" {
+                position.open_invoices += 1;
+            }
+        }
+        Ok(position)
+    }
+
+    async fn get_invoice_in_fund(
+        &self,
+        fund_id: Uuid,
+        invoice_id: Uuid,
+    ) -> Result<FeeInvoice, FundError> {
+        sqlx::query_as::<_, FeeInvoice>(
+            "SELECT * FROM fund_fee_invoices WHERE invoice_id = $1 AND fund_id = $2",
+        )
+        .bind(invoice_id)
+        .bind(fund_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_db_err)?
+        .ok_or(FundError::InvoiceNotFound)
     }
 
     /// Aggregate fund performance for the manager dashboard: total AUM (latest
@@ -718,7 +1329,8 @@ impl FundService {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| FundError::Invalid(e.to_string()))?;
-            summaries.push(summarize_account(&account, &entries));
+            let fees = self.fee_position(account.managed_account_id).await?;
+            summaries.push(summarize_account(&account, &entries, fees));
         }
         Ok(summaries)
     }
@@ -742,7 +1354,8 @@ impl FundService {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| FundError::Invalid(e.to_string()))?;
-        let summary = summarize_account(&account, &entries);
+        let fees = self.fee_position(managed_account_id).await?;
+        let summary = summarize_account(&account, &entries, fees);
         Ok(AccountStatement {
             fund,
             account,

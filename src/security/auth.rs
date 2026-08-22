@@ -319,6 +319,21 @@ pub struct TierLimits {
     /// an action missing from `get_limit`. Any new metered action must be added
     /// in both places or its endpoint is dead on arrival.
     pub chart_reader: u32,
+
+    /// Market-analytics reads per day (`/api/market/*`).
+    ///
+    /// One meter for the whole surface, because the whole surface shares one
+    /// cost driver: fan-out to public venue endpoints, which are IP
+    /// rate-limited per deployment rather than per user. A heatmap over 200
+    /// symbols is the expensive call and a funding lookup is nearly free, but
+    /// metering them separately would let a user spend the cheap allowance on
+    /// the expensive call.
+    ///
+    /// Same trap as `chart_reader`: a limit of 0 means *denied*, not
+    /// unlimited, and an action missing from `get_limit` yields 0 too. Both
+    /// places, or the whole surface returns "rate limit exceeded" to every
+    /// tier from the first request.
+    pub market_analytics: u32,
 }
 
 impl TierLimits {
@@ -355,6 +370,7 @@ impl TierLimits {
                 max_exchanges: 1,
                 arbitrage_strategies: 1,
                 chart_reader: 20,
+                market_analytics: 40,
             },
             UserTier::Basic => TierLimits {
                 create_bot: 6,
@@ -382,6 +398,7 @@ impl TierLimits {
                 max_exchanges: 2,
                 arbitrage_strategies: 2,
                 chart_reader: 60,
+                market_analytics: 200,
             },
             UserTier::Pro => TierLimits {
                 create_bot: 15,
@@ -413,6 +430,7 @@ impl TierLimits {
                 // takes effect the moment it unlocks.)
                 arbitrage_strategies: 5,
                 chart_reader: 250,
+                market_analytics: 1000,
             },
             UserTier::Advanced => TierLimits {
                 create_bot: 40,
@@ -440,6 +458,7 @@ impl TierLimits {
                 max_exchanges: 5,
                 arbitrage_strategies: 15,
                 chart_reader: 1000,
+                market_analytics: 5000,
             },
             UserTier::VIP => TierLimits {
                 create_bot: 75,
@@ -467,6 +486,7 @@ impl TierLimits {
                 max_exchanges: 8,
                 arbitrage_strategies: 40,
                 chart_reader: 4000,
+                market_analytics: 20000,
             },
             UserTier::Fund => TierLimits {
                 // Pricing page advertises "Unlimited Bots" for Fund. Honor it so
@@ -496,6 +516,7 @@ impl TierLimits {
                 max_exchanges: 15,
                 arbitrage_strategies: 100,
                 chart_reader: 20000,
+                market_analytics: 100000,
             },
             UserTier::Enterprise => TierLimits {
                 create_bot: 999999,    // Unlimited for white label
@@ -523,6 +544,7 @@ impl TierLimits {
                 max_exchanges: 999999,  // org-level override is the real cap
                 arbitrage_strategies: 999999,
                 chart_reader: 999999,
+                market_analytics: 999999,
             },
         }
     }
@@ -553,6 +575,7 @@ impl TierLimits {
             "max_exchanges" => self.max_exchanges,
             "arbitrage_strategies" => self.arbitrage_strategies,
             "chart_reader" => self.chart_reader,
+            "market_analytics" => self.market_analytics,
             _ => 0, // Unknown actions have no limit
         }
     }
@@ -591,6 +614,11 @@ impl TierLimits {
         if let Some(v) = parse_limit(get_value("ml_predict")) { self.ml_predict = v; }
         if let Some(v) = parse_limit(get_value("max_exchanges")) { self.max_exchanges = v; }
         if let Some(v) = parse_limit(get_value("arbitrage_strategies")) { self.arbitrage_strategies = v; }
+        // Enterprise contracts negotiate these two the same way as the rest.
+        // `chart_reader` was missing here, which meant an Enterprise tenant
+        // whose contract raised every other limit silently kept the default.
+        if let Some(v) = parse_limit(get_value("chart_reader")) { self.chart_reader = v; }
+        if let Some(v) = parse_limit(get_value("market_analytics")) { self.market_analytics = v; }
     }
 }
 

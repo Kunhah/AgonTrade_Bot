@@ -1837,6 +1837,150 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Fund fee settlement: accrue → invoice → settle (migration 20260818000018).
+    //
+    // The platform is a SYSTEM OF RECORD here, not a payment rail. Client
+    // credentials are withdrawal-disabled by hard gate, and the platform
+    // deliberately never custodies or remits client money — a payment row
+    // records that a settlement happened out-of-band, it never causes one.
+
+    // Makes accrual idempotent. Non-fatal: a legacy ledger may already hold
+    // duplicate client-periods, and that must not take the whole backend down
+    // at boot. It IS a billing correctness problem though — each duplicate has
+    // double-counted a performance fee — so it is logged loudly for an operator
+    // to reconcile, and invoicing stays available for every other account.
+    if let Err(e) = sqlx::query(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_acct_account_period \
+         ON fund_accounting(managed_account_id, period_start, period_end)",
+    )
+    .execute(pool)
+    .await
+    {
+        warn!(
+            error = %e,
+            "Could not create uq_acct_account_period — fund_accounting likely holds \
+             duplicate (managed_account_id, period_start, period_end) rows. Fee accrual \
+             is NOT idempotent until these are reconciled; duplicates double-charge \
+             performance fees."
+        );
+    }
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fund_fee_invoices (
+            invoice_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            fund_id UUID NOT NULL REFERENCES funds(fund_id) ON DELETE CASCADE,
+            managed_account_id UUID NOT NULL REFERENCES managed_accounts(managed_account_id) ON DELETE CASCADE,
+            period_start TIMESTAMPTZ NOT NULL,
+            period_end TIMESTAMPTZ NOT NULL,
+            mgmt_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            perf_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            total_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            platform_fee_bps INTEGER NOT NULL DEFAULT 0,
+            platform_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'issued',
+            notes TEXT,
+            issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            voided_at TIMESTAMPTZ,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT invoice_period_ordered CHECK (period_end >= period_start),
+            CONSTRAINT invoice_status_valid CHECK (status IN ('issued', 'settled', 'void')),
+            CONSTRAINT invoice_amounts_nonneg CHECK (
+                mgmt_fee_usd >= 0 AND perf_fee_usd >= 0 AND total_fee_usd >= 0
+                AND platform_fee_usd >= 0 AND platform_fee_bps >= 0
+            ),
+            CONSTRAINT invoice_void_has_timestamp CHECK (
+                (status = 'void') = (voided_at IS NOT NULL)
+            )
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_invoice_fund \
+         ON fund_fee_invoices(fund_id, issued_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_invoice_account \
+         ON fund_fee_invoices(managed_account_id, issued_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_invoice_open \
+         ON fund_fee_invoices(managed_account_id) WHERE status = 'issued'",
+    )
+    .execute(pool)
+    .await?;
+
+    // UNIQUE(entry_id) is the double-billing guard: an accrual can appear on at
+    // most one invoice, which is what makes "uninvoiced accruals" well-defined.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fund_fee_invoice_lines (
+            line_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            invoice_id UUID NOT NULL REFERENCES fund_fee_invoices(invoice_id) ON DELETE CASCADE,
+            entry_id UUID NOT NULL UNIQUE REFERENCES fund_accounting(entry_id) ON DELETE RESTRICT,
+            period_start TIMESTAMPTZ NOT NULL,
+            period_end TIMESTAMPTZ NOT NULL,
+            mgmt_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            perf_fee_usd NUMERIC(20,2) NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT line_amounts_nonneg CHECK (mgmt_fee_usd >= 0 AND perf_fee_usd >= 0)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_line_invoice ON fund_fee_invoice_lines(invoice_id)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS fund_fee_payments (
+            payment_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            invoice_id UUID NOT NULL REFERENCES fund_fee_invoices(invoice_id) ON DELETE CASCADE,
+            fund_id UUID NOT NULL REFERENCES funds(fund_id) ON DELETE CASCADE,
+            managed_account_id UUID NOT NULL REFERENCES managed_accounts(managed_account_id) ON DELETE CASCADE,
+            amount_usd NUMERIC(20,2) NOT NULL,
+            method TEXT NOT NULL,
+            external_ref TEXT,
+            notes TEXT,
+            recorded_by UUID,
+            settled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            CONSTRAINT payment_method_valid CHECK (
+                method IN ('bank_transfer', 'crypto_transfer', 'exchange_transfer', 'offset', 'adjustment')
+            ),
+            CONSTRAINT payment_amount_signed CHECK (
+                (method = 'adjustment') OR (amount_usd > 0)
+            ),
+            CONSTRAINT payment_amount_nonzero CHECK (amount_usd <> 0)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_payment_invoice \
+         ON fund_fee_payments(invoice_id, settled_at)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_fee_payment_account \
+         ON fund_fee_payments(managed_account_id, settled_at DESC)",
+    )
+    .execute(pool)
+    .await?;
+
     // SAML IdP configs (migration 20260515000012).
     sqlx::query(
         r#"

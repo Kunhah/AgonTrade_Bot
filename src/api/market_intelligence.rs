@@ -6,7 +6,6 @@
 
 use std::{
     env, fs,
-    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,10 +23,6 @@ const DEFAULT_SYMBOLS: &[&str] = &["BTCUSDT", "ETHUSDT", "SOLUSDT"];
 const DEFAULT_WINDOW_MINUTES: u64 = 60;
 const MAX_WINDOW_MINUTES: u64 = 24 * 60;
 const MAX_SYMBOLS: usize = 20;
-/// Never load an unbounded append-only liquidation history in a request. This
-/// holds many hours of force-order rows in practice; a response marks the
-/// window partial if a requested window reaches beyond this tail.
-const MAX_LIQUIDATION_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct OverviewQuery {
@@ -281,74 +276,46 @@ fn read_open_interest(path: &Path) -> Option<OpenInterestSnapshot> {
     })
 }
 
+/// Aggregate recorded force-orders over a window.
+///
+/// The row parsing and — critically — the side mapping live in
+/// `market::collector`, which is the single definition of what a `SELL`
+/// force-order means. A second copy of that mapping here is exactly the kind
+/// of thing that drifts: inverting it produces charts that look right and mean
+/// the opposite, and nothing in a review would catch it.
 fn read_liquidations(path: &Path, window_start_ms: i64) -> LiquidationSnapshot {
-    let mut snapshot = LiquidationSnapshot {
-        window_start_ms,
-        ..Default::default()
-    };
-    let Some((contents, starts_mid_file)) = read_file_tail(path, MAX_LIQUIDATION_TAIL_BYTES) else {
+    use crate::market::collector::{LiquidatedSide, MAX_TAIL_BYTES, parse_liquidations, read_tail};
+
+    let mut snapshot = LiquidationSnapshot { window_start_ms, ..Default::default() };
+    let Some((contents, starts_mid_file)) = read_tail(path, MAX_TAIL_BYTES) else {
         return snapshot;
     };
-    let mut lines = contents.lines();
-    if !starts_mid_file {
-        // The complete file begins with the CSV header; a tail has already
-        // discarded its partial first row and begins directly with data.
-        let _ = lines.next();
-    }
-    let mut first_timestamp = None;
-    for line in lines {
-        let mut fields = line.split(',');
-        let Some(time_ms) = fields.next().and_then(|value| value.parse::<i64>().ok()) else {
-            continue;
-        };
-        first_timestamp.get_or_insert(time_ms);
-        let Some(side) = fields.next() else {
-            continue;
-        };
-        let _price = fields.next();
-        let _quantity = fields.next();
-        let Some(notional) = fields
-            .next()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| value.is_finite() && *value >= 0.0)
-        else {
-            continue;
-        };
+    // Parsed from the beginning of the retained tail rather than from the
+    // window, because `observed_at_ms` must reflect the newest row on disk even
+    // when it is older than the window the caller asked about — that is how a
+    // stale collector is distinguished from a quiet market.
+    let events = parse_liquidations(&contents, starts_mid_file, 0);
+    let first_timestamp = events.first().map(|event| event.time_ms);
+    for event in &events {
         snapshot.observed_at_ms = Some(
             snapshot
                 .observed_at_ms
-                .map_or(time_ms, |previous| previous.max(time_ms)),
+                .map_or(event.time_ms, |previous| previous.max(event.time_ms)),
         );
-        if time_ms < window_start_ms {
+        if event.time_ms < window_start_ms {
             continue;
         }
-        match side {
-            "SELL" => snapshot.long_usd += notional,
-            "BUY" => snapshot.short_usd += notional,
-            _ => continue,
+        match event.liquidated_side() {
+            LiquidatedSide::Long => snapshot.long_usd += event.notional,
+            LiquidatedSide::Short => snapshot.short_usd += event.notional,
         }
         snapshot.events += 1;
     }
-    snapshot.window_partial = starts_mid_file && first_timestamp.is_some_and(|time| time > window_start_ms);
+    snapshot.window_partial =
+        starts_mid_file && first_timestamp.is_some_and(|time| time > window_start_ms);
     snapshot
 }
 
-/// Read only the newest complete lines of an append-only CSV. The boolean
-/// indicates that old rows were intentionally omitted from the returned tail.
-fn read_file_tail(path: &Path, max_bytes: u64) -> Option<(String, bool)> {
-    let mut file = fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let offset = len.saturating_sub(max_bytes);
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    let mut bytes = Vec::with_capacity((len - offset) as usize);
-    file.read_to_end(&mut bytes).ok()?;
-    let mut contents = String::from_utf8_lossy(&bytes).into_owned();
-    if offset > 0 {
-        // The seek can land in the middle of a CSV row; discard that fragment.
-        contents = contents.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
-    }
-    Some((contents, offset > 0))
-}
 
 fn age_seconds(now_ms: i64, observed_at_ms: i64) -> i64 {
     now_ms.saturating_sub(observed_at_ms) / 1000
