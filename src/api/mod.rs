@@ -1478,7 +1478,14 @@ pub fn create_router(
         .route("/api/sniper/{id}", put(sniper::update_sniper_config))
         .route("/api/sniper/{id}", delete(sniper::delete_sniper_config))
         // Productized API sales controls (wallet + API keys)
-        .route("/api/products/keys", post(product_api::create_api_key))
+        .route(
+            "/api/products/keys",
+            post(product_api::create_api_key).get(product_api::list_api_keys),
+        )
+        .route(
+            "/api/products/keys/{key_id}",
+            delete(product_api::revoke_api_key),
+        )
         .route("/api/products/credits", get(product_api::get_credit_wallet))
         .route(
             "/api/products/credits/purchase",
