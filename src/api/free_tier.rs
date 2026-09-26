@@ -6,16 +6,16 @@ use axum::{
 use chrono::Utc;
 use redis::AsyncCommands;
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use scylla::statement::Consistency;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{AppState, lead_scoring};
+use super::{lead_scoring, AppState};
 use crate::api::auth::persist_refresh_token;
 use crate::database::cassandra_helpers::to_cassandra_decimal;
-use crate::security::auth::{TierLimits, UserInfo, UserTier, generate_jwt_token};
+use crate::security::auth::{generate_jwt_token, TierLimits, UserInfo, UserTier};
 use crate::security::crypto::hash_password_secure;
 use crate::utils::validation::{validate_email, validate_password, validate_username};
 
@@ -292,7 +292,7 @@ pub async fn get_tier_capabilities_matrix() -> Json<Value> {
 /// they'd get by upgrading converts; a hidden feature just looks absent.
 pub async fn get_my_features(Extension(user): Extension<UserInfo>) -> Json<Value> {
     use crate::security::feature_gate::{
-        Feature, allows, arbitrage_strategy_cap, options_position_cap,
+        allows, arbitrage_strategy_cap, options_position_cap, Feature,
     };
 
     let tier = user.tier;
@@ -617,7 +617,11 @@ pub async fn register_free_tier(
 async fn cleanup_failed_registration(state: &AppState, user_id: Uuid) {
     let _ = state
         .cassandra
-        .execute_void("DELETE FROM trading_bots WHERE user_id = ?", (user_id,), Consistency::One)
+        .execute_void(
+            "DELETE FROM trading_bots WHERE user_id = ?",
+            (user_id,),
+            Consistency::One,
+        )
         .await;
     if let Err(err) = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(user_id)
@@ -966,13 +970,10 @@ pub async fn get_free_tier_usage(
 
     // Connected exchanges: a concurrent cap, not a daily counter — `in_use` is the number
     // of distinct brokers with an active credential right now.
-    let exchange_status = crate::security::exchange_cap::status_for_user(
-        &state.pg_pool,
-        user_id,
-        tier.clone(),
-    )
-    .await
-    .ok();
+    let exchange_status =
+        crate::security::exchange_cap::status_for_user(&state.pg_pool, user_id, tier.clone())
+            .await
+            .ok();
 
     // Uploaded research datasets: also concurrent (count of rows the user holds).
     let (max_datasets, _) = crate::api::research_data::dataset_caps_for_tier(&tier);
@@ -1031,12 +1032,10 @@ pub async fn get_free_tier_usage(
     //   * "monthly"  — the traded-volume window, reset time is `volume_resets_at`
     //   * "concurrent" — a standing cap (bots, exchanges, datasets). Never resets; it frees
     //     up when the user deletes something. Clients must not print a reset date for these.
-    let daily = |used: i32, limit: u32| {
-        json!({ "used": used, "limit": limit as i32, "window": "daily" })
-    };
-    let concurrent = |used: i32, limit: i64| {
-        json!({ "used": used, "limit": limit, "window": "concurrent" })
-    };
+    let daily =
+        |used: i32, limit: u32| json!({ "used": used, "limit": limit as i32, "window": "daily" });
+    let concurrent =
+        |used: i32, limit: i64| json!({ "used": used, "limit": limit, "window": "concurrent" });
 
     let mut usage = json!({
         "active_bots": concurrent(active_bot_count, limits.active_bots as i64),

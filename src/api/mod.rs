@@ -1,67 +1,66 @@
-pub mod solana_state;
-pub mod solana_treasury;
-pub mod solana_user_actions;
 pub mod alpha;
+pub mod api_keys;
 pub mod audit;
 pub mod auth;
 pub mod backtest;
 pub mod billing_tiers;
+pub mod branding;
 pub mod broker_endpoints;
 pub mod business;
+pub mod chart_reader;
 pub mod copy_trading;
 pub mod copytrade_live;
 pub mod credentials;
 pub mod dca;
+pub mod desks;
 pub mod evm_swaps;
 pub mod free_tier;
+pub mod funds;
+pub mod governance;
 pub mod inbound_webhooks;
 pub mod lead_scoring;
 pub mod limit_orders;
 pub mod market_intelligence;
 pub mod monte_carlo;
-pub mod research_data;
-pub mod research_report;
-pub mod walk_forward;
 pub mod options;
-pub mod orgs;
 pub mod org_research;
-pub mod governance;
-pub mod report_export;
-pub mod scim;
+pub mod orgs;
 pub mod performance;
 pub mod portfolio;
 pub mod product_api;
+pub mod public_trading;
 pub mod qr_codes;
 pub mod rebalance;
-pub mod public_trading;
+pub mod report_export;
 pub mod reports;
+pub mod research_data;
+pub mod research_report;
 pub mod risk;
+pub mod saml;
 pub mod scanner;
+pub mod scim;
+pub mod sla;
 pub mod sniper;
+pub mod solana_state;
 pub mod solana_swaps;
+pub mod solana_treasury;
+pub mod solana_user_actions;
 pub mod strategies;
 pub mod strategy_library;
 pub mod strategy_verification;
-pub mod triggers;
-pub mod trials;
 pub mod trading;
 pub mod trading_bots;
-pub mod api_keys;
-pub mod branding;
-pub mod chart_reader;
-pub mod desks;
-pub mod funds;
-pub mod saml;
-pub mod sla;
+pub mod trials;
+pub mod triggers;
 pub mod users;
+pub mod walk_forward;
 pub mod webhooks;
 
 use crate::database::BotCacheValkey;
 use crate::security::auth::{
-    AuthService, Claims, InternalAdminAccess, create_rate_limit_middleware, jwt_auth_middleware,
+    create_rate_limit_middleware, jwt_auth_middleware, AuthService, Claims, InternalAdminAccess,
 };
 use axum::{
-    Router,
     extract::{Extension, Request},
     http::StatusCode,
     middleware,
@@ -70,8 +69,9 @@ use axum::{
     response::Json,
     response::Response,
     routing::{delete, get, post, put},
+    Router,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -170,7 +170,32 @@ pub fn create_router(
         // It belongs on THIS router, not the protected one — that group
         // applies `jwt_auth_middleware` to everything in it, which is the same
         // trap that once put `/api/auth/login` behind a token.
-        .route("/api/chart-reader/education", get(chart_reader::get_education))
+        .route(
+            "/api/chart-reader/education",
+            get(chart_reader::get_education),
+        )
+        // The frontend notification scheduler generates one shared brief and
+        // fans it out to opted-in Telegram/Discord users. This internal route
+        // uses the deployment shared secret and deliberately bypasses a user's
+        // personal market-analytics quota.
+        .route(
+            "/api/internal/market/reports/daily",
+            get(alpha::internal_daily_brief),
+        )
+        .route(
+            "/api/internal/market/reports/weekly",
+            get(alpha::internal_weekly_brief),
+        )
+        // The reader itself, for the site's free online tools, where the
+        // visitor has no account and so no tier meter. Gated by
+        // INTERNAL_SYNC_SECRET inside the handler: the only caller is the
+        // Frontend backend, which counts the anonymous quota (IP + signed
+        // cookie) before it proxies here.
+        .route(
+            "/api/public/chart-reader/analyze",
+            post(chart_reader::analyze_chart_photo_public)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         // Business access request intake
         .route(
             "/api/business/request",
@@ -201,21 +226,12 @@ pub fn create_router(
         //
         // Both are intentionally on the *public* router — the user
         // isn't authenticated yet when they start the flow.
-        .route(
-            "/api/orgs/{org_id}/sso/saml/login",
-            get(saml::saml_login),
-        )
-        .route(
-            "/api/orgs/{org_id}/sso/saml/acs",
-            post(saml::saml_acs),
-        )
+        .route("/api/orgs/{org_id}/sso/saml/login", get(saml::saml_login))
+        .route("/api/orgs/{org_id}/sso/saml/acs", post(saml::saml_acs))
         // SAML Single Logout Service — the IdP POSTs the LogoutResponse
         // here. Unauthenticated (the access cookie is the thing we are
         // about to invalidate).
-        .route(
-            "/api/orgs/{org_id}/sso/saml/sls",
-            post(saml::saml_sls),
-        )
+        .route("/api/orgs/{org_id}/sso/saml/sls", post(saml::saml_sls))
         // Public market data (no auth required)
         .route(
             "/api/public/tokens",
@@ -250,17 +266,44 @@ pub fn create_router(
         // Public Solana swap endpoints (on-chain performance fee via Swap.rs program)
         .route("/api/solana/quote", post(solana_swaps::get_swap_quote))
         .route("/api/solana/swap", post(solana_swaps::execute_swap))
-        .route("/api/v1/solana/treasury", get(solana_treasury::get_solana_treasury))
+        .route(
+            "/api/v1/solana/treasury",
+            get(solana_treasury::get_solana_treasury),
+        )
         .route("/api/solana/config", get(solana_state::get_protocol_config))
         .route("/api/solana/presets", get(solana_state::get_presets))
-        .route("/api/solana/vault/{owner}", get(solana_state::get_user_vault))
-        .route("/api/solana/risk_config/{owner}", get(solana_state::get_risk_config))
-        .route("/api/solana/build/init_vault", post(solana_user_actions::build_init_vault_tx))
-        .route("/api/solana/build/deposit", post(solana_user_actions::build_deposit_tx))
-        .route("/api/solana/build/withdraw", post(solana_user_actions::build_withdraw_tx))
-        .route("/api/solana/build/update_risk_config", post(solana_user_actions::build_update_risk_config_tx))
-        .route("/api/solana/build/relay_swap", post(solana_user_actions::build_relay_swap_tx))
-        .route("/api/solana/submit_signed_tx", post(solana_user_actions::submit_signed_tx))
+        .route(
+            "/api/solana/vault/{owner}",
+            get(solana_state::get_user_vault),
+        )
+        .route(
+            "/api/solana/risk_config/{owner}",
+            get(solana_state::get_risk_config),
+        )
+        .route(
+            "/api/solana/build/init_vault",
+            post(solana_user_actions::build_init_vault_tx),
+        )
+        .route(
+            "/api/solana/build/deposit",
+            post(solana_user_actions::build_deposit_tx),
+        )
+        .route(
+            "/api/solana/build/withdraw",
+            post(solana_user_actions::build_withdraw_tx),
+        )
+        .route(
+            "/api/solana/build/update_risk_config",
+            post(solana_user_actions::build_update_risk_config_tx),
+        )
+        .route(
+            "/api/solana/build/relay_swap",
+            post(solana_user_actions::build_relay_swap_tx),
+        )
+        .route(
+            "/api/solana/submit_signed_tx",
+            post(solana_user_actions::submit_signed_tx),
+        )
         .route(
             "/api/solana/status/{signature}",
             get(solana_swaps::get_transaction_status),
@@ -269,7 +312,10 @@ pub fn create_router(
         .route("/api/evm/chains", get(evm_swaps::get_supported_chains))
         .route("/api/evm/quote", post(evm_swaps::get_swap_quote))
         .route("/api/evm/build-tx", post(evm_swaps::build_transaction))
-        .route("/api/evm/build-approve-tx", post(evm_swaps::build_approve_transaction))
+        .route(
+            "/api/evm/build-approve-tx",
+            post(evm_swaps::build_approve_transaction),
+        )
         .route("/api/evm/swap", post(evm_swaps::execute_swap))
         .route(
             "/api/evm/allowance/{chain}/{token}/{owner}",
@@ -435,20 +481,32 @@ pub fn create_router(
         .route("/api/bots/{id}/start", post(trading_bots::start_bot))
         .route("/api/bots/{id}/stop", post(trading_bots::stop_bot))
         .route("/api/bots/{id}/grid", get(trading_bots::get_grid_state))
-        .route("/api/bots/{id}/grid/reset", post(trading_bots::reset_grid_state))
-        .route("/api/bots/{id}/market-making", get(trading_bots::get_mm_state))
-        .route("/api/bots/{id}/market-making/reset", post(trading_bots::reset_mm_state))
-        .route("/api/bots/{id}/donchian", get(trading_bots::get_donchian_state))
-        .route("/api/bots/{id}/donchian/reset", post(trading_bots::reset_donchian_state))
+        .route(
+            "/api/bots/{id}/grid/reset",
+            post(trading_bots::reset_grid_state),
+        )
+        .route(
+            "/api/bots/{id}/market-making",
+            get(trading_bots::get_mm_state),
+        )
+        .route(
+            "/api/bots/{id}/market-making/reset",
+            post(trading_bots::reset_mm_state),
+        )
+        .route(
+            "/api/bots/{id}/donchian",
+            get(trading_bots::get_donchian_state),
+        )
+        .route(
+            "/api/bots/{id}/donchian/reset",
+            post(trading_bots::reset_donchian_state),
+        )
         .route(
             "/api/bots/{id}/performance",
             get(trading_bots::get_bot_performance),
         )
         // Rich per-bot analytics (PnL, returns, Sharpe, drawdown, monthly/annual)
-        .route(
-            "/api/bots/{id}/metrics",
-            get(performance::get_bot_metrics),
-        )
+        .route("/api/bots/{id}/metrics", get(performance::get_bot_metrics))
         // Account-wide performance aggregated across all of the caller's bots
         .route(
             "/api/account/performance",
@@ -632,10 +690,7 @@ pub fn create_router(
         // SLO endpoint. The matching SLS endpoint (where the IdP POSTs
         // the LogoutResponse) is unauthenticated and lives on the
         // public router.
-        .route(
-            "/api/orgs/{org_id}/sso/saml/logout",
-            get(saml::saml_logout),
-        )
+        .route("/api/orgs/{org_id}/sso/saml/logout", get(saml::saml_logout))
         // Trading desks (per-org sub-account buckets with their own
         // risk policies and bot attribution)
         .route(
@@ -674,12 +729,12 @@ pub fn create_router(
             "/api/funds/{fund_id}/deployments",
             post(funds::create_deployment).get(funds::list_deployments),
         )
-        .route("/api/funds/{fund_id}/performance", get(funds::fund_performance))
-        // Investor accounting: per-investor attribution + exportable statements.
         .route(
-            "/api/funds/{fund_id}/investors",
-            get(funds::fund_investors),
+            "/api/funds/{fund_id}/performance",
+            get(funds::fund_performance),
         )
+        // Investor accounting: per-investor attribution + exportable statements.
+        .route("/api/funds/{fund_id}/investors", get(funds::fund_investors))
         .route(
             "/api/funds/{fund_id}/accounts/{managed_account_id}/statement",
             get(funds::account_statement),
@@ -690,10 +745,7 @@ pub fn create_router(
         )
         // Fee settlement: accrue → invoice → settle. The platform is the system
         // of record here, never the payment rail — see api/funds.rs.
-        .route(
-            "/api/funds/payment-methods",
-            get(funds::payment_methods),
-        )
+        .route("/api/funds/payment-methods", get(funds::payment_methods))
         .route(
             "/api/funds/{fund_id}/accounts/{managed_account_id}/ledger",
             get(funds::account_ledger),
@@ -702,10 +754,7 @@ pub fn create_router(
             "/api/funds/{fund_id}/accounts/{managed_account_id}/invoices",
             post(funds::issue_invoice),
         )
-        .route(
-            "/api/funds/{fund_id}/invoices",
-            get(funds::list_invoices),
-        )
+        .route("/api/funds/{fund_id}/invoices", get(funds::list_invoices))
         .route(
             "/api/funds/{fund_id}/invoices/{invoice_id}",
             get(funds::invoice_detail),
@@ -1017,52 +1066,175 @@ pub fn create_router(
         // viewer.
         // ------------------------------------------------------------------
         .route("/api/market/capabilities", get(alpha::capabilities))
-        .route("/api/market/heatmap/rsi", get(alpha::rsi_heatmap).route_layer(market_meter.clone()))
-        .route("/api/market/heatmap/ema", get(alpha::ema_heatmap).route_layer(market_meter.clone()))
-        .route("/api/market/heatmap/funding", get(alpha::funding_heatmap).route_layer(market_meter.clone()))
-        .route("/api/market/heatmap/funding-zscore", get(alpha::funding_zscore_heatmap).route_layer(market_meter.clone()))
-        .route("/api/market/heatmap/long-short", get(alpha::long_short_heatmap).route_layer(market_meter.clone()))
-        .route("/api/market/whale-retail", get(alpha::whale_retail_delta).route_layer(market_meter.clone()))
-        .route("/api/market/correlation", get(alpha::correlation_matrix).route_layer(market_meter.clone()))
-        .route("/api/market/altcoin-index", get(alpha::altcoin_index).route_layer(market_meter.clone()))
-        .route("/api/market/sessions", get(alpha::session_analysis).route_layer(market_meter.clone()))
-        .route("/api/market/distribution", get(alpha::return_distribution).route_layer(market_meter.clone()))
-        .route("/api/market/open-interest", get(alpha::open_interest).route_layer(market_meter.clone()))
-        .route("/api/market/funding", get(alpha::funding).route_layer(market_meter.clone()))
-        .route("/api/market/funding/prediction", get(alpha::funding_prediction).route_layer(market_meter.clone()))
-        .route("/api/market/funding/venues", get(alpha::funding_venues).route_layer(market_meter.clone()))
-        .route("/api/market/taker-flow", get(alpha::taker_flow).route_layer(market_meter.clone()))
-        .route("/api/market/cvd", get(alpha::cvd).route_layer(market_meter.clone()))
-        .route("/api/market/volume-profile", get(alpha::volume_profile).route_layer(market_meter.clone()))
-        .route("/api/market/footprint", get(alpha::footprint).route_layer(market_meter.clone()))
-        .route("/api/market/depth", get(alpha::depth).route_layer(market_meter.clone()))
-        .route("/api/market/orderflow-screener", get(alpha::orderflow_screener).route_layer(market_meter.clone()))
-        .route("/api/market/liquidations/levels", get(alpha::liquidation_levels).route_layer(market_meter.clone()))
-        .route("/api/market/liquidations/cascade", get(alpha::liquidation_cascade).route_layer(market_meter.clone()))
-        .route("/api/market/liquidations/observed", get(alpha::liquidations_observed).route_layer(market_meter.clone()))
-        .route("/api/market/liquidations/leaderboard", get(alpha::liquidation_leaderboard).route_layer(market_meter.clone()))
-        .route("/api/market/whales/radar", get(alpha::whale_radar).route_layer(market_meter.clone()))
-        .route("/api/market/whales/xray", get(alpha::position_xray).route_layer(market_meter.clone()))
-        .route("/api/market/onchain", get(alpha::onchain).route_layer(market_meter.clone()))
-        .route("/api/market/sentiment", get(alpha::sentiment).route_layer(market_meter.clone()))
-        .route("/api/market/news", get(alpha::market_news).route_layer(market_meter.clone()))
+        .route(
+            "/api/market/heatmap/rsi",
+            get(alpha::rsi_heatmap).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/heatmap/ema",
+            get(alpha::ema_heatmap).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/heatmap/funding",
+            get(alpha::funding_heatmap).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/heatmap/funding-zscore",
+            get(alpha::funding_zscore_heatmap).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/heatmap/long-short",
+            get(alpha::long_short_heatmap).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/whale-retail",
+            get(alpha::whale_retail_delta).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/correlation",
+            get(alpha::correlation_matrix).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/altcoin-index",
+            get(alpha::altcoin_index).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/sessions",
+            get(alpha::session_analysis).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/distribution",
+            get(alpha::return_distribution).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/open-interest",
+            get(alpha::open_interest).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/funding",
+            get(alpha::funding).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/funding/prediction",
+            get(alpha::funding_prediction).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/funding/venues",
+            get(alpha::funding_venues).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/taker-flow",
+            get(alpha::taker_flow).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/cvd",
+            get(alpha::cvd).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/volume-profile",
+            get(alpha::volume_profile).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/footprint",
+            get(alpha::footprint).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/depth",
+            get(alpha::depth).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/orderflow-screener",
+            get(alpha::orderflow_screener).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/liquidations/levels",
+            get(alpha::liquidation_levels).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/liquidations/cascade",
+            get(alpha::liquidation_cascade).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/liquidations/observed",
+            get(alpha::liquidations_observed).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/liquidations/leaderboard",
+            get(alpha::liquidation_leaderboard).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/whales/radar",
+            get(alpha::whale_radar).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/whales/xray",
+            get(alpha::position_xray).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/onchain",
+            get(alpha::onchain).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/sentiment",
+            get(alpha::sentiment).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/news",
+            get(alpha::market_news).route_layer(market_meter.clone()),
+        )
         // POST because the body is arbitrary text the caller chose. It exists so
         // the tone classifier can be checked against text a reader picks rather
         // than only against the feed.
-        .route("/api/market/news/tone", post(alpha::score_headlines).route_layer(market_meter.clone()))
-        .route("/api/market/listings", get(alpha::new_listings).route_layer(market_meter.clone()))
-        .route("/api/market/trending", get(alpha::trending).route_layer(market_meter.clone()))
-        .route("/api/market/oi-momentum", get(alpha::oi_momentum).route_layer(market_meter.clone()))
-        .route("/api/market/tools/stop-target", get(alpha::stop_target_finder).route_layer(market_meter.clone()))
+        .route(
+            "/api/market/news/tone",
+            post(alpha::score_headlines).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/listings",
+            get(alpha::new_listings).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/trending",
+            get(alpha::trending).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/oi-momentum",
+            get(alpha::oi_momentum).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/tools/stop-target",
+            get(alpha::stop_target_finder).route_layer(market_meter.clone()),
+        )
         // POST, because the body carries account equity, which has no business
         // in a URL, a proxy log or a browser history.
-        .route("/api/market/tools/position-size", post(alpha::position_sizing).route_layer(market_meter.clone()))
-        .route("/api/market/tools/stop-hunt", get(alpha::stop_hunt).route_layer(market_meter.clone()))
-        .route("/api/market/tools/exchange-race", get(alpha::exchange_race).route_layer(market_meter.clone()))
-        .route("/api/market/tools/lead-lag", get(alpha::lead_lag).route_layer(market_meter.clone()))
-        .route("/api/market/signals", get(alpha::quant_signals).route_layer(market_meter.clone()))
-        .route("/api/market/reports/daily", get(alpha::daily_brief).route_layer(market_meter.clone()))
-        .route("/api/market/reports/weekly", get(alpha::weekly_brief).route_layer(market_meter.clone()))
+        .route(
+            "/api/market/tools/position-size",
+            post(alpha::position_sizing).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/tools/stop-hunt",
+            get(alpha::stop_hunt).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/tools/exchange-race",
+            get(alpha::exchange_race).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/tools/lead-lag",
+            get(alpha::lead_lag).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/signals",
+            get(alpha::quant_signals).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/reports/daily",
+            get(alpha::daily_brief).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/reports/weekly",
+            get(alpha::weekly_brief).route_layer(market_meter.clone()),
+        )
         .route("/api/market/alerts", get(alpha::alert_catalogue))
         // Recorded OI/liquidation context for the market-intelligence workspace.
         // This reads only the collector's local files and reports coverage and
@@ -1132,8 +1304,7 @@ pub fn create_router(
         // tokens that authenticate it.
         .route(
             "/api/bot-webhooks",
-            post(inbound_webhooks::create_webhook_token)
-                .get(inbound_webhooks::list_webhook_tokens),
+            post(inbound_webhooks::create_webhook_token).get(inbound_webhooks::list_webhook_tokens),
         )
         .route(
             "/api/bot-webhooks/{token_id}",
@@ -1202,10 +1373,7 @@ pub fn create_router(
             post(portfolio::close_onchain_investment),
         )
         // Dynamic Portfolio Rebalance endpoints
-        .route(
-            "/api/rebalance",
-            post(rebalance::create_rebalance_plan),
-        )
+        .route("/api/rebalance", post(rebalance::create_rebalance_plan))
         .route("/api/rebalance", get(rebalance::list_rebalance_plans))
         .route("/api/rebalance/{id}", get(rebalance::get_rebalance_plan))
         .route("/api/rebalance/{id}", put(rebalance::update_rebalance_plan))
@@ -1276,12 +1444,10 @@ pub fn create_router(
         )
         .route(
             "/api/copy-trading/subscriptions",
-            post(copytrade_live::create_subscription).route_layer(
-                middleware::from_fn_with_state(
-                    auth_service.clone(),
-                    create_rate_limit_middleware("copy_trading_wallets"),
-                ),
-            ),
+            post(copytrade_live::create_subscription).route_layer(middleware::from_fn_with_state(
+                auth_service.clone(),
+                create_rate_limit_middleware("copy_trading_wallets"),
+            )),
         )
         .route(
             "/api/copy-trading/subscriptions",

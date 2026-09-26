@@ -1,14 +1,14 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
 use scylla::value::CqlTimestamp;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use std::collections::{HashMap, HashSet};
@@ -20,15 +20,15 @@ use crate::brokers::{
     traits::BrokerType,
 };
 use crate::database::cassandra_helpers::{
-    PortfolioHoldingOverrideRow, PortfolioHoldingRow, PortfolioOnChainInvestmentRow,
-    PortfolioSourceRow, from_cassandra_decimal, to_cassandra_decimal,
+    from_cassandra_decimal, to_cassandra_decimal, PortfolioHoldingOverrideRow, PortfolioHoldingRow,
+    PortfolioOnChainInvestmentRow, PortfolioSourceRow,
 };
 use crate::models::{
     AddPortfolioSource, CloseOnChainInvestment, CreateOnChainInvestment, OnChainInvestment,
     OnChainInvestmentMetrics, OnChainInvestmentRiskSummary, OnChainInvestmentSummary,
     OnChainInvestmentsByChain, OnChainInvestmentsByProtocol, OnChainInvestmentsByType,
-    PortfolioBySourceType, PortfolioHolding, PortfolioResponse, PortfolioSummary, SyncResponse,
-    SimulatePortfolioOpportunity, UpdateHoldingOverride, UpdateOnChainInvestment,
+    PortfolioBySourceType, PortfolioHolding, PortfolioResponse, PortfolioSummary,
+    SimulatePortfolioOpportunity, SyncResponse, UpdateHoldingOverride, UpdateOnChainInvestment,
     UpdatePortfolioSource,
 };
 use crate::portfolio::fetch_positions_from_source;
@@ -120,8 +120,11 @@ fn requires_passphrase(bt: &BrokerType) -> bool {
 
 fn stablecoin_price_usd(symbol: &str) -> Option<Decimal> {
     let s = symbol.to_uppercase();
-    matches!(s.as_str(), "USDT" | "USDC" | "BUSD" | "DAI" | "TUSD" | "USD" | "USDP" | "FDUSD")
-        .then_some(Decimal::ONE)
+    matches!(
+        s.as_str(),
+        "USDT" | "USDC" | "BUSD" | "DAI" | "TUSD" | "USD" | "USDP" | "FDUSD"
+    )
+    .then_some(Decimal::ONE)
 }
 
 /// Portfolio-source credentials must never be stored as plaintext.  We keep
@@ -551,9 +554,10 @@ pub async fn get_portfolio_summary(
     total_value += onchain_total_current_value_usd;
     total_unrealized_pnl += onchain_total_yield_usd;
     if !onchain_investments.is_empty() {
-        let entry = by_source
-            .entry("onchain".to_string())
-            .or_insert((Decimal::ZERO, Decimal::ZERO, 0));
+        let entry =
+            by_source
+                .entry("onchain".to_string())
+                .or_insert((Decimal::ZERO, Decimal::ZERO, 0));
         entry.0 += onchain_total_current_value_usd;
         entry.1 += onchain_total_yield_usd;
         entry.2 += onchain_investments.len() as i32;
@@ -576,7 +580,12 @@ pub async fn get_portfolio_summary(
 
     let sources_count = sources.len() as i32;
     let last_synced_at = latest_synced_at
-        .or_else(|| sources.iter().filter_map(|s| s.last_synced_at.map(|t| t.0)).max())
+        .or_else(|| {
+            sources
+                .iter()
+                .filter_map(|s| s.last_synced_at.map(|t| t.0))
+                .max()
+        })
         .and_then(DateTime::<Utc>::from_timestamp_millis)
         .unwrap_or_else(Utc::now);
 
@@ -648,7 +657,11 @@ pub async fn scan_portfolio_opportunities(
     }
 
     for holding in &summary.top_holdings {
-        let weight = if total > Decimal::ZERO { holding.value_usd / total } else { Decimal::ZERO };
+        let weight = if total > Decimal::ZERO {
+            holding.value_usd / total
+        } else {
+            Decimal::ZERO
+        };
         if weight >= Decimal::new(40, 2) {
             opportunities.push(json!({
                 "kind": "concentration",
@@ -759,11 +772,13 @@ pub async fn simulate_portfolio_opportunity(
     allocation_values.sort_by(|a, b| b.1.cmp(&a.1));
     let allocation: Vec<Value> = allocation_values
         .into_iter()
-        .map(|(symbol, value)| json!({
-            "symbol": symbol,
-            "value_usd": value,
-            "weight_pct": (value / total) * Decimal::new(100, 0),
-        }))
+        .map(|(symbol, value)| {
+            json!({
+                "symbol": symbol,
+                "value_usd": value,
+                "weight_pct": (value / total) * Decimal::new(100, 0),
+            })
+        })
         .collect();
     Ok(Json(json!({
         "execution": "none",
@@ -786,7 +801,9 @@ pub async fn sync_portfolio(
     Extension(user): Extension<UserInfo>,
 ) -> Result<Json<SyncResponse>, StatusCode> {
     let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(Json(sync_portfolio_for_user(app_state.cassandra.as_ref(), user_id).await?))
+    Ok(Json(
+        sync_portfolio_for_user(app_state.cassandra.as_ref(), user_id).await?,
+    ))
 }
 
 /// Synchronize every configured source for one user. This is deliberately
@@ -1562,8 +1579,7 @@ async fn process_source_for_sync(
         .await;
 
     let is_defi_source = source.wallet_address.is_some()
-        && (source.source_type.to_lowercase().contains("defi")
-            || source.protocol_name.is_some());
+        && (source.source_type.to_lowercase().contains("defi") || source.protocol_name.is_some());
     if !is_defi_source {
         return 0;
     }
@@ -1571,7 +1587,10 @@ async fn process_source_for_sync(
     let fetched = match fetch_positions_from_source(source).await {
         Ok(positions) => positions,
         Err(err) => {
-            errors.push(format!("source '{}' sync failed: {}", source.source_id, err));
+            errors.push(format!(
+                "source '{}' sync failed: {}",
+                source.source_id, err
+            ));
             return 0;
         }
     };
@@ -1620,11 +1639,14 @@ async fn process_source_for_sync(
             Some(v) => v,
             None => continue,
         };
-        let amount_usd =
-            match convert("amount_usd", to_cassandra_decimal(&position.amount_usd), errors) {
-                Some(v) => v,
-                None => continue,
-            };
+        let amount_usd = match convert(
+            "amount_usd",
+            to_cassandra_decimal(&position.amount_usd),
+            errors,
+        ) {
+            Some(v) => v,
+            None => continue,
+        };
         let current_value_usd = match convert(
             "current_value_usd",
             to_cassandra_decimal(&position.current_value_usd),
@@ -1774,11 +1796,7 @@ async fn process_cex_source_for_sync(
         }
     };
 
-    let broker_hint = source
-        .source_type
-        .as_str()
-        .trim()
-        .to_ascii_lowercase();
+    let broker_hint = source.source_type.as_str().trim().to_ascii_lowercase();
     let broker_type = parse_broker_type(&broker_hint).or_else(|| {
         source
             .exchange_name
@@ -1997,7 +2015,8 @@ async fn process_cex_source_for_sync(
 fn investment_row_to_response(
     row: PortfolioOnChainInvestmentRow,
 ) -> Result<OnChainInvestment, StatusCode> {
-    let amount = from_cassandra_decimal(row.amount).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let amount =
+        from_cassandra_decimal(row.amount).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let amount_usd =
         from_cassandra_decimal(row.amount_usd).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let current_value_usd = row
@@ -2226,8 +2245,8 @@ pub async fn close_onchain_investment(
     let row = load_investment(&app_state, user_id, investment_id).await?;
     let now = Utc::now().timestamp_millis();
 
-    let amount_usd =
-        from_cassandra_decimal(row.amount_usd.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let amount_usd = from_cassandra_decimal(row.amount_usd.clone())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let rewards_earned_usd = row
         .rewards_earned_usd
         .clone()
@@ -2372,7 +2391,10 @@ pub async fn patch_holding_override(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let prior = existing.into_iter().next();
-    let created_at: CqlTimestamp = prior.as_ref().map(|p| p.created_at).unwrap_or(CqlTimestamp(now));
+    let created_at: CqlTimestamp = prior
+        .as_ref()
+        .map(|p| p.created_at)
+        .unwrap_or(CqlTimestamp(now));
     let notes = request
         .notes
         .or_else(|| prior.as_ref().and_then(|p| p.notes.clone()));
@@ -2386,7 +2408,14 @@ pub async fn patch_holding_override(
             r#"INSERT INTO portfolio_holding_overrides
                    (user_id, holding_id, notes, hidden, created_at, updated_at)
                    VALUES (?, ?, ?, ?, ?, ?)"#,
-            (user_id, holding_id, notes.as_deref(), hidden, created_at, CqlTimestamp(now)),
+            (
+                user_id,
+                holding_id,
+                notes.as_deref(),
+                hidden,
+                created_at,
+                CqlTimestamp(now),
+            ),
             Consistency::One,
         )
         .await

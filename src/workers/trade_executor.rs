@@ -8,7 +8,7 @@ use tokio::time::{sleep, Duration};
 use uuid::Uuid;
 use rust_decimal::Decimal;
 
-use crate::workers::WorkerContext;
+use crate::workers::{IdlePacer, WorkerContext};
 use crate::brokers::traits::{OrderResponse, OrderSide};
 use crate::database::cassandra_helpers::{
     CopyTradingConfigRow, DCAStrategyRow, TradeTaskRow, from_cassandra_decimal,
@@ -47,6 +47,13 @@ pub async fn run_trade_executor(context: Arc<WorkerContext>) {
         }
     }
     
+    // This DB path is a fallback for when the event bus is unavailable, and it
+    // full-scans `trade_tasks` with ALLOW FILTERING. At a flat 500 ms that is two
+    // scans a second for as long as the bus stays down - the queue is empty on
+    // almost all of them. Stay at 500 ms while tasks are actually queued; widen
+    // when the queue is empty.
+    let mut fallback_pacer = IdlePacer::new(Duration::from_millis(500), Duration::from_secs(15));
+
     loop {
         if let Some(event_bus) = event_bus.as_ref() {
             let consumer = trade_executor_consumer_name();
@@ -92,15 +99,18 @@ pub async fn run_trade_executor(context: Arc<WorkerContext>) {
         }
 
         if db_polling_fallback || event_bus.is_none() {
-            match process_trade_queue(&context, event_bus.as_ref()).await {
-                Ok(_) => {
+            let found_work = match process_trade_queue(&context, event_bus.as_ref()).await {
+                Ok(found_work) => {
                     tracing::debug!("Trade execution DB fallback cycle completed");
+                    found_work
                 }
                 Err(e) => {
                     tracing::error!("Error in trade execution DB fallback: {:?}", e);
+                    // A failing query must not be mistaken for an empty queue.
+                    true
                 }
-            }
-            sleep(Duration::from_millis(500)).await;
+            };
+            fallback_pacer.sleep_after(found_work).await;
         }
     }
 }
@@ -109,7 +119,9 @@ async fn create_optional_pg_pool() -> Option<PgPool> {
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .ok()?;
-    match crate::database::create_pool(&database_url).await {
+    // Shared, lazily-connected pool rather than a private one — see
+    // `database::shared_pool`.
+    match crate::database::shared_pool(&database_url) {
         Ok(pool) => Some(pool),
         Err(err) => {
             tracing::warn!("trade executor Postgres pool unavailable: {err:?}");
@@ -684,7 +696,7 @@ async fn update_sniper_after_failure(context: &WorkerContext, request: &TradeExe
 async fn process_trade_queue(
     context: &WorkerContext,
     event_bus: Option<&EventBus>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let query = "SELECT * FROM trade_tasks WHERE status = 'PENDING' ALLOW FILTERING";
     let tasks: Vec<TradeTaskRow> = context.cassandra
         .execute_typed(query, (), scylla::statement::Consistency::One)
@@ -693,7 +705,7 @@ async fn process_trade_queue(
 
     if tasks.is_empty() {
         tracing::trace!("Trade executor idle - no queued trades");
-        return Ok(());
+        return Ok(false);
     }
 
     for task in tasks {
@@ -920,5 +932,6 @@ async fn process_trade_queue(
         }
     }
     
-    Ok(())
+    // Tasks were queued this cycle, so stay on the fast cadence.
+    Ok(true)
 }

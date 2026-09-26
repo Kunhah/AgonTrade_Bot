@@ -42,12 +42,22 @@ pub fn enabled_exchanges() -> Vec<Exchange> {
 /// Shared HTTP client for all copy-trade reads (separate from the low-latency
 /// trading client; leaderboard polling is not latency-critical).
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .user_agent("EpochalQuant-CopyTrade/1.0")
-        .build()
-        .unwrap_or_default()
+    // One shared instance, cloned per caller. `copytrade_live` builds a source
+    // per API request and the leaderboard ingestor builds one per cycle; a
+    // fresh client each time re-created the TLS config and started with an
+    // empty pool, so every poll re-handshook to venues we already hold warm
+    // sockets to.
+    static SHARED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    SHARED
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .user_agent("EpochalQuant-CopyTrade/1.0")
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// Composite ranking score for ordering leaders in the UI. Rewards risk-adjusted

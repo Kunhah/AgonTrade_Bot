@@ -4,11 +4,11 @@ use axum::{
     response::Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::AppState;
 use crate::api::billing_tiers::STARTER_VOLUME_FEE_BPS;
+use crate::api::AppState;
 use crate::security::auth::UserInfo;
 use crate::web3::chains::{ChainRegistry, ExecuteRequest, QuoteRequest};
 use std::sync::{Mutex, OnceLock};
@@ -120,13 +120,13 @@ pub struct SwapResultResponse {
 pub async fn get_swap_quote(
     Json(request): Json<SwapQuoteRequest>,
 ) -> Result<Json<SwapQuoteResponse>, StatusCode> {
-    let registry = ChainRegistry::global()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "ChainRegistry::global failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    let chain = registry.get("solana").ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain = registry
+        .get("solana")
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let slippage_bps = normalize_slippage_bps(request.slippage);
     let user_address = request
@@ -184,13 +184,13 @@ pub async fn execute_swap(
     Json(request): Json<ExecuteSwapRequest>,
 ) -> Result<Json<SwapResultResponse>, StatusCode> {
     let raw = lookup_quote(&request.quote_id).ok_or(StatusCode::GONE)?;
-    let registry = ChainRegistry::global()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "ChainRegistry::global failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    let chain = registry.get("solana").ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let chain = registry
+        .get("solana")
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let user_address = request
         .wallet_address

@@ -11,10 +11,10 @@
 //! Tier gate: fund creation requires UserTier::Fund or Enterprise.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -56,14 +56,20 @@ fn map_fund_err(err: FundError) -> Response {
         FundError::AccountNotFound => (StatusCode::NOT_FOUND, "managed_account_not_found"),
         FundError::NotAuthorized => (StatusCode::FORBIDDEN, "not_authorized"),
         FundError::ConsentMissing => (StatusCode::CONFLICT, "consent_missing"),
-        FundError::ConsentAllowsWithdrawal => (StatusCode::BAD_REQUEST, "consent_allows_withdrawal"),
+        FundError::ConsentAllowsWithdrawal => {
+            (StatusCode::BAD_REQUEST, "consent_allows_withdrawal")
+        }
         FundError::DuplicatePeriod => (StatusCode::CONFLICT, "duplicate_period"),
         FundError::InvoiceNotFound => (StatusCode::NOT_FOUND, "invoice_not_found"),
         FundError::InvoiceNotOpen => (StatusCode::CONFLICT, "invoice_not_open"),
         FundError::NothingToInvoice => (StatusCode::CONFLICT, "nothing_to_invoice"),
         FundError::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid"),
     };
-    (code, Json(json!({ "error": key, "message": err.to_string() }))).into_response()
+    (
+        code,
+        Json(json!({ "error": key, "message": err.to_string() })),
+    )
+        .into_response()
 }
 
 // ── Fund CRUD ─────────────────────────────────────────────────────────────
@@ -102,7 +108,10 @@ pub async fn get_fund(
     require_fund_tier(&user)?;
     let uid = user_id(&user).map_err(|s| s.into_response())?;
     let svc = FundService::new(app.pg_pool.clone());
-    svc.get_fund_owned(uid, fund_id).await.map(Json).map_err(map_fund_err)
+    svc.get_fund_owned(uid, fund_id)
+        .await
+        .map(Json)
+        .map_err(map_fund_err)
 }
 
 // ── Managed accounts ────────────────────────────────────────────────────────
@@ -693,16 +702,15 @@ pub async fn account_statement(
 }
 
 fn statement_esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// Printable investor statement. Same self-contained-HTML approach as the
 /// research report artifact; fee terms and the honesty rules (HWM-only
 /// performance fee, TWR excludes flows) are stated on the document.
-fn render_statement_html(
-    statement: &crate::funds::AccountStatement,
-    platform_bps: i32,
-) -> String {
+fn render_statement_html(statement: &crate::funds::AccountStatement, platform_bps: i32) -> String {
     let fund_name = statement_esc(&statement.fund.name);
     let account_label = statement
         .account

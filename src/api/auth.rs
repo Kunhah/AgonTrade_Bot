@@ -1,10 +1,10 @@
 use axum::{
     body::{to_bytes, Body},
-    Json as JsonBody,
     extract::{Extension, Request, State},
     http::{HeaderMap, Request as HttpRequest, StatusCode},
     middleware::Next,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::models::{LoginRequest, User};
 use crate::security::auth::AuthService;
 use crate::security::auth::{

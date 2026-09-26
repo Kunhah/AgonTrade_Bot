@@ -1,30 +1,32 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
-use uuid::Uuid;
 use std::collections::HashMap;
 use std::str::FromStr;
+use uuid::Uuid;
 
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
+use scylla::DeserializeRow;
 
 use crate::{
-    api::AppState,
     api::lead_scoring,
-    database::BotState,
+    api::AppState,
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
-    models::{CreateTradingBot, PositionSizingMode, TradingBot, TradingBotSummary, UpdateTradingBot},
+    database::BotState,
+    models::{
+        CreateTradingBot, PositionSizingMode, TradingBot, TradingBotSummary, UpdateTradingBot,
+    },
     security::auth::{
-        Claims, InternalAdminAccess, OrgRole, UserTier, require_internal_admin, require_org_role,
+        require_internal_admin, require_org_role, Claims, InternalAdminAccess, OrgRole, UserTier,
     },
     security::crypto::encrypt_api_key,
     security::vault::VaultService,
@@ -47,11 +49,7 @@ fn to_cass_dec_or_400(d: &Decimal) -> Result<CqlDecimal, Response> {
 /// Build an error response with a JSON body so the frontend / browser can show
 /// the user *why* the request failed instead of a bare status code.
 fn err_response(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        Json(json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    (status, Json(json!({ "success": false, "error": message }))).into_response()
 }
 
 /// Cap a string for inclusion in a user-facing error message. We want the
@@ -431,7 +429,10 @@ pub(crate) async fn verify_bot_reader(
     Err(StatusCode::FORBIDDEN)
 }
 
-pub(crate) async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result<TradingBot, StatusCode> {
+pub(crate) async fn load_bot_by_id(
+    app_state: &AppState,
+    bot_id: Uuid,
+) -> Result<TradingBot, StatusCode> {
     let query = r#"
         SELECT id, user_id, strategy_id, org_id, name, broker, symbol, watchlist, only_best_signal, is_active, is_minimal, simulation_mode,
                sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, balance_allocation_pct, risk_per_trade_pct,
@@ -480,10 +481,7 @@ pub(crate) async fn load_bot_by_id(app_state: &AppState, bot_id: Uuid) -> Result
         threshold: to_dec(row.threshold)?,
         quantity: to_dec(row.quantity)?,
         position_sizing_mode: parse_position_sizing_mode(row.position_sizing_mode.as_deref())?,
-        balance_allocation_pct: row
-            .balance_allocation_pct
-            .map(to_dec)
-            .transpose()?,
+        balance_allocation_pct: row.balance_allocation_pct.map(to_dec).transpose()?,
         risk_per_trade_pct: row.risk_per_trade_pct.map(to_dec).transpose()?,
         stop_loss_partial: to_dec(row.stop_loss_partial)?,
         stop_loss_lower_half_average: to_dec(row.stop_loss_lower_half_average)?,
@@ -569,9 +567,7 @@ fn trading_bot_summary_from_row(
     row: TradingBotSummaryRow,
     label_map: &HashMap<Uuid, String>,
 ) -> TradingBotSummary {
-    let credential_label = row
-        .credential_id
-        .and_then(|id| label_map.get(&id).cloned());
+    let credential_label = row.credential_id.and_then(|id| label_map.get(&id).cloned());
     TradingBotSummary {
         id: row.id,
         user_id: row.user_id,
@@ -619,7 +615,10 @@ async fn fetch_bot_card_stats(app_state: &AppState, bot_id: Uuid) -> BotCardStat
         .execute_typed(metrics_q, (bot_id,), Consistency::Quorum)
         .await
         .unwrap_or_default();
-    let profit = metric_rows.first().map(|r| r.total_profit_loss).unwrap_or(0.0);
+    let profit = metric_rows
+        .first()
+        .map(|r| r.total_profit_loss)
+        .unwrap_or(0.0);
 
     let win_rate = if total_trades > 0 {
         (winning_trades as f64 / total_trades as f64) * 100.0
@@ -640,9 +639,12 @@ async fn fetch_bot_card_stats(app_state: &AppState, bot_id: Uuid) -> BotCardStat
 /// handful of bots, and this is what stops every list card from showing a
 /// permanent "0 trades / 0% win" (the values used to be hardcoded to zero).
 async fn enrich_summaries_with_stats(app_state: &AppState, summaries: &mut [TradingBotSummary]) {
-    let stats =
-        futures::future::join_all(summaries.iter().map(|s| fetch_bot_card_stats(app_state, s.id)))
-            .await;
+    let stats = futures::future::join_all(
+        summaries
+            .iter()
+            .map(|s| fetch_bot_card_stats(app_state, s.id)),
+    )
+    .await;
     for (summary, st) in summaries.iter_mut().zip(stats) {
         summary.total_trades = st.total_trades;
         summary.winning_trades = st.winning_trades;
@@ -660,7 +662,9 @@ async fn enrich_summaries_with_stats(app_state: &AppState, summaries: &mut [Trad
 /// we can't scope a vault lookup to one user there, so labels stay blank.
 /// Errors are non-fatal: an empty map just means no labels on the cards.
 async fn build_credential_label_map(user_id: Option<Uuid>) -> HashMap<Uuid, String> {
-    let Some(uid) = user_id else { return HashMap::new(); };
+    let Some(uid) = user_id else {
+        return HashMap::new();
+    };
     let vault = VaultService::new();
     match vault.list_credentials(uid, None).await {
         Ok(rows) => rows
@@ -788,8 +792,7 @@ pub async fn train_ml_model(
     let model_json =
         serde_json::to_string(&snapshot).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Writes need full PK (user_id, bot_id) — secondary index on `id` is reads-only.
-    let update_q =
-        "UPDATE trading_bots SET ml_model = ? WHERE user_id = ? AND bot_id = ?";
+    let update_q = "UPDATE trading_bots SET ml_model = ? WHERE user_id = ? AND bot_id = ?";
     app_state
         .cassandra
         .execute_void(update_q, (model_json, user_id, bot_id), Consistency::Quorum)
@@ -1379,16 +1382,12 @@ fn validate_grid_bot_config(
     }
     if let Some(stop) = grid.stop_lower {
         if stop >= grid.lower_price {
-            return Some(
-                "grid_config.stop_lower must be strictly below lower_price".to_string(),
-            );
+            return Some("grid_config.stop_lower must be strictly below lower_price".to_string());
         }
     }
     if let Some(stop) = grid.stop_upper {
         if stop <= grid.upper_price {
-            return Some(
-                "grid_config.stop_upper must be strictly above upper_price".to_string(),
-            );
+            return Some("grid_config.stop_upper must be strictly above upper_price".to_string());
         }
     }
     None
@@ -1447,9 +1446,7 @@ fn validate_market_making_config(
 
 /// Validate a `donchian` bot's config at create/update time. Returns `Some(err)`
 /// on the first problem, `None` if valid.
-fn validate_donchian_config(
-    cfg: &crate::models::trading_bot::IndicatorConfig,
-) -> Option<String> {
+fn validate_donchian_config(cfg: &crate::models::trading_bot::IndicatorConfig) -> Option<String> {
     let dc = match cfg.donchian_config.as_ref() {
         Some(d) => d,
         None => return Some("donchian bot requires donchian_config".to_string()),
@@ -1464,9 +1461,7 @@ fn validate_donchian_config(
         return Some("donchian_config.exit_period must be at least 1".to_string());
     }
     if dc.exit_period > dc.entry_period {
-        return Some(
-            "donchian_config.exit_period must not exceed entry_period".to_string(),
-        );
+        return Some("donchian_config.exit_period must not exceed entry_period".to_string());
     }
     if dc.order_size_base <= Decimal::ZERO {
         return Some("donchian_config.order_size_base must be > 0".to_string());
@@ -1496,9 +1491,7 @@ fn validate_donchian_config(
 
 /// Validate a `cash_carry` bot's config at create/update time. Returns `Some(err)`
 /// on the first problem, `None` if valid.
-fn validate_cash_carry_config(
-    cfg: &crate::models::trading_bot::IndicatorConfig,
-) -> Option<String> {
+fn validate_cash_carry_config(cfg: &crate::models::trading_bot::IndicatorConfig) -> Option<String> {
     let cc = match cfg.cash_carry_config.as_ref() {
         Some(c) => c,
         None => return Some("cash_carry bot requires cash_carry_config".to_string()),
@@ -2015,13 +2008,14 @@ pub async fn get_latest_technical_indicators(
             StatusCode::INTERNAL_SERVER_ERROR
         })
     };
-    let dec_optional =
-        |label: &'static str, v: Option<CqlDecimal>| -> Result<Option<Decimal>, StatusCode> {
-            v.map(from_cassandra_decimal).transpose().map_err(|e| {
+    let dec_optional = |label: &'static str,
+                        v: Option<CqlDecimal>|
+     -> Result<Option<Decimal>, StatusCode> {
+        v.map(from_cassandra_decimal).transpose().map_err(|e| {
                 tracing::error!(bot_id = %id, %label, error = ?e, "technical_indicators: decimal decode failed (optional)");
                 StatusCode::INTERNAL_SERVER_ERROR
             })
-        };
+    };
 
     let price = dec_required("price", row.price)?;
     let volume = dec_required("volume", row.volume)?;
@@ -2087,9 +2081,8 @@ pub async fn list_bots(
             let mut summaries: Vec<TradingBotSummary> = bots
                 .into_iter()
                 .map(|b| {
-                    let credential_label = b
-                        .credential_id
-                        .and_then(|id| label_map.get(&id).cloned());
+                    let credential_label =
+                        b.credential_id.and_then(|id| label_map.get(&id).cloned());
                     TradingBotSummary {
                         id: b.bot_id,
                         user_id: b.user_id,
@@ -2510,36 +2503,44 @@ pub async fn create_bot(
         .as_ref()
         .and_then(|cfg| serde_json::to_string(cfg).ok());
 
-    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) =
-        if request.credential_id.is_some() {
-            (None, None, None)
-        } else if request.api_key.is_some() || request.secret_key.is_some() {
-            // Inline keys are encrypted under the owner's per-tenant DEK (software
-            // KMS), same as vault credentials.
-            let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, request.org_id);
-            let api_key = request.api_key.clone().unwrap_or_default();
-            let secret_key = request.secret_key.clone().unwrap_or_default();
-            let api_key_encrypted =
-                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &api_key)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt api_key failed");
-                        err_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Failed to encrypt your API key. Please contact support.",
-                        )
-                    })?;
-            let secret_key_encrypted =
-                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &secret_key)
-                    .await
-                    .map_err(|e| {
-                        tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt secret_key failed");
-                        err_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "Failed to encrypt your secret key. Please contact support.",
-                        )
-                    })?;
-            let passphrase_encrypted = match request.passphrase.as_ref() {
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if request
+        .credential_id
+        .is_some()
+    {
+        (None, None, None)
+    } else if request.api_key.is_some() || request.secret_key.is_some() {
+        // Inline keys are encrypted under the owner's per-tenant DEK (software
+        // KMS), same as vault credentials.
+        let scope = crate::security::tenant_keys::KeyScope::for_owner(user_id, request.org_id);
+        let api_key = request.api_key.clone().unwrap_or_default();
+        let secret_key = request.secret_key.clone().unwrap_or_default();
+        let api_key_encrypted = crate::security::tenant_keys::tenant_encrypt(
+            &app_state.pg_pool,
+            scope,
+            &api_key,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt api_key failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to encrypt your API key. Please contact support.",
+            )
+        })?;
+        let secret_key_encrypted = crate::security::tenant_keys::tenant_encrypt(
+            &app_state.pg_pool,
+            scope,
+            &secret_key,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!(user = %user_id, error = ?e, "create_bot: encrypt secret_key failed");
+            err_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to encrypt your secret key. Please contact support.",
+            )
+        })?;
+        let passphrase_encrypted = match request.passphrase.as_ref() {
                 Some(p) => Some(
                     crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, p)
                         .await
@@ -2553,14 +2554,14 @@ pub async fn create_bot(
                 ),
                 None => None,
             };
-            (
-                Some(api_key_encrypted),
-                Some(secret_key_encrypted),
-                passphrase_encrypted,
-            )
-        } else {
-            (None, None, None)
-        };
+        (
+            Some(api_key_encrypted),
+            Some(secret_key_encrypted),
+            passphrase_encrypted,
+        )
+    } else {
+        (None, None, None)
+    };
 
     // Resolve the effective trading mode and gate live trading on a durable,
     // server-side risk acknowledgement. A bot may only run against real funds
@@ -2680,9 +2681,7 @@ pub async fn create_bot(
                 .stop_loss_lower_half_average
                 .unwrap_or(Decimal::new(5, 2)),
         )?,
-        stop_loss_last: to_cass_dec_or_400(
-            &request.stop_loss_last.unwrap_or(Decimal::new(5, 2)),
-        )?,
+        stop_loss_last: to_cass_dec_or_400(&request.stop_loss_last.unwrap_or(Decimal::new(5, 2)))?,
         stop_loss_trailing_start: to_cass_dec_or_400(
             &request
                 .stop_loss_trailing_start
@@ -2727,15 +2726,9 @@ pub async fn create_bot(
         bollinger_exponent: to_cass_dec_or_400(
             &request.bollinger_exponent.unwrap_or(Decimal::new(115, 2)),
         )?,
-        macd_exponent: to_cass_dec_or_400(
-            &request.macd_exponent.unwrap_or(Decimal::new(125, 2)),
-        )?,
-        rsi_exponent: to_cass_dec_or_400(
-            &request.rsi_exponent.unwrap_or(Decimal::new(115, 2)),
-        )?,
-        vwap_exponent: to_cass_dec_or_400(
-            &request.vwap_exponent.unwrap_or(Decimal::new(3, 0)),
-        )?,
+        macd_exponent: to_cass_dec_or_400(&request.macd_exponent.unwrap_or(Decimal::new(125, 2)))?,
+        rsi_exponent: to_cass_dec_or_400(&request.rsi_exponent.unwrap_or(Decimal::new(115, 2)))?,
+        vwap_exponent: to_cass_dec_or_400(&request.vwap_exponent.unwrap_or(Decimal::new(3, 0)))?,
         ichimoku_exponent: to_cass_dec_or_400(
             &request.ichimoku_exponent.unwrap_or(Decimal::new(15, 1)),
         )?,
@@ -2903,10 +2896,7 @@ pub async fn get_bot(
         threshold: to_dec(row.threshold)?,
         quantity: to_dec(row.quantity)?,
         position_sizing_mode: parse_position_sizing_mode(row.position_sizing_mode.as_deref())?,
-        balance_allocation_pct: row
-            .balance_allocation_pct
-            .map(to_dec)
-            .transpose()?,
+        balance_allocation_pct: row.balance_allocation_pct.map(to_dec).transpose()?,
         risk_per_trade_pct: row.risk_per_trade_pct.map(to_dec).transpose()?,
         stop_loss_partial: to_dec(row.stop_loss_partial)?,
         stop_loss_lower_half_average: to_dec(row.stop_loss_lower_half_average)?,
@@ -3051,7 +3041,9 @@ pub async fn update_bot(
         Err(err) => return Ok(Json(err)),
     };
     let target_risk_per_trade_pct = match validate_percentage_field(
-        update.risk_per_trade_pct.or(existing_bot.risk_per_trade_pct),
+        update
+            .risk_per_trade_pct
+            .or(existing_bot.risk_per_trade_pct),
         "risk_per_trade_pct",
     ) {
         Ok(value) => value,
@@ -3089,47 +3081,49 @@ pub async fn update_bot(
 
     let now = Utc::now();
     let now_ms = now.timestamp_millis();
-    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) =
-        if update.credential_id.is_some() {
-            (None, None, None)
-        } else if update.api_key.is_some() || update.secret_key.is_some() {
-            let scope = crate::security::tenant_keys::KeyScope::for_owner(
-                owner_row.user_id,
-                owner_row.org_id,
-            );
-            let api_key = update.api_key.clone().unwrap_or_default();
-            let secret_key = update.secret_key.clone().unwrap_or_default();
-            let api_key_encrypted =
-                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &api_key)
+    let (api_key_encrypted, secret_key_encrypted, passphrase_encrypted) = if update
+        .credential_id
+        .is_some()
+    {
+        (None, None, None)
+    } else if update.api_key.is_some() || update.secret_key.is_some() {
+        let scope =
+            crate::security::tenant_keys::KeyScope::for_owner(owner_row.user_id, owner_row.org_id);
+        let api_key = update.api_key.clone().unwrap_or_default();
+        let secret_key = update.secret_key.clone().unwrap_or_default();
+        let api_key_encrypted =
+            crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &api_key)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let secret_key_encrypted =
+            crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &secret_key)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let passphrase_encrypted = match update.passphrase.as_ref() {
+            Some(p) => Some(
+                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, p)
                     .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let secret_key_encrypted =
-                crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, &secret_key)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let passphrase_encrypted = match update.passphrase.as_ref() {
-                Some(p) => Some(
-                    crate::security::tenant_keys::tenant_encrypt(&app_state.pg_pool, scope, p)
-                        .await
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-                ),
-                None => None,
-            };
-            (
-                Some(api_key_encrypted),
-                Some(secret_key_encrypted),
-                passphrase_encrypted,
-            )
-        } else {
-            (None, None, None)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            ),
+            None => None,
         };
+        (
+            Some(api_key_encrypted),
+            Some(secret_key_encrypted),
+            passphrase_encrypted,
+        )
+    } else {
+        (None, None, None)
+    };
 
     // Gate switching a bot to live on the same durable risk acknowledgement as
     // create_bot, and audit the sim→live transition. Returns 403 as a backstop;
     // the frontend acknowledges (POST /api/users/me/risk-acknowledge) before
     // sending a live switch, so this only trips on direct API access.
     if update.simulation_mode == Some(false) {
-        if !crate::api::users::user_has_acknowledged_risk(&app_state.pg_pool, owner_row.user_id).await {
+        if !crate::api::users::user_has_acknowledged_risk(&app_state.pg_pool, owner_row.user_id)
+            .await
+        {
             tracing::info!(bot_id = %bot_id, user = %owner_row.user_id, "update_bot: live switch blocked — risk not acknowledged");
             return Err(StatusCode::FORBIDDEN);
         }
@@ -3232,21 +3226,17 @@ pub async fn update_bot(
         indicator_config: {
             let mut merged = update.indicator_config.clone();
             if let Some(rf) = update.regime_filter.clone() {
-                merged
-                    .get_or_insert_with(Default::default)
-                    .regime_filter = Some(rf);
+                merged.get_or_insert_with(Default::default).regime_filter = Some(rf);
             }
             if let Some(pe) = update.protective_exit.clone() {
-                merged
-                    .get_or_insert_with(Default::default)
-                    .protective_exit = Some(pe);
+                merged.get_or_insert_with(Default::default).protective_exit = Some(pe);
             }
             if let Some(mf) = update.market_filter.clone() {
-                merged
-                    .get_or_insert_with(Default::default)
-                    .market_filter = Some(mf);
+                merged.get_or_insert_with(Default::default).market_filter = Some(mf);
             }
-            merged.as_ref().and_then(|cfg| serde_json::to_string(cfg).ok())
+            merged
+                .as_ref()
+                .and_then(|cfg| serde_json::to_string(cfg).ok())
         },
         watchlist: watchlist_update,
         only_best_signal: update.only_best_signal,
@@ -3578,8 +3568,8 @@ pub async fn manual_order(
     };
 
     // Parse quantity
-    let quantity = rust_decimal::Decimal::from_str(&request.quantity)
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let quantity =
+        rust_decimal::Decimal::from_str(&request.quantity).map_err(|_| StatusCode::BAD_REQUEST)?;
 
     if quantity <= rust_decimal::Decimal::ZERO {
         return Err(StatusCode::BAD_REQUEST);
@@ -3764,7 +3754,8 @@ pub async fn get_bot_decisions(
     // Best-effort decimal decode: a decode failure on one optional field must
     // not blank the whole feed, so each falls back to null.
     let dec = |v: Option<CqlDecimal>| -> Option<String> {
-        v.and_then(|d| from_cassandra_decimal(d).ok()).map(|d| d.to_string())
+        v.and_then(|d| from_cassandra_decimal(d).ok())
+            .map(|d| d.to_string())
     };
 
     let items: Vec<serde_json::Value> = rows
@@ -4150,7 +4141,11 @@ pub(crate) async fn deploy_fund_bot(
     if let Ok(bot) = load_bot_by_id(app_state, bot_id).await {
         let _ = cache_bot_preserving_live_state(app_state, &bot).await;
     }
-    let _ = app_state.bot_cache.valkey().publish_bot_changed(&bot_id).await;
+    let _ = app_state
+        .bot_cache
+        .valkey()
+        .publish_bot_changed(&bot_id)
+        .await;
 
     Ok(bot_id)
 }

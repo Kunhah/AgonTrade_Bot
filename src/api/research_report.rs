@@ -21,10 +21,10 @@
 //!     unlock the research → validated transition.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -32,27 +32,27 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::backtest::{
         backtest_research_policy_for_tier, err_response, runner_config_from_parameters,
         runner_config_from_saved_bot, truncate_for_user,
     },
     api::strategies::{
-        ENGINE_VERSION, NewValidationRun, canonical_config_hash, load_strategy_for_run,
-        record_validation_run,
+        canonical_config_hash, load_strategy_for_run, record_validation_run, NewValidationRun,
+        ENGINE_VERSION,
     },
     api::walk_forward::WalkForwardResponse,
+    api::AppState,
     brokers::ExecutionCosts,
     research::{
-        BacktestReport, MonteCarloReport, equity_curve_sigma_per_bar,
+        equity_curve_sigma_per_bar,
         ic::{equal_folds, permutation_ic},
         limit_klines, load_klines_from_runner_config, resolve_costs_from_config,
         run_monte_carlo_from_runner_config, run_strategy_backtest_from_config,
-        run_walk_forward_from_config,
+        run_walk_forward_from_config, BacktestReport, MonteCarloReport,
     },
-    validation_stats::mean_std,
     security::auth::{InternalAdminAccess, UserInfo},
     strategy_lifecycle::PASSING_WALK_FORWARD_VERDICT,
+    validation_stats::mean_std,
 };
 
 #[derive(Debug, Deserialize)]
@@ -513,9 +513,13 @@ pub fn decide(i: &DecisionInputs) -> DecisionSection {
     //   yields a warn and therefore NEEDS_MORE_DATA — approval is never
     //   granted on evidence that wasn't checked.
     let get = |name: &str| checks.iter().find(|c| c.name == name).unwrap().clone();
-    let edge_failed = [get("out_of_sample_robustness"), get("beats_buy_and_hold"), get("survives_costs")]
-        .iter()
-        .any(|c| c.status == FAIL);
+    let edge_failed = [
+        get("out_of_sample_robustness"),
+        get("beats_buy_and_hold"),
+        get("survives_costs"),
+    ]
+    .iter()
+    .any(|c| c.status == FAIL);
     let any_failed = checks.iter().any(|c| c.status == FAIL);
     let required_pass = [
         "out_of_sample_robustness",
@@ -641,12 +645,8 @@ pub async fn create_research_report(
         .or_else(|| params_source.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
 
-    let mut runner_config = runner_config_from_parameters(
-        params_source,
-        symbol,
-        interval,
-        request.initial_balance,
-    );
+    let mut runner_config =
+        runner_config_from_parameters(params_source, symbol, interval, request.initial_balance);
     if runner_config.is_none() && strategy.is_none() {
         if let Some(bot_id) = request.bot_id {
             runner_config = Some(
@@ -665,7 +665,13 @@ pub async fn create_research_report(
     // bot) resolve to `past_data/user_{id}/…` in the frame builder. Reject any
     // spec naming another user's namespace and rewrite Custom specs onto the
     // caller, so a crafted config can't read another tenant's dataset.
-    if let Some(specs) = runner_config.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+    if let Some(specs) = runner_config
+        .bot
+        .indicator_config
+        .ml_config
+        .feature_specs
+        .as_deref_mut()
+    {
         crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
     }
 
@@ -1028,10 +1034,7 @@ const PERMUTATION_SEED: u64 = 0x0C_A0_5A_11; // fixed: reports are documents, no
 /// `None` when the equity curve / price series are too short, or when the
 /// implied exposure barely varies (nothing to permute — e.g. a hold-forever
 /// or never-trades config).
-pub fn timing_permutation(
-    equity_curve: &[f64],
-    closes: &[f64],
-) -> Option<PermutationCausality> {
+pub fn timing_permutation(equity_curve: &[f64], closes: &[f64]) -> Option<PermutationCausality> {
     let n = equity_curve.len().min(closes.len());
     if n < 200 {
         return None;
@@ -1156,7 +1159,10 @@ mod tests {
         // Tail-risk failure isn't an edge failure — the strategy makes money —
         // but it cannot be APPROVED as-is.
         assert_eq!(d.verdict, "NEEDS_MORE_DATA");
-        assert!(d.checks.iter().any(|c| c.name == "tail_risk" && c.status == "fail"));
+        assert!(d
+            .checks
+            .iter()
+            .any(|c| c.name == "tail_risk" && c.status == "fail"));
     }
 
     #[test]
@@ -1183,11 +1189,10 @@ mod tests {
         i.perm_p_value = Some(0.8);
         let d = decide(&i);
         assert_eq!(d.verdict, "NEEDS_MORE_DATA");
-        assert!(
-            d.checks
-                .iter()
-                .any(|c| c.name == "causal_timing_permutation" && c.status == "fail")
-        );
+        assert!(d
+            .checks
+            .iter()
+            .any(|c| c.name == "causal_timing_permutation" && c.status == "fail"));
     }
 
     #[test]
@@ -1222,7 +1227,9 @@ mod tests {
         let mut closes = vec![100.0_f64];
         let mut state = 0x1234_5678_u64;
         for _ in 0..600 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let step = ((state >> 33) as f64 / (u32::MAX as f64) - 0.5) * 0.02;
             let last = *closes.last().unwrap();
             closes.push((last * (1.0 + step)).max(1.0));

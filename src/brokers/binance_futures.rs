@@ -11,6 +11,12 @@ use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
+/// The futures exchange-info response contains every listed contract and is
+/// several megabytes. Bot startup can request filters concurrently, so guard
+/// the process-wide cache fill and let all waiters reuse the first response.
+static FILTER_FETCH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 fn parse_str_field(value: &Value, key: &str) -> Option<Decimal> {
     value
         .get(key)
@@ -231,6 +237,15 @@ impl Broker for BinanceFuturesBroker {
 
     async fn get_symbol_filters(&self, symbol: &str) -> BrokerResult<Option<crate::brokers::traits::SymbolFilters>> {
         let key = format!("futures:{symbol}");
+        if let Some(cached) = crate::brokers::binance_spot::cached_symbol_filters(&key) {
+            return Ok(Some(cached));
+        }
+        let _fetch_guard = FILTER_FETCH_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        // A concurrent order may have populated every futures symbol while
+        // this request waited for the single-flight lock.
         if let Some(cached) = crate::brokers::binance_spot::cached_symbol_filters(&key) {
             return Ok(Some(cached));
         }
@@ -635,6 +650,10 @@ impl Broker for BinanceFuturesBroker {
 
         tokio::spawn(async move {
             loop {
+                if signal_sender.receiver_count() == 0 {
+                    tracing::info!(%bot_id, "binance_futures kline stream stopped: no subscribers");
+                    return;
+                }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
                         println!("✅ Connected to Binance Futures WebSocket: {}", stream_name);
@@ -648,6 +667,15 @@ impl Broker for BinanceFuturesBroker {
                         loop {
                             tokio::select! {
                                 msg = read.next() => {
+                                    // The aggregation manager drops its receiver when the
+                                    // final bot leaves. Check on every Binance update (about
+                                    // every two seconds), rather than only on candle close;
+                                    // otherwise an orphan 1h/1d stream keeps downloading
+                                    // until that entire candle closes.
+                                    if signal_sender.receiver_count() == 0 {
+                                        tracing::info!(%bot_id, "binance_futures kline stream stopped: no subscribers");
+                                        return;
+                                    }
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {

@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 use scylla::statement::Consistency;
 use rust_decimal::Decimal;
 
-use crate::workers::WorkerContext;
+use crate::workers::{IdlePacer, WorkerContext};
 use uuid::Uuid;
 
 use crate::database::cassandra_helpers::{
@@ -32,25 +32,32 @@ pub async fn run_wallet_monitor(context: Arc<WorkerContext>) {
     tracing::info!("Wallet monitor worker started");
     let event_bus = EventBus::from_env("epochalquant-bot.wallet-monitor").ok();
     
+    // 5 s while any copy-trading config exists - a follower should mirror a
+    // leader promptly. With none configured there is no leader to mirror, so the
+    // two full-table scans below stop running on a timer for nobody.
+    let mut pacer = IdlePacer::new(Duration::from_secs(5), Duration::from_secs(300));
+
     loop {
-        match monitor_wallets(&context, event_bus.as_ref()).await {
-            Ok(_) => {
+        let found_work = match monitor_wallets(&context, event_bus.as_ref()).await {
+            Ok(found_work) => {
                 tracing::debug!("Wallet monitoring cycle completed");
+                found_work
             }
             Err(e) => {
                 tracing::error!("Error in wallet monitoring: {:?}", e);
+                // A failing query must not be mistaken for an idle system.
+                true
             }
-        }
-        
-        // Poll every 5 seconds for new transactions
-        sleep(Duration::from_secs(5)).await;
+        };
+
+        pacer.sleep_after(found_work).await;
     }
 }
 
 async fn monitor_wallets(
     context: &WorkerContext,
     event_bus: Option<&EventBus>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // Fetch all active copy trading configs from Cassandra
     // Note: ALLOW FILTERING needed here since we're scanning for all active configs
     // This is acceptable for background jobs (not user-facing queries)
@@ -62,7 +69,13 @@ async fn monitor_wallets(
         .unwrap_or_default();
     
     tracing::debug!("Monitoring {} active copy trading configs", configs.len());
-    
+
+    // With no follower configured, no leader signal can be actionable - skip the
+    // second scan rather than fetching rows only to discard them.
+    if configs.is_empty() {
+        return Ok(false);
+    }
+
     let signal_query = "SELECT * FROM copy_trade_signals WHERE processed = false ALLOW FILTERING";
     let signals: Vec<CopyTradeSignalRow> = context.cassandra
         .execute_typed(signal_query, (), Consistency::One)
@@ -113,8 +126,9 @@ async fn monitor_wallets(
             );
         }
     }
-    
-    Ok(())
+
+    // Configs exist, so keep the fast cadence.
+    Ok(true)
 }
 
 async fn enqueue_source_bot_trades(

@@ -16,27 +16,27 @@
 //! refuses something. Rejections are complete sentences a user can act on.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use scylla::{DeserializeRow, statement::Consistency, value::CqlTimestamp};
+use scylla::{statement::Consistency, value::CqlTimestamp, DeserializeRow};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::backtest::{err_response, truncate_for_user},
+    api::AppState,
     database::cassandra::CassandraClient,
-    strategy_lifecycle::{
-        Evidence, PASSING_WALK_FORWARD_VERDICT, StrategyCategory, StrategyStatus,
-        transition_requirement,
-    },
     security::auth::UserInfo,
+    strategy_lifecycle::{
+        transition_requirement, Evidence, StrategyCategory, StrategyStatus,
+        PASSING_WALK_FORWARD_VERDICT,
+    },
 };
 
 /// Crate version stamped onto strategies and validation runs so every stored
@@ -261,9 +261,8 @@ pub async fn strategies_for_user(
 }
 
 fn parse_user_id(user: &UserInfo) -> Result<Uuid, Response> {
-    Uuid::parse_str(&user.id).map_err(|_| {
-        err_response(StatusCode::BAD_REQUEST, "Invalid authentication token.")
-    })
+    Uuid::parse_str(&user.id)
+        .map_err(|_| err_response(StatusCode::BAD_REQUEST, "Invalid authentication token."))
 }
 
 async fn load_strategy(
@@ -438,7 +437,10 @@ pub async fn create_strategy(
     let config_text = serde_json::to_string(&request.config).map_err(|e| {
         err_response(
             StatusCode::BAD_REQUEST,
-            &format!("Could not serialize config: {}", truncate_for_user(&format!("{e:#}"), 200)),
+            &format!(
+                "Could not serialize config: {}",
+                truncate_for_user(&format!("{e:#}"), 200)
+            ),
         )
     })?;
     let config_hash = canonical_config_hash(&request.config);
@@ -519,7 +521,10 @@ pub async fn list_strategies(
             tracing::error!(user = %user_id, error = ?e, "list_strategies failed");
             err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Failed to list strategies: {}", truncate_for_user(&format!("{e:#}"), 300)),
+                &format!(
+                    "Failed to list strategies: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
             )
         })?;
     let mut dtos: Vec<StrategyDto> = rows.into_iter().map(Into::into).collect();
@@ -559,8 +564,8 @@ pub async fn update_strategy(
 ) -> Result<Response, Response> {
     let user_id = parse_user_id(&user)?;
     let existing = load_strategy(&app_state, user_id, strategy_id).await?;
-    let current_status = StrategyStatus::parse(&existing.status)
-        .unwrap_or(StrategyStatus::Research);
+    let current_status =
+        StrategyStatus::parse(&existing.status).unwrap_or(StrategyStatus::Research);
 
     let name = match &request.name {
         Some(n) => {
@@ -596,7 +601,10 @@ pub async fn update_strategy(
             let text = serde_json::to_string(cfg).map_err(|e| {
                 err_response(
                     StatusCode::BAD_REQUEST,
-                    &format!("Could not serialize config: {}", truncate_for_user(&format!("{e:#}"), 200)),
+                    &format!(
+                        "Could not serialize config: {}",
+                        truncate_for_user(&format!("{e:#}"), 200)
+                    ),
                 )
             })?;
             (text, new_hash, changed)
@@ -823,11 +831,7 @@ pub async fn transition_strategy(
             )
         })?;
 
-    let default_reason = format!(
-        "Transitioned {} → {}.",
-        from.as_str(),
-        to.as_str()
-    );
+    let default_reason = format!("Transitioned {} → {}.", from.as_str(), to.as_str());
     let reason = request
         .reason
         .as_deref()
@@ -986,7 +990,10 @@ pub async fn research_log(
             tracing::error!(user = %user_id, error = ?e, "research_log: strategies lookup failed");
             err_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Failed to load the research log: {}", truncate_for_user(&format!("{e:#}"), 300)),
+                &format!(
+                    "Failed to load the research log: {}",
+                    truncate_for_user(&format!("{e:#}"), 300)
+                ),
             )
         })?;
 
@@ -1020,10 +1027,20 @@ pub async fn research_log(
         }
     }
 
-    if let Some(kind) = params.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(kind) = params
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         entries.retain(|e| e.kind.eq_ignore_ascii_case(kind));
     }
-    if let Some(verdict) = params.verdict.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(verdict) = params
+        .verdict
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         entries.retain(|e| e.verdict.eq_ignore_ascii_case(verdict));
     }
     if let Some(q) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

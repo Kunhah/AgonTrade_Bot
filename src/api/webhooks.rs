@@ -9,18 +9,18 @@
 // that it lives only as ciphertext in `org_webhooks.signing_secret_encrypted`.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
-use crate::webhooks::WebhookService;
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 use crate::webhooks::model::WebhookView;
+use crate::webhooks::WebhookService;
 use crate::workers::webhook_dispatcher::enqueue_test_ping;
 
 const DELIVERY_LIST_DEFAULT_LIMIT: i64 = 50;

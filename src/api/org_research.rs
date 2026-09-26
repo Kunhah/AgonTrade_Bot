@@ -23,10 +23,10 @@ use serde_json::json;
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::api::AppState;
 use crate::api::backtest::err_response;
 use crate::api::strategies::{list_validation_runs, strategies_for_user};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::api::AppState;
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 /// Bounded fan-out: members × strategies per member is the worst case for
 /// one request. Truncation is reported in the response.
@@ -210,10 +210,20 @@ pub async fn org_research_log(
         }
     }
 
-    if let Some(kind) = params.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(kind) = params
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         entries.retain(|e| e.kind.eq_ignore_ascii_case(kind));
     }
-    if let Some(verdict) = params.verdict.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(verdict) = params
+        .verdict
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         entries.retain(|e| e.verdict.eq_ignore_ascii_case(verdict));
     }
     if let Some(q) = params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

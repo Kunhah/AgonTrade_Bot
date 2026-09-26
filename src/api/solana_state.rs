@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Json},
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solana_sdk::pubkey::Pubkey;
 use std::env;
@@ -121,7 +121,8 @@ fn risk_config_pda(program: &Pubkey, vault: &Pubkey) -> Pubkey {
 /* ------------------------------------------------------------------ */
 
 fn rpc_url() -> String {
-    env::var("SOLANA_RPC_HTTP").unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".to_string())
+    env::var("SOLANA_RPC_HTTP")
+        .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".to_string())
 }
 
 fn http_client() -> &'static reqwest::Client {
@@ -147,7 +148,10 @@ async fn fetch_account_data(address: &Pubkey) -> Result<Vec<u8>, String> {
         .send()
         .await
         .map_err(|e| format!("RPC POST failed: {e}"))?;
-    let text = resp.text().await.map_err(|e| format!("RPC read failed: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("RPC read failed: {e}"))?;
     let parsed: Value =
         serde_json::from_str(&text).map_err(|e| format!("RPC body not JSON ({e}): {text}"))?;
     if let Some(err) = parsed.get("error") {

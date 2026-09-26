@@ -20,10 +20,10 @@
 //! everyone can see the rules they are subject to.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -31,12 +31,10 @@ use serde_json::json;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
-use crate::api::AppState;
 use crate::api::backtest::err_response;
 use crate::api::strategies::load_strategy_for_run;
-use crate::security::auth::{
-    OrgRole, UserInfo, require_org_enterprise_tier, require_org_role,
-};
+use crate::api::AppState;
+use crate::security::auth::{require_org_enterprise_tier, require_org_role, OrgRole, UserInfo};
 
 // ─────────────────────────── policy model ───────────────────────────
 

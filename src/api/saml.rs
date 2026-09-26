@@ -5,11 +5,10 @@
 // /login and /acs endpoints land in Phase 2.
 
 use axum::{
-    Form,
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Redirect, Response},
+    Form, Json as JsonBody,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -19,13 +18,13 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::saml::handshake::{
-    extract_profile, make_login_form, make_logout_form, verify_logout_response,
-    verify_response, HandshakeError, ProfileError, SamlProfile,
+    extract_profile, make_login_form, make_logout_form, verify_logout_response, verify_response,
+    HandshakeError, ProfileError, SamlProfile,
 };
 use crate::saml::service::{IdpConfig, IdpConfigPatch, NewIdpConfig, SamlService};
 use crate::saml::{metadata, ValidationError, DEFAULT_NAME_ID_FORMAT};
 use crate::security::auth::{
-    OrgRole, UserInfo, UserTier, generate_jwt_token, require_org_enterprise_tier, require_org_role,
+    generate_jwt_token, require_org_enterprise_tier, require_org_role, OrgRole, UserInfo, UserTier,
 };
 use crate::security::crypto::hash_password_secure;
 
@@ -114,12 +113,15 @@ pub async fn upsert_org_saml(
         Err(err) => {
             if let Some(v) = err.downcast_ref::<ValidationError>() {
                 return Err(validation_response(match v {
-                    ValidationError::Length { field, got, max } => {
-                        ValidationError::Length { field, got: *got, max: *max }
-                    }
-                    ValidationError::UrlScheme { field, value } => {
-                        ValidationError::UrlScheme { field, value: value.clone() }
-                    }
+                    ValidationError::Length { field, got, max } => ValidationError::Length {
+                        field,
+                        got: *got,
+                        max: *max,
+                    },
+                    ValidationError::UrlScheme { field, value } => ValidationError::UrlScheme {
+                        field,
+                        value: value.clone(),
+                    },
                     ValidationError::Certificate { reason } => {
                         ValidationError::Certificate { reason }
                     }
@@ -152,12 +154,15 @@ pub async fn patch_org_saml(
         Err(err) => {
             if let Some(v) = err.downcast_ref::<ValidationError>() {
                 return Err(validation_response(match v {
-                    ValidationError::Length { field, got, max } => {
-                        ValidationError::Length { field, got: *got, max: *max }
-                    }
-                    ValidationError::UrlScheme { field, value } => {
-                        ValidationError::UrlScheme { field, value: value.clone() }
-                    }
+                    ValidationError::Length { field, got, max } => ValidationError::Length {
+                        field,
+                        got: *got,
+                        max: *max,
+                    },
+                    ValidationError::UrlScheme { field, value } => ValidationError::UrlScheme {
+                        field,
+                        value: value.clone(),
+                    },
                     ValidationError::Certificate { reason } => {
                         ValidationError::Certificate { reason }
                     }
@@ -213,7 +218,9 @@ pub async fn get_sp_metadata(
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        "application/samlmetadata+xml; charset=utf-8".parse().unwrap(),
+        "application/samlmetadata+xml; charset=utf-8"
+            .parse()
+            .unwrap(),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
@@ -253,9 +260,7 @@ fn handshake_error_response(err: HandshakeError) -> Response {
     let (status, code) = match &err {
         HandshakeError::NotConfigured => (StatusCode::NOT_FOUND, "saml_not_configured"),
         HandshakeError::NotEnabled => (StatusCode::FORBIDDEN, "saml_not_enabled"),
-        HandshakeError::SloNotConfigured => {
-            (StatusCode::CONFLICT, "saml_slo_not_configured")
-        }
+        HandshakeError::SloNotConfigured => (StatusCode::CONFLICT, "saml_slo_not_configured"),
         HandshakeError::BuildServiceProvider(_)
         | HandshakeError::AuthnRequest(_)
         | HandshakeError::LogoutRequest(_)
@@ -335,8 +340,8 @@ pub async fn saml_acs(
         })?
         .ok_or_else(|| handshake_error_response(HandshakeError::NotConfigured))?;
 
-    let assertion = verify_response(&config, &form.saml_response)
-        .map_err(handshake_error_response)?;
+    let assertion =
+        verify_response(&config, &form.saml_response).map_err(handshake_error_response)?;
 
     // Replay protection: a verified assertion is single-use. We key on
     // (org, assertion id) in Valkey with SET NX EX. A duplicate (key
@@ -357,7 +362,7 @@ pub async fn saml_acs(
                 .query_async(&mut *conn)
                 .await;
             match set {
-                Ok(Some(_)) => true,   // we set it — first use
+                Ok(Some(_)) => true, // we set it — first use
                 Ok(None) => {
                     warn!(org = %org_id, assertion = %assertion.id, "saml_acs: replayed assertion rejected");
                     false
@@ -502,12 +507,11 @@ async fn jit_provision_user(
 
     // Email match wins over username match — SAML IdPs are authoritative
     // for email identity within an org.
-    let existing: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, username FROM users WHERE LOWER(email) = $1 LIMIT 1",
-    )
-    .bind(&email)
-    .fetch_optional(pool)
-    .await?;
+    let existing: Option<(Uuid, String)> =
+        sqlx::query_as("SELECT id, username FROM users WHERE LOWER(email) = $1 LIMIT 1")
+            .bind(&email)
+            .fetch_optional(pool)
+            .await?;
 
     let (user_id, username) = if let Some(row) = existing {
         row
@@ -541,24 +545,22 @@ async fn jit_provision_user(
         .bind(&email)
         .execute(pool)
         .await?;
-        let row: (Uuid, String) = sqlx::query_as(
-            "SELECT id, username FROM users WHERE LOWER(email) = $1 LIMIT 1",
-        )
-        .bind(&email)
-        .fetch_one(pool)
-        .await?;
+        let row: (Uuid, String) =
+            sqlx::query_as("SELECT id, username FROM users WHERE LOWER(email) = $1 LIMIT 1")
+                .bind(&email)
+                .fetch_one(pool)
+                .await?;
         row
     };
 
     // Is the user already a member? If so we never re-grant a role and
     // the cap doesn't apply (they already count toward it).
-    let already_member: Option<(i64,)> = sqlx::query_as(
-        "SELECT 1 FROM org_memberships WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_optional(pool)
-    .await?;
+    let already_member: Option<(i64,)> =
+        sqlx::query_as("SELECT 1 FROM org_memberships WHERE org_id = $1 AND user_id = $2")
+            .bind(org_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
 
     if already_member.is_none() {
         // Enforce the per-org seat cap before adding a NEW member.
@@ -636,15 +638,14 @@ pub async fn saml_logout(
         })?
         .ok_or_else(|| handshake_error_response(HandshakeError::NotConfigured))?;
 
-    let email: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT email FROM users WHERE id = $1")
-            .bind(uid)
-            .fetch_optional(&app_state.pg_pool)
-            .await
-            .map_err(|err| {
-                error!(error = ?err, "saml_logout: user lookup failed");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            })?;
+    let email: Option<(Option<String>,)> = sqlx::query_as("SELECT email FROM users WHERE id = $1")
+        .bind(uid)
+        .fetch_optional(&app_state.pg_pool)
+        .await
+        .map_err(|err| {
+            error!(error = ?err, "saml_logout: user lookup failed");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })?;
 
     let email = email
         .and_then(|(e,)| e)
@@ -664,8 +665,7 @@ pub async fn saml_logout(
     // so omit it — IdPs we tested accept LogoutRequests without it and
     // log out the user-agent's whole session.
     let relay = safe_relay_state(query.relay_state.as_deref());
-    let html = make_logout_form(&config, &email, None, &relay)
-        .map_err(handshake_error_response)?;
+    let html = make_logout_form(&config, &email, None, &relay).map_err(handshake_error_response)?;
     info!(org = %org_id, user = %uid, "saml_logout: emitted LogoutRequest form");
     Ok(Html(html))
 }

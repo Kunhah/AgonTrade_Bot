@@ -4,7 +4,7 @@ use axum::{
     response::Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -17,7 +17,8 @@ use std::sync::{Mutex, OnceLock};
 /// to hold it. Quotes are bounded (60-second TTL is enforced by the
 /// `expires_at` field clients see), so a small map is sufficient. Lifetime
 /// management: oldest entries get pruned when we see > 1024 cached.
-fn quote_cache() -> &'static Mutex<std::collections::VecDeque<(String, String, serde_json::Value)>> {
+fn quote_cache() -> &'static Mutex<std::collections::VecDeque<(String, String, serde_json::Value)>>
+{
     static CACHE: OnceLock<Mutex<std::collections::VecDeque<(String, String, serde_json::Value)>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(1024)))
@@ -175,12 +176,10 @@ pub async fn get_swap_quote(
     Json(request): Json<EvmSwapQuoteRequest>,
 ) -> Result<Json<EvmSwapQuoteResponse>, StatusCode> {
     let chain_name = chain_to_registry_name(&request.chain);
-    let registry = ChainRegistry::global()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "ChainRegistry::global failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let chain = registry
         .get(chain_name)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -264,13 +263,18 @@ pub async fn build_approve_transaction(
         tracing::error!(error = %e, "ChainRegistry::global failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let chain = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let chain = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let amount = request.amount.unwrap_or_else(|| "max".to_string());
-    let unsigned = chain.build_approve_tx(&request.token, &amount).await.map_err(|e| {
-        tracing::warn!(chain = chain_name, error = %e, "build_approve_tx failed");
-        StatusCode::BAD_REQUEST
-    })?;
+    let unsigned = chain
+        .build_approve_tx(&request.token, &amount)
+        .await
+        .map_err(|e| {
+            tracing::warn!(chain = chain_name, error = %e, "build_approve_tx failed");
+            StatusCode::BAD_REQUEST
+        })?;
 
     Ok(Json(UnsignedTxResponse {
         to: unsigned.to,
@@ -299,7 +303,9 @@ pub async fn get_token_allowance(
         tracing::error!(error = %e, "ChainRegistry::global failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let chain_ref = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let chain_ref = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let allowance = chain_ref.allowance(&token, &owner).await.map_err(|e| {
         tracing::warn!(chain = chain_name, error = %e, "allowance lookup failed");
@@ -328,7 +334,9 @@ pub async fn build_transaction(
         tracing::error!(error = %e, "ChainRegistry::global failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let chain = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let chain = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let unsigned = chain
         .build_unsigned_tx(&ExecuteRequest {
@@ -362,18 +370,15 @@ pub async fn execute_swap(
     Json(request): Json<EvmExecuteSwapRequest>,
 ) -> Result<Json<EvmSwapResultResponse>, StatusCode> {
     let chain_name = chain_to_registry_name(&request.chain);
-    let (cached_chain, raw) =
-        lookup_quote(&request.quote_id).ok_or(StatusCode::GONE)?; // 410 = quote expired/unknown
+    let (cached_chain, raw) = lookup_quote(&request.quote_id).ok_or(StatusCode::GONE)?; // 410 = quote expired/unknown
     if cached_chain != chain_name {
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let registry = ChainRegistry::global()
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "ChainRegistry::global failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    let registry = ChainRegistry::global().await.map_err(|e| {
+        tracing::error!(error = %e, "ChainRegistry::global failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
     let chain = registry
         .get(chain_name)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -440,7 +445,9 @@ pub async fn get_transaction_status(
         tracing::error!(error = %e, "ChainRegistry::global failed");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let chain_ref = registry.get(chain_name).ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let chain_ref = registry
+        .get(chain_name)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     // track_broadcast returns Pending until the tx is mined; this
     // route is safe to poll from a browser (no billing side effects,
@@ -449,10 +456,7 @@ pub async fn get_transaction_status(
     // "tx broadcast but not yet propagated to our RPC".
     let receipt = chain_ref.track_broadcast(&tx_hash, "0").await;
     let (status, gas_used) = match receipt {
-        Ok(r) => (
-            format!("{:?}", r.status).to_lowercase(),
-            r.gas_used,
-        ),
+        Ok(r) => (format!("{:?}", r.status).to_lowercase(), r.gas_used),
         Err(_) => ("pending".to_string(), "0".to_string()),
     };
 

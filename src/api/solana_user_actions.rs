@@ -21,13 +21,13 @@
 //! to encode the right instruction bytes against the configured program
 //! id and current blockhash.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
@@ -61,7 +61,8 @@ fn program_id() -> Result<Pubkey, String> {
 }
 
 fn rpc_url() -> String {
-    env::var("SOLANA_RPC_HTTP").unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".to_string())
+    env::var("SOLANA_RPC_HTTP")
+        .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".to_string())
 }
 
 fn settlement_mint() -> Pubkey {
@@ -114,7 +115,10 @@ async fn fetch_recent_blockhash() -> Result<solana_sdk::hash::Hash, String> {
         .send()
         .await
         .map_err(|e| format!("RPC POST failed: {e}"))?;
-    let text = resp.text().await.map_err(|e| format!("RPC read failed: {e}"))?;
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("RPC read failed: {e}"))?;
     let parsed: Value = serde_json::from_str(&text).map_err(|e| format!("RPC body: {e}"))?;
     let blockhash_str = parsed
         .get("result")
@@ -122,8 +126,7 @@ async fn fetch_recent_blockhash() -> Result<solana_sdk::hash::Hash, String> {
         .and_then(|v| v.get("blockhash"))
         .and_then(|s| s.as_str())
         .ok_or_else(|| format!("RPC missing blockhash: {text}"))?;
-    solana_sdk::hash::Hash::from_str(blockhash_str)
-        .map_err(|e| format!("blockhash parse: {e}"))
+    solana_sdk::hash::Hash::from_str(blockhash_str).map_err(|e| format!("blockhash parse: {e}"))
 }
 
 /// Wrap an `Instruction` into an unsigned `Transaction` with `payer` as
@@ -134,8 +137,7 @@ async fn build_unsigned_tx_base64(ixs: Vec<Instruction>, payer: &Pubkey) -> Resu
     let blockhash = fetch_recent_blockhash().await?;
     let msg = Message::new_with_blockhash(&ixs, Some(payer), &blockhash);
     let tx = Transaction::new_unsigned(msg);
-    let serialized =
-        bincode::serialize(&tx).map_err(|e| format!("serialize unsigned tx: {e}"))?;
+    let serialized = bincode::serialize(&tx).map_err(|e| format!("serialize unsigned tx: {e}"))?;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     Ok(STANDARD.encode(serialized))
 }
@@ -153,9 +155,7 @@ pub struct BuildInitVaultRequest {
     pub owner: String,
 }
 
-pub async fn build_init_vault_tx(
-    Json(req): Json<BuildInitVaultRequest>,
-) -> impl IntoResponse {
+pub async fn build_init_vault_tx(Json(req): Json<BuildInitVaultRequest>) -> impl IntoResponse {
     let program = match program_id() {
         Ok(p) => p,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -209,9 +209,7 @@ pub struct BuildDepositRequest {
     pub amount: u64,
 }
 
-pub async fn build_deposit_tx(
-    Json(req): Json<BuildDepositRequest>,
-) -> impl IntoResponse {
+pub async fn build_deposit_tx(Json(req): Json<BuildDepositRequest>) -> impl IntoResponse {
     let program = match program_id() {
         Ok(p) => p,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -236,11 +234,11 @@ pub async fn build_deposit_tx(
     let ix = Instruction {
         program_id: program,
         accounts: vec![
-            AccountMeta::new(owner, true),                  // user (signer + payer)
-            AccountMeta::new(vault, false),                 // user_vault
+            AccountMeta::new(owner, true),  // user (signer + payer)
+            AccountMeta::new(vault, false), // user_vault
             AccountMeta::new_readonly(mint, false),
-            AccountMeta::new(user_ata, false),              // user_token_account
-            AccountMeta::new(vault_ata, false),             // vault_token_account
+            AccountMeta::new(user_ata, false), // user_token_account
+            AccountMeta::new(vault_ata, false), // vault_token_account
             AccountMeta::new_readonly(vault_authority, false),
             AccountMeta::new_readonly(SPL_TOKEN_PROGRAM_ID, false),
         ],
@@ -271,9 +269,7 @@ pub struct BuildWithdrawRequest {
     pub amount: u64,
 }
 
-pub async fn build_withdraw_tx(
-    Json(req): Json<BuildWithdrawRequest>,
-) -> impl IntoResponse {
+pub async fn build_withdraw_tx(Json(req): Json<BuildWithdrawRequest>) -> impl IntoResponse {
     let program = match program_id() {
         Ok(p) => p,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -298,7 +294,7 @@ pub async fn build_withdraw_tx(
     let ix = Instruction {
         program_id: program,
         accounts: vec![
-            AccountMeta::new_readonly(owner, true),       // user (signer only, not writable)
+            AccountMeta::new_readonly(owner, true), // user (signer only, not writable)
             AccountMeta::new(vault, false),
             AccountMeta::new_readonly(mint, false),
             AccountMeta::new(vault_ata, false),
@@ -337,7 +333,10 @@ pub async fn build_update_risk_config_tx(
     Json(req): Json<BuildUpdateRiskConfigRequest>,
 ) -> impl IntoResponse {
     if req.allowed_mints.len() > 8 {
-        return err_resp(StatusCode::BAD_REQUEST, "allowed_mints exceeds RISK_ALLOWLIST_MAX (8)");
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "allowed_mints exceeds RISK_ALLOWLIST_MAX (8)",
+        );
     }
     let program = match program_id() {
         Ok(p) => p,
@@ -372,9 +371,9 @@ pub async fn build_update_risk_config_tx(
     let ix = Instruction {
         program_id: program,
         accounts: vec![
-            AccountMeta::new_readonly(owner, true),     // user signer
-            AccountMeta::new_readonly(vault, false),    // read-only
-            AccountMeta::new(risk, false),              // mut
+            AccountMeta::new_readonly(owner, true),  // user signer
+            AccountMeta::new_readonly(vault, false), // read-only
+            AccountMeta::new(risk, false),           // mut
         ],
         data,
     };
@@ -435,9 +434,7 @@ struct JupiterSwapInstructionsResp {
     swap_instruction: JupiterSwapInstructionInner,
 }
 
-pub async fn build_relay_swap_tx(
-    Json(req): Json<BuildRelaySwapRequest>,
-) -> impl IntoResponse {
+pub async fn build_relay_swap_tx(Json(req): Json<BuildRelaySwapRequest>) -> impl IntoResponse {
     let program = match program_id() {
         Ok(p) => p,
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e),
@@ -472,7 +469,12 @@ pub async fn build_relay_swap_tx(
     {
         Ok(r) => match r.json::<Value>().await {
             Ok(v) => v,
-            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("jupiter /quote parse: {e}")),
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("jupiter /quote parse: {e}"),
+                )
+            }
         },
         Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("jupiter /quote: {e}")),
     };
@@ -496,9 +498,19 @@ pub async fn build_relay_swap_tx(
     {
         Ok(r) => match r.json().await {
             Ok(v) => v,
-            Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("jupiter /swap-instructions parse: {e}")),
+            Err(e) => {
+                return err_resp(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("jupiter /swap-instructions parse: {e}"),
+                )
+            }
         },
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("jupiter /swap-instructions: {e}")),
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!("jupiter /swap-instructions: {e}"),
+            )
+        }
     };
     let jupiter_program = match Pubkey::from_str(ji.swap_instruction.program_id.trim()) {
         Ok(p) => p,
@@ -542,7 +554,7 @@ pub async fn build_relay_swap_tx(
     // Static accounts must match Anchor's RelaySwap struct ordering.
     let mut accounts: Vec<AccountMeta> = vec![
         AccountMeta::new_readonly(config_pda, false),
-        AccountMeta::new(user, true),                     // signer + writable
+        AccountMeta::new(user, true), // signer + writable
         AccountMeta::new_readonly(mint_in, false),
         AccountMeta::new_readonly(mint_out, false),
         AccountMeta::new(user_ata_in, false),
@@ -587,9 +599,7 @@ pub struct SubmitSignedTxRequest {
     pub signed_tx_base64: String,
 }
 
-pub async fn submit_signed_tx(
-    Json(req): Json<SubmitSignedTxRequest>,
-) -> impl IntoResponse {
+pub async fn submit_signed_tx(Json(req): Json<SubmitSignedTxRequest>) -> impl IntoResponse {
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -601,7 +611,12 @@ pub async fn submit_signed_tx(
     });
     let resp = match http_client().post(&rpc_url()).json(&body).send().await {
         Ok(r) => r,
-        Err(e) => return err_resp(StatusCode::BAD_GATEWAY, &format!("sendTransaction failed: {e}")),
+        Err(e) => {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!("sendTransaction failed: {e}"),
+            )
+        }
     };
     let text = resp.text().await.unwrap_or_default();
     let parsed: Value = match serde_json::from_str(&text) {
@@ -613,7 +628,12 @@ pub async fn submit_signed_tx(
     }
     let signature = match parsed.get("result").and_then(|v| v.as_str()) {
         Some(s) => s.to_string(),
-        None => return err_resp(StatusCode::BAD_GATEWAY, &format!("RPC missing result: {text}")),
+        None => {
+            return err_resp(
+                StatusCode::BAD_GATEWAY,
+                &format!("RPC missing result: {text}"),
+            )
+        }
     };
     Json(json!({
         "signature": signature,

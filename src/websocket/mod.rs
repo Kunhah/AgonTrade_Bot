@@ -477,6 +477,184 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
     }
 }
 
+/// One shared upstream poll per `(broker, symbol)`, fanned out to every socket
+/// watching it.
+///
+/// Each browser tab on the markets page opens one of these sockets. The old
+/// shape gave every connection its own broker (and so its own HTTP client) and
+/// its own REST poll loop, so twenty tabs on BTCUSDT meant twenty clients,
+/// twenty TLS handshake sets and ten requests per second to the venue for one
+/// number that is identical in all twenty answers. Cost scaled with viewers
+/// instead of with data.
+///
+/// Now the first subscriber for a key starts the poller and the rest attach to
+/// its broadcast. The payload is serialized once per tick rather than once per
+/// viewer. The poller shuts down and deregisters when its last subscriber
+/// leaves, so an idle deployment polls nothing.
+mod market_feed {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tokio::sync::broadcast;
+
+    /// What the poller publishes. An upstream failure is broadcast rather than
+    /// swallowed so each socket can close on its own, exactly as it did when it
+    /// owned the poll.
+    #[derive(Clone)]
+    pub enum Update {
+        /// Pre-serialized JSON — identical for every subscriber to this key.
+        Data(Arc<str>),
+        Failed,
+    }
+
+    struct Feed {
+        tx: broadcast::Sender<Update>,
+        /// Requested cadence per live subscriber. The poller ticks at the
+        /// minimum, so one fast viewer speeds the feed up and its departure
+        /// lets the feed slow back down.
+        wanted_secs: Mutex<Vec<u64>>,
+    }
+
+    type Key = (BrokerType, String);
+
+    fn registry() -> &'static Mutex<HashMap<Key, Arc<Feed>>> {
+        static REGISTRY: std::sync::OnceLock<Mutex<HashMap<Key, Arc<Feed>>>> =
+            std::sync::OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Held for the lifetime of one socket. Dropping it withdraws that socket's
+    /// cadence vote, which is what lets the feed slow down again.
+    pub struct Subscription {
+        feed: Arc<Feed>,
+        wanted_secs: u64,
+        pub rx: broadcast::Receiver<Update>,
+    }
+
+    impl Drop for Subscription {
+        fn drop(&mut self) {
+            if let Ok(mut wanted) = self.feed.wanted_secs.lock() {
+                if let Some(pos) = wanted.iter().position(|v| *v == self.wanted_secs) {
+                    wanted.swap_remove(pos);
+                }
+            }
+            // The registry entry is retired by the poller when it next sees no
+            // receivers, not here: removing it on drop would race a subscriber
+            // arriving in the same instant and leave it attached to a feed
+            // nothing is polling.
+        }
+    }
+
+    /// Subscribe to `(broker_type, symbol)`, starting the poller if this is the
+    /// first subscriber. `Err` means the broker could not be constructed.
+    pub fn subscribe(
+        broker_type: BrokerType,
+        symbol: String,
+        wanted_secs: u64,
+    ) -> Result<Subscription, ()> {
+        let key = (broker_type, symbol.clone());
+        let mut registry = registry().lock().map_err(|_| ())?;
+
+        if let Some(feed) = registry.get(&key) {
+            let rx = feed.tx.subscribe();
+            if let Ok(mut wanted) = feed.wanted_secs.lock() {
+                wanted.push(wanted_secs);
+            }
+            return Ok(Subscription {
+                feed: feed.clone(),
+                wanted_secs,
+                rx,
+            });
+        }
+
+        let broker = BrokerFactory::create_broker(BrokerConfig {
+            broker_type,
+            api_key: String::new(),
+            secret_key: String::new(),
+            passphrase: None,
+            is_testnet: false,
+            onchain: None,
+            gmx_chain_id: None,
+        })
+        .map_err(|_| ())?;
+
+        // Capacity 8: a subscriber that has not drained in eight ticks is
+        // hopelessly behind, and market data has no value in replay — lagging
+        // it is better than stalling the poller for everyone else.
+        let (tx, rx) = broadcast::channel(8);
+        let feed = Arc::new(Feed {
+            tx,
+            wanted_secs: Mutex::new(vec![wanted_secs]),
+        });
+        registry.insert(key.clone(), feed.clone());
+        drop(registry);
+
+        let broker_label = format!("{:?}", broker_type).to_lowercase();
+        tokio::spawn(run_poller(key.clone(), feed.clone(), broker, broker_label));
+
+        Ok(Subscription {
+            feed,
+            wanted_secs,
+            rx,
+        })
+    }
+
+    async fn run_poller(
+        key: Key,
+        feed: Arc<Feed>,
+        broker: Arc<dyn crate::brokers::traits::Broker>,
+        broker_label: String,
+    ) {
+        let symbol = key.1.clone();
+        loop {
+            let wait = feed
+                .wanted_secs
+                .lock()
+                .ok()
+                .and_then(|w| w.iter().copied().min())
+                .unwrap_or(2);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+
+            // Last subscriber gone: retire the feed. Re-checked under the
+            // registry lock so a subscriber arriving in this instant is not
+            // handed a feed whose poller is about to exit.
+            if feed.tx.receiver_count() == 0 {
+                if let Ok(mut registry) = registry().lock() {
+                    let still_idle = registry
+                        .get(&key)
+                        .map(|current| {
+                            Arc::ptr_eq(current, &feed) && current.tx.receiver_count() == 0
+                        })
+                        .unwrap_or(false);
+                    if still_idle {
+                        registry.remove(&key);
+                        return;
+                    }
+                }
+            }
+
+            let update = match broker.get_market_data(&symbol).await {
+                Ok(data) => {
+                    let payload = json!({
+                        "type": "market_data",
+                        "broker": broker_label,
+                        "symbol": data.symbol,
+                        "price": data.price,
+                        "bid_price": data.bid_price,
+                        "ask_price": data.ask_price,
+                        "volume": data.volume,
+                        "timestamp": data.timestamp,
+                    });
+                    Update::Data(Arc::from(payload.to_string().as_str()))
+                }
+                Err(_) => Update::Failed,
+            };
+            // Only error is "no receivers", which the check above handles.
+            let _ = feed.tx.send(update);
+        }
+    }
+}
+
 async fn market_data_ws_connection(mut socket: WebSocket, params: MarketDataWsParams) {
     let broker_type = match broker_type_from_str(&params.broker) {
         Some(broker_type) => broker_type,
@@ -495,54 +673,37 @@ async fn market_data_ws_connection(mut socket: WebSocket, params: MarketDataWsPa
         return;
     }
 
-    let broker_label = format!("{:?}", broker_type).to_lowercase();
-    let broker = match BrokerFactory::create_broker(BrokerConfig {
-        broker_type,
-        api_key: String::new(),
-        secret_key: String::new(),
-        passphrase: None,
-        is_testnet: false,
-        onchain: None,
-        gmx_chain_id: None,
-    }) {
-        Ok(broker) => broker,
-        Err(_) => {
-            let _ = socket
-                .send(Message::Text("failed to initialize broker".into()))
-                .await;
-            return;
-        }
-    };
-
     let interval_secs = params.interval_secs.unwrap_or(2).clamp(1, 60);
-    let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
-    let symbol = params.symbol;
+    let mut subscription =
+        match market_feed::subscribe(broker_type, params.symbol.clone(), interval_secs) {
+            Ok(subscription) => subscription,
+            Err(()) => {
+                let _ = socket
+                    .send(Message::Text("failed to initialize broker".into()))
+                    .await;
+                return;
+            }
+        };
 
     loop {
         tokio::select! {
-            _ = interval.tick() => {
-                match broker.get_market_data(&symbol).await {
-                    Ok(data) => {
-                        let msg = json!({
-                            "type": "market_data",
-                            "broker": broker_label,
-                            "symbol": data.symbol,
-                            "price": data.price,
-                            "bid_price": data.bid_price,
-                            "ask_price": data.ask_price,
-                            "volume": data.volume,
-                            "timestamp": data.timestamp,
-                        });
-                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+            update = subscription.rx.recv() => {
+                match update {
+                    Ok(market_feed::Update::Data(payload)) => {
+                        if socket.send(Message::Text(payload.as_ref().into())).await.is_err() {
                             break;
                         }
                     }
-                    Err(_) => {
+                    Ok(market_feed::Update::Failed) => {
                         let _ = socket
                             .send(Message::Text("failed to fetch market data".into()))
                             .await;
                         break;
                     }
+                    // Lagged: this socket fell behind the feed. Skipping to the
+                    // newest tick is the right recovery for a price ticker.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             msg = socket.recv() => {

@@ -1,5 +1,11 @@
 services:
   app:
+    # PID 1 here is the application, which reaps only its own children. A
+    # healthcheck exec that outruns its timeout is ABANDONED by Docker, not
+    # killed; the orphan then exits into the process table and stays there.
+    # They accumulate until the container cannot even be stopped. tini reaps
+    # them and costs one process.
+    init: true
     build:
       context: .
       dockerfile: Dockerfile
@@ -43,6 +49,12 @@ services:
     restart: unless-stopped
 
   postgres:
+    # PID 1 here is the application, which reaps only its own children. A
+    # healthcheck exec that outruns its timeout is ABANDONED by Docker, not
+    # killed; the orphan then exits into the process table and stays there.
+    # They accumulate until the container cannot even be stopped. tini reaps
+    # them and costs one process.
+    init: true
     image: postgres:16
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
@@ -82,6 +94,12 @@ services:
     restart: unless-stopped
 
   postgres-replica:
+    # PID 1 here is the application, which reaps only its own children. A
+    # healthcheck exec that outruns its timeout is ABANDONED by Docker, not
+    # killed; the orphan then exits into the process table and stays there.
+    # They accumulate until the container cannot even be stopped. tini reaps
+    # them and costs one process.
+    init: true
     image: postgres:16
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
@@ -120,6 +138,12 @@ services:
     restart: unless-stopped
 
   cassandra:
+    # PID 1 here is the application, which reaps only its own children. A
+    # healthcheck exec that outruns its timeout is ABANDONED by Docker, not
+    # killed; the orphan then exits into the process table and stays there.
+    # They accumulate until the container cannot even be stopped. tini reaps
+    # them and costs one process.
+    init: true
     image: cassandra:4.1
     environment:
       - CASSANDRA_CLUSTER_NAME=EpochalQuantCluster
@@ -138,6 +162,12 @@ services:
     restart: unless-stopped
 
   valkey:
+    # PID 1 here is the application, which reaps only its own children. A
+    # healthcheck exec that outruns its timeout is ABANDONED by Docker, not
+    # killed; the orphan then exits into the process table and stays there.
+    # They accumulate until the container cannot even be stopped. tini reaps
+    # them and costs one process.
+    init: true
     image: valkey/valkey:8-alpine
     command: ["valkey-server", "--appendonly", "yes"]
     ports:

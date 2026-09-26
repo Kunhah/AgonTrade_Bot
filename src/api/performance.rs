@@ -161,7 +161,9 @@ fn add_lifetime(acc: &mut LifetimeAcc, v: &serde_json::Value) {
     acc.total_trades += v["total_trades"].as_i64().unwrap_or(0);
     acc.winning_trades += v["winning_trades"].as_i64().unwrap_or(0);
     acc.best_trade = acc.best_trade.max(v["best_trade"].as_f64().unwrap_or(0.0));
-    acc.worst_trade = acc.worst_trade.min(v["worst_trade"].as_f64().unwrap_or(0.0));
+    acc.worst_trade = acc
+        .worst_trade
+        .min(v["worst_trade"].as_f64().unwrap_or(0.0));
 }
 
 #[derive(Default)]
@@ -335,7 +337,9 @@ pub async fn get_account_performance(
     let mut lifetime = LifetimeAcc::default();
 
     for b in &bots {
-        let trades = load_trade_points(&app_state, b.id).await.unwrap_or_default();
+        let trades = load_trade_points(&app_state, b.id)
+            .await
+            .unwrap_or_default();
         let alloc = bot_allocation(&app_state, b.id).await;
         let metrics = compute_metrics(&trades, alloc);
         let life = load_lifetime(&app_state, b.id).await;
@@ -854,7 +858,9 @@ pub async fn get_account_analytics(
     let mut worst_bot: Option<(Uuid, f64)> = None;
 
     for b in &bots {
-        let trades = load_trade_points(&app_state, b.id).await.unwrap_or_default();
+        let trades = load_trade_points(&app_state, b.id)
+            .await
+            .unwrap_or_default();
         let alloc = bot_allocation(&app_state, b.id).await;
         let metrics = compute_metrics(&trades, alloc);
 

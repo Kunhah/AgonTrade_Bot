@@ -833,6 +833,10 @@ impl Broker for BinanceSpotBroker {
 
         tokio::spawn(async move {
             loop {
+                if signal_sender.receiver_count() == 0 {
+                    tracing::info!(%bot_id, "binance_spot kline stream stopped: no subscribers");
+                    return;
+                }
                 match connect_with_retry_binance(&ws_url).await {
                     Ok((ws_stream, _)) => {
                         println!("✅ Connected to Binance Spot WebSocket: {}", stream_name);
@@ -846,6 +850,15 @@ impl Broker for BinanceSpotBroker {
                         loop {
                             tokio::select! {
                                 msg = read.next() => {
+                                    // The aggregation manager drops its receiver when the
+                                    // final bot leaves. Check on every Binance update (about
+                                    // every two seconds), rather than only on candle close;
+                                    // otherwise an orphan 1h/1d stream keeps downloading
+                                    // until that entire candle closes.
+                                    if signal_sender.receiver_count() == 0 {
+                                        tracing::info!(%bot_id, "binance_spot kline stream stopped: no subscribers");
+                                        return;
+                                    }
                                     match msg {
                                         Some(Ok(Message::Text(text))) => {
                                             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {

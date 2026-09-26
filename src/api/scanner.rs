@@ -13,21 +13,21 @@
 //! competitors meter it and keeps the free tier genuinely useful.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::api::AppState;
-use crate::brokers::{BrokerFactory, factory::BrokerConfig, parse_broker_type};
+use crate::brokers::{factory::BrokerConfig, parse_broker_type, BrokerFactory};
 use crate::security::auth::{UserInfo, UserTier};
 use crate::trading::scanner::{
-    MIN_BARS, ScanFilter, ScanMetric, ScanRow, SetupDetection, detect_setups,
-    evaluate_symbol, rank_rows,
+    detect_setups, evaluate_symbol, rank_rows, ScanFilter, ScanMetric, ScanRow, SetupDetection,
+    MIN_BARS,
 };
 
 /// The scannable universe. Kept broad and liquid on purpose — a screener is
@@ -153,7 +153,8 @@ pub struct ScanResponse {
     pub disclaimer: String,
 }
 
-const SCAN_DISCLAIMER: &str = "A scan is a shortlist of markets matching your criteria right now — \
+const SCAN_DISCLAIMER: &str =
+    "A scan is a shortlist of markets matching your criteria right now — \
 not a signal, a recommendation, or a validated edge. Screening on an indicator selects for \
 in-sample coincidences; confirm anything you find with a walk-forward backtest before trading it.";
 

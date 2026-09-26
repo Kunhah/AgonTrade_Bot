@@ -10,25 +10,23 @@
 //! what it measures: it's a robustness probe, not a forecast.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
-use scylla::{DeserializeRow, statement::Consistency};
+use scylla::{statement::Consistency, DeserializeRow};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::backtest::{
         backtest_research_policy_for_tier, err_response, parse_iso_date_to_ms,
         runner_config_from_parameters, runner_config_from_saved_bot, truncate_for_user,
     },
-    research::{
-        WalkForwardReport, WalkForwardSegmentResult, run_walk_forward_from_config,
-    },
+    api::AppState,
+    research::{run_walk_forward_from_config, WalkForwardReport, WalkForwardSegmentResult},
     security::auth::{InternalAdminAccess, UserInfo},
     validation_stats::{bootstrap_mean_gt_zero_pvalue, deflated_sharpe, series_sharpe},
 };
@@ -185,7 +183,7 @@ pub struct WalkForwardSignificance {
 
 impl WalkForwardSignificance {
     fn from_segments(segments: &[WalkForwardSegmentResult]) -> Self {
-        use rand::{SeedableRng, rngs::StdRng};
+        use rand::{rngs::StdRng, SeedableRng};
 
         let seg_returns: Vec<f64> = segments.iter().map(|s| s.return_pct).collect();
         let seg_alphas: Vec<f64> = segments.iter().map(|s| s.alpha_vs_hold_pct).collect();
@@ -404,9 +402,9 @@ pub async fn create_walk_forward(
     // evidence generated from a client-supplied copy could silently diverge
     // from what the strategy will actually trade.
     let strategy = match request.strategy_id {
-        Some(sid) => Some(
-            crate::api::strategies::load_strategy_for_run(&app_state, user_id, sid).await?,
-        ),
+        Some(sid) => {
+            Some(crate::api::strategies::load_strategy_for_run(&app_state, user_id, sid).await?)
+        }
         None => None,
     };
 
@@ -475,21 +473,13 @@ pub async fn create_walk_forward(
         .or_else(|| params_source.get("timeframe").and_then(Value::as_str))
         .unwrap_or("1h");
 
-    let mut runner_config = runner_config_from_parameters(
-        params_source,
-        symbol,
-        interval,
-        request.initial_balance,
-    );
+    let mut runner_config =
+        runner_config_from_parameters(params_source, symbol, interval, request.initial_balance);
     if runner_config.is_none() && strategy.is_none() {
         if let Some(bot_id) = request.bot_id {
             runner_config = Some(
-                runner_config_from_saved_bot(
-                    &app_state.cassandra,
-                    bot_id,
-                    request.initial_balance,
-                )
-                .await?,
+                runner_config_from_saved_bot(&app_state.cassandra, bot_id, request.initial_balance)
+                    .await?,
             );
         }
     }
@@ -508,31 +498,43 @@ pub async fn create_walk_forward(
     // bot) resolve to `past_data/user_{id}/…` in the frame builder. Reject any
     // spec naming another user's namespace and rewrite Custom specs onto the
     // caller, so a crafted config can't read another tenant's dataset.
-    if let Some(specs) = runner_config.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+    if let Some(specs) = runner_config
+        .bot
+        .indicator_config
+        .ml_config
+        .feature_specs
+        .as_deref_mut()
+    {
         crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
     }
 
-    let report = tokio::task::spawn_blocking(move || run_walk_forward_from_config(&runner_config, n_segments))
-        .await
-        .map_err(|e| {
-            tracing::error!(error = ?e, "create_walk_forward: blocking task panicked");
-            err_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Walk-forward computation failed (internal panic).",
-            )
-        })?
-        .map_err(|e| {
-            tracing::warn!(error = %e, "create_walk_forward: compute failed");
-            err_response(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "Walk-forward failed: {}",
-                    truncate_for_user(&format!("{e:#}"), 400)
-                ),
-            )
-        })?;
+    let report = tokio::task::spawn_blocking(move || {
+        run_walk_forward_from_config(&runner_config, n_segments)
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(error = ?e, "create_walk_forward: blocking task panicked");
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Walk-forward computation failed (internal panic).",
+        )
+    })?
+    .map_err(|e| {
+        tracing::warn!(error = %e, "create_walk_forward: compute failed");
+        err_response(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Walk-forward failed: {}",
+                truncate_for_user(&format!("{e:#}"), 400)
+            ),
+        )
+    })?;
 
-    let data_start_ms = report.segments.first().map(|s| s.start_time_ms).unwrap_or(0);
+    let data_start_ms = report
+        .segments
+        .first()
+        .map(|s| s.start_time_ms)
+        .unwrap_or(0);
     let data_end_ms = report.segments.last().map(|s| s.end_time_ms).unwrap_or(0);
 
     let mut response = WalkForwardResponse::from_report(request.bot_id, report);
@@ -550,7 +552,9 @@ pub async fn create_walk_forward(
                 ("strategy", sid, s.config_hash.as_str())
             } else {
                 // preview_mode is false and strategy is None ⇒ bot_id is Some.
-                let bot_id = request.bot_id.expect("non-preview walk-forward without strategy has a bot_id");
+                let bot_id = request
+                    .bot_id
+                    .expect("non-preview walk-forward without strategy has a bot_id");
                 request_params_hash =
                     crate::api::strategies::canonical_config_hash(&request.parameters);
                 ("bot", bot_id, request_params_hash.as_str())

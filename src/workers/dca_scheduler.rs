@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 use chrono::Duration as ChronoDuration;
 use scylla::statement::Consistency;
 
-use crate::workers::WorkerContext;
+use crate::workers::{IdlePacer, WorkerContext};
 use crate::database::cassandra_helpers::{from_cassandra_decimal, DCAStrategyRow};
 use crate::event_bus::EventBus;
 
@@ -13,25 +13,33 @@ pub async fn run_dca_scheduler(context: Arc<WorkerContext>) {
     tracing::info!("DCA scheduler worker started");
     let event_bus = EventBus::from_env("epochalquant-bot.dca-scheduler").ok();
     
+    // 10 s while any DCA strategy is active. DCA intervals are minutes to days,
+    // so with none configured there is nothing this scan can ever find, and it
+    // widens instead of full-scanning `dca_strategies` six times a minute
+    // forever.
+    let mut pacer = IdlePacer::new(Duration::from_secs(10), Duration::from_secs(300));
+
     loop {
-        match execute_due_dca_strategies(&context, event_bus.as_ref()).await {
-            Ok(_) => {
+        let found_work = match execute_due_dca_strategies(&context, event_bus.as_ref()).await {
+            Ok(found_work) => {
                 tracing::debug!("DCA execution cycle completed");
+                found_work
             }
             Err(e) => {
                 tracing::error!("Error in DCA execution: {:?}", e);
+                // A failing query must not be mistaken for an idle system.
+                true
             }
-        }
-        
-        // Check every 10 seconds for due executions
-        sleep(Duration::from_secs(10)).await;
+        };
+
+        pacer.sleep_after(found_work).await;
     }
 }
 
 async fn execute_due_dca_strategies(
     context: &WorkerContext,
     event_bus: Option<&EventBus>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // Fetch all active DCA strategies from Cassandra
     // Note: ALLOW FILTERING for background job scanning
     let query = "SELECT * FROM dca_strategies WHERE is_active = true ALLOW FILTERING";
@@ -42,6 +50,10 @@ async fn execute_due_dca_strategies(
         .unwrap_or_default();
     
     tracing::debug!("Checking {} active DCA strategies", strategies.len());
+
+    if strategies.is_empty() {
+        return Ok(false);
+    }
     
     let now = chrono::Utc::now().timestamp_millis();
     
@@ -177,6 +189,7 @@ async fn execute_due_dca_strategies(
             )
             .await;
     }
-    
-    Ok(())
+
+    // Strategies exist, so keep the fast cadence.
+    Ok(true)
 }

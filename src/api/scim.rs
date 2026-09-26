@@ -12,20 +12,18 @@
 //! same effective-tier gate as SAML.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{
-    OrgRole, UserInfo, require_org_enterprise_tier, require_org_role,
-};
+use crate::security::auth::{require_org_enterprise_tier, require_org_role, OrgRole, UserInfo};
 
 const USER_SCHEMA: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const LIST_SCHEMA: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
@@ -58,11 +56,7 @@ fn scim_user(user_id: Uuid, email: &str, active: bool, role: &str) -> Value {
 }
 
 /// Admin + Enterprise gate shared by every SCIM handler.
-async fn scim_gate(
-    app_state: &AppState,
-    org_id: Uuid,
-    user: &UserInfo,
-) -> Result<(), Response> {
+async fn scim_gate(app_state: &AppState, org_id: Uuid, user: &UserInfo) -> Result<(), Response> {
     let caller = Uuid::parse_str(&user.id)
         .map_err(|_| scim_error(StatusCode::UNAUTHORIZED, "Invalid credentials."))?;
     require_org_role(&app_state.pg_pool, org_id, caller, OrgRole::Admin)
@@ -156,7 +150,12 @@ pub async fn list_users(
 ) -> Result<Response, Response> {
     scim_gate(&app_state, org_id, &user).await?;
 
-    let email_filter = match params.filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+    let email_filter = match params
+        .filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+    {
         Some(filter) => match parse_username_filter(filter) {
             Some(email) => Some(email),
             None => {
@@ -332,7 +331,11 @@ pub async fn create_user(
         }
     }
 
-    let status = if request.active { "active" } else { "suspended" };
+    let status = if request.active {
+        "active"
+    } else {
+        "suspended"
+    };
     sqlx::query(
         r#"
         INSERT INTO org_memberships (org_id, user_id, role, status, created_at, updated_at)
@@ -456,7 +459,11 @@ pub async fn patch_user(
         &app_state.pg_pool,
         org_id,
         Uuid::parse_str(&user.id).ok(),
-        if active { "scim.user_activated" } else { "scim.user_deactivated" },
+        if active {
+            "scim.user_activated"
+        } else {
+            "scim.user_deactivated"
+        },
         "org_membership",
         json!({ "user_id": member_id }),
     )
@@ -477,14 +484,12 @@ pub async fn delete_user(
     Path((org_id, member_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, Response> {
     scim_gate(&app_state, org_id, &user).await?;
-    let deleted = sqlx::query(
-        "DELETE FROM org_memberships WHERE org_id = $1 AND user_id = $2",
-    )
-    .bind(org_id)
-    .bind(member_id)
-    .execute(&app_state.pg_pool)
-    .await
-    .map_err(|_| scim_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error."))?;
+    let deleted = sqlx::query("DELETE FROM org_memberships WHERE org_id = $1 AND user_id = $2")
+        .bind(org_id)
+        .bind(member_id)
+        .execute(&app_state.pg_pool)
+        .await
+        .map_err(|_| scim_error(StatusCode::INTERNAL_SERVER_ERROR, "Database error."))?;
     if deleted.rows_affected() == 0 {
         return Err(scim_error(StatusCode::NOT_FOUND, "User not found."));
     }

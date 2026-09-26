@@ -472,6 +472,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn removing_the_final_reference_drops_the_subscription() {
+        let (engine_tx, _) = broadcast::channel(8);
+        let manager = SymbolSubscriptionManager::new(engine_tx);
+        let broker_type = BrokerType::BinanceFutures;
+        let symbol = "BTCUSDT";
+        let key = (broker_type.clone(), symbol.to_string());
+
+        {
+            let mut inner = manager.inner.lock().await;
+            let mut subscription =
+                SymbolSubscription::new(broker_type.clone(), symbol.to_string());
+            subscription.refcounts.insert(60, 1);
+            subscription.current_base_seconds = Some(60);
+            inner.subscriptions.insert(key.clone(), subscription);
+        }
+
+        manager.remove_bot(broker_type, symbol, "1m").await.unwrap();
+
+        assert!(!manager.inner.lock().await.subscriptions.contains_key(&key));
+    }
+
     // Note: `aggregation_enabled()` reads an env var. We deliberately
     // don't unit-test it here because mutating process-wide env from
     // unit tests races with parallel test execution. The parse logic

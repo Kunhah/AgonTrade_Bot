@@ -1,8 +1,8 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -11,11 +11,9 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::security::audit_retention::{self, RetentionConfigError, RetentionStatus};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
+use crate::security::exchange_cap::{self, ExchangeCapError, ExchangeCapSource, ExchangeCapStatus};
 use crate::security::key_scope;
-use crate::security::exchange_cap::{
-    self, ExchangeCapError, ExchangeCapSource, ExchangeCapStatus,
-};
 use crate::security::vault::{VaultCredentials, VaultService};
 
 fn exchange_cap_response(cap: u32, in_use: u32, source: ExchangeCapSource) -> Response {
@@ -152,7 +150,9 @@ pub async fn create_credential(
     };
 
     if let Some(org_id) = request.org_id {
-        if let Err(err) = require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Trader).await {
+        if let Err(err) =
+            require_org_role(&app_state.pg_pool, org_id, user_id, OrgRole::Trader).await
+        {
             warn!(
                 user = %user_id,
                 org = %org_id,
@@ -184,7 +184,11 @@ pub async fn create_credential(
     };
     if let Err(err) = cap_check {
         match err {
-            ExchangeCapError::Exceeded { cap, in_use, cap_source } => {
+            ExchangeCapError::Exceeded {
+                cap,
+                in_use,
+                cap_source,
+            } => {
                 warn!(
                     user = %user_id,
                     org = ?request.org_id,
@@ -561,9 +565,12 @@ pub async fn set_org_audit_retention(
     if !admin.0 {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let result =
-        audit_retention::set_org_retention(&app_state.pg_pool, org_id, request.audit_retention_days)
-            .await;
+    let result = audit_retention::set_org_retention(
+        &app_state.pg_pool,
+        org_id,
+        request.audit_retention_days,
+    )
+    .await;
     match result {
         Ok(true) => {
             info!(

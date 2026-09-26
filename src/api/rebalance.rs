@@ -349,7 +349,10 @@ fn row_to_response_json(row: RebalancePlanRow) -> anyhow::Result<Value> {
         .map(|t| t.0)
         .and_then(DateTime::<Utc>::from_timestamp_millis);
     let created_at = DateTime::<Utc>::from_timestamp_millis(row.created_at.0);
-    let updated_at = row.updated_at.map(|t| t.0).and_then(DateTime::<Utc>::from_timestamp_millis);
+    let updated_at = row
+        .updated_at
+        .map(|t| t.0)
+        .and_then(DateTime::<Utc>::from_timestamp_millis);
     Ok(json!({
         "plan_id": row.plan_id,
         "bot_id": row.bot_id,

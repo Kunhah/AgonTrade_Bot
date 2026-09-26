@@ -1,28 +1,34 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
-use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
-use scylla::{DeserializeRow, statement::Consistency, value::{CqlDecimal, CqlTimestamp}};
+use rust_decimal::{prelude::FromPrimitive, prelude::ToPrimitive, Decimal};
+use scylla::{
+    statement::Consistency,
+    value::{CqlDecimal, CqlTimestamp},
+    DeserializeRow,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::lead_scoring,
-    brokers::{
-        BrokerFactory, BrokerType, ExecutionCosts, Kline, baseline_schedule, factory::BrokerConfig,
-        fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
-    },
+    api::AppState,
     brokers::traits::ContractType,
+    brokers::{
+        baseline_schedule,
+        factory::BrokerConfig,
+        fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
+        BrokerFactory, BrokerType, ExecutionCosts, Kline,
+    },
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     research::{
-        HistoricalRunnerConfig, build_trading_bot, load_klines_from_runner_config,
-        resolve_costs_from_config, run_strategy_backtest_on_klines,
+        build_trading_bot, load_klines_from_runner_config, resolve_costs_from_config,
+        run_strategy_backtest_on_klines, HistoricalRunnerConfig,
     },
     security::auth::{InternalAdminAccess, UserInfo, UserTier},
 };
@@ -50,7 +56,12 @@ async fn fetch_binance_klines_paginated(
     let base_url = match broker_type {
         BrokerType::BinanceSpot => "https://api.binance.com/api/v3/klines",
         BrokerType::BinanceFutures => "https://fapi.binance.com/fapi/v1/klines",
-        _ => return Err(format!("Pagination unsupported for broker {:?}", broker_type)),
+        _ => {
+            return Err(format!(
+                "Pagination unsupported for broker {:?}",
+                broker_type
+            ))
+        }
     };
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(20))
@@ -119,11 +130,7 @@ async fn fetch_binance_klines_paginated(
 /// Build an error response with a JSON body so the frontend / browser can show
 /// the user *why* the request failed instead of a bare status code.
 pub(crate) fn err_response(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        Json(json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    (status, Json(json!({ "success": false, "error": message }))).into_response()
 }
 
 pub(crate) fn truncate_for_user(s: &str, max: usize) -> String {
@@ -395,7 +402,10 @@ pub async fn create_backtest(
         .await
         .map_err(|q| err_response(axum::http::StatusCode::SERVICE_UNAVAILABLE, q.message))?;
     if request.initial_balance <= 0.0 {
-        tracing::info!(initial_balance = request.initial_balance, "create_backtest: rejected, initial_balance <= 0");
+        tracing::info!(
+            initial_balance = request.initial_balance,
+            "create_backtest: rejected, initial_balance <= 0"
+        );
         return Err(err_response(
             StatusCode::BAD_REQUEST,
             "Initial balance must be greater than 0.",
@@ -548,12 +558,8 @@ pub async fn create_backtest(
     if full_runner_config.is_none() {
         if let Some(bot_id) = request.bot_id {
             full_runner_config = Some(
-                runner_config_from_saved_bot(
-                    &app_state.cassandra,
-                    bot_id,
-                    request.initial_balance,
-                )
-                .await?,
+                runner_config_from_saved_bot(&app_state.cassandra, bot_id, request.initial_balance)
+                    .await?,
             );
         }
     }
@@ -563,7 +569,13 @@ pub async fn create_backtest(
     // spec naming another user's namespace and rewrite Custom specs onto the
     // caller, so a crafted config can't read another tenant's dataset.
     if let Some(cfg) = full_runner_config.as_mut() {
-        if let Some(specs) = cfg.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+        if let Some(specs) = cfg
+            .bot
+            .indicator_config
+            .ml_config
+            .feature_specs
+            .as_deref_mut()
+        {
             crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
         }
     }
@@ -588,8 +600,8 @@ pub async fn create_backtest(
                     "create_backtest: CSV cache miss, falling back to broker.get_klines"
                 );
                 used_broker_fallback = true;
-                let broker_type = parse_broker_type(&config.bot.broker)
-                    .unwrap_or(BrokerType::BinanceSpot);
+                let broker_type =
+                    parse_broker_type(&config.bot.broker).unwrap_or(BrokerType::BinanceSpot);
                 let broker = BrokerFactory::create_broker(BrokerConfig {
                     broker_type,
                     api_key: "public_data".to_string(),
@@ -714,7 +726,12 @@ pub async fn create_backtest(
             .parameters
             .get("limit")
             .and_then(Value::as_u64)
-            .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
+            .or_else(|| {
+                request
+                    .parameters
+                    .get("max_candles")
+                    .and_then(Value::as_u64)
+            })
             .map(|v| v as usize)
             .unwrap_or(1000);
 
@@ -722,7 +739,10 @@ pub async fn create_backtest(
         // candles. Catalog presets ship `max_candles: 17520` (2y of 1h) so
         // the backtest reproduces the cataloged stats.
         let use_pagination = target > 1000
-            && matches!(broker_type, BrokerType::BinanceSpot | BrokerType::BinanceFutures);
+            && matches!(
+                broker_type,
+                BrokerType::BinanceSpot | BrokerType::BinanceFutures
+            );
 
         let klines = if use_pagination {
             fetch_binance_klines_paginated(broker_type, symbol, interval, target)
@@ -792,9 +812,16 @@ pub async fn create_backtest(
     }
 
     let mut backtest_extras = BacktestExtras::default();
-    let (effective_initial_balance, final_balance, total_trades, winning_trades, losing_trades, max_drawdown, sharpe_ratio) =
-        if let Some(config) = full_runner_config {
-            let bot = build_trading_bot(&config).map_err(|e| {
+    let (
+        effective_initial_balance,
+        final_balance,
+        total_trades,
+        winning_trades,
+        losing_trades,
+        max_drawdown,
+        sharpe_ratio,
+    ) = if let Some(config) = full_runner_config {
+        let bot = build_trading_bot(&config).map_err(|e| {
                 tracing::warn!(user = %user_id, bot_id = ?request.bot_id, error = ?e, "create_backtest: build_trading_bot failed (400)");
                 err_response(
                     StatusCode::BAD_REQUEST,
@@ -804,8 +831,8 @@ pub async fn create_backtest(
                     ),
                 )
             })?;
-            let costs = resolve_costs_from_config(&config);
-            let report = run_strategy_backtest_on_klines(
+        let costs = resolve_costs_from_config(&config);
+        let report = run_strategy_backtest_on_klines(
                 &config.symbol,
                 &config.timeframe,
                 &filtered,
@@ -823,43 +850,43 @@ pub async fn create_backtest(
                     ),
                 )
             })?;
-            backtest_extras = BacktestExtras {
-                slippage_paid: Some(report.slippage_paid),
-                funding_paid: Some(report.funding_paid),
-                stop_loss_hits: Some(report.stop_loss_hits),
-                take_profit_hits: Some(report.take_profit_hits),
-                liquidations: Some(report.liquidations),
-                bars_per_year: Some(report.bars_per_year),
-                candles: Some(filtered.len() as u32),
-                timeframe: Some(config.timeframe.clone()),
-                buy_hold_return_pct: Some(report.buy_hold_return_pct),
-                buy_hold_final_balance: Some(report.buy_hold_final_balance),
-                alpha_vs_hold_pct: Some(report.alpha_vs_hold_pct),
-                cagr_pct: report.cagr_pct,
-                calmar_ratio: report.calmar_ratio,
-                sortino_ratio: report.sortino_ratio,
-                profit_factor: report.profit_factor,
-                expectancy: report.expectancy,
-            };
-            (
-                report.initial_balance,
-                report.final_balance,
-                report.total_trades,
-                report.winning_trades,
-                report.losing_trades,
-                report.max_drawdown,
-                report.sharpe_ratio,
-            )
-        } else {
-            // Hard error rather than silently running a generic MA crossover.
-            // The previous fallback was misleading: clients sending a payload
-            // that wasn't a runner config got a backtest result that ignored
-            // their strategy entirely. Better to fail loudly so they know.
-            return Err(err_response(
+        backtest_extras = BacktestExtras {
+            slippage_paid: Some(report.slippage_paid),
+            funding_paid: Some(report.funding_paid),
+            stop_loss_hits: Some(report.stop_loss_hits),
+            take_profit_hits: Some(report.take_profit_hits),
+            liquidations: Some(report.liquidations),
+            bars_per_year: Some(report.bars_per_year),
+            candles: Some(filtered.len() as u32),
+            timeframe: Some(config.timeframe.clone()),
+            buy_hold_return_pct: Some(report.buy_hold_return_pct),
+            buy_hold_final_balance: Some(report.buy_hold_final_balance),
+            alpha_vs_hold_pct: Some(report.alpha_vs_hold_pct),
+            cagr_pct: report.cagr_pct,
+            calmar_ratio: report.calmar_ratio,
+            sortino_ratio: report.sortino_ratio,
+            profit_factor: report.profit_factor,
+            expectancy: report.expectancy,
+        };
+        (
+            report.initial_balance,
+            report.final_balance,
+            report.total_trades,
+            report.winning_trades,
+            report.losing_trades,
+            report.max_drawdown,
+            report.sharpe_ratio,
+        )
+    } else {
+        // Hard error rather than silently running a generic MA crossover.
+        // The previous fallback was misleading: clients sending a payload
+        // that wasn't a runner config got a backtest result that ignored
+        // their strategy entirely. Better to fail loudly so they know.
+        return Err(err_response(
                 StatusCode::BAD_REQUEST,
                 "Backtest requires a bot configuration. Send the request payload either as a runner-config envelope ({\"symbol\":\"…\",\"timeframe\":\"…\",\"bot\":{…}}) or as a flat bot-creation payload that includes at least `broker` and `symbol`. The dashboard / create-bot form do this automatically; direct API callers must include the bot fields.",
             ));
-        };
+    };
 
     let profit_loss = final_balance - effective_initial_balance;
     let win_rate = if total_trades > 0 {
@@ -937,12 +964,20 @@ pub async fn create_backtest(
         user_id,
         None,
         Some(format!("{:?}", user.tier).to_lowercase()),
-        if preview_mode { "backtest_previewed" } else { "backtest_created" },
+        if preview_mode {
+            "backtest_previewed"
+        } else {
+            "backtest_created"
+        },
     )
     .await;
 
     Ok(Json(build_backtest_response(
-        if preview_mode { None } else { Some(backtest_id) },
+        if preview_mode {
+            None
+        } else {
+            Some(backtest_id)
+        },
         request.bot_id,
         request.backtest_name,
         request.start_date,
@@ -1034,7 +1069,9 @@ pub(crate) fn runner_config_from_parameters(
     let envelope_bt = parameters.get("backtest");
     let envelope_mc = parameters.get("monte_carlo");
     let apply_envelope = |mut cfg: HistoricalRunnerConfig| -> HistoricalRunnerConfig {
-        cfg.data_dir = envelope_data_dir.clone().unwrap_or_else(resolve_runtime_data_dir);
+        cfg.data_dir = envelope_data_dir
+            .clone()
+            .unwrap_or_else(resolve_runtime_data_dir);
         if let Some(tf) = envelope_data_tf.clone() {
             cfg.data_timeframe = Some(tf);
         }
@@ -1084,10 +1121,7 @@ pub(crate) fn runner_config_from_parameters(
         cfg
     };
 
-    if let Some(bot_obj) = parameters
-        .get("bot")
-        .and_then(|v| v.as_object())
-    {
+    if let Some(bot_obj) = parameters.get("bot").and_then(|v| v.as_object()) {
         if bot_obj.contains_key("broker") {
             let symbol = parameters
                 .get("symbol")
@@ -1186,7 +1220,8 @@ pub async fn runner_config_from_saved_bot(
     bot_id: Uuid,
     initial_balance: f64,
 ) -> Result<HistoricalRunnerConfig, Response> {
-    let query = "SELECT name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode, \
+    let query =
+        "SELECT name, broker, symbol, watchlist, only_best_signal, is_minimal, simulation_mode, \
         sensitivity_buy, sensitivity_sell, threshold, quantity, position_sizing_mode, \
         balance_allocation_pct, risk_per_trade_pct, \
         stop_loss_partial, stop_loss_lower_half_average, stop_loss_last, \
@@ -1253,8 +1288,16 @@ pub async fn runner_config_from_saved_bot(
             obj.insert(k.to_string(), Value::Number(n));
         }
     };
-    put_f(&mut bot_obj, "sensitivity_buy", dec_to_f(row.sensitivity_buy));
-    put_f(&mut bot_obj, "sensitivity_sell", dec_to_f(row.sensitivity_sell));
+    put_f(
+        &mut bot_obj,
+        "sensitivity_buy",
+        dec_to_f(row.sensitivity_buy),
+    );
+    put_f(
+        &mut bot_obj,
+        "sensitivity_sell",
+        dec_to_f(row.sensitivity_sell),
+    );
     put_f(&mut bot_obj, "threshold", dec_to_f(row.threshold));
     put_f(&mut bot_obj, "quantity", dec_to_f(row.quantity));
     bot_obj.insert(
@@ -1270,31 +1313,103 @@ pub async fn runner_config_from_saved_bot(
     if let Some(v) = opt_dec_to_f(row.risk_per_trade_pct) {
         put_f(&mut bot_obj, "risk_per_trade_pct", v);
     }
-    put_f(&mut bot_obj, "stop_loss_partial", dec_to_f(row.stop_loss_partial));
-    put_f(&mut bot_obj, "stop_loss_lower_half_average", dec_to_f(row.stop_loss_lower_half_average));
+    put_f(
+        &mut bot_obj,
+        "stop_loss_partial",
+        dec_to_f(row.stop_loss_partial),
+    );
+    put_f(
+        &mut bot_obj,
+        "stop_loss_lower_half_average",
+        dec_to_f(row.stop_loss_lower_half_average),
+    );
     put_f(&mut bot_obj, "stop_loss_last", dec_to_f(row.stop_loss_last));
-    put_f(&mut bot_obj, "stop_loss_trailing_start", dec_to_f(row.stop_loss_trailing_start));
-    put_f(&mut bot_obj, "stop_loss_trailing_end", dec_to_f(row.stop_loss_trailing_end));
-    put_f(&mut bot_obj, "take_profit_partial", dec_to_f(row.take_profit_partial));
-    put_f(&mut bot_obj, "take_profit_lower_half_average", dec_to_f(row.take_profit_lower_half_average));
-    put_f(&mut bot_obj, "take_profit_last", dec_to_f(row.take_profit_last));
-    put_f(&mut bot_obj, "take_profit_trailing_start", dec_to_f(row.take_profit_trailing_start));
-    put_f(&mut bot_obj, "take_profit_trailing_end", dec_to_f(row.take_profit_trailing_end));
-    bot_obj.insert("ema_short_period".to_string(), Value::Number(row.ema_short_period.into()));
-    bot_obj.insert("ema_long_period".to_string(), Value::Number(row.ema_long_period.into()));
-    bot_obj.insert("bollinger_period".to_string(), Value::Number(row.bollinger_period.into()));
-    bot_obj.insert("signal_period".to_string(), Value::Number(row.signal_period.into()));
-    bot_obj.insert("tenkan_period".to_string(), Value::Number(row.tenkan_period.into()));
-    bot_obj.insert("kijun_period".to_string(), Value::Number(row.kijun_period.into()));
-    bot_obj.insert("senkou_span_b_period".to_string(), Value::Number(row.senkou_span_b_period.into()));
-    bot_obj.insert("chikou_span_period".to_string(), Value::Number(row.chikou_span_period.into()));
+    put_f(
+        &mut bot_obj,
+        "stop_loss_trailing_start",
+        dec_to_f(row.stop_loss_trailing_start),
+    );
+    put_f(
+        &mut bot_obj,
+        "stop_loss_trailing_end",
+        dec_to_f(row.stop_loss_trailing_end),
+    );
+    put_f(
+        &mut bot_obj,
+        "take_profit_partial",
+        dec_to_f(row.take_profit_partial),
+    );
+    put_f(
+        &mut bot_obj,
+        "take_profit_lower_half_average",
+        dec_to_f(row.take_profit_lower_half_average),
+    );
+    put_f(
+        &mut bot_obj,
+        "take_profit_last",
+        dec_to_f(row.take_profit_last),
+    );
+    put_f(
+        &mut bot_obj,
+        "take_profit_trailing_start",
+        dec_to_f(row.take_profit_trailing_start),
+    );
+    put_f(
+        &mut bot_obj,
+        "take_profit_trailing_end",
+        dec_to_f(row.take_profit_trailing_end),
+    );
+    bot_obj.insert(
+        "ema_short_period".to_string(),
+        Value::Number(row.ema_short_period.into()),
+    );
+    bot_obj.insert(
+        "ema_long_period".to_string(),
+        Value::Number(row.ema_long_period.into()),
+    );
+    bot_obj.insert(
+        "bollinger_period".to_string(),
+        Value::Number(row.bollinger_period.into()),
+    );
+    bot_obj.insert(
+        "signal_period".to_string(),
+        Value::Number(row.signal_period.into()),
+    );
+    bot_obj.insert(
+        "tenkan_period".to_string(),
+        Value::Number(row.tenkan_period.into()),
+    );
+    bot_obj.insert(
+        "kijun_period".to_string(),
+        Value::Number(row.kijun_period.into()),
+    );
+    bot_obj.insert(
+        "senkou_span_b_period".to_string(),
+        Value::Number(row.senkou_span_b_period.into()),
+    );
+    bot_obj.insert(
+        "chikou_span_period".to_string(),
+        Value::Number(row.chikou_span_period.into()),
+    );
     put_f(&mut bot_obj, "ema_exponent", dec_to_f(row.ema_exponent));
-    put_f(&mut bot_obj, "bollinger_exponent", dec_to_f(row.bollinger_exponent));
+    put_f(
+        &mut bot_obj,
+        "bollinger_exponent",
+        dec_to_f(row.bollinger_exponent),
+    );
     put_f(&mut bot_obj, "macd_exponent", dec_to_f(row.macd_exponent));
     put_f(&mut bot_obj, "rsi_exponent", dec_to_f(row.rsi_exponent));
     put_f(&mut bot_obj, "vwap_exponent", dec_to_f(row.vwap_exponent));
-    put_f(&mut bot_obj, "ichimoku_exponent", dec_to_f(row.ichimoku_exponent));
-    put_f(&mut bot_obj, "selling_exponent", dec_to_f(row.selling_exponent));
+    put_f(
+        &mut bot_obj,
+        "ichimoku_exponent",
+        dec_to_f(row.ichimoku_exponent),
+    );
+    put_f(
+        &mut bot_obj,
+        "selling_exponent",
+        dec_to_f(row.selling_exponent),
+    );
     if let Some(v) = row.leverage {
         bot_obj.insert("leverage".to_string(), Value::Number(v.into()));
     }
@@ -1329,9 +1444,7 @@ fn build_runner_config_from_bot_object(
 ) -> HistoricalRunnerConfig {
     let defaults = crate::research::HistoricalBotConfig::default();
     let mc_defaults = crate::research::MonteCarloRunSettings::default();
-    let f64_or = |key: &str, default: f64| {
-        bot.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
-    };
+    let f64_or = |key: &str, default: f64| bot.get(key).and_then(|v| v.as_f64()).unwrap_or(default);
     let opt_f64 = |key: &str| bot.get(key).and_then(|v| v.as_f64());
     let i32_or = |key: &str, default: i32| {
         bot.get(key)
@@ -1339,11 +1452,7 @@ fn build_runner_config_from_bot_object(
             .map(|n| n as i32)
             .unwrap_or(default)
     };
-    let opt_i32 = |key: &str| {
-        bot.get(key)
-            .and_then(|v| v.as_i64())
-            .map(|n| n as i32)
-    };
+    let opt_i32 = |key: &str| bot.get(key).and_then(|v| v.as_i64()).map(|n| n as i32);
     let str_or = |key: &str, default: &str| {
         bot.get(key)
             .and_then(|v| v.as_str())
@@ -1356,9 +1465,8 @@ fn build_runner_config_from_bot_object(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let bool_or = |key: &str, default: bool| {
-        bot.get(key).and_then(|v| v.as_bool()).unwrap_or(default)
-    };
+    let bool_or =
+        |key: &str, default: bool| bot.get(key).and_then(|v| v.as_bool()).unwrap_or(default);
     let watchlist = bot
         .get("watchlist")
         .and_then(|v| v.as_array())
@@ -1384,15 +1492,30 @@ fn build_runner_config_from_bot_object(
         balance_allocation_pct: opt_f64("balance_allocation_pct"),
         risk_per_trade_pct: opt_f64("risk_per_trade_pct"),
         stop_loss_partial: f64_or("stop_loss_partial", defaults.stop_loss_partial),
-        stop_loss_lower_half_average: f64_or("stop_loss_lower_half_average", defaults.stop_loss_lower_half_average),
+        stop_loss_lower_half_average: f64_or(
+            "stop_loss_lower_half_average",
+            defaults.stop_loss_lower_half_average,
+        ),
         stop_loss_last: f64_or("stop_loss_last", defaults.stop_loss_last),
-        stop_loss_trailing_start: f64_or("stop_loss_trailing_start", defaults.stop_loss_trailing_start),
+        stop_loss_trailing_start: f64_or(
+            "stop_loss_trailing_start",
+            defaults.stop_loss_trailing_start,
+        ),
         stop_loss_trailing_end: f64_or("stop_loss_trailing_end", defaults.stop_loss_trailing_end),
         take_profit_partial: f64_or("take_profit_partial", defaults.take_profit_partial),
-        take_profit_lower_half_average: f64_or("take_profit_lower_half_average", defaults.take_profit_lower_half_average),
+        take_profit_lower_half_average: f64_or(
+            "take_profit_lower_half_average",
+            defaults.take_profit_lower_half_average,
+        ),
         take_profit_last: f64_or("take_profit_last", defaults.take_profit_last),
-        take_profit_trailing_start: f64_or("take_profit_trailing_start", defaults.take_profit_trailing_start),
-        take_profit_trailing_end: f64_or("take_profit_trailing_end", defaults.take_profit_trailing_end),
+        take_profit_trailing_start: f64_or(
+            "take_profit_trailing_start",
+            defaults.take_profit_trailing_start,
+        ),
+        take_profit_trailing_end: f64_or(
+            "take_profit_trailing_end",
+            defaults.take_profit_trailing_end,
+        ),
         ema_short_period: i32_or("ema_short_period", defaults.ema_short_period),
         ema_long_period: i32_or("ema_long_period", defaults.ema_long_period),
         bollinger_period: i32_or("bollinger_period", defaults.bollinger_period),
@@ -1423,7 +1546,10 @@ fn build_runner_config_from_bot_object(
                 .get("indicator_config")
                 .and_then(|v| {
                     if v.is_object() {
-                        serde_json::from_value::<crate::research::HistoricalIndicatorConfig>(v.clone()).ok()
+                        serde_json::from_value::<crate::research::HistoricalIndicatorConfig>(
+                            v.clone(),
+                        )
+                        .ok()
                     } else if let Some(s) = v.as_str() {
                         serde_json::from_str::<crate::research::HistoricalIndicatorConfig>(s).ok()
                     } else {
@@ -1478,7 +1604,10 @@ fn build_runner_config_from_bot_object(
         data_timeframe: None,
         symbol,
         timeframe,
-        max_candles: bot.get("max_candles").and_then(|v| v.as_u64()).map(|n| n as usize),
+        max_candles: bot
+            .get("max_candles")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize),
         csv: crate::research::HistoricalCsvConfig::default(),
         bot: bot_cfg,
         backtest: crate::research::BacktestRunSettings {
@@ -1736,9 +1865,16 @@ fn summarize_backtest(
     // Default to 24 months (= 17,520 1h candles, the catalog window) when
     // metadata is missing so the message doesn't lie about coverage.
     let interval_minutes: f64 = match timeframe.unwrap_or("1h") {
-        "1m" => 1.0,  "5m" => 5.0,  "15m" => 15.0, "30m" => 30.0,
-        "1h" => 60.0, "2h" => 120.0, "4h" => 240.0, "12h" => 720.0,
-        "1d" => 1440.0, "1w" => 10080.0,
+        "1m" => 1.0,
+        "5m" => 5.0,
+        "15m" => 15.0,
+        "30m" => 30.0,
+        "1h" => 60.0,
+        "2h" => 120.0,
+        "4h" => 240.0,
+        "12h" => 720.0,
+        "1d" => 1440.0,
+        "1w" => 10080.0,
         _ => 60.0,
     };
     let months = match candles {
@@ -1758,7 +1894,10 @@ fn summarize_backtest(
     let phrase_dollar = if profit_loss >= 0.0 {
         format!("would have gained about ${monthly_usd_on_10k:+.2}/month")
     } else {
-        format!("would have lost about ${:.2}/month", monthly_usd_on_10k.abs())
+        format!(
+            "would have lost about ${:.2}/month",
+            monthly_usd_on_10k.abs()
+        )
     };
     // Echo the actual realised $ result against the actual initial balance
     // so users see both the standardised \"per $10k\" projection and the
@@ -1771,7 +1910,6 @@ fn summarize_backtest(
         max_drawdown * 100.0
     )
 }
-
 
 #[cfg(test)]
 fn calculate_performance_fee_from_backtest_profit(profit_loss: f64, fee_bps: i32) -> f64 {
@@ -1954,7 +2092,10 @@ mod tests {
     #[test]
     fn build_runner_config_carries_ext_ml_feature_specs() {
         let mut bot = serde_json::Map::new();
-        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
+        );
         bot.insert(
             "indicator_config".to_string(),
             serde_json::json!({
@@ -1966,7 +2107,10 @@ mod tests {
             }),
         );
         let cfg = build_runner_config_from_bot_object(
-            &bot, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+            &bot,
+            "BTCUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
         );
         let ml = cfg
             .bot
@@ -1975,7 +2119,10 @@ mod tests {
             .to_model()
             .expect("ml config converts");
         assert!(ml.feature_keys.iter().any(|k| k == "ext:funding_z"));
-        let specs = ml.feature_specs.as_deref().expect("specs survive the round trip");
+        let specs = ml
+            .feature_specs
+            .as_deref()
+            .expect("specs survive the round trip");
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].kind, crate::data::SeriesKind::Funding);
         // And the resolved keys validate (the spec covers the ext column).
@@ -1985,32 +2132,53 @@ mod tests {
     #[test]
     fn build_runner_config_honors_persisted_indicator_config() {
         let mut bot = serde_json::Map::new();
-        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
-        bot.insert("indicator_config".to_string(), serde_json::json!({
-            "strategy_mode": "mean_reversion",
-            "buying_exponent": 2.5,
-            "adx_filter_max": 25.0,
-            "regime_adx_threshold": 22.5,
-        }));
-        let cfg = build_runner_config_from_bot_object(
-            &bot, "SOLUSDT".to_string(), "1h".to_string(), 10_000.0,
+        bot.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
         );
-        assert_eq!(cfg.bot.indicator_config.strategy_mode.as_deref(), Some("mean_reversion"));
+        bot.insert(
+            "indicator_config".to_string(),
+            serde_json::json!({
+                "strategy_mode": "mean_reversion",
+                "buying_exponent": 2.5,
+                "adx_filter_max": 25.0,
+                "regime_adx_threshold": 22.5,
+            }),
+        );
+        let cfg = build_runner_config_from_bot_object(
+            &bot,
+            "SOLUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
+        );
+        assert_eq!(
+            cfg.bot.indicator_config.strategy_mode.as_deref(),
+            Some("mean_reversion")
+        );
         assert!((cfg.bot.indicator_config.buying_exponent - 2.5).abs() < 1e-9);
         assert_eq!(cfg.bot.indicator_config.adx_filter_max, Some(25.0));
         assert_eq!(cfg.bot.indicator_config.regime_adx_threshold, Some(22.5));
 
         // Also accept the string-encoded form (what Cassandra returns).
         let mut bot_str = serde_json::Map::new();
-        bot_str.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot_str.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
+        );
         bot_str.insert(
             "indicator_config".to_string(),
             Value::String(r#"{"strategy_mode":"trend_follow","buying_exponent":1.8}"#.to_string()),
         );
         let cfg2 = build_runner_config_from_bot_object(
-            &bot_str, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+            &bot_str,
+            "BTCUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
         );
-        assert_eq!(cfg2.bot.indicator_config.strategy_mode.as_deref(), Some("trend_follow"));
+        assert_eq!(
+            cfg2.bot.indicator_config.strategy_mode.as_deref(),
+            Some("trend_follow")
+        );
         assert!((cfg2.bot.indicator_config.buying_exponent - 1.8).abs() < 1e-9);
     }
 
@@ -2033,10 +2201,16 @@ mod tests {
 
         // Form-preview shape: top-level key.
         let mut bot = serde_json::Map::new();
-        bot.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
+        );
         bot.insert("market_filter".to_string(), filter.clone());
         let cfg = build_runner_config_from_bot_object(
-            &bot, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+            &bot,
+            "BTCUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
         );
         let mf = cfg
             .bot
@@ -2054,13 +2228,19 @@ mod tests {
 
         // Saved-bot shape: nested under indicator_config.
         let mut bot_nested = serde_json::Map::new();
-        bot_nested.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        bot_nested.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
+        );
         bot_nested.insert(
             "indicator_config".to_string(),
             serde_json::json!({ "market_filter": filter }),
         );
         let cfg = build_runner_config_from_bot_object(
-            &bot_nested, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+            &bot_nested,
+            "BTCUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
         );
         let mf = cfg
             .bot
@@ -2073,9 +2253,15 @@ mod tests {
 
         // No filter anywhere → stays off.
         let mut plain = serde_json::Map::new();
-        plain.insert("broker".to_string(), Value::String("binance_spot".to_string()));
+        plain.insert(
+            "broker".to_string(),
+            Value::String("binance_spot".to_string()),
+        );
         let cfg = build_runner_config_from_bot_object(
-            &plain, "BTCUSDT".to_string(), "1h".to_string(), 10_000.0,
+            &plain,
+            "BTCUSDT".to_string(),
+            "1h".to_string(),
+            10_000.0,
         );
         assert!(cfg.bot.indicator_config.market_filter.is_none());
     }

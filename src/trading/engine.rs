@@ -863,6 +863,7 @@ impl TradingEngine {
                     timeframe: timeframe.clone(),
                 };
 
+                let mut aggregate_subscription_to_remove = None;
                 let mut broker_instances = self.broker_instances.write().await;
                 
                 // Remove bot from broker instance
@@ -871,6 +872,15 @@ impl TradingEngine {
                     
                     // If no more bots using this instance, remove it and stop WebSocket
                     if instance.bot_ids.is_empty() {
+                        if self.aggregation_enabled {
+                            aggregate_subscription_to_remove = Some((
+                                instance.broker.get_type(),
+                                crate::brokers::canonical_broker_symbol(
+                                    instance.broker.get_type(),
+                                    &broker_key.symbol,
+                                ),
+                            ));
+                        }
                         instance.broker.stop_kline_websocket(bot_id).await.map_err(|e| anyhow::anyhow!("{}", e))?;
                         broker_instances.remove(&broker_key);
                         // Also drop the shared stream calculator — no bots
@@ -895,6 +905,31 @@ impl TradingEngine {
                         tracing::info!(
                             ?broker_key,
                             "remove_bot_internal: dropped broker instance and stream calculator (no remaining bots)"
+                        );
+                    }
+                }
+                drop(broker_instances);
+
+                // `add_bot_internal` registers one aggregation-manager
+                // reference per broker instance (broker + symbol + timeframe),
+                // not per strategy bot. Release that reference only when the
+                // last bot leaves the instance. Without this, reconciliations
+                // accumulated orphan WebSockets for the lifetime of the
+                // process and kept downloading market data indefinitely.
+                if let Some((subscription_broker, venue_symbol)) =
+                    aggregate_subscription_to_remove
+                {
+                    if let Err(err) = self
+                        .symbol_subscriptions
+                        .remove_bot(subscription_broker, &venue_symbol, &timeframe)
+                        .await
+                    {
+                        tracing::warn!(
+                            %bot_id,
+                            ?broker_key,
+                            %venue_symbol,
+                            error = %err,
+                            "remove_bot_internal: failed to tear down aggregated market-data subscription"
                         );
                     }
                 }

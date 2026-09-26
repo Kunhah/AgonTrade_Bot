@@ -63,8 +63,14 @@ struct BookTick {
 
 type BookMap = Arc<Mutex<HashMap<String, BookTick>>>;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Runtime sized from the container's CPU quota — see `utils::runtime`.
+/// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
+/// core pool is almost entirely overhead.
+fn main() -> Result<()> {
+    epochalquant::utils::runtime::build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut symbols: Vec<String> = Vec::new();
     let mut data_dir = "/app/past_data".to_string();
     let mut retain_days: i64 = 30;

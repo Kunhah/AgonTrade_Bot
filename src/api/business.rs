@@ -1,8 +1,8 @@
-use axum::{Json as JsonBody, extract::State, http::StatusCode, response::Json};
+use axum::{extract::State, http::StatusCode, response::Json, Json as JsonBody};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 
 #[derive(Debug, Deserialize)]
 pub struct BusinessRequestPayload {

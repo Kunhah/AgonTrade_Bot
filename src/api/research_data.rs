@@ -33,8 +33,7 @@ fn data_root() -> String {
 }
 
 fn parse_user_id(user: &UserInfo) -> Result<Uuid, Response> {
-    Uuid::parse_str(&user.id)
-        .map_err(|_| err_response(StatusCode::UNAUTHORIZED, "Invalid user id"))
+    Uuid::parse_str(&user.id).map_err(|_| err_response(StatusCode::UNAUTHORIZED, "Invalid user id"))
 }
 
 /// Max stored datasets + per-file ingest caps per tier. Capacity scales with
@@ -42,19 +41,51 @@ fn parse_user_id(user: &UserInfo) -> Result<Uuid, Response> {
 /// `backtest_research_policy_for_tier`).
 pub fn dataset_caps_for_tier(tier: &UserTier) -> (i64, IngestCaps) {
     match tier {
-        UserTier::Free => (1, IngestCaps { max_rows: 50_000, max_bytes: 2_000_000 }),
-        UserTier::Basic => (3, IngestCaps { max_rows: 200_000, max_bytes: 10_000_000 }),
-        UserTier::Pro => (10, IngestCaps { max_rows: 500_000, max_bytes: 25_000_000 }),
-        UserTier::Advanced | UserTier::VIP => {
-            (20, IngestCaps { max_rows: 1_000_000, max_bytes: 50_000_000 })
-        }
-        UserTier::Fund => (50, IngestCaps { max_rows: 2_000_000, max_bytes: 100_000_000 }),
+        UserTier::Free => (
+            1,
+            IngestCaps {
+                max_rows: 50_000,
+                max_bytes: 2_000_000,
+            },
+        ),
+        UserTier::Basic => (
+            3,
+            IngestCaps {
+                max_rows: 200_000,
+                max_bytes: 10_000_000,
+            },
+        ),
+        UserTier::Pro => (
+            10,
+            IngestCaps {
+                max_rows: 500_000,
+                max_bytes: 25_000_000,
+            },
+        ),
+        UserTier::Advanced | UserTier::VIP => (
+            20,
+            IngestCaps {
+                max_rows: 1_000_000,
+                max_bytes: 50_000_000,
+            },
+        ),
+        UserTier::Fund => (
+            50,
+            IngestCaps {
+                max_rows: 2_000_000,
+                max_bytes: 100_000_000,
+            },
+        ),
         // Enterprise: effectively unlimited dataset COUNT; per-file caps stay
         // (20M rows / 1 GB) purely as an abuse/OOM backstop — a single CSV
         // larger than that is an ops conversation, not a self-serve upload.
-        UserTier::Enterprise => {
-            (i64::MAX, IngestCaps { max_rows: 20_000_000, max_bytes: 1_000_000_000 })
-        }
+        UserTier::Enterprise => (
+            i64::MAX,
+            IngestCaps {
+                max_rows: 20_000_000,
+                max_bytes: 1_000_000_000,
+            },
+        ),
     }
 }
 
@@ -71,7 +102,10 @@ pub fn dataset_caps_for_tier(tier: &UserTier) -> (i64, IngestCaps) {
 /// research-report handlers build a runner config from arbitrary client
 /// `parameters` and call this on the resulting specs so a crafted config
 /// can't read another tenant's private dataset.
-pub(crate) fn resolve_spec_tenancy(specs: &mut [FeatureSpec], caller: Uuid) -> Result<(), Response> {
+pub(crate) fn resolve_spec_tenancy(
+    specs: &mut [FeatureSpec],
+    caller: Uuid,
+) -> Result<(), Response> {
     for spec in specs {
         if let Namespace::User { user_id } = &spec.namespace {
             if *user_id != caller {
@@ -109,18 +143,18 @@ pub async fn get_catalog(
         .catalog(&ns, &q.symbol)
         .map_err(|e| err_response(StatusCode::BAD_REQUEST, &format!("catalog failed: {e}")))?;
 
-    let (mut core, mut user_entries): (Vec<CatalogEntry>, Vec<CatalogEntry>) =
-        entries.into_iter().partition(|e| e.kind != SeriesKind::Custom);
+    let (mut core, mut user_entries): (Vec<CatalogEntry>, Vec<CatalogEntry>) = entries
+        .into_iter()
+        .partition(|e| e.kind != SeriesKind::Custom);
 
     // Fill user-dataset column names from Postgres metadata (the registry's
     // directory scan can't know them).
-    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
-        "SELECT slug, columns FROM user_datasets WHERE user_id = $1",
-    )
-    .bind(caller)
-    .fetch_all(app_state.pg_reader())
-    .await
-    .unwrap_or_default();
+    let rows: Vec<(String, Vec<String>)> =
+        sqlx::query_as("SELECT slug, columns FROM user_datasets WHERE user_id = $1")
+            .bind(caller)
+            .fetch_all(app_state.pg_reader())
+            .await
+            .unwrap_or_default();
     for entry in &mut user_entries {
         if let Some((_, cols)) = rows.iter().find(|(slug, _)| *slug == entry.name) {
             let spec = FeatureSpec {
@@ -197,7 +231,10 @@ pub async fn feature_screen(
     // frontend only has to name the slug.
     for spec in &mut req.specs {
         if spec.kind == SeriesKind::Custom
-            && spec.custom_columns.as_deref().map_or(true, |c| c.is_empty())
+            && spec
+                .custom_columns
+                .as_deref()
+                .map_or(true, |c| c.is_empty())
         {
             let slug = spec.dataset.clone().ok_or_else(|| {
                 err_response(StatusCode::BAD_REQUEST, "custom spec requires dataset")
@@ -217,10 +254,16 @@ pub async fn feature_screen(
         }
     }
     if req.specs.is_empty() {
-        return Err(err_response(StatusCode::BAD_REQUEST, "specs must not be empty"));
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "specs must not be empty",
+        ));
     }
     if req.specs.len() > 32 {
-        return Err(err_response(StatusCode::BAD_REQUEST, "too many specs (max 32)"));
+        return Err(err_response(
+            StatusCode::BAD_REQUEST,
+            "too many specs (max 32)",
+        ));
     }
     if !req
         .symbol
@@ -300,7 +343,12 @@ pub async fn feature_screen(
     })
     .await
     .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "screen task failed"))?
-    .map_err(|e| err_response(StatusCode::BAD_REQUEST, &format!("feature screen failed: {e}")))?;
+    .map_err(|e| {
+        err_response(
+            StatusCode::BAD_REQUEST,
+            &format!("feature screen failed: {e}"),
+        )
+    })?;
 
     let (columns, notes, samples) = result;
     Ok(Json(json!({
@@ -361,7 +409,11 @@ pub async fn upload_dataset(
             name.chars()
                 .map(|c| {
                     let c = c.to_ascii_lowercase();
-                    if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '_' }
+                    if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                        c
+                    } else {
+                        '_'
+                    }
                 })
                 .take(64)
                 .collect()
@@ -372,7 +424,9 @@ pub async fn upload_dataset(
             "slug must match ^[a-z0-9_]{1,64}$",
         ));
     }
-    let mapping: UserCsvMapping = match headers.get("x-dataset-mapping").and_then(|v| v.to_str().ok())
+    let mapping: UserCsvMapping = match headers
+        .get("x-dataset-mapping")
+        .and_then(|v| v.to_str().ok())
     {
         Some(raw) => serde_json::from_str(raw)
             .map_err(|e| err_response(StatusCode::BAD_REQUEST, &format!("bad mapping: {e}")))?,
@@ -405,8 +459,12 @@ pub async fn upload_dataset(
     let (normalized, report) = normalize_user_csv(&body, &mapping, caps)
         .map_err(|e| err_response(StatusCode::BAD_REQUEST, &format!("upload rejected: {e}")))?;
 
-    write_user_dataset(&data_root(), caller, &slug, &normalized)
-        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write failed: {e}")))?;
+    write_user_dataset(&data_root(), caller, &slug, &normalized).map_err(|e| {
+        err_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("write failed: {e}"),
+        )
+    })?;
 
     let row: DatasetRow = sqlx::query_as(
         r#"
@@ -446,7 +504,11 @@ pub async fn upload_dataset(
         custom_columns: Some(report.columns.clone()),
         ..FeatureSpec::new(SeriesKind::Custom)
     };
-    let ext_keys: Vec<String> = spec.column_names().iter().map(|c| format!("ext:{c}")).collect();
+    let ext_keys: Vec<String> = spec
+        .column_names()
+        .iter()
+        .map(|c| format!("ext:{c}"))
+        .collect();
     Ok(Json(json!({ "dataset": row, "spec": spec, "ext_keys": ext_keys })).into_response())
 }
 
@@ -483,14 +545,13 @@ pub async fn delete_dataset(
     AxumPath(id): AxumPath<Uuid>,
 ) -> Result<Response, Response> {
     let caller = parse_user_id(&user)?;
-    let row: Option<(String,)> = sqlx::query_as(
-        "DELETE FROM user_datasets WHERE id = $1 AND user_id = $2 RETURNING slug",
-    )
-    .bind(id)
-    .bind(caller)
-    .fetch_optional(app_state.pg_writer())
-    .await
-    .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
+    let row: Option<(String,)> =
+        sqlx::query_as("DELETE FROM user_datasets WHERE id = $1 AND user_id = $2 RETURNING slug")
+            .bind(id)
+            .bind(caller)
+            .fetch_optional(app_state.pg_writer())
+            .await
+            .map_err(|_| err_response(StatusCode::INTERNAL_SERVER_ERROR, "db error"))?;
     let Some((slug,)) = row else {
         return Err(err_response(StatusCode::NOT_FOUND, "dataset not found"));
     };

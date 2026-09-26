@@ -1,18 +1,18 @@
 use axum::{
-    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
+    Extension, Json,
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::CqlTimestamp;
+use scylla::DeserializeRow;
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{
-    CopyTradingConfigRow, from_cassandra_decimal, to_cassandra_decimal,
+    from_cassandra_decimal, to_cassandra_decimal, CopyTradingConfigRow,
 };
 use crate::models::copy_trading::{
     CopyTradingConfigResponse, CreateCopyTradingConfig, FollowCopyTradingSourceResponse,
@@ -92,8 +92,8 @@ struct PublicCopySourceSeed {
 #[derive(Copy, Clone)]
 struct SeedRegimeFilter {
     hysteresis_days: u32,
-    adx_trending_threshold_bp: i64,   // ×10 (220 → 22.0)
-    vol_high_threshold_bp: i64,        // ×100 (85 → 0.85)
+    adx_trending_threshold_bp: i64, // ×10 (220 → 22.0)
+    vol_high_threshold_bp: i64,     // ×100 (85 → 0.85)
     classification_window_bars: u32,
     trade_bull_trending: bool,
     trade_bear_trending: bool,
@@ -434,11 +434,14 @@ pub async fn follow_public_copy_trading_source(
         // — returning a dead bot id that the frontend then can't render.
         // If the bot is gone, drop the orphan config and fall through to
         // the create-new-bot path.
-        let bot_exists_query =
-            "SELECT bot_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
+        let bot_exists_query = "SELECT bot_id FROM trading_bots WHERE user_id = ? AND bot_id = ?";
         let bot_rows: Vec<BotExistsRow> = app_state
             .cassandra
-            .execute_typed(bot_exists_query, (user_id, existing.bot_id), Consistency::Quorum)
+            .execute_typed(
+                bot_exists_query,
+                (user_id, existing.bot_id),
+                Consistency::Quorum,
+            )
             .await
             .unwrap_or_default();
         if bot_rows.is_empty() {
@@ -481,7 +484,10 @@ pub async fn follow_public_copy_trading_source(
                 bot_id: existing.bot_id,
                 source_bot_id,
                 created_new_bot: false,
-                message: format!("Already running {} as one of your preset bots.", source.name),
+                message: format!(
+                    "Already running {} as one of your preset bots.",
+                    source.name
+                ),
             }));
         }
     }
@@ -945,23 +951,37 @@ async fn insert_featured_leader_bot<'a>(
         simulation_mode: args.simulation_mode,
         // Mirror the Balanced preset (see insert_seed_bot for rationale).
         // Threshold 0.70 = the ETH-winning sweep result; signal-driven exits.
-        sensitivity_buy: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        sensitivity_sell: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        threshold: to_cassandra_decimal(&Decimal::new(70, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        quantity: to_cassandra_decimal(&Decimal::new(1, 3)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_buy: to_cassandra_decimal(&Decimal::new(125, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        sensitivity_sell: to_cassandra_decimal(&Decimal::new(15, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        threshold: to_cassandra_decimal(&Decimal::new(70, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        quantity: to_cassandra_decimal(&Decimal::new(1, 3))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         position_sizing_mode: "fixed_quantity",
         balance_allocation_pct: None,
         risk_per_trade_pct: None,
-        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         ema_short_period: args.ema_short_period,
         ema_long_period: args.ema_long_period,
         bollinger_period: (args.ema_long_period / 4).max(20),
@@ -970,13 +990,20 @@ async fn insert_featured_leader_bot<'a>(
         kijun_period: (args.ema_long_period * 26 / 89).max(20),
         senkou_span_b_period: (args.ema_long_period * 52 / 89).max(40),
         chikou_span_period: (args.ema_long_period * 26 / 89).max(20),
-        ema_exponent: to_cassandra_decimal(&Decimal::new(15, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        vwap_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(12, 1)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        selling_exponent: to_cassandra_decimal(&Decimal::new(3, 0)).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ema_exponent: to_cassandra_decimal(&Decimal::new(15, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        bollinger_exponent: to_cassandra_decimal(&Decimal::new(115, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        macd_exponent: to_cassandra_decimal(&Decimal::new(125, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        rsi_exponent: to_cassandra_decimal(&Decimal::new(115, 2))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        vwap_exponent: to_cassandra_decimal(&Decimal::new(12, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        ichimoku_exponent: to_cassandra_decimal(&Decimal::new(12, 1))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        selling_exponent: to_cassandra_decimal(&Decimal::new(3, 0))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         api_key_encrypted: None,
         secret_key_encrypted: None,
         passphrase_encrypted: None,
@@ -986,7 +1013,8 @@ async fn insert_featured_leader_bot<'a>(
         margin_type: args.leverage.map(|_| "isolated"),
         position_side: None,
         indicator_config: None,
-        profit: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        profit: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         total_trades: 0,
         winning_trades: 0,
         created_at: now,
@@ -1166,10 +1194,7 @@ async fn create_copy_trading_config_for_user(
     user: &UserInfo,
 ) -> Result<CopyTradingConfigResponse, StatusCode> {
     let wallet_address = request.wallet_address.clone().unwrap_or_default();
-    let chain = request
-        .chain
-        .clone()
-        .unwrap_or_else(|| "bot".to_string());
+    let chain = request.chain.clone().unwrap_or_else(|| "bot".to_string());
     let source_bot_id = request.source_bot_id;
 
     let bot_query = "SELECT broker FROM trading_bots WHERE user_id = ? AND bot_id = ?";
@@ -1292,11 +1317,14 @@ async fn create_copy_trading_config_for_user(
         last_copied_at: None,
         // `now` is taken from the current clock; conversion can only fail for
         // astronomically-out-of-range timestamps. Fall back to `Utc::now()` rather than panic.
-        created_at: chrono::DateTime::from_timestamp(now / 1000, 0).unwrap_or_else(chrono::Utc::now),
+        created_at: chrono::DateTime::from_timestamp(now / 1000, 0)
+            .unwrap_or_else(chrono::Utc::now),
     })
 }
 
-fn copy_config_response_from_row(row: CopyTradingConfigRow) -> Result<CopyTradingConfigResponse, StatusCode> {
+fn copy_config_response_from_row(
+    row: CopyTradingConfigRow,
+) -> Result<CopyTradingConfigResponse, StatusCode> {
     Ok(CopyTradingConfigResponse {
         config_id: row.config_id,
         bot_id: row.bot_id,
@@ -1332,8 +1360,8 @@ fn copy_config_response_from_row(row: CopyTradingConfigRow) -> Result<CopyTradin
 pub async fn ensure_public_copy_source_bots(
     app_state: &AppState,
 ) -> Result<Vec<PublicCopyTradingSourceResponse>, StatusCode> {
-    let system_user_id =
-        Uuid::parse_str(PUBLIC_COPY_SOURCE_USER_ID).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let system_user_id = Uuid::parse_str(PUBLIC_COPY_SOURCE_USER_ID)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let query = r#"
         SELECT id, bot_id, name, broker, symbol, is_active, simulation_mode, profit, total_trades, winning_trades
         FROM trading_bots
@@ -1387,8 +1415,8 @@ pub async fn ensure_public_copy_source_bots(
     let mut out = Vec::new();
     for seed in PUBLIC_COPY_SOURCE_SEEDS.iter() {
         if let Some(row) = rows.iter().find(|row| row.name == seed.name) {
-            let profit =
-                from_cassandra_decimal(row.profit.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let profit = from_cassandra_decimal(row.profit.clone())
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let total_trades = row.total_trades.max(0);
             let winning_trades = row.winning_trades.max(0);
             let win_rate = if total_trades > 0 {
@@ -1433,9 +1461,11 @@ pub async fn ensure_public_copy_source_bots(
                 wf_total_periods: seed.stats.wf_total_periods,
                 regime_filter_enabled: seed.regime_filter.is_some(),
                 regime_hysteresis_days: seed.regime_filter.map(|r| r.hysteresis_days),
-                regime_adx_trending_threshold: seed.regime_filter
+                regime_adx_trending_threshold: seed
+                    .regime_filter
                     .map(|r| (r.adx_trending_threshold_bp as f64) / 10.0),
-                regime_vol_high_threshold: seed.regime_filter
+                regime_vol_high_threshold: seed
+                    .regime_filter
                     .map(|r| (r.vol_high_threshold_bp as f64) / 100.0),
                 regime_trade_bull_trending: seed.regime_filter.map(|r| r.trade_bull_trending),
                 regime_trade_bear_trending: seed.regime_filter.map(|r| r.trade_bear_trending),
@@ -1448,7 +1478,10 @@ pub async fn ensure_public_copy_source_bots(
     Ok(out)
 }
 
-async fn is_public_copy_source_bot(app_state: &AppState, source_bot_id: Uuid) -> Result<bool, StatusCode> {
+async fn is_public_copy_source_bot(
+    app_state: &AppState,
+    source_bot_id: Uuid,
+) -> Result<bool, StatusCode> {
     let sources = ensure_public_copy_source_bots(app_state).await?;
     Ok(sources.iter().any(|source| source.bot_id == source_bot_id))
 }
@@ -1468,7 +1501,11 @@ async fn find_or_create_default_copy_bot(
         .await
         .unwrap_or_default();
 
-    if let Some(existing) = rows.iter().find(|row| row.is_active).or_else(|| rows.first()) {
+    if let Some(existing) = rows
+        .iter()
+        .find(|row| row.is_active)
+        .or_else(|| rows.first())
+    {
         if !existing.is_active {
             let _ = app_state
                 .cassandra
@@ -1526,18 +1563,28 @@ async fn find_or_create_default_copy_bot(
         adx_filter_max: 45.6595,
         regime_adx_threshold: 26.5421,
         stats: BacktestStats {
-            return_pct: 31.25, monthly_return_pct: 1.1395,
-            max_drawdown_pct: 41.82, sharpe: 0.529,
-            win_rate_pct: 32.52, trade_events: 2165,
-            mc_iterations: 1000, mc_horizon_steps: 8760,
+            return_pct: 31.25,
+            monthly_return_pct: 1.1395,
+            max_drawdown_pct: 41.82,
+            sharpe: 0.529,
+            win_rate_pct: 32.52,
+            trade_events: 2165,
+            mc_iterations: 1000,
+            mc_horizon_steps: 8760,
             mc_profit_probability: 66.9,
-            mc_p05: 7240.32, mc_median_ending: 11338.22,
-            mc_avg_ending: 11596.48, mc_p95: 17066.65,
+            mc_p05: 7240.32,
+            mc_median_ending: 11338.22,
+            mc_avg_ending: 11596.48,
+            mc_p95: 17066.65,
             mc_std_dev: 3038.33,
-            mc_best: 24986.65, mc_worst: 4899.60,
-            mc_max_drawdown_pct: 56.35, mc_sharpe: 49.179,
-            wf_robustness_score: 0.0, wf_verdict: "",
-            wf_positive_periods: 0, wf_total_periods: 0,
+            mc_best: 24986.65,
+            mc_worst: 4899.60,
+            mc_max_drawdown_pct: 56.35,
+            mc_sharpe: 49.179,
+            wf_robustness_score: 0.0,
+            wf_verdict: "",
+            wf_positive_periods: 0,
+            wf_total_periods: 0,
         },
         regime_filter: None,
     };
@@ -1582,8 +1629,8 @@ async fn insert_seed_bot(
     // followed-source bot would silently disable the regime gating that the
     // seed's advertised backtest numbers depend on.
     if let Some(rf) = seed.regime_filter {
-        ic["regime_filter"] = serde_json::to_value(rf.to_runtime())
-            .unwrap_or(serde_json::Value::Null);
+        ic["regime_filter"] =
+            serde_json::to_value(rf.to_runtime()).unwrap_or(serde_json::Value::Null);
     }
     let indicator_config_json = serde_json::to_string(&ic).ok();
     let indicator_config: Option<&str> = indicator_config_json.as_deref();
@@ -1617,16 +1664,26 @@ async fn insert_seed_bot(
         position_sizing_mode: "fixed_quantity",
         balance_allocation_pct: None,
         risk_per_trade_pct: None,
-        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_last: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_partial: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_lower_half_average: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_last: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_start: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        stop_loss_trailing_end: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_partial: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_lower_half_average: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_last: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_start: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        take_profit_trailing_end: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         ema_short_period: seed.ema_short_period,
         ema_long_period: seed.ema_long_period,
         bollinger_period: seed.bollinger_period,
@@ -1651,7 +1708,8 @@ async fn insert_seed_bot(
         margin_type: None,
         position_side: None,
         indicator_config,
-        profit: to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        profit: to_cassandra_decimal(&Decimal::ZERO)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         total_trades: 0,
         winning_trades: 0,
         created_at: now,

@@ -11,9 +11,9 @@ use std::{
 };
 
 use axum::{
-    Json,
     extract::{Extension, Query},
     http::StatusCode,
+    Json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,20 +224,30 @@ fn read_funding(path: &Path) -> Option<FundingSnapshot> {
         let mut fields = line.split(',');
         Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
     })?;
-    Some(FundingSnapshot { rate, rate_bps: rate * 10_000.0, observed_at_ms })
+    Some(FundingSnapshot {
+        rate,
+        rate_bps: rate * 10_000.0,
+        observed_at_ms,
+    })
 }
 
 fn read_latest_microstructure(data_dir: &Path, symbol: &str) -> Option<MicrostructureSnapshot> {
     let dir = data_dir.join(symbol).join("microstructure");
-    let latest = fs::read_dir(dir).ok()?
+    let latest = fs::read_dir(dir)
+        .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "csv"))
         .max()?;
     let contents = fs::read_to_string(latest).ok()?;
-    let row = contents.lines().rev().find(|line| !line.starts_with("minute_ms"))?;
+    let row = contents
+        .lines()
+        .rev()
+        .find(|line| !line.starts_with("minute_ms"))?;
     let values: Vec<&str> = row.split(',').collect();
-    if values.len() < 10 { return None; }
+    if values.len() < 10 {
+        return None;
+    }
     let parse = |index: usize| {
         values
             .get(index)
@@ -284,9 +294,12 @@ fn read_open_interest(path: &Path) -> Option<OpenInterestSnapshot> {
 /// of thing that drifts: inverting it produces charts that look right and mean
 /// the opposite, and nothing in a review would catch it.
 fn read_liquidations(path: &Path, window_start_ms: i64) -> LiquidationSnapshot {
-    use crate::market::collector::{LiquidatedSide, MAX_TAIL_BYTES, parse_liquidations, read_tail};
+    use crate::market::collector::{parse_liquidations, read_tail, LiquidatedSide, MAX_TAIL_BYTES};
 
-    let mut snapshot = LiquidationSnapshot { window_start_ms, ..Default::default() };
+    let mut snapshot = LiquidationSnapshot {
+        window_start_ms,
+        ..Default::default()
+    };
     let Some((contents, starts_mid_file)) = read_tail(path, MAX_TAIL_BYTES) else {
         return snapshot;
     };
@@ -315,7 +328,6 @@ fn read_liquidations(path: &Path, window_start_ms: i64) -> LiquidationSnapshot {
         starts_mid_file && first_timestamp.is_some_and(|time| time > window_start_ms);
     snapshot
 }
-
 
 fn age_seconds(now_ms: i64, observed_at_ms: i64) -> i64 {
     now_ms.saturating_sub(observed_at_ms) / 1000

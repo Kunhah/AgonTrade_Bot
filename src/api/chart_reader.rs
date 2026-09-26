@@ -21,14 +21,14 @@
 //! `spawn_blocking`.
 
 use axum::{
-    Json as JsonBody,
     body::Bytes,
     extract::Query,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 
 use crate::brokers::traits::Kline;
@@ -36,10 +36,10 @@ use crate::trading::education::{self, Entry as GlossaryEntry};
 use crate::trading::patterns::{self, PatternReport};
 use crate::trading::playbook::{self, PlanInputs, TradePlan};
 use crate::trading::scanner::{
-    MIN_BARS, MetricReading, SERIES_SUMMARY_METRICS, ScanMetric, SetupDetection,
-    detect_setups_for_series, summarize_series,
+    detect_setups_for_series, summarize_series, MetricReading, ScanMetric, SetupDetection,
+    MIN_BARS, SERIES_SUMMARY_METRICS,
 };
-use crate::vision::{self, ChartReading, PriceBasis, ReadOptions, model::VisionModel};
+use crate::vision::{self, model::VisionModel, ChartReading, PriceBasis, ReadOptions};
 
 /// Env var pointing at the trained model produced by `train_chart_reader`.
 pub const MODEL_PATH_ENV: &str = "CHART_READER_MODEL_PATH";
@@ -146,7 +146,9 @@ impl AnalyzeQuery {
 
     fn plan_inputs(&self) -> PlanInputs {
         PlanInputs {
-            account_equity: self.account_equity.filter(|value| value.is_finite() && *value > 0.0),
+            account_equity: self
+                .account_equity
+                .filter(|value| value.is_finite() && *value > 0.0),
             risk_fraction: self
                 .risk_fraction
                 .filter(|value| value.is_finite() && *value > 0.0)
@@ -213,7 +215,10 @@ pub async fn analyze_chart_photo(
         .and_then(|value| value.to_str().ok())
         .map(|value| value.split(';').next().unwrap_or("").trim().to_lowercase())
         .unwrap_or_default();
-    if !matches!(content_type.as_str(), "image/jpeg" | "image/png" | "image/webp") {
+    if !matches!(
+        content_type.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    ) {
         return error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Send raw JPEG, PNG, or WebP bytes with a matching Content-Type header.",
@@ -257,7 +262,10 @@ pub async fn analyze_chart_photo(
         Ok(Err(message)) => return error(StatusCode::UNPROCESSABLE_ENTITY, &message),
         Err(join_error) => {
             tracing::error!(error = %join_error, "chart-reader task failed");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "The chart reader failed on that image.");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The chart reader failed on that image.",
+            );
         }
     };
     if !include_bars {
@@ -291,7 +299,11 @@ fn analyze_series(
     let bars = patterns::bars_from_klines(klines);
     let pattern_report = patterns::analyze(&bars, absolute_prices);
     let plan = playbook::build_plan(&bars, &pattern_report, &scanner.metrics, plan_inputs);
-    SeriesAnalysis { scanner, patterns: pattern_report, plan }
+    SeriesAnalysis {
+        scanner,
+        patterns: pattern_report,
+        plan,
+    }
 }
 
 /// Collect the glossary entries for everything the analysis actually
@@ -302,13 +314,36 @@ fn analyze_series(
 /// mean a label the app cannot explain offline.
 fn glossary_for(analysis: &SeriesAnalysis) -> Vec<&'static GlossaryEntry> {
     let mut keys: Vec<String> = Vec::new();
-    keys.extend(analysis.patterns.chart_patterns.iter().map(|pattern| pattern.kind.clone()));
-    keys.extend(analysis.patterns.candlesticks.iter().map(|candle| candle.kind.clone()));
-    keys.extend(analysis.patterns.levels.iter().map(|level| level.role.clone()));
+    keys.extend(
+        analysis
+            .patterns
+            .chart_patterns
+            .iter()
+            .map(|pattern| pattern.kind.clone()),
+    );
+    keys.extend(
+        analysis
+            .patterns
+            .candlesticks
+            .iter()
+            .map(|candle| candle.kind.clone()),
+    );
+    keys.extend(
+        analysis
+            .patterns
+            .levels
+            .iter()
+            .map(|level| level.role.clone()),
+    );
     if !analysis.patterns.trendlines.is_empty() {
         keys.push("trendline".to_string());
     }
-    if analysis.plan.targets.iter().any(|target| target.basis == "measured_move") {
+    if analysis
+        .plan
+        .targets
+        .iter()
+        .any(|target| target.basis == "measured_move")
+    {
         keys.push("measured_move".to_string());
     }
     if analysis.plan.reward_risk.is_some() {
@@ -322,7 +357,8 @@ fn glossary_for(analysis: &SeriesAnalysis) -> Vec<&'static GlossaryEntry> {
     }
 
     let mut entries: Vec<&'static GlossaryEntry> = Vec::new();
-    let mut push = |entry: Option<&'static GlossaryEntry>, into: &mut Vec<&'static GlossaryEntry>| {
+    let mut push = |entry: Option<&'static GlossaryEntry>,
+                    into: &mut Vec<&'static GlossaryEntry>| {
         if let Some(entry) = entry {
             if !into.iter().any(|existing| existing.key == entry.key) {
                 into.push(entry);
@@ -346,7 +382,11 @@ fn scan_series(klines: &[Kline], absolute_prices: bool, metrics: &[ScanMetric]) 
     let (setups, setup_caveats) = detect_setups_for_series(klines, absolute_prices);
     ScannerReport {
         bars_used: klines.len(),
-        price_basis: if absolute_prices { PriceBasis::Absolute } else { PriceBasis::PanelRelative },
+        price_basis: if absolute_prices {
+            PriceBasis::Absolute
+        } else {
+            PriceBasis::PanelRelative
+        },
         metrics: summarize_series(klines, metrics, absolute_prices),
         setups,
         setup_caveats,
@@ -432,21 +472,36 @@ pub async fn scan_chart_series(JsonBody(request): JsonBody<ScanSeriesRequest>) -
         );
     }
     for (index, bar) in request.bars.iter().enumerate() {
-        if ![bar.open, bar.high, bar.low, bar.close, bar.volume].iter().all(|v| v.is_finite()) {
-            return error(StatusCode::BAD_REQUEST, &format!("Bar {index} has a non-finite value."));
+        if ![bar.open, bar.high, bar.low, bar.close, bar.volume]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                &format!("Bar {index} has a non-finite value."),
+            );
         }
-        if bar.high < bar.low || bar.high < bar.open.max(bar.close) || bar.low > bar.open.min(bar.close) {
+        if bar.high < bar.low
+            || bar.high < bar.open.max(bar.close)
+            || bar.low > bar.open.min(bar.close)
+        {
             return error(
                 StatusCode::BAD_REQUEST,
                 &format!("Bar {index} is inconsistent: high/low do not enclose open/close."),
             );
         }
         if bar.volume < 0.0 {
-            return error(StatusCode::BAD_REQUEST, &format!("Bar {index} has negative volume."));
+            return error(
+                StatusCode::BAD_REQUEST,
+                &format!("Bar {index} has negative volume."),
+            );
         }
     }
     if request.metrics.len() > 24 {
-        return error(StatusCode::BAD_REQUEST, "At most 24 metrics may be requested.");
+        return error(
+            StatusCode::BAD_REQUEST,
+            "At most 24 metrics may be requested.",
+        );
     }
     for metric in &request.metrics {
         if let Err(reason) = metric.validate() {
@@ -479,7 +534,9 @@ pub async fn scan_chart_series(JsonBody(request): JsonBody<ScanSeriesRequest>) -
     };
 
     let plan_inputs = PlanInputs {
-        account_equity: request.account_equity.filter(|value| value.is_finite() && *value > 0.0),
+        account_equity: request
+            .account_equity
+            .filter(|value| value.is_finite() && *value > 0.0),
         risk_fraction: request
             .risk_fraction
             .filter(|value| value.is_finite() && *value > 0.0)
@@ -516,7 +573,10 @@ fn rescale(bars: &[PostedBar], price_high: f64, price_low: f64) -> Result<Vec<Po
     if price_low <= 0.0 {
         return Err("price_low must be greater than zero.".to_string());
     }
-    let observed_high = bars.iter().map(|bar| bar.high).fold(f64::NEG_INFINITY, f64::max);
+    let observed_high = bars
+        .iter()
+        .map(|bar| bar.high)
+        .fold(f64::NEG_INFINITY, f64::max);
     let observed_low = bars.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
     let span = observed_high - observed_low;
     if !span.is_finite() || span <= 0.0 {
@@ -537,8 +597,8 @@ fn rescale(bars: &[PostedBar], price_high: f64, price_low: f64) -> Result<Vec<Po
 }
 
 fn to_klines(bars: &[PostedBar]) -> Result<Vec<Kline>, String> {
-    use rust_decimal::Decimal;
     use rust_decimal::prelude::FromPrimitive;
+    use rust_decimal::Decimal;
     bars.iter()
         .enumerate()
         .map(|(index, bar)| {
@@ -583,7 +643,7 @@ pub async fn get_capabilities() -> Json<Value> {
                 "trained_with": model.trained_with,
                 "corpus": "Rendered charts only. The model is never fitted on user uploads.",
                 "accuracy_caveat": "Holdout accuracy is measured on generated charts the optimiser never saw. \
-Real screenshots and camera photos are a wider distribution, so treat these as an upper bound.",
+            Real screenshots and camera photos are a wider distribution, so treat these as an upper bound.",
             }),
         ),
         Err(_) => (false, Value::Null),
@@ -620,13 +680,13 @@ Real screenshots and camera photos are a wider distribution, so treat these as a
         "pattern_detection": {
             "scale_invariant": true,
             "statement": "Every pattern tolerance is a fraction of the chart's own high-low range rather than of price, \
-so shapes are detected identically with and without a price scale. Calibration changes what the reported levels mean, not which patterns were found.",
+    so shapes are detected identically with and without a price scale. Calibration changes what the reported levels mean, not which patterns were found.",
             "min_bars": crate::trading::patterns::MIN_PATTERN_BARS,
         },
         "trade_plan": {
             "outcomes": ["long", "short", "stand_aside"],
             "statement": "The plan is rules-based and deterministic: the same bars always produce the same plan, every observation that moved the decision is listed with its weight, and the disconfirming case is published alongside the supporting one. \
-It carries no probability, because none has been measured.",
+    It carries no probability, because none has been measured.",
             "gates": {
                 "net_agreement": "at least 2 points of net observation weight",
                 "stop_outside_noise": "stop at least 0.9x the median bar range from the entry",
@@ -636,7 +696,7 @@ It carries no probability, because none has been measured.",
         "calibration": {
             "how": "Enter the highest and lowest price the chart shows (top of the tallest wick, bottom of the lowest), or let the reader OCR the price axis itself.",
             "why": "Without a price scale, only indicators that are invariant to an affine change of price can be computed. \
-The reader computes those and withholds the rest rather than quoting them off arbitrary units.",
+    The reader computes those and withholds the rest rather than quoting them off arbitrary units.",
             "unlocked_by_calibration": SERIES_SUMMARY_METRICS
                 .iter()
                 .filter(|metric| !metric.is_affine_invariant())
@@ -648,7 +708,7 @@ The reader computes those and withholds the rest rather than quoting them off ar
             "series_retained": false,
             "used_for_training": false,
             "statement": "The photo is decoded in memory, measured, and discarded when the request ends. \
-Nothing about it is stored or used to train anything.",
+    Nothing about it is stored or used to train anything.",
         },
         "disclaimer": DISCLAIMER,
     }))
@@ -710,12 +770,57 @@ fn error(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+/// `POST /api/public/chart-reader/analyze` — the same reading, for a caller
+/// with no account.
+///
+/// The site runs the chart reader as one of its free online tools, where the
+/// visitor has no JWT and therefore no tier meter. The per-tier limiter that
+/// guards the authenticated route cannot express "three a day for a browser we
+/// have never seen", so the anonymous quota is counted in the Frontend backend
+/// (IP + signed cookie) and this route exists only for it to call.
+///
+/// It is not open to the internet: `INTERNAL_SYNC_SECRET` must match, the same
+/// shared-secret gate the other internal endpoints use. Without the secret
+/// configured the route refuses everything rather than falling open, because
+/// this is the one reader entry point with no user attached to bill or throttle.
+pub async fn analyze_chart_photo_public(
+    Query(query): Query<AnalyzeQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let configured_secret = std::env::var("INTERNAL_SYNC_SECRET")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let Some(configured_secret) = configured_secret else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The public chart reader is not configured.",
+        );
+    };
+    let provided_secret = headers
+        .get("x-internal-sync-secret")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if provided_secret != configured_secret {
+        return error(StatusCode::UNAUTHORIZED, "Unauthorized.");
+    }
+
+    analyze_chart_photo(Query(query), headers, body).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn bar(open: f64, high: f64, low: f64, close: f64, volume: f64) -> PostedBar {
-        PostedBar { open, high, low, close, volume }
+        PostedBar {
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
     }
 
     fn ramp(count: usize) -> Vec<PostedBar> {
@@ -731,8 +836,14 @@ mod tests {
     fn rescale_maps_the_series_extremes_onto_the_given_range() {
         let bars = ramp(40);
         let rescaled = rescale(&bars, 70_000.0, 60_000.0).expect("rescale");
-        let high = rescaled.iter().map(|bar| bar.high).fold(f64::NEG_INFINITY, f64::max);
-        let low = rescaled.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
+        let high = rescaled
+            .iter()
+            .map(|bar| bar.high)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let low = rescaled
+            .iter()
+            .map(|bar| bar.low)
+            .fold(f64::INFINITY, f64::min);
         assert!((high - 70_000.0).abs() < 1e-6);
         assert!((low - 60_000.0).abs() < 1e-6);
         assert_eq!(rescaled.len(), bars.len());
@@ -745,8 +856,12 @@ mod tests {
         // user was already shown must not change when they add a price scale.
         let bars = ramp(120);
         let before = to_klines(&bars).expect("klines");
-        let after = to_klines(&rescale(&bars, 70_000.0, 60_000.0).expect("rescale")).expect("klines");
-        for metric in SERIES_SUMMARY_METRICS.iter().filter(|m| m.is_affine_invariant()) {
+        let after =
+            to_klines(&rescale(&bars, 70_000.0, 60_000.0).expect("rescale")).expect("klines");
+        for metric in SERIES_SUMMARY_METRICS
+            .iter()
+            .filter(|m| m.is_affine_invariant())
+        {
             let left = crate::trading::scanner::compute_metric(metric, &before);
             let right = crate::trading::scanner::compute_metric(metric, &after);
             match (left, right) {
@@ -783,9 +898,15 @@ mod tests {
             .filter(|reading| reading.value.is_none())
             .map(|reading| reading.key.as_str())
             .collect();
-        assert!(withheld.contains(&"price"), "price cannot be quoted: {withheld:?}");
         assert!(
-            report.metrics.iter().any(|reading| reading.key.starts_with("rsi") && reading.value.is_some()),
+            withheld.contains(&"price"),
+            "price cannot be quoted: {withheld:?}"
+        );
+        assert!(
+            report
+                .metrics
+                .iter()
+                .any(|reading| reading.key.starts_with("rsi") && reading.value.is_some()),
             "RSI is scale-free and must still be reported"
         );
     }
@@ -867,7 +988,10 @@ mod tests {
             account_equity: None,
             risk_fraction: None,
         };
-        assert_eq!(scan_chart_series(JsonBody(empty)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            scan_chart_series(JsonBody(empty)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
 
         let huge = ScanSeriesRequest {
             bars: ramp(MAX_POSTED_BARS + 1),
@@ -878,7 +1002,10 @@ mod tests {
             account_equity: None,
             risk_fraction: None,
         };
-        assert_eq!(scan_chart_series(JsonBody(huge)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            scan_chart_series(JsonBody(huge)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -892,7 +1019,10 @@ mod tests {
             account_equity: None,
             risk_fraction: None,
         };
-        assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            scan_chart_series(JsonBody(request)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -906,7 +1036,10 @@ mod tests {
             account_equity: None,
             risk_fraction: None,
         };
-        assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            scan_chart_series(JsonBody(request)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -920,15 +1053,22 @@ mod tests {
             account_equity: None,
             risk_fraction: None,
         };
-        assert_eq!(scan_chart_series(JsonBody(request)).await.status(), StatusCode::OK);
+        assert_eq!(
+            scan_chart_series(JsonBody(request)).await.status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
     async fn analyze_rejects_the_wrong_content_type() {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", "application/pdf".parse().expect("header"));
-        let response =
-            analyze_chart_photo(Query(AnalyzeQuery::default()), headers, Bytes::from_static(b"x")).await;
+        let response = analyze_chart_photo(
+            Query(AnalyzeQuery::default()),
+            headers,
+            Bytes::from_static(b"x"),
+        )
+        .await;
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
@@ -938,8 +1078,12 @@ mod tests {
         // must not be rejected as an unsupported type — it should fail later,
         // on the empty body.
         let mut headers = HeaderMap::new();
-        headers.insert("content-type", "image/jpeg; charset=binary".parse().expect("header"));
-        let response = analyze_chart_photo(Query(AnalyzeQuery::default()), headers, Bytes::new()).await;
+        headers.insert(
+            "content-type",
+            "image/jpeg; charset=binary".parse().expect("header"),
+        );
+        let response =
+            analyze_chart_photo(Query(AnalyzeQuery::default()), headers, Bytes::new()).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -949,13 +1093,13 @@ mod tests {
         let body = response.0;
         assert_eq!(body["success"], json!(true));
         assert_eq!(body["privacy"]["image_retained"], json!(false));
-        assert!(body["default_metrics"].as_array().is_some_and(|list| !list.is_empty()));
+        assert!(body["default_metrics"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty()));
         // The list of what calibration unlocks must be non-empty, or the UI has
         // nothing to explain to the user.
-        assert!(
-            body["calibration"]["unlocked_by_calibration"]
-                .as_array()
-                .is_some_and(|list| !list.is_empty())
-        );
+        assert!(body["calibration"]["unlocked_by_calibration"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty()));
     }
 }

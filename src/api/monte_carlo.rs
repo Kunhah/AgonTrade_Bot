@@ -1,24 +1,30 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use rand::{Rng, RngExt};
 use rayon::prelude::*;
-use rust_decimal::{Decimal, prelude::FromPrimitive, prelude::ToPrimitive};
-use scylla::{DeserializeRow, statement::Consistency, value::{CqlDecimal, CqlTimestamp}};
+use rust_decimal::{prelude::FromPrimitive, prelude::ToPrimitive, Decimal};
+use scylla::{
+    statement::Consistency,
+    value::{CqlDecimal, CqlTimestamp},
+    DeserializeRow,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::lead_scoring,
+    api::AppState,
     brokers::{
-        BrokerFactory, BrokerType, ExecutionCosts, baseline_schedule, factory::BrokerConfig,
+        baseline_schedule,
+        factory::BrokerConfig,
         fee_schedules::{parse_contract_type, resolve_gas_cost_quote},
+        BrokerFactory, BrokerType, ExecutionCosts,
     },
     database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal},
     research::{build_trading_bot, infer_days_per_step, load_klines_from_runner_config},
@@ -28,11 +34,7 @@ use crate::{
 /// Build an error response with a JSON body so the frontend / browser can show
 /// the user *why* the request failed instead of a bare status code.
 fn err_response(status: StatusCode, message: &str) -> Response {
-    (
-        status,
-        Json(json!({ "success": false, "error": message })),
-    )
-        .into_response()
+    (status, Json(json!({ "success": false, "error": message }))).into_response()
 }
 
 fn truncate_for_user(s: &str, max: usize) -> String {
@@ -321,10 +323,7 @@ pub async fn create_simulation(
 
     let user_id = Uuid::parse_str(&user.id).map_err(|e| {
         tracing::error!(sub = %user.id, error = ?e, "create_simulation: invalid user.id uuid");
-        err_response(
-            StatusCode::BAD_REQUEST,
-            "Invalid authentication token.",
-        )
+        err_response(StatusCode::BAD_REQUEST, "Invalid authentication token.")
     })?;
     // Ownership check is only meaningful when the user is operating on a saved
     // bot. Preview runs (no bot_id) skip it so the create-bot form can dry-run
@@ -472,7 +471,13 @@ pub async fn create_simulation(
     // `Namespace::User` to `past_data/user_{id}/…`). Reject specs naming
     // another user and rewrite Custom specs onto the caller.
     if let Some(cfg) = full_runner_config.as_mut() {
-        if let Some(specs) = cfg.bot.indicator_config.ml_config.feature_specs.as_deref_mut() {
+        if let Some(specs) = cfg
+            .bot
+            .indicator_config
+            .ml_config
+            .feature_specs
+            .as_deref_mut()
+        {
             crate::api::research_data::resolve_spec_tenancy(specs, user_id)?;
         }
     }
@@ -532,14 +537,22 @@ pub async fn create_simulation(
             .parameters
             .get("symbol")
             .and_then(Value::as_str)
-            .or_else(|| full_runner_config.as_ref().map(|config| config.symbol.as_str()))
+            .or_else(|| {
+                full_runner_config
+                    .as_ref()
+                    .map(|config| config.symbol.as_str())
+            })
             .unwrap_or("BTCUSDT");
         let interval = request
             .parameters
             .get("interval")
             .and_then(Value::as_str)
             .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
-            .or_else(|| full_runner_config.as_ref().map(|config| config.timeframe.as_str()))
+            .or_else(|| {
+                full_runner_config
+                    .as_ref()
+                    .map(|config| config.timeframe.as_str())
+            })
             .unwrap_or("1h");
         let klines = if let Some(config) = full_runner_config.as_ref() {
             // Try the local CSV cache first; fall back to broker fetch when
@@ -556,8 +569,8 @@ pub async fn create_simulation(
                         csv_error = %csv_err,
                         "create_simulation: CSV cache miss, falling back to broker.get_klines"
                     );
-                    let broker_type = parse_broker_type(&config.bot.broker)
-                        .unwrap_or(BrokerType::BinanceSpot);
+                    let broker_type =
+                        parse_broker_type(&config.bot.broker).unwrap_or(BrokerType::BinanceSpot);
                     let broker = BrokerFactory::create_broker(BrokerConfig {
                         broker_type,
                         api_key: "public_data".to_string(),
@@ -577,7 +590,10 @@ pub async fn create_simulation(
                             ),
                         )
                     })?;
-                    let kline_limit = config.max_candles.map(|v| v.min(1000) as u32).unwrap_or(500);
+                    let kline_limit = config
+                        .max_candles
+                        .map(|v| v.min(1000) as u32)
+                        .unwrap_or(500);
                     broker
                         .get_klines(&config.symbol, &config.timeframe, Some(kline_limit))
                         .await
@@ -627,7 +643,12 @@ pub async fn create_simulation(
                 .parameters
                 .get("limit")
                 .and_then(Value::as_u64)
-                .or_else(|| request.parameters.get("max_candles").and_then(Value::as_u64))
+                .or_else(|| {
+                    request
+                        .parameters
+                        .get("max_candles")
+                        .and_then(Value::as_u64)
+                })
                 .or_else(|| {
                     full_runner_config
                         .as_ref()
@@ -680,8 +701,7 @@ pub async fn create_simulation(
 
         // Historical buy-and-hold over the calibration window: first→last close.
         if closes.len() >= 2 && closes[0] > 0.0 {
-            historical_bh_return_pct =
-                Some((closes[closes.len() - 1] / closes[0] - 1.0) * 100.0);
+            historical_bh_return_pct = Some((closes[closes.len() - 1] / closes[0] - 1.0) * 100.0);
         }
 
         // Asset-price calibration from log returns. Skipped when the caller
@@ -717,67 +737,72 @@ pub async fn create_simulation(
         //     short-window noise across an 8760-step horizon.
         let skip_strategy_override = user_mu.is_some() && user_sigma.is_some();
         if !skip_strategy_override {
-        if let Some(cfg) = full_runner_config.as_ref() {
-            // Cheap re-run of the backtest on the klines we already loaded.
-            // Reuses build_trading_bot / run_strategy_backtest_on_klines so
-            // we don't double-load data.
-            if let Ok(bot) = crate::research::build_trading_bot(cfg) {
-                let costs = crate::research::resolve_costs_from_config(cfg);
-                if let Ok(bt) = crate::research::run_strategy_backtest_on_klines(
-                    &cfg.symbol,
-                    &cfg.timeframe,
-                    &klines,
-                    &bot,
-                    cfg.backtest.initial_balance,
-                    costs,
-                ) {
-                    let bars = bt.candles.max(1) as f64;
-                    // Skip override if window too small (noisy mu) or if the
-                    // backtest itself lost money (a short-window loss is more
-                    // about the data window than the strategy's edge). The
-                    // asset-price calibration above is more honest in that
-                    // case than amplifying a negative mu over 8760 steps.
-                    let too_short = bars < 2000.0;
-                    let strat_made_money = bt.final_balance > bt.initial_balance;
-                    if !too_short && bt.initial_balance > 0.0 && bt.final_balance > 0.0 && strat_made_money {
-                        let mu_strat = (bt.final_balance / bt.initial_balance).ln() / bars;
-                        let bars_per_year = bt.bars_per_year.max(1.0);
-                        // Prefer the strategy's REALIZED equity-curve vol. The
-                        // Sharpe-inversion overstates σ for cash-heavy
-                        // (regime/vol-gated) bots, which then over-applies the
-                        // −σ²/2 drag over long horizons and makes good
-                        // strategies look broken. Fall back to Sharpe only when
-                        // the equity curve isn't usable.
-                        let sigma_strat = crate::research::equity_curve_sigma_per_bar(&bt.equity_curve)
-                            .unwrap_or_else(|| match bt.sharpe_ratio {
-                                Some(s) if s.abs() > 0.05 => {
-                                    let mu_per_year = mu_strat * bars_per_year;
-                                    (mu_per_year / (s * bars_per_year.sqrt())).abs()
-                                }
-                                _ => 0.01, // ~1% per bar fallback for crypto
-                            });
-                        // Clamp to [0.002, 0.05] per bar so MC bands stay
-                        // interpretable.
-                        let sigma_clamped = sigma_strat.clamp(0.002, 0.05);
-                        tracing::info!(
-                            user = %user_id,
-                            symbol = %cfg.symbol,
-                            timeframe = %cfg.timeframe,
-                            asset_mu = mu,
-                            asset_sigma = sigma,
-                            strat_mu = mu_strat,
-                            strat_sigma = sigma_clamped,
-                            backtest_return_pct = bt.return_pct,
-                            "create_simulation: strategy-aware MC calibration overriding asset-price mu/sigma"
-                        );
-                        mu = mu_strat;
-                        sigma = sigma_clamped;
-                        strategy_aware_calibrated = true;
+            if let Some(cfg) = full_runner_config.as_ref() {
+                // Cheap re-run of the backtest on the klines we already loaded.
+                // Reuses build_trading_bot / run_strategy_backtest_on_klines so
+                // we don't double-load data.
+                if let Ok(bot) = crate::research::build_trading_bot(cfg) {
+                    let costs = crate::research::resolve_costs_from_config(cfg);
+                    if let Ok(bt) = crate::research::run_strategy_backtest_on_klines(
+                        &cfg.symbol,
+                        &cfg.timeframe,
+                        &klines,
+                        &bot,
+                        cfg.backtest.initial_balance,
+                        costs,
+                    ) {
+                        let bars = bt.candles.max(1) as f64;
+                        // Skip override if window too small (noisy mu) or if the
+                        // backtest itself lost money (a short-window loss is more
+                        // about the data window than the strategy's edge). The
+                        // asset-price calibration above is more honest in that
+                        // case than amplifying a negative mu over 8760 steps.
+                        let too_short = bars < 2000.0;
+                        let strat_made_money = bt.final_balance > bt.initial_balance;
+                        if !too_short
+                            && bt.initial_balance > 0.0
+                            && bt.final_balance > 0.0
+                            && strat_made_money
+                        {
+                            let mu_strat = (bt.final_balance / bt.initial_balance).ln() / bars;
+                            let bars_per_year = bt.bars_per_year.max(1.0);
+                            // Prefer the strategy's REALIZED equity-curve vol. The
+                            // Sharpe-inversion overstates σ for cash-heavy
+                            // (regime/vol-gated) bots, which then over-applies the
+                            // −σ²/2 drag over long horizons and makes good
+                            // strategies look broken. Fall back to Sharpe only when
+                            // the equity curve isn't usable.
+                            let sigma_strat =
+                                crate::research::equity_curve_sigma_per_bar(&bt.equity_curve)
+                                    .unwrap_or_else(|| match bt.sharpe_ratio {
+                                        Some(s) if s.abs() > 0.05 => {
+                                            let mu_per_year = mu_strat * bars_per_year;
+                                            (mu_per_year / (s * bars_per_year.sqrt())).abs()
+                                        }
+                                        _ => 0.01, // ~1% per bar fallback for crypto
+                                    });
+                            // Clamp to [0.002, 0.05] per bar so MC bands stay
+                            // interpretable.
+                            let sigma_clamped = sigma_strat.clamp(0.002, 0.05);
+                            tracing::info!(
+                                user = %user_id,
+                                symbol = %cfg.symbol,
+                                timeframe = %cfg.timeframe,
+                                asset_mu = mu,
+                                asset_sigma = sigma,
+                                strat_mu = mu_strat,
+                                strat_sigma = sigma_clamped,
+                                backtest_return_pct = bt.return_pct,
+                                "create_simulation: strategy-aware MC calibration overriding asset-price mu/sigma"
+                            );
+                            mu = mu_strat;
+                            sigma = sigma_clamped;
+                            strategy_aware_calibrated = true;
+                        }
                     }
                 }
             }
-        }
-        }  // end if !skip_strategy_override
+        } // end if !skip_strategy_override
 
         // Hoist data needed by strategy_replay mode (used below).
         last_close_for_replay = closes.last().copied();
@@ -843,25 +868,18 @@ pub async fn create_simulation(
                 .and_then(Value::as_str)
         })
         .unwrap_or("binance_spot");
-    let broker_type_resolved =
-        parse_broker_type(broker_str).unwrap_or(BrokerType::BinanceSpot);
+    let broker_type_resolved = parse_broker_type(broker_str).unwrap_or(BrokerType::BinanceSpot);
     let contract_type = parse_contract_type(
         request
             .parameters
             .get("contract_type")
             .and_then(Value::as_str),
     );
-    let chain_hint = request
-        .parameters
-        .get("chain")
-        .and_then(Value::as_str);
+    let chain_hint = request.parameters.get("chain").and_then(Value::as_str);
     let mut schedule = baseline_schedule(broker_type_resolved, contract_type);
     if matches!(
         broker_type_resolved,
-        BrokerType::PancakeSwap
-            | BrokerType::SushiSwap
-            | BrokerType::OnChain
-            | BrokerType::GmxV2
+        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain | BrokerType::GmxV2
     ) {
         schedule.gas_cost_quote = resolve_gas_cost_quote(broker_type_resolved, chain_hint);
     }
@@ -879,7 +897,12 @@ pub async fn create_simulation(
     let slippage_override = full_runner_config
         .as_ref()
         .and_then(|config| config.monte_carlo.slippage_bps)
-        .or_else(|| request.parameters.get("slippage_bps").and_then(Value::as_f64));
+        .or_else(|| {
+            request
+                .parameters
+                .get("slippage_bps")
+                .and_then(Value::as_f64)
+        });
     let gas_override = full_runner_config
         .as_ref()
         .and_then(|config| config.monte_carlo.gas_cost_quote)
@@ -917,7 +940,12 @@ pub async fn create_simulation(
         full_runner_config
             .as_ref()
             .map(|config| config.monte_carlo.trades_per_step)
-            .or_else(|| request.parameters.get("trades_per_step").and_then(Value::as_f64))
+            .or_else(|| {
+                request
+                    .parameters
+                    .get("trades_per_step")
+                    .and_then(Value::as_f64)
+            })
             .unwrap_or(1.0)
             .clamp(0.0, 100.0)
     };
@@ -956,12 +984,7 @@ pub async fn create_simulation(
         full_runner_config
             .as_ref()
             .map(|c| c.timeframe.as_str())
-            .or_else(|| {
-                request
-                    .parameters
-                    .get("timeframe")
-                    .and_then(Value::as_str)
-            })
+            .or_else(|| request.parameters.get("timeframe").and_then(Value::as_str))
             .unwrap_or("1h"),
     );
 
@@ -1108,7 +1131,12 @@ pub async fn create_simulation(
     analysis.fat_tails = Some(mc.fat_tails);
     analysis.student_t_df = Some(student_t_df);
     analysis.engine_mode = Some(
-        if strategy_replay_mode { "strategy_replay" } else { "stochastic" }.to_string(),
+        if strategy_replay_mode {
+            "strategy_replay"
+        } else {
+            "stochastic"
+        }
+        .to_string(),
     );
     // Buy-and-hold comparison. strategy_replay carries a full per-path B&H
     // distribution; both modes carry the historical hold reference.
@@ -1183,7 +1211,11 @@ pub async fn create_simulation(
         user_id,
         None,
         Some(format!("{:?}", user.tier).to_lowercase()),
-        if preview_mode { "monte_carlo_previewed" } else { "monte_carlo_created" },
+        if preview_mode {
+            "monte_carlo_previewed"
+        } else {
+            "monte_carlo_created"
+        },
     )
     .await;
 
@@ -1192,7 +1224,11 @@ pub async fn create_simulation(
         .map(|c| c.bot.regime_filter.enabled)
         .unwrap_or(false);
     let mut response = build_simulation_response(
-        if preview_mode { None } else { Some(simulation_id) },
+        if preview_mode {
+            None
+        } else {
+            Some(simulation_id)
+        },
         request.bot_id,
         request.simulation_name,
         effective_iterations,
@@ -1598,8 +1634,7 @@ fn run_monte_carlo(
                 if costs.funding_bps_per_day > 0.0 && days_per_step > 0.0 {
                     funding_accum_days += days_per_step;
                     while funding_accum_days >= funding_interval_days {
-                        let daily =
-                            (costs.funding_bps_per_day / 10_000.0).clamp(0.0_f64, 0.99_f64);
+                        let daily = (costs.funding_bps_per_day / 10_000.0).clamp(0.0_f64, 0.99_f64);
                         let mult = (1.0 - daily).powf(funding_interval_days);
                         balance *= mult;
                         funding_accum_days -= funding_interval_days;
@@ -1708,7 +1743,9 @@ fn build_simulation_response(
     analysis: MonteCarloAnalysis,
     created_at: DateTime<Utc>,
 ) -> SimulationResponse {
-    let loss_rate = analysis.loss_rate.unwrap_or((1.0 - win_rate).clamp(0.0, 1.0));
+    let loss_rate = analysis
+        .loss_rate
+        .unwrap_or((1.0 - win_rate).clamp(0.0, 1.0));
     // Fallback path doesn't know the MC horizon — assume ~720 days (~2y) so the
     // summary still reads coherently. Prefer the analysis' real `horizon_days`
     // when it's available.
@@ -1889,7 +1926,10 @@ fn summarize_monte_carlo(
     let phrase_dollar = if monthly_usd_on_10k >= 0.0 {
         format!("would gain about ${monthly_usd_on_10k:+.2}/month on average")
     } else {
-        format!("would lose about ${:.2}/month on average", monthly_usd_on_10k.abs())
+        format!(
+            "would lose about ${:.2}/month on average",
+            monthly_usd_on_10k.abs()
+        )
     };
     format!(
         "Across {iterations} forward simulations over a {months:.1}-month horizon, a $10,000 starting balance {phrase_dollar} ({monthly_pct:+.2}% monthly). \
@@ -2024,13 +2064,21 @@ mod tests {
                 "trades_per_step": 0.05
             }
         });
-        let cfg = crate::api::backtest::runner_config_from_parameters(
-            &params, "BTCUSDT", "1h", 10_000.0,
-        )
-        .expect("preset-shaped params should build a runner config");
-        assert_eq!(cfg.monte_carlo.horizon_steps, 8760, "horizon_steps must be lifted from the envelope");
-        assert_eq!(cfg.monte_carlo.iterations, 1000, "iterations must be lifted from the envelope");
-        assert!((cfg.monte_carlo.trades_per_step - 0.05).abs() < 1e-12, "trades_per_step must be lifted");
+        let cfg =
+            crate::api::backtest::runner_config_from_parameters(&params, "BTCUSDT", "1h", 10_000.0)
+                .expect("preset-shaped params should build a runner config");
+        assert_eq!(
+            cfg.monte_carlo.horizon_steps, 8760,
+            "horizon_steps must be lifted from the envelope"
+        );
+        assert_eq!(
+            cfg.monte_carlo.iterations, 1000,
+            "iterations must be lifted from the envelope"
+        );
+        assert!(
+            (cfg.monte_carlo.trades_per_step - 0.05).abs() < 1e-12,
+            "trades_per_step must be lifted"
+        );
     }
 
     /// The summary's period must be derived from REAL elapsed days, not the raw
@@ -2040,7 +2088,10 @@ mod tests {
         // 8760 hourly bars → 365 real days → ~12 months.
         let real_days = 8760.0 * (1.0 / 24.0);
         let s = summarize_monte_carlo(12_000.0, 10_000.0, 0.6, 0.4, 0.2, 1000, real_days);
-        assert!(s.contains("12.0-month"), "expected ~12-month horizon, got: {s}");
+        assert!(
+            s.contains("12.0-month"),
+            "expected ~12-month horizon, got: {s}"
+        );
         // A naive "steps as days" reading would have said ~288 months.
         assert!(!s.contains("288"), "must not treat step count as days: {s}");
     }

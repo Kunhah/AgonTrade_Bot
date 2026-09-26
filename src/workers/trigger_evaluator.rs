@@ -63,7 +63,9 @@ pub async fn run_trigger_evaluator(context: Arc<WorkerContext>) {
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
-    let pg_pool = match crate::database::create_pool(&database_url).await {
+    // Shared, lazily-connected pool rather than a private one — see
+    // `database::shared_pool`.
+    let pg_pool = match crate::database::shared_pool(&database_url) {
         Ok(pool) => pool,
         Err(err) => {
             tracing::error!("trigger evaluator: Postgres pool unavailable: {err:?}");

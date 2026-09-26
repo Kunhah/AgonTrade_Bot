@@ -9,10 +9,10 @@ use crate::{
     security::vault::VaultService,
 };
 use axum::{
-    Extension,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::Json,
+    Extension,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -131,9 +131,11 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                         "passphrase".to_string(),
                     ],
                 ),
-                BrokerType::PancakeSwap => {
-                    ("PancakeSwap (legacy)".to_string(), "pancakeswap".to_string(), vec![])
-                }
+                BrokerType::PancakeSwap => (
+                    "PancakeSwap (legacy)".to_string(),
+                    "pancakeswap".to_string(),
+                    vec![],
+                ),
                 BrokerType::SushiSwap => (
                     "SushiSwap (legacy)".to_string(),
                     "sushiswap".to_string(),
@@ -175,7 +177,9 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                     "gmx_v2".to_string(),
                     vec!["wallet_address".to_string()],
                 ),
-                BrokerType::KrakenFutures => unreachable!("unsupported brokers must not be advertised"),
+                BrokerType::KrakenFutures => {
+                    unreachable!("unsupported brokers must not be advertised")
+                }
             };
 
             BrokerInfo {
@@ -207,7 +211,8 @@ pub async fn get_broker_symbols(
 
     // OnChain symbols are derived from the configured token registry for the requested chain.
     if query.broker_type.eq_ignore_ascii_case("onchain") {
-        let chain = std::env::var("ONCHAIN_DEFAULT_CHAIN").unwrap_or_else(|_| "polygon".to_string());
+        let chain =
+            std::env::var("ONCHAIN_DEFAULT_CHAIN").unwrap_or_else(|_| "polygon".to_string());
         return list_onchain_symbols(&chain).map(Json);
     }
 
@@ -277,7 +282,11 @@ fn list_onchain_symbols(chain: &str) -> Result<Vec<String>, StatusCode> {
             if base.symbol.eq_ignore_ascii_case(&quote.symbol) {
                 continue;
             }
-            symbols.push(format!("{}/{}", base.symbol.to_uppercase(), quote.symbol.to_uppercase()));
+            symbols.push(format!(
+                "{}/{}",
+                base.symbol.to_uppercase(),
+                quote.symbol.to_uppercase()
+            ));
         }
     }
     Ok(symbols)
@@ -472,13 +481,9 @@ pub async fn get_positions(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
-    let config = authenticated_broker_config(
-        &user,
-        broker_type,
-        &query.broker_type,
-        query.credential_id,
-    )
-    .await?;
+    let config =
+        authenticated_broker_config(&user, broker_type, &query.broker_type, query.credential_id)
+            .await?;
 
     let broker = match BrokerFactory::create_broker(config) {
         Ok(broker) => broker,

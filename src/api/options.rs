@@ -26,18 +26,18 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::api::AppState;
 use crate::api::billing_tiers::effective_volume_fee_bps;
 use crate::api::trading::{
-    calculate_volume_fee_state, is_performance_billing_model, load_user_billing_snapshot,
-    VolumeCapDecision, evaluate_volume_cap, should_enforce_monthly_trade_volume_cap,
+    calculate_volume_fee_state, evaluate_volume_cap, is_performance_billing_model,
+    load_user_billing_snapshot, should_enforce_monthly_trade_volume_cap, VolumeCapDecision,
 };
-use crate::risk::{RiskDecision, RiskService};
-use crate::security::vault::VaultService;
+use crate::api::AppState;
 use crate::brokers::deribit::{DeribitBroker, OptionOrderResult};
 use crate::brokers::options::{nearest_strike, OptionInstrument, OptionKind, OptionsMarketData};
 use crate::database::cassandra_helpers::from_cassandra_decimal;
+use crate::risk::{RiskDecision, RiskService};
 use crate::security::auth::UserInfo;
+use crate::security::vault::VaultService;
 use crate::trading::option_recording::{
     read_orders, read_positions, record_option_fill, OptionOrderRow, OptionPositionRow,
 };
@@ -99,7 +99,12 @@ fn underlying_of(instrument_name: &str) -> String {
 
 /// `(slug, label, testnet, base_url)`.
 const OPTIONS_VENUES: &[(&str, &str, bool, &str)] = &[
-    ("deribit", "Deribit", false, "https://www.deribit.com/api/v2"),
+    (
+        "deribit",
+        "Deribit",
+        false,
+        "https://www.deribit.com/api/v2",
+    ),
     (
         "deribit_testnet",
         "Deribit Testnet",
@@ -128,9 +133,7 @@ fn build_venue_broker(
         venue_base(slug).ok_or_else(|| bad_request(format!("unknown options venue '{slug}'")))?;
     match slug {
         "deribit" | "deribit_testnet" => Ok(match creds {
-            Some((id, secret)) => {
-                DeribitBroker::with_credentials(id, secret, base_url.to_string())
-            }
+            Some((id, secret)) => DeribitBroker::with_credentials(id, secret, base_url.to_string()),
             None => DeribitBroker::with_base_url(base_url.to_string()),
         }),
         other => Err(bad_request(format!("venue '{other}' is not yet wired"))),
@@ -155,10 +158,12 @@ async fn order_broker(
     let creds = match cid {
         Some(cid) => {
             let uid = Uuid::parse_str(user_id).map_err(|_| {
-                (StatusCode::INTERNAL_SERVER_ERROR, "invalid user id".to_string())
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid user id".to_string(),
+                )
             })?;
-            let cid_u =
-                Uuid::parse_str(cid).map_err(|_| bad_request("invalid credential id"))?;
+            let cid_u = Uuid::parse_str(cid).map_err(|_| bad_request("invalid credential id"))?;
             let vault = VaultService::new();
             // Confirm the credential is filed under the venue it's being routed
             // to before any secret is decrypted — never hand one venue's API key
@@ -238,7 +243,10 @@ async fn count_open_option_positions(state: &AppState, user_id: &str) -> u32 {
     match read_positions(&state.cassandra, user_id).await {
         Ok(rows) => rows
             .iter()
-            .filter(|r| from_cassandra_decimal(r.net_quantity.clone()).unwrap_or(Decimal::ZERO) != Decimal::ZERO)
+            .filter(|r| {
+                from_cassandra_decimal(r.net_quantity.clone()).unwrap_or(Decimal::ZERO)
+                    != Decimal::ZERO
+            })
             .count() as u32,
         Err(err) => {
             tracing::warn!(user = %user_id, error = %err, "options position count failed; allowing (fail-open)");
@@ -259,8 +267,12 @@ async fn risk_gate(
     contracts: f64,
     notional_usd: f64,
 ) -> Result<(), ApiError> {
-    let uid = Uuid::parse_str(user_id)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid user id".to_string()))?;
+    let uid = Uuid::parse_str(user_id).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid user id".to_string(),
+        )
+    })?;
     let qty = Decimal::from_f64(contracts).unwrap_or(Decimal::ZERO);
     let notional = Decimal::from_f64(notional_usd.max(0.0)).unwrap_or(Decimal::ZERO);
 
@@ -290,7 +302,11 @@ async fn risk_gate(
     if should_enforce_monthly_trade_volume_cap(&billing) {
         match evaluate_volume_cap(&billing, notional) {
             VolumeCapDecision::Allow => {}
-            VolumeCapDecision::Overage { cap, projected, ceiling } => {
+            VolumeCapDecision::Overage {
+                cap,
+                projected,
+                ceiling,
+            } => {
                 // Same opt-in, bounded relief as the spot path — an options
                 // order shouldn't be the one place a bot still hits a hard wall
                 // after the user enabled overage.
@@ -312,12 +328,17 @@ async fn risk_gate(
     match risk
         .check_pre_trade(org_id, uid, None, None, qty, Some(notional), None, None)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("risk check failed: {e}")))?
-    {
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("risk check failed: {e}"),
+            )
+        })? {
         RiskDecision::Allow => Ok(()),
-        RiskDecision::Deny { reason } => {
-            Err((StatusCode::FORBIDDEN, format!("Risk check failed: {reason}")))
-        }
+        RiskDecision::Deny { reason } => Err((
+            StatusCode::FORBIDDEN,
+            format!("Risk check failed: {reason}"),
+        )),
     }
 }
 
@@ -560,9 +581,7 @@ async fn live_vrp_snapshot(
     Ok((last.expect("n >= 2 guarantees a snapshot"), n))
 }
 
-pub async fn get_vrp(
-    Query(q): Query<UnderlyingQuery>,
-) -> Result<Json<VrpResponse>, ApiError> {
+pub async fn get_vrp(Query(q): Query<UnderlyingQuery>) -> Result<Json<VrpResponse>, ApiError> {
     let underlying = normalize_underlying(&q.underlying)?;
     let broker = read_broker(q.venue.as_deref())?;
     let (snap, samples) = live_vrp_snapshot(&broker, &underlying).await?;
@@ -650,7 +669,9 @@ pub async fn get_chain(Query(q): Query<ChainQuery>) -> Result<Json<ChainResponse
     let mut legs: Vec<ChainLeg> = at_expiry
         .iter()
         .map(|i| {
-            let q = quotes.iter().find(|q| q.instrument_name == i.instrument_name);
+            let q = quotes
+                .iter()
+                .find(|q| q.instrument_name == i.instrument_name);
             ChainLeg {
                 instrument_name: i.instrument_name.clone(),
                 kind: match i.kind {
@@ -1046,7 +1067,11 @@ pub struct LegSpec {
 /// (best_bid+best_ask)/2 so we don't cross the full spread on the wide OTM wings
 /// — the single biggest net-P&L lever the backtests found. Legs without a
 /// two-sided book are left as-is (market). "market" skips this entirely.
-async fn apply_limit_at_mid(broker: &DeribitBroker, specs: &mut [LegSpec], execution: Option<&str>) {
+async fn apply_limit_at_mid(
+    broker: &DeribitBroker,
+    specs: &mut [LegSpec],
+    execution: Option<&str>,
+) {
     if matches!(execution, Some("market")) {
         return;
     }
@@ -1107,7 +1132,10 @@ pub async fn execute_multi_leg(broker: &DeribitBroker, legs: &[LegSpec]) -> Mult
                         success: false,
                         paper: true,
                         legs: fills,
-                        message: format!("Paper leg '{}' could not be priced: {e}", leg.instrument_name),
+                        message: format!(
+                            "Paper leg '{}' could not be priced: {e}",
+                            leg.instrument_name
+                        ),
                     };
                 }
             }
@@ -1323,7 +1351,12 @@ pub struct PositionsResponse {
 
 fn dec_to_f64(v: scylla::value::CqlDecimal) -> Result<f64, ApiError> {
     from_cassandra_decimal(v)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("decimal decode: {e}")))
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("decimal decode: {e}"),
+            )
+        })
         .map(|d| d.to_f64().unwrap_or(0.0))
 }
 
@@ -1334,9 +1367,15 @@ pub async fn get_positions(
     axum::extract::Extension(user): axum::extract::Extension<UserInfo>,
     Query(q): Query<VenueQuery>,
 ) -> Result<Json<PositionsResponse>, ApiError> {
-    let rows: Vec<OptionPositionRow> = read_positions(&state.cassandra, &user.id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read positions: {e}")))?;
+    let rows: Vec<OptionPositionRow> =
+        read_positions(&state.cassandra, &user.id)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read positions: {e}"),
+                )
+            })?;
 
     let broker = read_broker(q.venue.as_deref())?;
     let mut positions = Vec::new();
@@ -1395,9 +1434,15 @@ pub async fn get_orders(
     State(state): State<AppState>,
     axum::extract::Extension(user): axum::extract::Extension<UserInfo>,
 ) -> Result<Json<OrdersResponse>, ApiError> {
-    let rows: Vec<OptionOrderRow> = read_orders(&state.cassandra, &user.id, 200)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read orders: {e}")))?;
+    let rows: Vec<OptionOrderRow> =
+        read_orders(&state.cassandra, &user.id, 200)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read orders: {e}"),
+                )
+            })?;
 
     let mut orders = Vec::with_capacity(rows.len());
     for r in rows {
@@ -1481,7 +1526,12 @@ pub async fn get_risk(
         .map_err(|e| upstream(format!("deribit instruments failed: {e}")))?;
     let rows = read_positions(&state.cassandra, &user.id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read positions: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read positions: {e}"),
+            )
+        })?;
 
     let cfg = ExitConfig::default();
     let now = now_ms();
@@ -1500,20 +1550,35 @@ pub async fn get_risk(
                 .as_ref()
                 .map(|t| (t.delta, t.gamma, t.vega, t.theta, Some(t.mark_price)))
                 .unwrap_or((0.0, 0.0, 0.0, 0.0, None));
-            greeks.push(PositionGreeks { net_qty: net, delta, gamma, vega, theta });
+            greeks.push(PositionGreeks {
+                net_qty: net,
+                delta,
+                gamma,
+                vega,
+                theta,
+            });
             let expiry = instruments
                 .iter()
                 .find(|i| i.instrument_name == r.instrument_name)
                 .map(|i| i.expiration_ms);
-            let days = expiry.map(|e| (e - now) as f64 / 86_400_000.0).unwrap_or(0.0);
+            let days = expiry
+                .map(|e| (e - now) as f64 / 86_400_000.0)
+                .unwrap_or(0.0);
             // Unknown expiry → push it far out so we don't false-trigger a roll.
             let expiry_for_eval = expiry.unwrap_or(now + 365 * 86_400_000);
             // Drive the take-profit / stop off entry premium vs the live mark;
             // mark = -1 (None) makes the P&L rules no-op, leaving z/expiry only.
             let avg_entry = dec_to_f64(r.avg_entry_price)?;
             let mark_for_exit = mark.unwrap_or(-1.0);
-            let decision =
-                evaluate_position_exit(net, avg_entry, mark_for_exit, zscore, expiry_for_eval, now, &cfg);
+            let decision = evaluate_position_exit(
+                net,
+                avg_entry,
+                mark_for_exit,
+                zscore,
+                expiry_for_eval,
+                now,
+                &cfg,
+            );
             positions.push(PositionRisk {
                 instrument_name: r.instrument_name,
                 net_quantity: net,
@@ -1609,7 +1674,12 @@ pub async fn roll_position(
     }
     let row = read_positions(&state.cassandra, &user.id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read positions: {e}")))?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read positions: {e}"),
+            )
+        })?
         .into_iter()
         .find(|r| r.instrument_name == req.instrument_name)
         .ok_or_else(|| bad_request("no open position for that instrument"))?;
@@ -1633,9 +1703,17 @@ pub async fn roll_position(
     // 1) Close the existing position (offsetting market order).
     let close_side = if net > 0.0 { "sell" } else { "buy" };
     let qty = net.abs();
-    let closed = fill_leg(&broker, &req.instrument_name, close_side, qty, "market", None, live)
-        .await
-        .map_err(|e| upstream(format!("roll close failed: {e}")))?;
+    let closed = fill_leg(
+        &broker,
+        &req.instrument_name,
+        close_side,
+        qty,
+        "market",
+        None,
+        live,
+    )
+    .await
+    .map_err(|e| upstream(format!("roll close failed: {e}")))?;
     if closed.filled_amount > 0.0 {
         match record_option_fill(
             &state.cassandra,
@@ -1700,9 +1778,17 @@ pub async fn roll_position(
 
     // 4) Reopen the same direction at the new strike/expiry.
     let open_side = if net > 0.0 { "buy" } else { "sell" };
-    let opened = fill_leg(&broker, &new_instrument, open_side, qty, "market", None, live)
-        .await
-        .map_err(|e| upstream(format!("roll reopen failed: {e}")))?;
+    let opened = fill_leg(
+        &broker,
+        &new_instrument,
+        open_side,
+        qty,
+        "market",
+        None,
+        live,
+    )
+    .await
+    .map_err(|e| upstream(format!("roll reopen failed: {e}")))?;
     if opened.filled_amount > 0.0 {
         match record_option_fill(
             &state.cassandra,
@@ -1752,7 +1838,12 @@ pub async fn close_position(
 ) -> Result<Json<PlaceOptionOrderResponse>, ApiError> {
     let row = read_positions(&state.cassandra, &user.id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read positions: {e}")))?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read positions: {e}"),
+            )
+        })?
         .into_iter()
         .find(|r| r.instrument_name == req.instrument_name)
         .ok_or_else(|| bad_request("no open position for that instrument"))?;
@@ -1766,9 +1857,17 @@ pub async fn close_position(
 
     let broker = order_broker(&user.id, req.venue.as_deref(), req.credential_id.as_deref()).await?;
     let live = broker.has_live_credentials();
-    let result = fill_leg(&broker, &req.instrument_name, side, qty, "market", None, live)
-        .await
-        .map_err(|e| upstream(format!("deribit close failed: {e}")))?;
+    let result = fill_leg(
+        &broker,
+        &req.instrument_name,
+        side,
+        qty,
+        "market",
+        None,
+        live,
+    )
+    .await
+    .map_err(|e| upstream(format!("deribit close failed: {e}")))?;
 
     // Closing is risk-reducing, so it is NOT blocked by the pre-trade gate —
     // but its realized PnL is still booked into daily metrics (feeds max_daily_loss).
@@ -1787,8 +1886,12 @@ pub async fn close_position(
         .await
         {
             Ok(realized) => {
-                if let Ok(spot) = broker.fetch_spot_price(&underlying_of(&req.instrument_name)).await {
-                    book_fill_economics(&state, &user.id, result.filled_amount, realized, spot).await;
+                if let Ok(spot) = broker
+                    .fetch_spot_price(&underlying_of(&req.instrument_name))
+                    .await
+                {
+                    book_fill_economics(&state, &user.id, result.filled_amount, realized, spot)
+                        .await;
                 }
             }
             Err(e) => warn!(user_id = %user.id, "failed to persist close fill: {e}"),
@@ -1850,7 +1953,12 @@ pub async fn hedge(
 
     let rows = read_positions(&state.cassandra, &user.id)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("read positions: {e}")))?;
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("read positions: {e}"),
+            )
+        })?;
     let mut net_delta = 0.0;
     for r in rows {
         let net = dec_to_f64(r.net_quantity)?;
@@ -1875,7 +1983,9 @@ pub async fn hedge(
             coin: 0.0,
             usd_notional: 0.0,
             perp_instrument: None,
-            message: format!("Net delta {net_delta:+.4} within ±{MIN_HEDGE_COIN} dead-band — no hedge needed."),
+            message: format!(
+                "Net delta {net_delta:+.4} within ±{MIN_HEDGE_COIN} dead-band — no hedge needed."
+            ),
         }));
     };
 
@@ -1889,7 +1999,11 @@ pub async fn hedge(
             .place_live_order(&perp, &h.side, usd, "market", None)
             .await
             .map_err(|e| upstream(format!("deribit hedge failed: {e}")))?;
-        let px = if r.average_price > 0.0 { r.average_price } else { spot };
+        let px = if r.average_price > 0.0 {
+            r.average_price
+        } else {
+            spot
+        };
         (r.order_id, false, px)
     } else {
         (format!("paper-hedge-{}", now_ms()), true, spot)
@@ -1937,7 +2051,8 @@ pub async fn hedge(
         usd_notional: usd,
         perp_instrument: Some(perp),
         message: if paper {
-            "Paper delta hedge recorded at spot — set DERIBIT_CLIENT_ID/SECRET for live routing.".to_string()
+            "Paper delta hedge recorded at spot — set DERIBIT_CLIENT_ID/SECRET for live routing."
+                .to_string()
         } else {
             "Delta hedge routed on Deribit perpetual.".to_string()
         },

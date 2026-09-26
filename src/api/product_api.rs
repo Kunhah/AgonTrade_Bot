@@ -1,23 +1,23 @@
 use axum::{
-    Extension, Json as JsonBody,
     extract::{Request, State},
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Json, Response},
+    Extension, Json as JsonBody,
 };
 use chrono::Utc;
 use rand::RngExt;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::lead_scoring,
-    security::auth::{AuthService, Claims, extract_bearer_token, validate_access_token},
+    api::AppState,
+    security::auth::{extract_bearer_token, validate_access_token, AuthService, Claims},
 };
 
 pub const PRODUCT_DEX_AGGREGATOR: &str = "dex_aggregator";
@@ -189,7 +189,7 @@ pub fn create_product_access_middleware(
     product_id: &'static str,
     credits_per_call: i32,
 ) -> impl Clone
-+ Fn(
+       + Fn(
     State<Arc<AuthService>>,
     Request,
     Next,

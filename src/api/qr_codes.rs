@@ -13,10 +13,10 @@
 //! conversion per user per code) via a partial unique index.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     api::AppState,
-    security::auth::{InternalAdminAccess, require_internal_admin},
+    security::auth::{require_internal_admin, InternalAdminAccess},
 };
 
 const QR_REF_COOKIE: &str = "qr_ref";
@@ -164,7 +164,12 @@ pub async fn admin_create_qr_code(
         }
     };
 
-    let code = match request.code.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+    let code = match request
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
         Some(custom) => {
             if !is_valid_code(custom) {
                 return Ok(Json(serde_json::json!({
@@ -216,7 +221,9 @@ pub async fn admin_create_qr_code(
         &base_url,
     );
 
-    Ok(Json(serde_json::json!({ "success": true, "qr_code": summary })))
+    Ok(Json(
+        serde_json::json!({ "success": true, "qr_code": summary }),
+    ))
 }
 
 pub async fn admin_delete_qr_code(
@@ -456,8 +463,8 @@ fn append_qr_param(target: &str, code: &str) -> String {
 }
 
 fn render_qr_svg(data: &str) -> Result<String, qrcode::types::QrError> {
-    use qrcode::QrCode;
     use qrcode::render::svg;
+    use qrcode::QrCode;
     let code = QrCode::new(data.as_bytes())?;
     Ok(code
         .render::<svg::Color>()

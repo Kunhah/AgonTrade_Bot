@@ -17,10 +17,10 @@
 //        fields with values are written. Returns the merged record.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::branding::{Branding, BrandingPatch, BrandingService, ValidationError};
-use crate::security::auth::{OrgRole, UserInfo, require_org_enterprise_tier, require_org_role};
+use crate::security::auth::{require_org_enterprise_tier, require_org_role, OrgRole, UserInfo};
 
 pub async fn get_public_branding(
     State(app_state): State<AppState>,

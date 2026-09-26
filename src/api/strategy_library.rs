@@ -15,25 +15,25 @@
 //! can never come from different math than a user's own report.
 
 use axum::{
-    Json,
     extract::State,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
+    Json,
 };
 use chrono::{TimeZone, Utc};
-use scylla::{DeserializeRow, statement::Consistency, value::CqlTimestamp};
+use scylla::{statement::Consistency, value::CqlTimestamp, DeserializeRow};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
-    api::AppState,
     api::backtest::build_runner_config_from_bot_object_pub,
     api::research_report::build_report_blocking,
-    api::strategies::{ENGINE_VERSION, NewValidationRun, record_validation_run},
+    api::strategies::{record_validation_run, NewValidationRun, ENGINE_VERSION},
+    api::AppState,
     models::trading_bot::IndicatorConfig,
-    strategy_library::{StrategyStat, cross_asset_validated, rejected_catalog},
+    strategy_library::{cross_asset_validated, rejected_catalog, StrategyStat},
 };
 
 /// The platform-owned partition for catalog validation runs. Catalog evidence
@@ -164,7 +164,11 @@ fn badges_for_template(
         .and_then(|v| v.as_f64());
 
     let run_date = run
-        .map(|r| Utc.timestamp_millis_opt(r.created_at.0).single().unwrap_or_default())
+        .map(|r| {
+            Utc.timestamp_millis_opt(r.created_at.0)
+                .single()
+                .unwrap_or_default()
+        })
         .map(|d| d.format("%Y-%m-%d").to_string());
 
     let mut badges = Vec::with_capacity(5);
@@ -268,7 +272,10 @@ fn badges_for_template(
         symbol: r.symbol.clone(),
         timeframe: r.timeframe.clone(),
         engine_version: r.engine_version.clone(),
-        created_at: Utc.timestamp_millis_opt(r.created_at.0).single().unwrap_or_default(),
+        created_at: Utc
+            .timestamp_millis_opt(r.created_at.0)
+            .single()
+            .unwrap_or_default(),
         alpha_p_value: alpha_p,
         robustness_score: robustness,
         wf_verdict,
@@ -354,7 +361,10 @@ mod tests {
         let b = catalog_subject_id("funding_fade_majors");
         assert_eq!(a1, a2);
         assert_ne!(a1, b);
-        assert_ne!(a1, CATALOG_OWNER, "subject id must never collide with the owner sentinel");
+        assert_ne!(
+            a1, CATALOG_OWNER,
+            "subject id must never collide with the owner sentinel"
+        );
     }
 
     #[test]
@@ -366,7 +376,10 @@ mod tests {
         );
         assert!(last.is_none());
         let wf = badges.iter().find(|b| b.key == "walk_forward").unwrap();
-        assert!(wf.earned, "static 'Validated' registry entry earns the fallback badge");
+        assert!(
+            wf.earned,
+            "static 'Validated' registry entry earns the fallback badge"
+        );
         assert!(
             wf.detail.contains("registry study"),
             "fallback badges must state their provenance: {}",
@@ -376,10 +389,22 @@ mod tests {
             .iter()
             .find(|b| b.key == "statistically_significant")
             .unwrap();
-        assert!(!sig.earned, "significance is never granted without a stored run");
+        assert!(
+            !sig.earned,
+            "significance is never granted without a stored run"
+        );
         let live = badges.iter().find(|b| b.key == "live_tested").unwrap();
-        assert!(!live.earned, "live-tested is never granted on simulation evidence");
-        assert!(badges.iter().find(|b| b.key == "costs_included").unwrap().earned);
+        assert!(
+            !live.earned,
+            "live-tested is never granted on simulation evidence"
+        );
+        assert!(
+            badges
+                .iter()
+                .find(|b| b.key == "costs_included")
+                .unwrap()
+                .earned
+        );
     }
 
     #[test]
@@ -400,7 +425,8 @@ mod tests {
             verdict: "APPROVED".into(),
             report: report.to_string(),
         };
-        let (badges, last) = badges_for_template("vol_gated_mean_reversion", "Validated", Some(&row));
+        let (badges, last) =
+            badges_for_template("vol_gated_mean_reversion", "Validated", Some(&row));
         let wf = badges.iter().find(|b| b.key == "walk_forward").unwrap();
         assert!(wf.earned);
         assert!(wf.detail.contains("Stored engine run"), "{}", wf.detail);

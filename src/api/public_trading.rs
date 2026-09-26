@@ -4,14 +4,13 @@ use reqwest::Client;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::str::FromStr;
 
-use super::AppState;
 use super::billing_tiers::{
-    STARTER_VOLUME_FEE_BPS, effective_tiered_volume_summary,
-    effective_volume_fee_percent_for_tier,
+    effective_tiered_volume_summary, effective_volume_fee_percent_for_tier, STARTER_VOLUME_FEE_BPS,
 };
+use super::AppState;
 
 /// Default fee surfaced by unauthenticated quote endpoints. Authenticated
 /// callers get the bps for their actual tier via `volume_fee_bps_for_tier`.
@@ -94,8 +93,9 @@ const PUBLIC_MARKET_SYMBOLS: &[&str] = &[
     "MATICUSDT",
 ];
 
-static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> =
-    Lazy::new(|| serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes"));
+static PUBLIC_MARKET_SYMBOLS_JSON: Lazy<String> = Lazy::new(|| {
+    serde_json::to_string(PUBLIC_MARKET_SYMBOLS).expect("static symbol list serializes")
+});
 
 pub async fn get_fee_info() -> Json<FeeInfo> {
     let starter_pct = effective_volume_fee_percent_for_tier(0);
@@ -104,14 +104,18 @@ pub async fn get_fee_info() -> Json<FeeInfo> {
         fee_percent: starter_pct.to_string(),
         description: effective_tiered_volume_summary().to_string(),
         authenticated_users: effective_tiered_volume_summary().to_string(),
-        unauthenticated_users: format!("Public starter access uses {starter_pct} volume-based billing."),
+        unauthenticated_users: format!(
+            "Public starter access uses {starter_pct} volume-based billing."
+        ),
     })
 }
 
 pub async fn get_quick_quote(
     Json(request): Json<QuickSwapRequest>,
 ) -> Result<Json<QuickSwapQuote>, StatusCode> {
-    let prices = fetch_reference_prices().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let prices = fetch_reference_prices()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let from_symbol = normalize_token_symbol(&request.from_token);
     let to_symbol = normalize_token_symbol(&request.to_token);
     let from_price_usd = prices
@@ -226,8 +230,8 @@ async fn fetch_public_market_snapshots() -> Result<Vec<PublicMarketPrice>, reqwe
         .into_iter()
         .filter_map(|ticker| {
             let symbol = ticker.symbol;
-            let (base_asset, quote_asset) =
-                split_symbol(symbol.as_str()).map(|(base, quote)| (base.to_string(), quote.to_string()))?;
+            let (base_asset, quote_asset) = split_symbol(symbol.as_str())
+                .map(|(base, quote)| (base.to_string(), quote.to_string()))?;
             Some(PublicMarketPrice {
                 symbol,
                 base_asset,
@@ -244,7 +248,8 @@ async fn fetch_public_market_snapshots() -> Result<Vec<PublicMarketPrice>, reqwe
         .collect())
 }
 
-async fn fetch_reference_prices() -> Result<std::collections::HashMap<String, f64>, reqwest::Error> {
+async fn fetch_reference_prices() -> Result<std::collections::HashMap<String, f64>, reqwest::Error>
+{
     let snapshots = fetch_public_market_snapshots().await?;
     let mut prices = std::collections::HashMap::new();
     for stable in ["USDT", "USDC", "BUSD", "DAI"] {

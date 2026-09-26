@@ -20,14 +20,35 @@
 //! the failure in [`Coverage`](super::Coverage) rather than drop it. A venue
 //! that rate-limited us is a fact about the response, not an internal detail.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use dashmap::DashMap;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::Mutex;
 
 use super::cache::{self, Ttl};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// One pooled client for every public market-data request. Constructing a
+/// client per call discarded keep-alive connections and repeated DNS/TLS work
+/// during large analytics fan-outs.
+static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent("EpochalQuant/1.0 (market-analytics; read-only)")
+        .build()
+        .unwrap_or_default()
+});
+
+/// Coalesce simultaneous cache misses for the same upstream URL. Dashboard
+/// fan-out commonly asks for the same all-market payload concurrently; only
+/// the first caller should download it, while the rest consume its cached
+/// result after acquiring this lock.
+static IN_FLIGHT_FETCHES: Lazy<DashMap<String, Arc<Mutex<()>>>> = Lazy::new(DashMap::new);
+const MAX_FETCH_LOCKS: usize = 4_096;
 
 /// The venues this module can read.
 ///
@@ -406,20 +427,30 @@ impl Trade {
 // HTTP
 // ---------------------------------------------------------------------------
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
-        .user_agent("EpochalQuant/1.0 (market-analytics; read-only)")
-        .build()
-        .unwrap_or_default()
-}
-
 /// GET a URL, returning the body, with the TTL cache in front of it.
 async fn fetch(url: &str, ttl: Ttl) -> Result<String, String> {
     if let Some(cached) = cache::get(url) {
         return Ok(cached.to_string());
     }
-    let response = client()
+
+    if IN_FLIGHT_FETCHES.len() >= MAX_FETCH_LOCKS {
+        // Retain only locks currently cloned by active/waiting requests.
+        // This bounds attacker-controlled symbol URLs without disrupting a
+        // fetch already in progress.
+        IN_FLIGHT_FETCHES.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    let fetch_lock = IN_FLIGHT_FETCHES
+        .entry(url.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _fetch_guard = fetch_lock.lock().await;
+
+    // Another request may have filled the cache while this caller waited.
+    if let Some(cached) = cache::get(url) {
+        return Ok(cached.to_string());
+    }
+
+    let response = HTTP_CLIENT
         .get(url)
         .send()
         .await

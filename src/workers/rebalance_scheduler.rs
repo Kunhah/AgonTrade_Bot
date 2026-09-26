@@ -4,27 +4,38 @@
 use std::sync::Arc;
 
 use scylla::statement::Consistency;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 
 use crate::database::cassandra_helpers::RebalancePlanRow;
 use crate::portfolio::rebalance::{
     cooldown_elapsed, execute_rebalance, persist_outcome, plan_from_row, record_plan_error,
 };
-use crate::workers::WorkerContext;
+use crate::workers::{IdlePacer, WorkerContext};
 
 const TICK_INTERVAL_SECS: u64 = 30;
 
 pub async fn run_rebalance_scheduler(context: Arc<WorkerContext>) {
     tracing::info!("Rebalance scheduler worker started");
+    // 30 s while plans exist; widens when none do, so the `rebalance_plans`
+    // full scan stops running twice a minute for an empty table.
+    let mut pacer = IdlePacer::new(
+        Duration::from_secs(TICK_INTERVAL_SECS),
+        Duration::from_secs(300),
+    );
     loop {
-        if let Err(err) = tick(&context).await {
-            tracing::error!("rebalance scheduler tick failed: {err:?}");
-        }
-        sleep(Duration::from_secs(TICK_INTERVAL_SECS)).await;
+        let found_work = match tick(&context).await {
+            Ok(found_work) => found_work,
+            Err(err) => {
+                tracing::error!("rebalance scheduler tick failed: {err:?}");
+                // A failing query must not be mistaken for an idle system.
+                true
+            }
+        };
+        pacer.sleep_after(found_work).await;
     }
 }
 
-async fn tick(context: &WorkerContext) -> anyhow::Result<()> {
+async fn tick(context: &WorkerContext) -> anyhow::Result<bool> {
     let query = "SELECT * FROM rebalance_plans WHERE is_active = true ALLOW FILTERING";
     let rows: Vec<RebalancePlanRow> = context
         .cassandra
@@ -33,7 +44,7 @@ async fn tick(context: &WorkerContext) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     if rows.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     tracing::debug!("rebalance scheduler scanning {} active plans", rows.len());
 
@@ -75,5 +86,6 @@ async fn tick(context: &WorkerContext) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
+    // Plans exist, so keep the fast cadence.
+    Ok(true)
 }

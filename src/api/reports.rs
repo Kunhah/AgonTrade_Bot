@@ -3,15 +3,15 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
+use scylla::DeserializeRow;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::database::cassandra_helpers::from_cassandra_decimal;
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 /// CQL `decimal` → its plain decimal string (empty on decode failure).
 fn dec_str(d: &CqlDecimal) -> String {

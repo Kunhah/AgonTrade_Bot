@@ -6,10 +6,10 @@
 // flips `revoked_at`; expired keys auto-fail at verify time.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde_json::json;
 use tracing::{error, info, warn};
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::api_keys::{ApiKeyRecord, ApiKeyService, NewApiKey, NewApiKeyResponse};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 fn user_id(user: &UserInfo) -> Result<Uuid, StatusCode> {
     Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)

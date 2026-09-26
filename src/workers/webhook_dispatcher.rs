@@ -92,11 +92,18 @@ pub async fn run_webhook_dispatcher() {
     }
 }
 
+/// The process-wide shared pool, not a private one.
+///
+/// Each worker used to build its own `create_pool`, which carries
+/// `min_connections(5)` — so N workers in one process pinned 5N idle Postgres
+/// backends open forever, for a database that is CPU-capped. They all talk to
+/// the same database with the same credentials, so one lazily-connected pool
+/// serves all of them and holds nothing while they are idle.
 async fn create_pool() -> Option<PgPool> {
     let url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .ok()?;
-    match crate::database::create_pool(&url).await {
+    match crate::database::shared_pool(&url) {
         Ok(pool) => Some(pool),
         Err(err) => {
             tracing::warn!("webhook dispatcher Postgres pool unavailable: {err:?}");

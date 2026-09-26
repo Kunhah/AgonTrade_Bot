@@ -33,8 +33,8 @@ use axum::response::Json;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// In-memory cumulative counters. Atomic so the websocket worker and the
 /// HTTP handler don't need a lock to read or update. All values are in

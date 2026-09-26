@@ -10,7 +10,7 @@ use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{OrgRole, UserInfo, require_org_enterprise_tier, require_org_role};
+use crate::security::auth::{require_org_enterprise_tier, require_org_role, OrgRole, UserInfo};
 
 #[derive(Debug, Deserialize)]
 pub struct AuditQuery {
@@ -223,7 +223,10 @@ pub async fn export_org_audit(
             .collect();
         return Ok((
             [
-                (axum::http::header::CONTENT_TYPE, "application/json".to_string()),
+                (
+                    axum::http::header::CONTENT_TYPE,
+                    "application/json".to_string(),
+                ),
                 (
                     axum::http::header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"audit-{org_id}.json\""),
@@ -253,7 +256,10 @@ pub async fn export_org_audit(
     }
     Ok((
         [
-            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                axum::http::header::CONTENT_TYPE,
+                "text/csv; charset=utf-8".to_string(),
+            ),
             (
                 axum::http::header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"audit-{org_id}.csv\""),

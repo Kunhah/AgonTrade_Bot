@@ -2,6 +2,7 @@ pub mod crypto;
 pub mod validation;
 pub mod instance_manager;
 pub mod instance_membership;
+pub mod runtime;
 
 pub use crypto::*;
 pub use validation::*;

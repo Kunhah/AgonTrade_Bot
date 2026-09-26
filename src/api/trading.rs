@@ -1,28 +1,28 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query as AxumQuery},
     http::StatusCode as AxumStatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
-use rust_decimal::Decimal;
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
 use std::env;
 use std::str::FromStr;
 use std::sync::Arc;
-use tokio::time::{Duration, sleep};
+use tokio::time::{sleep, Duration};
 use uuid::Uuid;
 
-use scylla::DeserializeRow;
+use crate::database::cassandra_helpers::from_cassandra_decimal;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
-use crate::database::cassandra_helpers::from_cassandra_decimal;
+use scylla::DeserializeRow;
 
 use crate::api::billing_tiers::effective_volume_fee_bps;
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::brokers::{
     factory::{BrokerConfig, BrokerFactory},
     traits::{Broker, BrokerType, ContractType, MarginMode, OrderRequest, OrderSide, OrderType},
@@ -32,7 +32,7 @@ use crate::models::{CreateTradeOrder, TradeOrderResponse, TradingHistory};
 use crate::observability::{AuditService, OrderLifecycleService};
 use crate::risk::{RiskDecision, RiskService};
 use crate::security::auth::{
-    Claims, InternalAdminAccess, OrgRole, UserInfo, UserTier, require_org_role,
+    require_org_role, Claims, InternalAdminAccess, OrgRole, UserInfo, UserTier,
 };
 use crate::security::crypto::decrypt_api_key;
 use crate::security::vault::VaultService;
@@ -243,7 +243,10 @@ fn resolve_leverage(
         .map(|v| (v as u32).min(broker_max))
         .unwrap_or(broker_max);
     let requested = request_leverage.unwrap_or_else(|| {
-        bot_leverage.filter(|v| *v > 0).map(|v| v as u32).unwrap_or(1)
+        bot_leverage
+            .filter(|v| *v > 0)
+            .map(|v| v as u32)
+            .unwrap_or(1)
     });
     let requested = requested.max(broker_min);
 
@@ -318,7 +321,11 @@ fn is_onchain_like_broker(broker_type: &BrokerType) -> bool {
 }
 
 fn decimal_abs(value: Decimal) -> Decimal {
-    if value < Decimal::ZERO { -value } else { value }
+    if value < Decimal::ZERO {
+        -value
+    } else {
+        value
+    }
 }
 
 fn decimal_from_optional_string(value: Option<&str>) -> Decimal {
@@ -327,7 +334,10 @@ fn decimal_from_optional_string(value: Option<&str>) -> Decimal {
         .unwrap_or(Decimal::ZERO)
 }
 
-fn execution_reference_price(side: OrderSide, market: &crate::brokers::traits::MarketData) -> Decimal {
+fn execution_reference_price(
+    side: OrderSide,
+    market: &crate::brokers::traits::MarketData,
+) -> Decimal {
     match side {
         OrderSide::Buy => market.ask_price.max(market.price),
         OrderSide::Sell => {
@@ -364,7 +374,9 @@ fn merge_order_response(
             submitted.price
         },
         quoted_price: refreshed.quoted_price.or(submitted.quoted_price),
-        execution_fee_cost: refreshed.execution_fee_cost.or(submitted.execution_fee_cost),
+        execution_fee_cost: refreshed
+            .execution_fee_cost
+            .or(submitted.execution_fee_cost),
         network_cost: refreshed.network_cost.or(submitted.network_cost),
         status: refreshed.status,
         created_at: refreshed.created_at,
@@ -466,10 +478,7 @@ pub(crate) fn network_cost_for_trade(
     }
     if !matches!(
         broker_type,
-        BrokerType::PancakeSwap
-            | BrokerType::SushiSwap
-            | BrokerType::OnChain
-            | BrokerType::GmxV2
+        BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain | BrokerType::GmxV2
     ) {
         return Decimal::ZERO;
     }
@@ -481,7 +490,11 @@ fn trade_total_cost(total_amount: Decimal, fee_cost: Decimal, network_cost: Deci
     total_amount + fee_cost.max(Decimal::ZERO) + network_cost.max(Decimal::ZERO)
 }
 
-pub(crate) fn trade_net_proceeds(total_amount: Decimal, fee_cost: Decimal, network_cost: Decimal) -> Decimal {
+pub(crate) fn trade_net_proceeds(
+    total_amount: Decimal,
+    fee_cost: Decimal,
+    network_cost: Decimal,
+) -> Decimal {
     total_amount - fee_cost.max(Decimal::ZERO) - network_cost.max(Decimal::ZERO)
 }
 
@@ -524,7 +537,9 @@ pub(crate) fn consume_cost_basis_lots(
     }
 }
 
-pub(crate) fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRow>) -> Result<Vec<CostBasisLot>, String> {
+pub(crate) fn build_open_cost_basis_lots(
+    history_rows: Vec<HistoricalTradeCostRow>,
+) -> Result<Vec<CostBasisLot>, String> {
     let mut ordered_rows = history_rows;
     ordered_rows.reverse();
 
@@ -535,10 +550,12 @@ pub(crate) fn build_open_cost_basis_lots(history_rows: Vec<HistoricalTradeCostRo
         if crate::trading::trade_recording::is_failed_status(row.status.as_deref()) {
             continue;
         }
-        let quantity = from_cassandra_decimal(row.quantity)
-            .map_err(|_| "Invalid historical trade quantity while computing cost basis".to_string())?;
-        let total_amount = from_cassandra_decimal(row.total_amount)
-            .map_err(|_| "Invalid historical trade total_amount while computing cost basis".to_string())?;
+        let quantity = from_cassandra_decimal(row.quantity).map_err(|_| {
+            "Invalid historical trade quantity while computing cost basis".to_string()
+        })?;
+        let total_amount = from_cassandra_decimal(row.total_amount).map_err(|_| {
+            "Invalid historical trade total_amount while computing cost basis".to_string()
+        })?;
         let execution_fee_cost = row
             .execution_fee_cost
             .map(from_cassandra_decimal)
@@ -609,10 +626,7 @@ fn normalize_exit_reason(raw: Option<&str>) -> Result<Option<&'static str>, Stri
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let normalized = raw
-        .trim()
-        .to_ascii_lowercase()
-        .replace([' ', '-'], "_");
+    let normalized = raw.trim().to_ascii_lowercase().replace([' ', '-'], "_");
     if normalized.is_empty() {
         return Ok(None);
     }
@@ -659,7 +673,9 @@ fn validate_execution_order_fields(
     if order_type.requires_stop_price() && request.stop_price.is_none() {
         return Err("This order type requires `stop_price`.".to_string());
     }
-    if matches!(order_type, OrderType::Market) && (request.price.is_some() || request.stop_price.is_some()) {
+    if matches!(order_type, OrderType::Market)
+        && (request.price.is_some() || request.stop_price.is_some())
+    {
         return Err("Market orders must not set `price` or `stop_price`.".to_string());
     }
     Ok(())
@@ -939,9 +955,8 @@ async fn execute_order_with_advanced_controls(
         let order_response = settle_order_response(broker, &symbol, order_response).await?;
         filled_quantity += order_response.filled_quantity;
         filled_notional += order_response.filled_quantity * order_response.price;
-        quoted_notional += order_response
-            .filled_quantity
-            * order_response.quoted_price.unwrap_or(quote_price);
+        quoted_notional +=
+            order_response.filled_quantity * order_response.quoted_price.unwrap_or(quote_price);
         execution_fee_cost += order_response.execution_fee_cost.unwrap_or(Decimal::ZERO);
         network_cost += order_response.network_cost.unwrap_or(Decimal::ZERO);
     }
@@ -963,8 +978,7 @@ fn fee_profile_for_broker(broker_type: &BrokerType) -> (Decimal, Decimal) {
     // Anchor on the per-broker schedule so backtest, MC, and live cost basis
     // share the same numbers. Legacy env vars still win when set, so an
     // operator can dial fees up/down without a redeploy.
-    let schedule =
-        crate::brokers::baseline_schedule(broker_type.clone(), ContractType::Spot);
+    let schedule = crate::brokers::baseline_schedule(broker_type.clone(), ContractType::Spot);
     let (mut fee, mut slip) = crate::brokers::schedule_as_decimals(schedule);
 
     match broker_type {
@@ -1065,7 +1079,11 @@ pub(crate) enum VolumeCapDecision {
     Allow,
     /// Over the base cap but within the opt-in overage ceiling. Proceed, but
     /// the caller should surface that overage is being consumed.
-    Overage { cap: Decimal, projected: Decimal, ceiling: Decimal },
+    Overage {
+        cap: Decimal,
+        projected: Decimal,
+        ceiling: Decimal,
+    },
     /// Over everything available — block.
     Block { cap: Decimal, projected: Decimal },
 }
@@ -1094,7 +1112,11 @@ pub(crate) fn evaluate_volume_cap(
         cap
     };
     if projected <= ceiling && ceiling > cap {
-        VolumeCapDecision::Overage { cap, projected, ceiling }
+        VolumeCapDecision::Overage {
+            cap,
+            projected,
+            ceiling,
+        }
     } else {
         VolumeCapDecision::Block { cap, projected }
     }
@@ -1261,14 +1283,16 @@ pub async fn buy_order(
     if !validate_order_side(request.execution_type()) {
         return Ok(Json(TradeOrderResponse {
             success: false,
-            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT".to_string(),
+            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT"
+                .to_string(),
             trade_id: None,
             executed_price: None,
             executed_quantity: None,
         }));
     }
     if let Err(message) = validate_execution_order_fields(
-        parse_execution_order_type(request.execution_type()).map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        parse_execution_order_type(request.execution_type())
+            .map_err(|_| AxumStatusCode::BAD_REQUEST)?,
         &request,
     ) {
         return Ok(Json(TradeOrderResponse {
@@ -1391,7 +1415,11 @@ pub async fn buy_order(
                 if should_enforce_monthly_trade_volume_cap(&user_billing) {
                     match evaluate_volume_cap(&user_billing, notional) {
                         VolumeCapDecision::Allow => {}
-                        VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                        VolumeCapDecision::Overage {
+                            cap,
+                            projected,
+                            ceiling,
+                        } => {
                             // Opt-in, user-bounded relief: the trade runs past
                             // the base cap but stays within the ceiling the user
                             // set, so a bot never halts mid-position for someone
@@ -1478,10 +1506,14 @@ pub async fn buy_order(
                     }
                 };
 
-                if advanced_config.is_some() && !matches!(order_request.order_type, OrderType::Market) {
+                if advanced_config.is_some()
+                    && !matches!(order_request.order_type, OrderType::Market)
+                {
                     return Ok(Json(TradeOrderResponse {
                         success: false,
-                        message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        message:
+                            "Advanced execution controls currently support only MARKET orders."
+                                .to_string(),
                         trade_id: None,
                         executed_price: None,
                         executed_quantity: None,
@@ -1499,7 +1531,7 @@ pub async fn buy_order(
                 }
 
                 match execute_order_with_advanced_controls(&broker, order_request, advanced_config)
-                .await
+                    .await
                 {
                     Ok(summary) => {
                         executed_price = summary.executed_price;
@@ -1558,7 +1590,11 @@ pub async fn buy_order(
             let simulated_notional = executed_quantity * executed_price;
             match evaluate_volume_cap(&user_billing, simulated_notional) {
                 VolumeCapDecision::Allow => {}
-                VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                VolumeCapDecision::Overage {
+                    cap,
+                    projected,
+                    ceiling,
+                } => {
                     tracing::info!(%cap, %projected, %ceiling, "monthly volume cap exceeded within opt-in overage ceiling — allowing");
                 }
                 VolumeCapDecision::Block { cap, projected } => {
@@ -1739,14 +1775,16 @@ pub async fn sell_order(
     if !validate_order_side(request.execution_type()) {
         return Ok(Json(TradeOrderResponse {
             success: false,
-            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT".to_string(),
+            message: "Invalid execution type. Must be MARKET, LIMIT, STOP, or STOP_LIMIT"
+                .to_string(),
             trade_id: None,
             executed_price: None,
             executed_quantity: None,
         }));
     }
     if let Err(message) = validate_execution_order_fields(
-        parse_execution_order_type(request.execution_type()).map_err(|_| AxumStatusCode::BAD_REQUEST)?,
+        parse_execution_order_type(request.execution_type())
+            .map_err(|_| AxumStatusCode::BAD_REQUEST)?,
         &request,
     ) {
         return Ok(Json(TradeOrderResponse {
@@ -1880,7 +1918,11 @@ pub async fn sell_order(
                 if should_enforce_monthly_trade_volume_cap(&user_billing) {
                     match evaluate_volume_cap(&user_billing, notional) {
                         VolumeCapDecision::Allow => {}
-                        VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                        VolumeCapDecision::Overage {
+                            cap,
+                            projected,
+                            ceiling,
+                        } => {
                             // Opt-in, user-bounded relief: the trade runs past
                             // the base cap but stays within the ceiling the user
                             // set, so a bot never halts mid-position for someone
@@ -1965,10 +2007,14 @@ pub async fn sell_order(
                         }));
                     }
                 };
-                if advanced_config.is_some() && !matches!(order_request.order_type, OrderType::Market) {
+                if advanced_config.is_some()
+                    && !matches!(order_request.order_type, OrderType::Market)
+                {
                     return Ok(Json(TradeOrderResponse {
                         success: false,
-                        message: "Advanced execution controls currently support only MARKET orders.".to_string(),
+                        message:
+                            "Advanced execution controls currently support only MARKET orders."
+                                .to_string(),
                         trade_id: None,
                         executed_price: None,
                         executed_quantity: None,
@@ -1984,7 +2030,7 @@ pub async fn sell_order(
                     }));
                 }
                 match execute_order_with_advanced_controls(&broker, order_request, advanced_config)
-                .await
+                    .await
                 {
                     Ok(summary) => {
                         executed_price = summary.executed_price;
@@ -2048,7 +2094,11 @@ pub async fn sell_order(
             let simulated_notional = executed_quantity * executed_price;
             match evaluate_volume_cap(&user_billing, simulated_notional) {
                 VolumeCapDecision::Allow => {}
-                VolumeCapDecision::Overage { cap, projected, ceiling } => {
+                VolumeCapDecision::Overage {
+                    cap,
+                    projected,
+                    ceiling,
+                } => {
                     tracing::info!(%cap, %projected, %ceiling, "monthly volume cap exceeded within opt-in overage ceiling — allowing");
                 }
                 VolumeCapDecision::Block { cap, projected } => {
@@ -2379,11 +2429,9 @@ pub async fn get_trading_history(
             timestamp: DateTime::from_timestamp_millis(row.timestamp.0).unwrap_or_else(Utc::now),
             // Normalize legacy NULL status to "FILLED" so the frontend can rely
             // on a concrete value; carry the failure reason through verbatim.
-            status: Some(
-                row.status
-                    .clone()
-                    .unwrap_or_else(|| crate::trading::trade_recording::TRADE_STATUS_FILLED.to_string()),
-            ),
+            status: Some(row.status.clone().unwrap_or_else(|| {
+                crate::trading::trade_recording::TRADE_STATUS_FILLED.to_string()
+            })),
             error_message: row.error_message.clone(),
         })
         .collect();
@@ -2493,7 +2541,10 @@ pub async fn gmx_prepare_order(
         .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let bot_row = bot_rows.into_iter().next().ok_or(AxumStatusCode::NOT_FOUND)?;
+    let bot_row = bot_rows
+        .into_iter()
+        .next()
+        .ok_or(AxumStatusCode::NOT_FOUND)?;
 
     if bot_row.user_id.to_string() != user.id {
         return Ok(Json(GmxPrepareResponse {
@@ -2550,19 +2601,23 @@ pub async fn gmx_prepare_order(
         }
     };
 
-    let leverage =
-        match resolve_leverage(contract_type, request.leverage, bot_row.leverage, &broker_type) {
-            Ok(Some(l)) => Some(l),
-            Ok(None) => Some(1),
-            Err(e) => {
-                return Ok(Json(GmxPrepareResponse {
-                    success: false,
-                    message: e,
-                    trade_intent_id: None,
-                    unsigned_order: None,
-                }));
-            }
-        };
+    let leverage = match resolve_leverage(
+        contract_type,
+        request.leverage,
+        bot_row.leverage,
+        &broker_type,
+    ) {
+        Ok(Some(l)) => Some(l),
+        Ok(None) => Some(1),
+        Err(e) => {
+            return Ok(Json(GmxPrepareResponse {
+                success: false,
+                message: e,
+                trade_intent_id: None,
+                unsigned_order: None,
+            }));
+        }
+    };
 
     let order_request = OrderRequest {
         symbol: crate::brokers::canonical_broker_symbol(broker_type.clone(), &bot_row.symbol),
@@ -2636,7 +2691,9 @@ pub async fn gmx_prepare_order(
                 .await;
             Ok(Json(GmxPrepareResponse {
                 success: true,
-                message: "Unsigned GMX order prepared. Sign with the user's wallet on the frontend.".to_string(),
+                message:
+                    "Unsigned GMX order prepared. Sign with the user's wallet on the frontend."
+                        .to_string(),
                 trade_intent_id: Some(trade_intent_id),
                 unsigned_order: Some(unsigned),
             }))
@@ -2648,7 +2705,11 @@ pub async fn gmx_prepare_order(
                 .record_event(
                     bot_row.user_id,
                     bot_row.org_id,
-                    &format!("gmx-prep-{}-{}", bot_row.id, chrono::Utc::now().timestamp_millis()),
+                    &format!(
+                        "gmx-prep-{}-{}",
+                        bot_row.id,
+                        chrono::Utc::now().timestamp_millis()
+                    ),
                     "rejected",
                     Some(&reason),
                     json!({
@@ -2707,7 +2768,10 @@ pub async fn gmx_confirm_order(
         .execute_typed(select_bot_q, (request.bot_id,), Consistency::Quorum)
         .await
         .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-    let bot_row = bot_rows.into_iter().next().ok_or(AxumStatusCode::NOT_FOUND)?;
+    let bot_row = bot_rows
+        .into_iter()
+        .next()
+        .ok_or(AxumStatusCode::NOT_FOUND)?;
     if bot_row.user_id.to_string() != user.id {
         return Ok(Json(GmxConfirmResponse {
             success: false,
@@ -2863,15 +2927,8 @@ mod tests {
         // volume regardless of the 2500 realized P&L.
         let notional = Decimal::new(2500, 0);
         let pnl = Decimal::new(2500, 0);
-        let fee_state = calculate_volume_fee_state(
-            notional,
-            pnl,
-            Decimal::ZERO,
-            Decimal::ZERO,
-            25,
-            true,
-            true,
-        );
+        let fee_state =
+            calculate_volume_fee_state(notional, pnl, Decimal::ZERO, Decimal::ZERO, 25, true, true);
         assert_eq!(fee_state.fee_cost, Decimal::new(625, 2)); // 6.25
         assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(249375, 2)); // 2493.75
         assert_eq!(fee_state.next_high_water_mark, Decimal::new(249375, 2));
@@ -2936,7 +2993,7 @@ mod tests {
         );
 
         assert_eq!(fee_state.fee_cost, Decimal::new(150, 2)); // 600 * 25/10000 = 1.50
-        // 300 + 600 - 1.50 = 898.50
+                                                              // 300 + 600 - 1.50 = 898.50
         assert_eq!(fee_state.next_net_realized_pnl, Decimal::new(89850, 2));
         assert_eq!(fee_state.next_high_water_mark, Decimal::new(89850, 2));
     }
@@ -3087,7 +3144,11 @@ mod tests {
         snapshot.volume_overage_limit = Decimal::from(10_000);
         // Projected 29_000: over the 25_000 cap, under the 35_000 ceiling.
         match evaluate_volume_cap(&snapshot, Decimal::from(5000)) {
-            VolumeCapDecision::Overage { cap, projected, ceiling } => {
+            VolumeCapDecision::Overage {
+                cap,
+                projected,
+                ceiling,
+            } => {
                 assert_eq!(cap, Decimal::from(25_000));
                 assert_eq!(projected, Decimal::from(29_000));
                 assert_eq!(ceiling, Decimal::from(35_000));

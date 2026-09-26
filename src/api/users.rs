@@ -1,23 +1,23 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query},
     http::{HeaderMap, StatusCode},
     response::Json,
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::FromRow;
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::api::billing_tiers::volume_fee_bps_for_tier;
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::models::CreateUser;
-use crate::security::auth::{Claims, InternalAdminAccess, require_internal_admin};
+use crate::security::auth::{require_internal_admin, Claims, InternalAdminAccess};
 use crate::security::crypto::hash_password_secure;
 use crate::utils::validation::*;
 
@@ -272,11 +272,7 @@ fn ensure_payment_model_constraints(
         .collect::<Vec<String>>();
 
     match billing_model {
-        "none" => {
-            payment_mode == "none"
-                && default_payment_method == "none"
-                && methods.is_empty()
-        }
+        "none" => payment_mode == "none" && default_payment_method == "none" && methods.is_empty(),
         "performance_tiered" | "performance_custom" => {
             if methods.is_empty() || !methods.iter().any(|m| m == default_payment_method) {
                 return false;
@@ -363,7 +359,16 @@ fn default_enterprise_config_for_tier(tier: i32) -> Option<Value> {
     }
 }
 
-pub(crate) fn billing_profile_for_tier(tier: i32) -> (&'static str, &'static str, &'static str, Value, i32, Option<Value>) {
+pub(crate) fn billing_profile_for_tier(
+    tier: i32,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    Value,
+    i32,
+    Option<Value>,
+) {
     let billing_model = default_billing_model_for_tier(tier);
     let payment_mode = default_payment_mode_for_billing_model(billing_model);
     let default_payment_method = default_payment_method_for_billing_model(billing_model);
@@ -1340,12 +1345,12 @@ pub async fn admin_update_user(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let persisted_payment_mode_update = if payment_mode_update.is_some() || billing_model_update.is_some()
-    {
-        Some(target_payment_mode)
-    } else {
-        None
-    };
+    let persisted_payment_mode_update =
+        if payment_mode_update.is_some() || billing_model_update.is_some() {
+            Some(target_payment_mode)
+        } else {
+            None
+        };
     let persisted_default_payment_method_update =
         if default_payment_method_update.is_some() || billing_model_update.is_some() {
             Some(target_default_payment_method)
@@ -1808,10 +1813,7 @@ pub async fn internal_upsert_mirror_user(
     })))
 }
 
-async fn cleanup_user_cassandra_data(
-    app_state: &AppState,
-    user_id: Uuid,
-) {
+async fn cleanup_user_cassandra_data(app_state: &AppState, user_id: Uuid) {
     let bot_ids: Vec<(Uuid,)> = match app_state
         .cassandra
         .execute_typed(
@@ -1823,7 +1825,10 @@ async fn cleanup_user_cassandra_data(
     {
         Ok(rows) => rows,
         Err(err) => {
-            warn!("failed to load Cassandra bot rows for user {}: {:?}", user_id, err);
+            warn!(
+                "failed to load Cassandra bot rows for user {}: {:?}",
+                user_id, err
+            );
             Vec::new()
         }
     };

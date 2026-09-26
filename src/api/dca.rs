@@ -1,20 +1,20 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use chrono::{DateTime, Duration, Utc};
 use rust_decimal::Decimal;
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
-use serde_json::{Value, json};
+use scylla::DeserializeRow;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{
-    DCAStrategyRow, from_cassandra_decimal, to_cassandra_decimal,
+    from_cassandra_decimal, to_cassandra_decimal, DCAStrategyRow,
 };
 use crate::models::{CreateDCAStrategy, DCAStrategyResponse, UpdateDCAStrategy};
 use crate::security::auth::UserInfo;
@@ -117,7 +117,9 @@ pub async fn create_dca_strategy(
         created_at: CqlTimestamp(now.timestamp_millis()),
         last_execution_at: None,
         updated_at: None,
-        expires_at: request.expires_at.map(|dt| CqlTimestamp(dt.timestamp_millis())),
+        expires_at: request
+            .expires_at
+            .map(|dt| CqlTimestamp(dt.timestamp_millis())),
     };
 
     app_state

@@ -119,7 +119,11 @@ mod tests {
     fn ladder_is_strictly_decreasing_through_fund() {
         let ladder: Vec<i32> = (0..=5).map(volume_fee_bps_for_tier).collect();
         for window in ladder.windows(2) {
-            assert!(window[0] > window[1], "ladder not strictly decreasing: {:?}", ladder);
+            assert!(
+                window[0] > window[1],
+                "ladder not strictly decreasing: {:?}",
+                ladder
+            );
         }
         assert_eq!(volume_fee_bps_for_tier(0), 25);
         assert_eq!(volume_fee_bps_for_tier(5), 3);
@@ -130,7 +134,10 @@ mod tests {
     fn volume_fee_is_far_below_a_performance_fee() {
         // Sanity: a volume fee bites every trade, so the whole ladder must
         // stay tiny (well under 1%). Starter is the ceiling.
-        assert!(volume_fee_bps_for_tier(0) <= 100, "starter volume fee too high");
+        assert!(
+            volume_fee_bps_for_tier(0) <= 100,
+            "starter volume fee too high"
+        );
     }
 
     #[test]
@@ -159,9 +166,6 @@ mod tests {
 
     #[test]
     fn starter_constant_matches_tier_zero() {
-        assert_eq!(
-            STARTER_VOLUME_FEE_BPS as i32,
-            volume_fee_bps_for_tier(0)
-        );
+        assert_eq!(STARTER_VOLUME_FEE_BPS as i32, volume_fee_bps_for_tier(0));
     }
 }

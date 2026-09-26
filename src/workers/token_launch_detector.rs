@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::time::Duration;
 use scylla::statement::Consistency;
 use rust_decimal::Decimal;
 
-use crate::workers::WorkerContext;
+use crate::workers::{IdlePacer, WorkerContext};
 use uuid::Uuid;
 
 use crate::database::cassandra_helpers::{from_cassandra_decimal, SniperConfigRow, SniperSignalRow};
@@ -15,25 +15,34 @@ pub async fn run_launch_detector(context: Arc<WorkerContext>) {
     tracing::info!("Token launch detector worker started");
     let event_bus = EventBus::from_env("epochalquant-bot.token-launch-detector").ok();
     
+    // 2 s while any sniper config exists - sniping is latency-sensitive and that
+    // cadence is the feature. When nobody has one configured there is nothing to
+    // snipe, and scanning for it twice a second is pure Cassandra load, so the
+    // interval widens until a config appears.
+    let mut pacer = IdlePacer::new(Duration::from_secs(2), Duration::from_secs(300));
+
     loop {
-        match detect_launches(&context, event_bus.as_ref()).await {
-            Ok(_) => {
+        let found_work = match detect_launches(&context, event_bus.as_ref()).await {
+            Ok(found_work) => {
                 tracing::debug!("Launch detection cycle completed");
+                found_work
             }
             Err(e) => {
                 tracing::error!("Error in launch detection: {:?}", e);
+                // Treat an error as "work may exist": never let a failing query
+                // look like an idle system and get itself backed off.
+                true
             }
-        }
-        
-        // Poll every 2 seconds for new pair creations (fast for sniping)
-        sleep(Duration::from_secs(2)).await;
+        };
+
+        pacer.sleep_after(found_work).await;
     }
 }
 
 async fn detect_launches(
     context: &WorkerContext,
     event_bus: Option<&EventBus>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // Fetch all active sniper configs from Cassandra
     // Note: ALLOW FILTERING needed for background job to scan all active configs
     let query = "SELECT * FROM sniper_configs WHERE is_active = true ALLOW FILTERING";
@@ -44,7 +53,14 @@ async fn detect_launches(
         .unwrap_or_default();
     
     tracing::debug!("Monitoring {} active sniper configs", configs.len());
-    
+
+    // No config means no signal can ever be actionable, so the second full-table
+    // scan below is skipped entirely rather than run and thrown away. This alone
+    // halves the scan count on an idle deployment.
+    if configs.is_empty() {
+        return Ok(false);
+    }
+
     let signal_query = "SELECT * FROM sniper_signals WHERE processed = false ALLOW FILTERING";
     let signals: Vec<SniperSignalRow> = context.cassandra
         .execute_typed(signal_query, (), Consistency::One)
@@ -90,8 +106,9 @@ async fn detect_launches(
             config.user_id
         );
     }
-    
-    Ok(())
+
+    // Configs exist, so this worker has a live reason to keep its fast cadence.
+    Ok(true)
 }
 
 async fn publish_trade_execution_requested(

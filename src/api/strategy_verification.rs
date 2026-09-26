@@ -188,12 +188,18 @@ pub async fn verify_strategy(
         ),
     };
 
-    persist_verification(&app_state.pg_pool, req.author_id, &hash, verdict, &report_value)
-        .await
-        .map_err(|e| {
-            tracing::error!(author = %req.author_id, error = %e, "persist_verification failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+    persist_verification(
+        &app_state.pg_pool,
+        req.author_id,
+        &hash,
+        verdict,
+        &report_value,
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!(author = %req.author_id, error = %e, "persist_verification failed");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     Ok(JsonBody(json!({
         "author_id": req.author_id,

@@ -14,18 +14,18 @@
 
 use axum::{
     extract::{Extension, Query, State},
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::api::AppState;
 use crate::api::backtest::err_response;
 use crate::api::strategies::list_validation_runs;
+use crate::api::AppState;
 use crate::branding::service::{Branding, BrandingService};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 #[derive(Debug, Deserialize)]
 pub struct ExportQuery {
@@ -234,14 +234,35 @@ pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: 
     // Performance block
     let performance = format!(
         "<table class=\"metrics\">{}{}{}{}{}{}{}{}{}{}</table>",
-        metric_row("Total return", fmt_pct(num(report, &["performance", "return_pct"]))),
+        metric_row(
+            "Total return",
+            fmt_pct(num(report, &["performance", "return_pct"]))
+        ),
         metric_row("CAGR", fmt_pct(num(report, &["performance", "cagr_pct"]))),
-        metric_row("Sharpe ratio", fmt_num(num(report, &["performance", "sharpe_ratio"]), 2)),
-        metric_row("Sortino ratio", fmt_num(num(report, &["performance", "sortino_ratio"]), 2)),
-        metric_row("Calmar ratio", fmt_num(num(report, &["performance", "calmar_ratio"]), 2)),
-        metric_row("Profit factor", fmt_num(num(report, &["performance", "profit_factor"]), 2)),
-        metric_row("Win rate", fmt_pct(num(report, &["performance", "win_rate"]))),
-        metric_row("Max drawdown", fmt_pct(num(report, &["performance", "max_drawdown"]).map(|d| -d.abs()))),
+        metric_row(
+            "Sharpe ratio",
+            fmt_num(num(report, &["performance", "sharpe_ratio"]), 2)
+        ),
+        metric_row(
+            "Sortino ratio",
+            fmt_num(num(report, &["performance", "sortino_ratio"]), 2)
+        ),
+        metric_row(
+            "Calmar ratio",
+            fmt_num(num(report, &["performance", "calmar_ratio"]), 2)
+        ),
+        metric_row(
+            "Profit factor",
+            fmt_num(num(report, &["performance", "profit_factor"]), 2)
+        ),
+        metric_row(
+            "Win rate",
+            fmt_pct(num(report, &["performance", "win_rate"]))
+        ),
+        metric_row(
+            "Max drawdown",
+            fmt_pct(num(report, &["performance", "max_drawdown"]).map(|d| -d.abs()))
+        ),
         metric_row(
             "Trades (round trips)",
             format!(
@@ -270,7 +291,11 @@ pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: 
                 fmt_pct(seg.get("return_pct").and_then(Value::as_f64)),
                 fmt_pct(seg.get("buy_hold_return_pct").and_then(Value::as_f64)),
                 fmt_pct(seg.get("alpha_vs_hold_pct").and_then(Value::as_f64)),
-                fmt_pct(seg.get("max_drawdown").and_then(Value::as_f64).map(|d| -d.abs())),
+                fmt_pct(
+                    seg.get("max_drawdown")
+                        .and_then(Value::as_f64)
+                        .map(|d| -d.abs())
+                ),
             ));
         }
     }
@@ -284,38 +309,80 @@ pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: 
                 fmt_num(num(report, &["validation", "total_periods"]), 0)
             ),
         ),
-        metric_row("Mean out-of-sample return", fmt_pct(num(report, &["validation", "mean_return_pct"]))),
-        metric_row("Mean alpha vs buy & hold", fmt_pct(num(report, &["validation", "mean_alpha_pct"]))),
-        metric_row("Worst segment return", fmt_pct(num(report, &["validation", "worst_return_pct"]))),
-        metric_row("Worst segment drawdown", fmt_pct(num(report, &["validation", "worst_drawdown_pct"]).map(|d| -d.abs()))),
+        metric_row(
+            "Mean out-of-sample return",
+            fmt_pct(num(report, &["validation", "mean_return_pct"]))
+        ),
+        metric_row(
+            "Mean alpha vs buy & hold",
+            fmt_pct(num(report, &["validation", "mean_alpha_pct"]))
+        ),
+        metric_row(
+            "Worst segment return",
+            fmt_pct(num(report, &["validation", "worst_return_pct"]))
+        ),
+        metric_row(
+            "Worst segment drawdown",
+            fmt_pct(num(report, &["validation", "worst_drawdown_pct"]).map(|d| -d.abs()))
+        ),
     );
 
     // Risk / Monte Carlo block
     let risk = format!(
         "<table class=\"metrics\">{}{}{}{}{}</table>",
-        metric_row("VaR 95 (MC)", fmt_pct(num(report, &["risk", "var_95"]).map(|x| x * 100.0))),
-        metric_row("CVaR 95 (MC)", fmt_pct(num(report, &["risk", "cvar_95"]).map(|x| x * 100.0))),
-        metric_row("CVaR 99 (MC)", fmt_pct(num(report, &["risk", "cvar_99"]).map(|x| x * 100.0))),
+        metric_row(
+            "VaR 95 (MC)",
+            fmt_pct(num(report, &["risk", "var_95"]).map(|x| x * 100.0))
+        ),
+        metric_row(
+            "CVaR 95 (MC)",
+            fmt_pct(num(report, &["risk", "cvar_95"]).map(|x| x * 100.0))
+        ),
+        metric_row(
+            "CVaR 99 (MC)",
+            fmt_pct(num(report, &["risk", "cvar_99"]).map(|x| x * 100.0))
+        ),
         metric_row(
             "Probability of loss (MC)",
             fmt_pct(num(report, &["risk", "mc_loss_probability"]).map(|x| x * 100.0)),
         ),
-        metric_row("Liquidations in backtest", fmt_num(num(report, &["risk", "liquidations"]), 0)),
+        metric_row(
+            "Liquidations in backtest",
+            fmt_num(num(report, &["risk", "liquidations"]), 0)
+        ),
     );
 
     // Costs block
     let costs = format!(
         "<table class=\"metrics\">{}{}{}</table>",
-        metric_row("Per-side cost", format!("{} bps", fmt_num(num(report, &["costs", "per_side_cost_bps"]), 1))),
-        metric_row("Funding paid", fmt_num(num(report, &["costs", "funding_paid"]), 2)),
-        metric_row("Cost drag on account", fmt_pct(num(report, &["costs", "cost_drag_pct"]))),
+        metric_row(
+            "Per-side cost",
+            format!(
+                "{} bps",
+                fmt_num(num(report, &["costs", "per_side_cost_bps"]), 1)
+            )
+        ),
+        metric_row(
+            "Funding paid",
+            fmt_num(num(report, &["costs", "funding_paid"]), 2)
+        ),
+        metric_row(
+            "Cost drag on account",
+            fmt_pct(num(report, &["costs", "cost_drag_pct"]))
+        ),
     );
 
     // Comparison block
     let comparison = format!(
         "<table class=\"metrics\">{}{}{}</table>",
-        metric_row("Buy & hold return", fmt_pct(num(report, &["comparison", "buy_hold_return_pct"]))),
-        metric_row("Alpha vs buy & hold", fmt_pct(num(report, &["comparison", "alpha_vs_hold_pct"]))),
+        metric_row(
+            "Buy & hold return",
+            fmt_pct(num(report, &["comparison", "buy_hold_return_pct"]))
+        ),
+        metric_row(
+            "Alpha vs buy & hold",
+            fmt_pct(num(report, &["comparison", "alpha_vs_hold_pct"]))
+        ),
         metric_row(
             "Walk-forward segments beating hold",
             format!(
@@ -332,21 +399,34 @@ pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: 
         .map(|p| {
             format!(
                 "<table class=\"metrics\">{}{}{}</table><p class=\"note\">{}</p>",
-                metric_row("Observed timing IC", fmt_num(p.get("observed_ic").and_then(Value::as_f64), 4)),
-                metric_row("Noise ceiling (p95 |IC|)", fmt_num(p.get("null_p95_abs").and_then(Value::as_f64), 4)),
-                metric_row("Permutation p-value", fmt_num(p.get("p_value").and_then(Value::as_f64), 4)),
+                metric_row(
+                    "Observed timing IC",
+                    fmt_num(p.get("observed_ic").and_then(Value::as_f64), 4)
+                ),
+                metric_row(
+                    "Noise ceiling (p95 |IC|)",
+                    fmt_num(p.get("null_p95_abs").and_then(Value::as_f64), 4)
+                ),
+                metric_row(
+                    "Permutation p-value",
+                    fmt_num(p.get("p_value").and_then(Value::as_f64), 4)
+                ),
                 text(p, &["note"]),
             )
         })
         .unwrap_or_else(|| {
-            "<p class=\"note\">Timing-skill permutation test not computable for this run.</p>".to_string()
+            "<p class=\"note\">Timing-skill permutation test not computable for this run.</p>"
+                .to_string()
         });
 
     // Decision checks
     let mut checks_html = String::new();
     if let Some(checks) = s(report, &["decision", "checks"]).and_then(Value::as_array) {
         for check in checks {
-            let status = check.get("status").and_then(Value::as_str).unwrap_or("warn");
+            let status = check
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("warn");
             let (badge, color) = match status {
                 "pass" => ("PASS", "#0d8a5f"),
                 "fail" => ("FAIL", "#c0392b"),
@@ -369,7 +449,12 @@ pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: 
     }
 
     let description_html = description
-        .map(|d| format!("<p class=\"thesis\"><strong>Economic rationale:</strong> {}</p>", d))
+        .map(|d| {
+            format!(
+                "<p class=\"thesis\"><strong>Economic rationale:</strong> {}</p>",
+                d
+            )
+        })
         .unwrap_or_default();
 
     format!(

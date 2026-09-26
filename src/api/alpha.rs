@@ -16,19 +16,21 @@
 //! caveat that lives only in documentation is a caveat nobody sees.
 
 use axum::{
-    Json,
     extract::Query,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
+
+use crate::security::auth::internal_admin_access_from_headers;
 
 use crate::market::{
-    self, DISCLAIMER, community, derivatives, fear_greed, heatmaps, liquidations, news, orderflow,
-    reports, sentiment, tools,
+    self, community, derivatives, fear_greed, heatmaps, liquidations, news, orderflow, reports,
+    sentiment,
     sources::{Interval, RatioKind, Venue},
-    whales,
+    tools, whales, DISCLAIMER,
 };
 
 /// Symbols used when a caller names none. The three with the deepest books,
@@ -108,16 +110,29 @@ impl MarketQuery {
     }
 
     fn symbols(&self, max: usize) -> Result<Vec<String>, Failure> {
-        market::parse_symbols(self.symbols.as_deref().or(self.symbol.as_deref()), DEFAULT_SYMBOLS, max)
-            .map_err(bad_request)
+        market::parse_symbols(
+            self.symbols.as_deref().or(self.symbol.as_deref()),
+            DEFAULT_SYMBOLS,
+            max,
+        )
+        .map_err(bad_request)
     }
 
     fn venue(&self) -> Result<Venue, Failure> {
-        match self.venue.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        match self
+            .venue
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             Some(value) => Venue::parse(value).ok_or_else(|| {
                 bad_request(format!(
                     "`{value}` is not a venue this platform reads. Available: {}.",
-                    Venue::ALL.iter().map(|venue| venue.as_str()).collect::<Vec<_>>().join(", ")
+                    Venue::ALL
+                        .iter()
+                        .map(|venue| venue.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ))
             }),
             None => Ok(Venue::Binance),
@@ -140,15 +155,28 @@ impl MarketQuery {
     }
 
     fn interval(&self, fallback: Interval) -> Result<Interval, Failure> {
-        match self.interval.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-            Some(value) => Interval::parse(value)
-                .ok_or_else(|| bad_request(format!("`{value}` is not a supported interval. Use 1m, 5m, 15m, 1h, 4h or 1d."))),
+        match self
+            .interval
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(value) => Interval::parse(value).ok_or_else(|| {
+                bad_request(format!(
+                    "`{value}` is not a supported interval. Use 1m, 5m, 15m, 1h, 4h or 1d."
+                ))
+            }),
             None => Ok(fallback),
         }
     }
 
     fn ratio_kind(&self) -> Result<RatioKind, Failure> {
-        match self.ratio.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        match self
+            .ratio
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             Some(value) => RatioKind::parse(value).ok_or_else(|| {
                 bad_request("`ratio` must be global_accounts, top_accounts or top_positions.")
             }),
@@ -157,10 +185,18 @@ impl MarketQuery {
     }
 
     fn is_long(&self) -> Result<bool, Failure> {
-        match self.side.as_deref().map(str::trim).map(str::to_lowercase).as_deref() {
+        match self
+            .side
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_lowercase)
+            .as_deref()
+        {
             Some("long") | Some("buy") | None => Ok(true),
             Some("short") | Some("sell") => Ok(false),
-            Some(other) => Err(bad_request(format!("`{other}` is not a side. Use long or short."))),
+            Some(other) => Err(bad_request(format!(
+                "`{other}` is not a side. Use long or short."
+            ))),
         }
     }
 }
@@ -249,7 +285,12 @@ pub async fn correlation_matrix(Query(query): Query<MarketQuery>) -> Response {
 
 pub async fn altcoin_index(Query(query): Query<MarketQuery>) -> Response {
     let venue = guard!(query.venue());
-    ok(heatmaps::altcoin_index(venue, query.days.unwrap_or(30), query.universe.unwrap_or(50)).await)
+    ok(heatmaps::altcoin_index(
+        venue,
+        query.days.unwrap_or(30),
+        query.universe.unwrap_or(50),
+    )
+    .await)
 }
 
 pub async fn session_analysis(Query(query): Query<MarketQuery>) -> Response {
@@ -273,7 +314,10 @@ pub async fn open_interest(Query(query): Query<MarketQuery>) -> Response {
     let symbol = guard!(query.symbol());
     let venue = guard!(query.derivatives_venue());
     let interval = guard!(query.interval(Interval::OneHour));
-    ok(derivatives::open_interest_report(&symbol, venue, interval, query.limit.unwrap_or(48)).await)
+    ok(
+        derivatives::open_interest_report(&symbol, venue, interval, query.limit.unwrap_or(48))
+            .await,
+    )
 }
 
 pub async fn funding(Query(query): Query<MarketQuery>) -> Response {
@@ -306,14 +350,27 @@ pub async fn taker_flow(Query(query): Query<MarketQuery>) -> Response {
 pub async fn cvd(Query(query): Query<MarketQuery>) -> Response {
     let symbol = guard!(query.symbol());
     let venue = guard!(query.derivatives_venue());
-    ok(orderflow::cvd(&symbol, venue, query.bucket_seconds.unwrap_or(60), query.limit.unwrap_or(1_000)).await)
+    ok(orderflow::cvd(
+        &symbol,
+        venue,
+        query.bucket_seconds.unwrap_or(60),
+        query.limit.unwrap_or(1_000),
+    )
+    .await)
 }
 
 pub async fn volume_profile(Query(query): Query<MarketQuery>) -> Response {
     let symbol = guard!(query.symbol());
     let venue = guard!(query.venue());
     let interval = guard!(query.interval(Interval::FifteenMinutes));
-    ok(orderflow::volume_profile(&symbol, venue, interval, query.bars.unwrap_or(300), query.period.unwrap_or(50)).await)
+    ok(orderflow::volume_profile(
+        &symbol,
+        venue,
+        interval,
+        query.bars.unwrap_or(300),
+        query.period.unwrap_or(50),
+    )
+    .await)
 }
 
 pub async fn footprint(Query(query): Query<MarketQuery>) -> Response {
@@ -338,7 +395,12 @@ pub async fn depth(Query(query): Query<MarketQuery>) -> Response {
 pub async fn orderflow_screener(Query(query): Query<MarketQuery>) -> Response {
     let symbols = guard!(query.symbols(25));
     let venue = guard!(query.derivatives_venue());
-    ok(orderflow::orderflow_screener(&symbols, venue, query.sort_by.as_deref().unwrap_or("volume")).await)
+    ok(orderflow::orderflow_screener(
+        &symbols,
+        venue,
+        query.sort_by.as_deref().unwrap_or("volume"),
+    )
+    .await)
 }
 
 // ---------------------------------------------------------------------------
@@ -356,7 +418,10 @@ pub async fn liquidation_cascade(Query(query): Query<MarketQuery>) -> Response {
     let symbol = guard!(query.symbol());
     let venue = guard!(query.derivatives_venue());
     let downward = !guard!(query.is_long());
-    ok(liquidations::cascade_simulation(&symbol, venue, query.shock_pct.unwrap_or(3.0), downward).await)
+    ok(
+        liquidations::cascade_simulation(&symbol, venue, query.shock_pct.unwrap_or(3.0), downward)
+            .await,
+    )
 }
 
 pub async fn liquidations_observed(Query(query): Query<MarketQuery>) -> Response {
@@ -364,7 +429,9 @@ pub async fn liquidations_observed(Query(query): Query<MarketQuery>) -> Response
     // Filesystem reads of an append-only tail: cheap per call, but blocking,
     // so it does not run on a Tokio worker.
     let window = query.window_minutes.unwrap_or(60);
-    match tokio::task::spawn_blocking(move || liquidations::observed_liquidations(&symbols, window)).await {
+    match tokio::task::spawn_blocking(move || liquidations::observed_liquidations(&symbols, window))
+        .await
+    {
         Ok(result) => ok(result),
         Err(error) => {
             tracing::error!(%error, "observed-liquidation read failed");
@@ -380,7 +447,9 @@ pub async fn liquidations_observed(Query(query): Query<MarketQuery>) -> Response
 pub async fn liquidation_leaderboard(Query(query): Query<MarketQuery>) -> Response {
     let symbols = guard!(query.symbols(20));
     let window = query.window_minutes.unwrap_or(60 * 24);
-    match tokio::task::spawn_blocking(move || community::liquidation_leaderboard(&symbols, window)).await {
+    match tokio::task::spawn_blocking(move || community::liquidation_leaderboard(&symbols, window))
+        .await
+    {
         Ok(result) => ok(result),
         Err(error) => {
             tracing::error!(%error, "liquidation leaderboard read failed");
@@ -400,7 +469,13 @@ pub async fn liquidation_leaderboard(Query(query): Query<MarketQuery>) -> Respon
 pub async fn whale_radar(Query(query): Query<MarketQuery>) -> Response {
     let symbol = guard!(query.symbol());
     let venue = guard!(query.derivatives_venue());
-    ok(whales::whale_radar(&symbol, venue, query.percentile.unwrap_or(97.0), query.limit.unwrap_or(1_000)).await)
+    ok(whales::whale_radar(
+        &symbol,
+        venue,
+        query.percentile.unwrap_or(97.0),
+        query.limit.unwrap_or(1_000),
+    )
+    .await)
 }
 
 pub async fn position_xray(Query(query): Query<MarketQuery>) -> Response {
@@ -425,7 +500,12 @@ pub async fn sentiment(Query(query): Query<MarketQuery>) -> Response {
 pub async fn market_news(Query(query): Query<MarketQuery>) -> Response {
     // A blank symbol means the whole feed rather than an error: "show me the
     // news" is a reasonable request.
-    let symbol = match query.symbol.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+    let symbol = match query
+        .symbol
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(value) => Some(guard!(market::validate_symbol(value).map_err(bad_request))),
         None => None,
     };
@@ -456,7 +536,11 @@ pub async fn score_headlines(Json(request): Json<ToneRequest>) -> Response {
         return bad_request(format!("At most {MAX_HEADLINES} headlines per request."))
             .into_response();
     }
-    if request.headlines.iter().any(|headline| headline.chars().count() > MAX_LENGTH) {
+    if request
+        .headlines
+        .iter()
+        .any(|headline| headline.chars().count() > MAX_LENGTH)
+    {
         return bad_request(format!("Headlines are limited to {MAX_LENGTH} characters."))
             .into_response();
     }
@@ -470,7 +554,11 @@ pub async fn score_headlines(Json(request): Json<ToneRequest>) -> Response {
         })
         .collect();
     let tone = sentiment::feed_tone(
-        &request.headlines.iter().map(|headline| sentiment::score(headline)).collect::<Vec<_>>(),
+        &request
+            .headlines
+            .iter()
+            .map(|headline| sentiment::score(headline))
+            .collect::<Vec<_>>(),
     );
 
     ok(json!({
@@ -605,6 +693,38 @@ pub async fn weekly_brief(Query(query): Query<MarketQuery>) -> Response {
     let symbols = guard!(query.symbols(12));
     let venue = guard!(query.derivatives_venue());
     ok(reports::weekly_brief(&symbols, venue).await)
+}
+
+/// Service-to-service report access for the notification scheduler. Keeping
+/// this separate from the user endpoint means scheduled free reports do not
+/// need to impersonate a user or consume that user's market-data allowance.
+pub async fn internal_daily_brief(
+    headers: HeaderMap,
+    Query(query): Query<MarketQuery>,
+) -> Response {
+    if !internal_admin_access_from_headers(&headers).0 {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Internal admin access required" })),
+        )
+            .into_response();
+    }
+    daily_brief(Query(query)).await
+}
+
+/// Weekly counterpart to [`internal_daily_brief`].
+pub async fn internal_weekly_brief(
+    headers: HeaderMap,
+    Query(query): Query<MarketQuery>,
+) -> Response {
+    if !internal_admin_access_from_headers(&headers).0 {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Internal admin access required" })),
+        )
+            .into_response();
+    }
+    weekly_brief(Query(query)).await
 }
 
 pub async fn alert_catalogue() -> Response {
@@ -756,15 +876,24 @@ mod tests {
 
     #[test]
     fn symbols_default_and_validate() {
-        assert_eq!(query("").symbols(10).expect("symbols"), vec!["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
-        assert_eq!(query("symbols=ethusdt").symbols(10).expect("symbols"), vec!["ETHUSDT"]);
+        assert_eq!(
+            query("").symbols(10).expect("symbols"),
+            vec!["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        );
+        assert_eq!(
+            query("symbols=ethusdt").symbols(10).expect("symbols"),
+            vec!["ETHUSDT"]
+        );
         assert!(query("symbols=../etc").symbols(10).is_err());
         assert!(query("symbols=A,B,C,D").symbols(2).is_err());
     }
 
     #[test]
     fn a_single_symbol_falls_back_to_the_list_parameter() {
-        assert_eq!(query("symbols=solusdt").symbol().expect("symbol"), "SOLUSDT");
+        assert_eq!(
+            query("symbols=solusdt").symbol().expect("symbol"),
+            "SOLUSDT"
+        );
         assert_eq!(query("symbol=ethusdt").symbol().expect("symbol"), "ETHUSDT");
         assert_eq!(query("").symbol().expect("symbol"), "BTCUSDT");
     }
@@ -776,20 +905,31 @@ mod tests {
         assert!(query("venue=kucoin").derivatives_venue().is_err());
         assert!(query("venue=bitget").derivatives_venue().is_err());
         assert!(query("venue=kucoin").venue().is_ok());
-        assert_eq!(query("venue=okx").derivatives_venue().expect("venue"), Venue::Okx);
+        assert_eq!(
+            query("venue=okx").derivatives_venue().expect("venue"),
+            Venue::Okx
+        );
     }
 
     #[test]
     fn an_unknown_venue_names_the_ones_that_exist() {
         let error = query("venue=ftx").venue().expect_err("should reject");
-        let body = format!("{:?}", error.1.0);
+        let body = format!("{:?}", error.1 .0);
         assert!(body.contains("binance"), "{body}");
     }
 
     #[test]
     fn intervals_fall_back_and_reject_nonsense() {
-        assert_eq!(query("").interval(Interval::FourHours).expect("interval"), Interval::FourHours);
-        assert_eq!(query("interval=15m").interval(Interval::OneHour).expect("interval"), Interval::FifteenMinutes);
+        assert_eq!(
+            query("").interval(Interval::FourHours).expect("interval"),
+            Interval::FourHours
+        );
+        assert_eq!(
+            query("interval=15m")
+                .interval(Interval::OneHour)
+                .expect("interval"),
+            Interval::FifteenMinutes
+        );
         assert!(query("interval=7m").interval(Interval::OneHour).is_err());
     }
 
@@ -805,8 +945,14 @@ mod tests {
 
     #[test]
     fn ratio_kinds_default_to_the_broadest_population() {
-        assert_eq!(query("").ratio_kind().expect("kind"), RatioKind::GlobalAccounts);
-        assert_eq!(query("ratio=top_positions").ratio_kind().expect("kind"), RatioKind::TopPositions);
+        assert_eq!(
+            query("").ratio_kind().expect("kind"),
+            RatioKind::GlobalAccounts
+        );
+        assert_eq!(
+            query("ratio=top_positions").ratio_kind().expect("kind"),
+            RatioKind::TopPositions
+        );
         assert!(query("ratio=whales").ratio_kind().is_err());
     }
 
@@ -815,10 +961,15 @@ mod tests {
     #[tokio::test]
     async fn the_capability_catalogue_is_complete() {
         let response = capabilities().await;
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.expect("body");
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
         let value: Value = serde_json::from_slice(&body).expect("json");
         assert_eq!(value.get("success"), Some(&json!(true)));
-        let groups = value.get("groups").and_then(Value::as_array).expect("groups");
+        let groups = value
+            .get("groups")
+            .and_then(Value::as_array)
+            .expect("groups");
         assert!(groups.len() >= 6);
         let mut count = 0;
         for group in groups {
@@ -826,7 +977,10 @@ mod tests {
                 for field in ["key", "label", "path", "provenance"] {
                     assert!(entry.get(field).is_some(), "tool missing {field}: {entry}");
                 }
-                let provenance = entry.get("provenance").and_then(Value::as_str).expect("provenance");
+                let provenance = entry
+                    .get("provenance")
+                    .and_then(Value::as_str)
+                    .expect("provenance");
                 assert!(
                     ["observed", "derived", "modelled"].contains(&provenance),
                     "unknown provenance {provenance}"

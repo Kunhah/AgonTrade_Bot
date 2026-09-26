@@ -1362,6 +1362,27 @@ impl CassandraClient {
             "ALTER TABLE copy_trade_executions WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'} AND gc_grace_seconds = 86400",
             "ALTER TABLE lead_events_by_user WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'}",
             "ALTER TABLE lead_events_by_email WITH compaction = {'class': 'TimeWindowCompactionStrategy', 'compaction_window_size': '1', 'compaction_window_unit': 'DAYS'}",
+            // Tables that background workers scan with ALLOW FILTERING. A
+            // filtering scan reads tombstones as well as live rows, so on these
+            // the default 10-day `gc_grace_seconds` makes every scan pay for
+            // deletes that happened up to ten days ago - the scan cost grows
+            // with churn instead of with the data. This deployment runs a single
+            // node at RF=1, where `gc_grace_seconds` protects against nothing:
+            // there is no second replica that could miss a delete and resurrect
+            // a row. One hour is ample slack for a local hint replay.
+            //
+            // `trade_tasks`, `sniper_signals` and `copy_trade_signals` are
+            // queues - written, marked processed, deleted - so they churn hardest
+            // and benefit most. The rest are small config tables the workers
+            // poll for "is anything configured?".
+            "ALTER TABLE trade_tasks WITH gc_grace_seconds = 3600",
+            "ALTER TABLE sniper_signals WITH gc_grace_seconds = 3600",
+            "ALTER TABLE copy_trade_signals WITH gc_grace_seconds = 3600",
+            "ALTER TABLE sniper_configs WITH gc_grace_seconds = 3600",
+            "ALTER TABLE copy_trading_configs WITH gc_grace_seconds = 3600",
+            "ALTER TABLE dca_strategies WITH gc_grace_seconds = 3600",
+            "ALTER TABLE rebalance_plans WITH gc_grace_seconds = 3600",
+            "ALTER TABLE portfolio_sources WITH gc_grace_seconds = 3600",
         ];
 
         for alter in alters {

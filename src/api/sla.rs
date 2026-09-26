@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::observability::sla::{report, SlaReport, DEFAULT_UPTIME_TARGET};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 fn configured_target() -> f64 {
     std::env::var("SLA_UPTIME_TARGET")
@@ -34,9 +34,7 @@ fn configured_target() -> f64 {
         .unwrap_or(DEFAULT_UPTIME_TARGET)
 }
 
-pub async fn get_sla(
-    State(app_state): State<AppState>,
-) -> Result<Json<SlaReport>, StatusCode> {
+pub async fn get_sla(State(app_state): State<AppState>) -> Result<Json<SlaReport>, StatusCode> {
     let target = configured_target();
     let report = report(&app_state.pg_pool, target).await.map_err(|err| {
         warn!(error = ?err, "get_sla: db error");

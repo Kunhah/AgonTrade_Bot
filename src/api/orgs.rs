@@ -1,8 +1,8 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::AppState;
-use crate::security::auth::{InternalAdminAccess, OrgRole, UserInfo, UserTier, require_org_role};
+use crate::security::auth::{require_org_role, InternalAdminAccess, OrgRole, UserInfo, UserTier};
 use crate::security::user_cap::{self, UserCapError, UserCapStatus};
 
 #[derive(Debug, Deserialize)]
@@ -152,7 +152,8 @@ pub async fn add_member(
     Path(org_id): Path<Uuid>,
     JsonBody(request): JsonBody<AddMemberRequest>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    let actor_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
+    let actor_id =
+        Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST.into_response())?;
     require_org_role(&app_state.pg_pool, org_id, actor_id, OrgRole::Admin)
         .await
         .map_err(|_| StatusCode::FORBIDDEN.into_response())?;

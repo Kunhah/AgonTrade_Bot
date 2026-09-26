@@ -7,10 +7,10 @@
 // the risk service consults during pre-trade checks.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::desks::{Desk, DeskPatch, DeskService, NewDesk, ValidationError};
-use crate::security::auth::{OrgRole, UserInfo, require_org_role};
+use crate::security::auth::{require_org_role, OrgRole, UserInfo};
 
 #[derive(Debug, Deserialize, Default)]
 pub struct ListDesksQuery {

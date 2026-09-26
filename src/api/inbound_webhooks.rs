@@ -38,17 +38,17 @@
 //! enumerate valid tokens.
 
 use axum::{
-    Json as JsonBody,
     body::Bytes,
     extract::{Extension, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use redis::AsyncCommands;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use std::str::FromStr;
@@ -233,9 +233,7 @@ pub async fn create_webhook_token(
         // fire, which reads as "my size setting is ignored". Reject up front.
         if let Some(max_quantity) = request.max_quantity {
             if default_quantity > max_quantity {
-                return Err(bad_request(
-                    "default_quantity cannot exceed max_quantity",
-                ));
+                return Err(bad_request("default_quantity cannot exceed max_quantity"));
             }
         }
     }
@@ -313,8 +311,7 @@ pub async fn create_webhook_token(
         webhook_url,
         plaintext_token,
         signing_secret,
-        message: "Store this URL now — it is shown only once and cannot be recovered."
-            .to_string(),
+        message: "Store this URL now — it is shown only once and cannot be recovered.".to_string(),
     }))
 }
 
@@ -460,7 +457,12 @@ async fn handle_fire(
 
     // Rate limit before any crypto or parsing: this is the cheap gate that
     // makes flooding the endpoint pointless.
-    enforce_rate_limit(app_state, token_row.token_id, token_row.rate_limit_per_minute).await?;
+    enforce_rate_limit(
+        app_state,
+        token_row.token_id,
+        token_row.rate_limit_per_minute,
+    )
+    .await?;
 
     if token_row.require_signature {
         verify_request_signature(&token_row, headers, body)?;
@@ -660,11 +662,9 @@ async fn resolve_side_and_quantity(
         _ => None,
     };
 
-    let quantity = requested
-        .or(token_row.default_quantity)
-        .ok_or_else(|| {
-            "No quantity in the alert and no default_quantity on this webhook.".to_string()
-        })?;
+    let quantity = requested.or(token_row.default_quantity).ok_or_else(|| {
+        "No quantity in the alert and no default_quantity on this webhook.".to_string()
+    })?;
 
     if quantity <= Decimal::ZERO {
         return Err("Quantity must be greater than zero.".to_string());
@@ -716,11 +716,7 @@ async fn enforce_rate_limit(
     Ok(())
 }
 
-async fn claim_nonce(
-    app_state: &AppState,
-    token_id: Uuid,
-    nonce: &str,
-) -> Result<(), FireError> {
+async fn claim_nonce(app_state: &AppState, token_id: Uuid, nonce: &str) -> Result<(), FireError> {
     let mut conn = app_state
         .auth_service
         .valkey

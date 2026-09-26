@@ -21,8 +21,14 @@ const DEFAULT_INTERVAL_SECS: u64 = 300;
 const MIN_EXPIRY_AHEAD_MS: i64 = 6 * 60 * 60 * 1000;
 const MAX_ATTEMPTS: u8 = 3;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Runtime sized from the container's CPU quota — see `utils::runtime`.
+/// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
+/// core pool is almost entirely overhead.
+fn main() -> Result<()> {
+    epochalquant::utils::runtime::build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut data_dir = DEFAULT_DATA_DIR.to_string();
     let mut interval_secs = DEFAULT_INTERVAL_SECS;
     let mut args = std::env::args().skip(1);

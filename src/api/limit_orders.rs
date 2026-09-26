@@ -1,16 +1,16 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use scylla::DeserializeRow;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::models::{CreateLimitOrder, LimitOrderResponse, UpdateLimitOrder};
 use crate::risk::{RiskDecision, RiskService};
 use crate::security::auth::UserInfo;

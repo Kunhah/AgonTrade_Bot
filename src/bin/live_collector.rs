@@ -57,8 +57,14 @@ const OI_MAX_ATTEMPTS: u8 = 4;
 const LIQ_WS_URL: &str = "wss://fstream.binance.com/ws";
 const LIQ_STREAM: &str = "!forceOrder@arr";
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Runtime sized from the container's CPU quota — see `utils::runtime`.
+/// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
+/// core pool is almost entirely overhead.
+fn main() -> Result<()> {
+    epochalquant::utils::runtime::build()?.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let mut symbols: Vec<String> = Vec::new();
     let mut data_dir: Option<String> = None;
     let mut oi_interval_secs: u64 = 3600;

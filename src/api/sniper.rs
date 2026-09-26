@@ -1,14 +1,14 @@
-use axum::{Extension, Json, extract::State, http::StatusCode};
+use axum::{extract::State, http::StatusCode, Extension, Json};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rust_decimal::Decimal;
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
+use scylla::DeserializeRow;
 use uuid::Uuid;
 
-use crate::api::{AppState, lead_scoring};
+use crate::api::{lead_scoring, AppState};
 use crate::database::cassandra_helpers::{
-    SniperConfigRow, from_cassandra_decimal, to_cassandra_decimal,
+    from_cassandra_decimal, to_cassandra_decimal, SniperConfigRow,
 };
 use crate::models::sniper::{CreateSniperConfig, SniperConfigResponse, UpdateSniperConfig};
 use crate::security::auth::UserInfo;

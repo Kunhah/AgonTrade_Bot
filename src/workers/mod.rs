@@ -22,6 +22,7 @@ pub mod stop_loss_monitor;
 pub mod trigger_evaluator;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::database::{CassandraClient, ValkeyClient, BotCacheValkey};
 use crate::utils::{InstanceManager, InstanceMembership};
@@ -225,4 +226,157 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     });
 
     tracing::info!("All background workers started");
+}
+
+/// Paces a polling worker according to whether there is anything to poll for.
+///
+/// Several workers scan Cassandra on a fixed timer with `ALLOW FILTERING`,
+/// which is a full-table scan: every partition read, every row deserialized,
+/// filtered on the coordinator. `token_launch_detector` ran two such scans
+/// every 2 s, `wallet_monitor` two every 5 s, `dca_scheduler` one every 10 s -
+/// continuously, whether or not a single user had the feature configured. On an
+/// idle deployment that is the dominant Cassandra CPU load, and it gets *worse*
+/// over time rather than better: deleted rows leave tombstones, and a filtering
+/// scan pays for those too.
+///
+/// The fix is not a longer fixed interval, which would trade away latency the
+/// features actually need. It is to notice that these workers have a cheap
+/// "is there any work configured at all?" answer, and to let a negative answer
+/// widen the interval. A deployment where nobody uses copy-trading stops
+/// scanning for copy-trading; the moment a config appears, the next scan finds
+/// it and the cadence snaps back to `base`.
+///
+/// Backoff is exponential to `max` and jittered, so workers that started
+/// together do not resynchronize into a periodic thundering herd against a
+/// single-node Cassandra.
+pub struct IdlePacer {
+    base: Duration,
+    max: Duration,
+    consecutive_idle: u32,
+}
+
+impl IdlePacer {
+    /// `base` is the cadence while there is work configured; `max` is the
+    /// slowest the worker will ever poll while there is none.
+    pub fn new(base: Duration, max: Duration) -> Self {
+        Self {
+            base,
+            max: max.max(base),
+            consecutive_idle: 0,
+        }
+    }
+
+    /// Sleep for the interval this cycle earned. `found_work` means "something
+    /// is configured that this worker exists to service" - not "an order was
+    /// placed" - so an active-but-quiet feature keeps its fast cadence.
+    pub async fn sleep_after(&mut self, found_work: bool) {
+        if found_work {
+            self.consecutive_idle = 0;
+        } else {
+            self.consecutive_idle = self.consecutive_idle.saturating_add(1);
+        }
+        tokio::time::sleep(self.next_delay()).await;
+    }
+
+    fn next_delay(&self) -> Duration {
+        if self.consecutive_idle == 0 {
+            return self.base;
+        }
+
+        // Saturating doubling: shift past u32 width would wrap to a *short*
+        // delay, which is the opposite of backing off.
+        let factor = 1u32.checked_shl(self.consecutive_idle.min(16)).unwrap_or(u32::MAX);
+        let scaled = self.base.checked_mul(factor).unwrap_or(self.max);
+
+        // Clamp *after* jittering: jitter adds up to +12.5%, so clamping first
+        // would let the delay exceed the `max` the caller asked for. This way
+        // `max` is a real ceiling and jitter near it only ever spreads downward.
+        jitter(scaled.min(self.max)).min(self.max)
+    }
+}
+
+/// ±12.5%, so co-started workers drift apart instead of scanning in lockstep.
+fn jitter(delay: Duration) -> Duration {
+    let millis = delay.as_millis().min(u128::from(u64::MAX)) as u64;
+    let spread = millis / 8;
+    if spread == 0 {
+        return delay;
+    }
+    let offset = rand::random_range(0..=spread * 2);
+    Duration::from_millis(millis.saturating_sub(spread).saturating_add(offset))
+}
+
+#[cfg(test)]
+mod idle_pacer_tests {
+    use super::*;
+
+    const BASE: Duration = Duration::from_secs(2);
+    const MAX: Duration = Duration::from_secs(300);
+
+    /// A worker with work configured must not be slowed down at all - the
+    /// whole point is that backoff is invisible to anyone actually using the
+    /// feature.
+    #[test]
+    fn work_keeps_the_base_cadence_exactly() {
+        let mut pacer = IdlePacer::new(BASE, MAX);
+        pacer.consecutive_idle = 0;
+        assert_eq!(pacer.next_delay(), BASE);
+
+        // Even after a long idle stretch, one cycle with work resets fully.
+        pacer.consecutive_idle = 12;
+        pacer.consecutive_idle = 0;
+        assert_eq!(pacer.next_delay(), BASE);
+    }
+
+    #[test]
+    fn idle_cycles_back_off_and_cap_at_max() {
+        let mut pacer = IdlePacer::new(BASE, MAX);
+
+        pacer.consecutive_idle = 1;
+        let first = pacer.next_delay();
+        pacer.consecutive_idle = 4;
+        let later = pacer.next_delay();
+
+        assert!(first > Duration::ZERO && first < later, "{first:?} !< {later:?}");
+        assert!(later <= MAX);
+
+        // Far past the point where naive shifting would overflow.
+        for idle in [16u32, 31, 32, 64, u32::MAX] {
+            pacer.consecutive_idle = idle;
+            let delay = pacer.next_delay();
+            assert!(
+                delay <= MAX && delay > Duration::ZERO,
+                "idle={idle} produced {delay:?}"
+            );
+        }
+    }
+
+    /// Guards the specific hazard: `1 << 32` is undefined-shift territory and a
+    /// wrapping implementation would hand back a *tiny* delay, turning a long
+    /// idle period into the tightest scan loop in the system.
+    #[test]
+    fn a_long_idle_streak_never_collapses_to_a_fast_poll() {
+        let mut pacer = IdlePacer::new(BASE, MAX);
+        for idle in 1..=200u32 {
+            pacer.consecutive_idle = idle;
+            let delay = pacer.next_delay();
+            assert!(
+                delay >= BASE,
+                "idle={idle} polled faster than base: {delay:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn jitter_stays_within_band_and_is_not_degenerate() {
+        let delay = Duration::from_secs(8);
+        let mut seen_distinct = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let jittered = jitter(delay);
+            assert!(jittered >= Duration::from_secs(7));
+            assert!(jittered <= Duration::from_secs(9));
+            seen_distinct.insert(jittered);
+        }
+        assert!(seen_distinct.len() > 1, "jitter produced a constant");
+    }
 }

@@ -123,9 +123,25 @@ pub fn shared_pool(database_url: &str) -> Result<PgPool> {
             .application_name("epochalquant")
             .statement_cache_capacity(1000),
     );
+    // `min_connections(0)` is deliberate. Every background worker in this
+    // process used to build its own pool with `min_connections(5)`, so a
+    // deployment that was doing nothing still held roughly forty-five idle
+    // Postgres backends — forty-five server-side processes for a database
+    // capped at a third of a core, each one re-establishing its TLS session
+    // every `max_lifetime`. A lazy shared pool holds nothing while idle and
+    // opens connections only when a worker actually has a query to run.
+    //
+    // The ceiling is a whole-process budget, so it is sized from
+    // `POSTGRES_SHARED_POOL_MAX` rather than hardcoded: one pool now serves
+    // every worker, and the right number depends on how many are enabled.
+    let max_connections = std::env::var("POSTGRES_SHARED_POOL_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(20);
     let pool = PgPoolOptions::new()
         .min_connections(0)
-        .max_connections(10)
+        .max_connections(max_connections)
         .idle_timeout(Duration::from_secs(600))
         .connect_lazy_with(connect_options);
     guard.insert(database_url.to_string(), pool.clone());

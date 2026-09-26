@@ -6,20 +6,20 @@
 //! trigger definitions.
 
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Path, State},
     http::StatusCode,
     response::{IntoResponse, Json, Response},
+    Json as JsonBody,
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::security::auth::{UserInfo, UserTier};
-use crate::security::feature_gate::{Feature, require};
+use crate::security::feature_gate::{require, Feature};
 use crate::trading::scanner::ScanFilter;
 use crate::trading::triggers::TriggerAction;
 
@@ -289,7 +289,13 @@ pub async fn update_trigger(
     .bind(request.is_active)
     .bind(request.cooldown_seconds)
     .bind(MIN_COOLDOWN_SECONDS)
-    .bind(request.name.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+    .bind(
+        request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    )
     .bind(rearm)
     .execute(app_state.pg_writer())
     .await

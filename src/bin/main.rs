@@ -27,10 +27,17 @@ use crate::{
     graphql,
 };
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Initialize tracing
+/// Sized from the container's CPU quota rather than the host core count —
+/// see `utils::runtime`. `#[tokio::main]` cannot express this, so the runtime
+/// is built by hand and `run` holds what used to be `main`'s body.
+fn main() -> Result<()> {
+    // Tracing first: the runtime builder logs the sizing decision it made.
     fmt::init();
+    let runtime = epochalquant::utils::runtime::build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<()> {
 
     // Load environment variables
     dotenv().ok();

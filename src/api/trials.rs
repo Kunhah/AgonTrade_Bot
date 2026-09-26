@@ -35,7 +35,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::api::AppState;

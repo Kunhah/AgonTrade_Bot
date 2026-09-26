@@ -1,13 +1,13 @@
 use axum::{
-    Json as JsonBody,
     extract::{Extension, Query, State},
     http::StatusCode,
     response::Json,
+    Json as JsonBody,
 };
 use chrono::Utc;
-use scylla::{DeserializeRow, statement::Consistency, value::CqlTimestamp};
+use scylla::{statement::Consistency, value::CqlTimestamp, DeserializeRow};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sqlx::Row;
 use tracing::warn;
 use uuid::Uuid;

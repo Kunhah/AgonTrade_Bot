@@ -15,15 +15,15 @@
 //! `lead_traders` cache and drives mirroring.
 
 use axum::{
-    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
+    Extension, Json,
 };
 use chrono::Utc;
 use rust_decimal::Decimal;
-use scylla::DeserializeRow;
 use scylla::statement::Consistency;
 use scylla::value::{CqlDecimal, CqlTimestamp};
+use scylla::DeserializeRow;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -138,7 +138,8 @@ fn decode_symbols(raw: Option<String>) -> Vec<String> {
 }
 
 fn dec_or_zero(v: Option<CqlDecimal>) -> Decimal {
-    v.and_then(|d| from_cassandra_decimal(d).ok()).unwrap_or(Decimal::ZERO)
+    v.and_then(|d| from_cassandra_decimal(d).ok())
+        .unwrap_or(Decimal::ZERO)
 }
 
 fn row_to_leader(row: &LeadTraderRow) -> LeadTraderResponse {
@@ -174,7 +175,10 @@ fn row_to_subscription(row: &CopySubscriptionRow) -> CopySubscriptionResponse {
         leader_name: row.leader_name.clone().unwrap_or_default(),
         follower_credential_id: row.follower_credential_id,
         follower_broker: row.follower_broker.clone().unwrap_or_default(),
-        copy_mode: row.copy_mode.clone().unwrap_or_else(|| "fixed_notional".into()),
+        copy_mode: row
+            .copy_mode
+            .clone()
+            .unwrap_or_else(|| "fixed_notional".into()),
         allocation: dec_or_zero(row.allocation.clone()),
         max_notional_per_trade: dec_or_zero(row.max_notional_per_trade.clone()),
         max_open_positions: row.max_open_positions.unwrap_or(0),
@@ -235,7 +239,11 @@ pub async fn list_leaders(
         leaders.extend(rows.iter().map(row_to_leader));
     }
 
-    leaders.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    leaders.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     Ok(Json(leaders))
 }
 
@@ -255,7 +263,10 @@ pub async fn get_leader_detail(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let trader = rows.first().map(row_to_leader).ok_or(StatusCode::NOT_FOUND)?;
+    let trader = rows
+        .first()
+        .map(row_to_leader)
+        .ok_or(StatusCode::NOT_FOUND)?;
 
     // Best-effort live positions from the exchange read API.
     let positions = match copytrade::build_source(ex, copytrade::http_client()) {
@@ -325,11 +336,10 @@ pub async fn create_subscription(
     let copy_mode = crate::copytrade::mirror::CopyMode::parse(&req.copy_mode);
 
     let allocation = to_cassandra_decimal(&req.allocation).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let max_notional = to_cassandra_decimal(
-        &req.max_notional_per_trade.unwrap_or(Decimal::ZERO),
-    )
-    .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let zero = to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let max_notional = to_cassandra_decimal(&req.max_notional_per_trade.unwrap_or(Decimal::ZERO))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let zero =
+        to_cassandra_decimal(&Decimal::ZERO).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let include_json = serde_json::to_string(&req.include_symbols).unwrap_or_else(|_| "[]".into());
     let exclude_json = serde_json::to_string(&req.exclude_symbols).unwrap_or_else(|_| "[]".into());
 
@@ -339,7 +349,11 @@ pub async fn create_subscription(
         exchange: exchange.as_str(),
         leader_uid: &req.leader_uid,
         leader_name: req.leader_uid.as_str(), // refined by ingestor when known
-        follower_credential_id: if req.simulation_mode { None } else { req.follower_credential_id },
+        follower_credential_id: if req.simulation_mode {
+            None
+        } else {
+            req.follower_credential_id
+        },
         follower_broker: &follower_broker,
         copy_mode: copy_mode.as_str(),
         allocation,
@@ -421,19 +435,19 @@ pub async fn update_subscription(
     let allocation = to_cassandra_decimal(&patch.allocation.unwrap_or(merged.allocation))
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let max_notional = to_cassandra_decimal(
-        &patch.max_notional_per_trade.unwrap_or(merged.max_notional_per_trade),
+        &patch
+            .max_notional_per_trade
+            .unwrap_or(merged.max_notional_per_trade),
     )
     .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let total_pl =
-        to_cassandra_decimal(&merged.total_profit_loss).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let include_json = serde_json::to_string(
-        &patch.include_symbols.unwrap_or(merged.include_symbols),
-    )
-    .unwrap_or_else(|_| "[]".into());
-    let exclude_json = serde_json::to_string(
-        &patch.exclude_symbols.unwrap_or(merged.exclude_symbols),
-    )
-    .unwrap_or_else(|_| "[]".into());
+    let total_pl = to_cassandra_decimal(&merged.total_profit_loss)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let include_json =
+        serde_json::to_string(&patch.include_symbols.unwrap_or(merged.include_symbols))
+            .unwrap_or_else(|_| "[]".into());
+    let exclude_json =
+        serde_json::to_string(&patch.exclude_symbols.unwrap_or(merged.exclude_symbols))
+            .unwrap_or_else(|_| "[]".into());
     let copy_mode_s = patch.copy_mode.unwrap_or(merged.copy_mode);
     let follower_broker = existing.follower_broker.clone().unwrap_or_default();
 
@@ -450,7 +464,9 @@ pub async fn update_subscription(
         copy_mode: &copy_mode_s,
         allocation,
         max_notional_per_trade: max_notional,
-        max_open_positions: patch.max_open_positions.unwrap_or(merged.max_open_positions),
+        max_open_positions: patch
+            .max_open_positions
+            .unwrap_or(merged.max_open_positions),
         leverage_cap: patch.leverage_cap.or(merged.leverage_cap),
         include_symbols: &include_json,
         exclude_symbols: &exclude_json,
@@ -502,7 +518,9 @@ async fn fetch_subscription(
     let rows: Vec<CopySubscriptionRow> = app
         .cassandra
         .execute_typed(
-            &format!("SELECT {SUB_SELECT_COLS} FROM copy_subscriptions WHERE user_id = ? AND sub_id = ?"),
+            &format!(
+                "SELECT {SUB_SELECT_COLS} FROM copy_subscriptions WHERE user_id = ? AND sub_id = ?"
+            ),
             (user_id, sub_id),
             Consistency::Quorum,
         )
