@@ -21,15 +21,15 @@
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 
-use epochalquant::regime::{
+use agontrade::regime::{
     Regime, MetaSegment, RegimePoint, RegimeThresholds, apply_hysteresis, build_meta_segments,
     classify_history, run_meta_backtest_on_klines,
 };
-use epochalquant::research::{
+use agontrade::research::{
     HistoricalRunnerConfig, build_trading_bot, load_klines_from_runner_config,
     resolve_costs_from_config, run_strategy_backtest_on_klines,
 };
-use epochalquant::strategy_search::build_base_config;
+use agontrade::strategy_search::build_base_config;
 
 /// (symbol, quantity, hysteresis). Hysteresis is per-symbol because regime
 /// duration is per-symbol: BTC/ETH have multi-week regimes (7d confirmation
@@ -143,7 +143,7 @@ fn main() -> Result<()> {
         let timeframe = base.timeframe.clone();
 
         // Phase 1: classify
-        let bars_per_year = epochalquant::trading::vol_targeting::bars_per_year(&timeframe);
+        let bars_per_year = agontrade::trading::vol_targeting::bars_per_year(&timeframe);
         let raw: Vec<RegimePoint> =
             classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr, bars_per_year);
         let stable: Vec<RegimePoint> = apply_hysteresis(&raw, hysteresis);

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from epochalquant._http import HttpClient
-from epochalquant.types import AuditEvent
+from agontrade._http import HttpClient
+from agontrade.types import AuditEvent
 
 
 class AuditResource:

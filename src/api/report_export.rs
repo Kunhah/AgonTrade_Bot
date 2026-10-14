@@ -5,7 +5,7 @@
 //! the evidence document a fund hands to an investor. When an `org_id` is
 //! supplied (and the caller is a member), the org's white-label branding
 //! (name, logo, colors) is applied; otherwise the artifact carries neutral
-//! EpochalQuant styling.
+//! Agon Trade styling.
 //!
 //! The renderer reads the report as loosely-typed JSON so an older stored
 //! report (from a previous engine version) still renders — missing fields
@@ -183,7 +183,7 @@ fn metric_row(label: &str, value: String) -> String {
 pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: &str) -> String {
     let brand_name = branding
         .and_then(|b| b.brand_name.clone())
-        .unwrap_or_else(|| "EpochalQuant".to_string());
+        .unwrap_or_else(|| "Agon Trade".to_string());
     let accent = branding
         .and_then(|b| b.accent_color.clone())
         .unwrap_or_else(|| "#00b685".to_string());

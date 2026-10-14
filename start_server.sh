@@ -1,9 +1,9 @@
 #!/bin/bash
 
-# EpochalQuant Trading Bot Platform Startup Script
+# Agon Trade Bot Platform Startup Script
 # Trading bots for a new era
 
-echo "🚀 Starting EpochalQuant Trading Bot Platform"
+echo "🚀 Starting Agon Trade Bot Platform"
 echo "   Trading bots for a new era"
 echo ""
 
@@ -19,8 +19,8 @@ if [ -z "$POSTGRES_DATABASE_URL" ]; then
 fi
 
 # Require explicit admin credential configuration
-if [ -z "$EPOCHALQUANT_MASTER_PASSWORD_HASH" ]; then
-    echo "❌ EPOCHALQUANT_MASTER_PASSWORD_HASH must be set to start the server."
+if [ -z "$AGONTRADE_MASTER_PASSWORD_HASH" ]; then
+    echo "❌ AGONTRADE_MASTER_PASSWORD_HASH must be set to start the server."
     exit 1
 fi
 
@@ -28,7 +28,7 @@ fi
 echo "📊 Database connection configured..."
 
 # Build the application
-echo "🔧 Building EpochalQuant platform..."
+echo "🔧 Building Agon Trade platform..."
 cargo build --release --bin main
 
 if [ $? -eq 0 ]; then

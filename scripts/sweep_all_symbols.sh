@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Run param_search across every catalog symbol with the same trial budget.
-# Each call produces a CSV in /tmp/eq_param_search/<symbol>.csv plus
+# Each call produces a CSV in /tmp/agon_param_search/<symbol>.csv plus
 # top-N printed to stdout. Default: 500 trials per symbol, all CPU cores.
 
 set -u
-BIN="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/param_search"
+BIN="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/param_search"
 # Persisted under the repo so reboots don't wipe results. Override with
 # OUT_DIR=/some/other/path for one-off runs.
-OUT_DIR="${OUT_DIR:-/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/saved_results/param_search_latest}"
+OUT_DIR="${OUT_DIR:-/home/kunhah/Code/AgonTrade/AgonTrade_Bot/saved_results/param_search_latest}"
 mkdir -p "$OUT_DIR"
 
 TRIALS="${TRIALS:-5000}"

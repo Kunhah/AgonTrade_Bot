@@ -13,7 +13,7 @@
 //!     --symbol BTCUSDT --quantity 0.0005 \
 //!     --trials 500 --segments 6 \
 //!     [--workers 16] [--data-dir <path>] \
-//!     [--out /tmp/eq_param_search/btc.csv] \
+//!     [--out /tmp/agon_param_search/btc.csv] \
 //!     [--top 10]
 
 use std::env;
@@ -26,12 +26,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
 
-use epochalquant::brokers::Kline;
-use epochalquant::research::{
+use agontrade::brokers::Kline;
+use agontrade::research::{
     HistoricalRunnerConfig, build_trading_bot, compute_subset_metrics,
     load_klines_from_runner_config, resolve_costs_from_config, run_walk_forward_on_klines,
 };
-use epochalquant::strategy_search::{
+use agontrade::strategy_search::{
     SampledParams, apply_sampled, build_base_config, perturb, sample,
 };
 

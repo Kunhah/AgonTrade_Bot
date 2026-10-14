@@ -21,8 +21,8 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use epochalquant::data_sources::binance_funding::fetch_funding_range;
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::data_sources::binance_funding::fetch_funding_range;
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
 
 #[tokio::main]
 async fn main() -> Result<()> {

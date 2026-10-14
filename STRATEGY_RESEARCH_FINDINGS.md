@@ -231,7 +231,7 @@ It has the two safeguards the advice (correctly) insisted on: **exponential deca
 
 ## 5. Reproduce it yourself (tooling added/extended this round)
 
-All in the research harness `src/bin/ml_test.rs` (run from `EpochalQuant_Bot/`):
+All in the research harness `src/bin/ml_test.rs` (run from `AgonTrade_Bot/`):
 
 | Command | What it does |
 |---|---|

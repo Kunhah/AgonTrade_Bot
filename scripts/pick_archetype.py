@@ -11,9 +11,9 @@ symbol's 2024 path and let the data decide.
 
 Output:
   - Prints a ranked table per symbol
-  - Writes /tmp/eq_archetype_pick/<SYMBOL>_<ARCHETYPE>.json (the config)
-  - Writes /tmp/eq_archetype_pick/<SYMBOL>_winner.json (the best config)
-  - Writes /tmp/eq_archetype_pick/<SYMBOL>_summary.json (metrics + winner)
+  - Writes /tmp/agon_archetype_pick/<SYMBOL>_<ARCHETYPE>.json (the config)
+  - Writes /tmp/agon_archetype_pick/<SYMBOL>_winner.json (the best config)
+  - Writes /tmp/agon_archetype_pick/<SYMBOL>_summary.json (metrics + winner)
 
 Usage:
     python3 scripts/pick_archetype.py SYMBOL [SYMBOL ...]
@@ -29,9 +29,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data")
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
-OUT_DIR = Path("/tmp/eq_archetype_pick")
+DATA_DIR = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data")
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
+OUT_DIR = Path("/tmp/agon_archetype_pick")
 
 # Archetype recipes — mirror copy_trading.rs constants.
 ARCHETYPES = {

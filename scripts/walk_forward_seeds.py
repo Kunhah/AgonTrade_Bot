@@ -10,9 +10,9 @@ slices of history (real edge) vs the ones that ride one lucky window
 (fragile / curve-fit).
 
 Outputs:
-  /tmp/eq_robustness/<NAME>.json  — config used
-  /tmp/eq_robustness/<NAME>.txt   — raw walk_forward_console output
-  /tmp/eq_robustness/results.csv  — one row per strategy with verdict
+  /tmp/agon_robustness/<NAME>.json  — config used
+  /tmp/agon_robustness/<NAME>.txt   — raw walk_forward_console output
+  /tmp/agon_robustness/results.csv  — one row per strategy with verdict
 
 Usage: python3 scripts/walk_forward_seeds.py [--parallel N] [--segments K]
 """
@@ -26,9 +26,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/walk_forward_console"
-OUT_DIR = Path("/tmp/eq_robustness")
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/walk_forward_console"
+OUT_DIR = Path("/tmp/agon_robustness")
 
 # ── Recipe definitions — keep in sync with copy_trading.rs / validate_seeds.py
 TREND_FOLLOW_BTC = {

@@ -304,7 +304,7 @@ For an overpriced set (bid sum > \$1), the code placed the sell orders first and
 A partial fill (one leg fills, the next is killed) left a naked directional position with no handling. Neg-risk baskets returned after the CLOB legs with **no** on-chain merge (the `NegRiskAdapter` isn't wired), silently holding a lopsided basket.
 *Fix:* a partial fill now **aborts loudly**, naming the stranded leg for manual unwind. We deliberately do **not** attempt an automated unwind — on a signing path that isn't verified end-to-end, a mispriced unwind could deepen the loss; failing closed and escalating to the operator is strictly safer. Neg-risk baskets guard the same way and are documented as held-to-resolution.
 
-Files: `EpochalQuant_Arbitrage/exchanges/polymarket_exec.rs`, `exchanges/polymarket.rs`. All 188 Arbitrage lib tests + the new fill-detection test pass.
+Files: `AgonTrade_Arbitrage/exchanges/polymarket_exec.rs`, `exchanges/polymarket.rs`. All 188 Arbitrage lib tests + the new fill-detection test pass.
 
 ### 6.3 Verdict
 
@@ -326,7 +326,7 @@ The **paper detector is safe** to keep scanning (it's read-only and fee-honest).
 All binaries read only `past_data/` and print a committed verdict. Build times are dominated by the library compile (~6.5 min release in this workspace).
 
 ```bash
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 
 # 1. Market making (FAIL)
 cargo run --release --bin market_making_backtest --target-dir target-local
@@ -345,13 +345,13 @@ cargo run --release --bin donchian_backtest --target-dir target-local
 # tests touched by the correctness fixes
 cargo test --lib market_making          # 15 pass (net-fee surfacing)
 
-cd ../EpochalQuant_Arbitrage
+cd ../AgonTrade_Arbitrage
 cargo test --lib                          # 188 + 1 (fok_matched_is_fail_closed) pass
 ```
 
 ### Files added / changed
 
-**EpochalQuant_Bot**
+**AgonTrade_Bot**
 - `src/bin/market_making_backtest.rs` — new (honest maker backtest, bracketed fill model)
 - `src/bin/grid_backtest.rs` — new (sequential static-grid backtest)
 - `src/bin/donchian_backtest.rs` — new (committed Turtle verdict + deflated Sharpe)
@@ -361,7 +361,7 @@ cargo test --lib                          # 188 + 1 (fok_matched_is_fail_closed)
 - `STRATEGY_RESEARCH_FINDINGS.md` — §7 committed verdicts
 - `docs/STRATEGY_PROFITABILITY_AUDIT_2026-07-16.md` — this report
 
-**EpochalQuant_Arbitrage**
+**AgonTrade_Arbitrage**
 - `exchanges/polymarket_exec.rs` — `ClobFill` + fail-closed `fok_matched`; `submit_clob_order` returns fill status; `execute()` rewritten (confirmed fills before on-chain steps, split-before-sell, loud aborts) + unit test
 - `exchanges/polymarket.rs` — `place_order` uses confirmed fill status
 

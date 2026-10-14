@@ -264,11 +264,11 @@ fn lower_half_avg(lots: &[Lot]) -> f64 {
 const MAX_LOTS: usize = 4096;
 
 /// Per-trade trace flag, cached so the sweep hot-loop doesn't read env per call.
-/// Set EQ_TRADE_TRACE=1 to print one line per BUY/SELL (parity debugging).
+/// Set AGON_TRADE_TRACE=1 to print one line per BUY/SELL (parity debugging).
 fn trade_trace_enabled() -> bool {
     use std::sync::OnceLock;
     static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| std::env::var("EQ_TRADE_TRACE").is_ok())
+    *FLAG.get_or_init(|| std::env::var("AGON_TRADE_TRACE").is_ok())
 }
 
 /// Per-bar indicator snapshot — used by the parity harness to diff against the

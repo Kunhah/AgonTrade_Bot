@@ -29,10 +29,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 DATA_DIR = ROOT / "past_data"
 HC = ROOT / "target-local" / "release" / "historical_console"
-WORK = Path("/tmp/eq_render_seeds")
+WORK = Path("/tmp/agon_render_seeds")
 
 
 def f(r, k):
@@ -232,8 +232,8 @@ def main() -> int:
                     help="min continuous-backtest Sharpe (risk-adjusted bar; relaxes MC)")
     ap.add_argument("--per-symbol", type=int, default=2, help="candidates evaluated per symbol")
     ap.add_argument("--keep", type=int, default=3, help="final seeds kept per symbol (by Sharpe)")
-    ap.add_argument("--out-rs", default="/tmp/eq_render_seeds/honest_seeds.rs")
-    ap.add_argument("--out-md", default="/tmp/eq_render_seeds/honest_seeds_report.md")
+    ap.add_argument("--out-rs", default="/tmp/agon_render_seeds/honest_seeds.rs")
+    ap.add_argument("--out-md", default="/tmp/agon_render_seeds/honest_seeds_report.md")
     args = ap.parse_args()
 
     WORK.mkdir(parents=True, exist_ok=True)

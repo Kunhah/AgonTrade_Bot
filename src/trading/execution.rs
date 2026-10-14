@@ -62,10 +62,10 @@ fn account_order_lock(user_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Effective max-slippage tolerance (bps) for an order: the TIGHTER of the
 /// bot's configured `max_slippage_bps` risk limit and the operator floor
-/// `EQ_MAX_SLIPPAGE_BPS`. `None` means unbounded (plain MARKET). An operator
+/// `AGON_MAX_SLIPPAGE_BPS`. `None` means unbounded (plain MARKET). An operator
 /// can thus impose a platform-wide slippage ceiling even on bots that set none.
 fn effective_max_slippage_bps(limit_bps: Option<Decimal>) -> Option<Decimal> {
-    let env_bps = std::env::var("EQ_MAX_SLIPPAGE_BPS")
+    let env_bps = std::env::var("AGON_MAX_SLIPPAGE_BPS")
         .ok()
         .and_then(|s| s.parse::<Decimal>().ok())
         .filter(|v| *v > Decimal::ZERO);

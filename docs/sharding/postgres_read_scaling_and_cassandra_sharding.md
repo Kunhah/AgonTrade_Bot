@@ -99,7 +99,7 @@ If `POSTGRES_STRICT_REPLICA_CONSISTENCY=true`, startup also requires:
 
 ## Local Docker Topology
 
-`EpochalQuant_Bot/docker-compose.yml` now includes:
+`AgonTrade_Bot/docker-compose.yml` now includes:
 
 - `postgres` as the primary on host port `5432`
 - `postgres-replica` as a hot standby on host port `5433`

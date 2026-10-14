@@ -224,7 +224,7 @@ pub async fn get_sp_metadata(
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        format!("inline; filename=\"epochalquant-sp-metadata-{org_id}.xml\"")
+        format!("inline; filename=\"agontrade-sp-metadata-{org_id}.xml\"")
             .parse()
             .unwrap(),
     );
@@ -794,22 +794,22 @@ mod tests {
 
     #[test]
     fn resolve_jit_role_maps_known_values() {
-        let config = config_with_mapping(serde_json::json!({ "role": "eq_role" }));
+        let config = config_with_mapping(serde_json::json!({ "role": "agon_role" }));
         assert_eq!(
-            resolve_jit_role(&config, &profile_with_attr("eq_role", &["Trader"])),
+            resolve_jit_role(&config, &profile_with_attr("agon_role", &["Trader"])),
             "trader"
         );
         assert_eq!(
-            resolve_jit_role(&config, &profile_with_attr("eq_role", &["administrator"])),
+            resolve_jit_role(&config, &profile_with_attr("agon_role", &["administrator"])),
             "admin"
         );
         assert_eq!(
-            resolve_jit_role(&config, &profile_with_attr("eq_role", &["read-only"])),
+            resolve_jit_role(&config, &profile_with_attr("agon_role", &["read-only"])),
             "viewer"
         );
         // Unrecognized value falls back to least privilege.
         assert_eq!(
-            resolve_jit_role(&config, &profile_with_attr("eq_role", &["wizard"])),
+            resolve_jit_role(&config, &profile_with_attr("agon_role", &["wizard"])),
             "viewer"
         );
     }

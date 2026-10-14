@@ -6,7 +6,7 @@
 //! Usage: regime_eq_check <config.json>
 
 use anyhow::{Context, Result};
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
 use rust_decimal::prelude::ToPrimitive;
 
 fn main() -> Result<()> {
@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let config = HistoricalRunnerConfig::from_path(&path)?;
     let klines = load_klines_from_runner_config(&config)?;
 
-    let report = epochalquant::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
+    let report = agontrade::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
     let eq = &report.equity_curve;
 
     // True bar-by-bar max drawdown.
@@ -41,7 +41,7 @@ fn main() -> Result<()> {
         if bh_peak > 0.0 { let dd = (bh_peak - p)/bh_peak*100.0; if dd > bh_dd { bh_dd = dd; } }
     }
 
-    println!("symbol={} candles={} eq_points={}", config.symbol, n, eq.len());
+    println!("symbol={} candles={} agon_points={}", config.symbol, n, eq.len());
     println!("STRATEGY: return={:+.2}%  TRUE_max_dd={:.2}%  (segment-DD reported={:.2}%)",
         report.return_pct, max_dd, report.max_drawdown);
     println!("BUY&HOLD: return={:+.2}%  max_dd={:.2}%", bh_ret, bh_dd);

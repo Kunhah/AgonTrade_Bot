@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from epochalquant import verify_signature
+from agontrade import verify_signature
 
 
 SECRET = "whsec_test_secret"

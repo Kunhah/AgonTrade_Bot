@@ -120,4 +120,4 @@ if best:
     print("  ./target-local/release/portfolio_backtest \\")
     for i, s in enumerate(pick):
         sep = " \\" if i < len(pick) - 1 else ""
-        print(f"    /tmp/eq_multibot/{s}.json{sep}")
+        print(f"    /tmp/agon_multibot/{s}.json{sep}")

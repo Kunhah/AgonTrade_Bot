@@ -17,9 +17,9 @@
 //! cargo test --test warmup_repro -- --ignored --nocapture
 //! ```
 
-use epochalquant::brokers::factory::{BrokerConfig, BrokerFactory};
-use epochalquant::brokers::traits::{Broker, BrokerType};
-use epochalquant::trading::indicators::TechnicalIndicatorCalculator;
+use agontrade::brokers::factory::{BrokerConfig, BrokerFactory};
+use agontrade::brokers::traits::{Broker, BrokerType};
+use agontrade::trading::indicators::TechnicalIndicatorCalculator;
 
 const BALANCED_SHIELD_MA_BARS: usize = 800;
 

@@ -22,8 +22,8 @@
 
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
-use epochalquant::data::{load_klines_full, resample_klines_full};
-use epochalquant::trading::options_pricer::{bs_call, bs_put};
+use agontrade::data::{load_klines_full, resample_klines_full};
+use agontrade::trading::options_pricer::{bs_call, bs_put};
 use std::collections::BTreeMap;
 
 const RV_WINDOW: usize = 30;

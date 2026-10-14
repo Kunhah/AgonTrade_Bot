@@ -3,14 +3,14 @@
 //! to verify the pipeline works (Cassandra reachable, past_data present,
 //! external HTTP reachable) without waiting for the worker's hourly tick.
 //!
-//! Usage from the EpochalQuant_Bot crate root:
+//! Usage from the AgonTrade_Bot crate root:
 //!   cargo run --bin recompute_featured_leaders
 //!
 //! Honors the same env vars as the bot's main worker:
 //!   CASSANDRA_NODES (default 127.0.0.1:9042)
 //!   CASSANDRA_KEYSPACE (default epochalquant)
 //!   VALKEY_URL (default redis://127.0.0.1:6379)
-//!   EPOCHALQUANT_PAST_DATA_DIR (default <repo>/past_data — must be set
+//!   AGONTRADE_PAST_DATA_DIR (default <repo>/past_data — must be set
 //!     in deployments where the binary runs outside the source tree)
 
 use std::sync::Arc;
@@ -20,12 +20,12 @@ use dotenvy::dotenv;
 use tracing::{error, info};
 use tracing_subscriber::fmt;
 
-use epochalquant::database::{BotCacheValkey, CassandraClient, ValkeyClient};
-use epochalquant::models::featured_leaders::featured_leaders;
-use epochalquant::workers::featured_leaders_recompute::{
+use agontrade::database::{BotCacheValkey, CassandraClient, ValkeyClient};
+use agontrade::models::featured_leaders::featured_leaders;
+use agontrade::workers::featured_leaders_recompute::{
     compute_metrics_with_ingestion, LeaderStatus, SNAPSHOT_KEY,
 };
-use epochalquant::workers::WorkerContext;
+use agontrade::workers::WorkerContext;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,14 +42,14 @@ async fn main() -> Result<()> {
         std::env::var("CASSANDRA_KEYSPACE").unwrap_or_else(|_| "epochalquant".to_string());
 
     info!("📦 SNAPSHOT_KEY = {SNAPSHOT_KEY}");
-    if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
-        info!("📂 EPOCHALQUANT_PAST_DATA_DIR = {p}");
+    if let Ok(p) = std::env::var("AGONTRADE_PAST_DATA_DIR") {
+        info!("📂 AGONTRADE_PAST_DATA_DIR = {p}");
         if !std::path::Path::new(&p).is_dir() {
             error!("⚠️  past_data directory does not exist at {p}");
         }
     } else {
         info!(
-            "📂 EPOCHALQUANT_PAST_DATA_DIR not set; falling back to compile-time path \
+            "📂 AGONTRADE_PAST_DATA_DIR not set; falling back to compile-time path \
              (only valid when running from the source tree)"
         );
     }
@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
         }
         // Persist so the next dashboard fetch sees the row.
         if let Err(e) =
-            epochalquant::workers::featured_leaders_recompute::write_row_for_cli(&context, &row)
+            agontrade::workers::featured_leaders_recompute::write_row_for_cli(&context, &row)
                 .await
         {
             error!("write failed for {}: {e:?}", leader.id);
@@ -122,7 +122,7 @@ async fn main() -> Result<()> {
     if errored > 0 {
         info!(
             "↪ Most common cause: past_data CSVs not reachable. Set \
-             EPOCHALQUANT_PAST_DATA_DIR=/path/to/past_data and re-run."
+             AGONTRADE_PAST_DATA_DIR=/path/to/past_data and re-run."
         );
     }
     Ok(())

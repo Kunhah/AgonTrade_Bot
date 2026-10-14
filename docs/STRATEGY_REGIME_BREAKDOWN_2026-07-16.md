@@ -152,7 +152,7 @@ Each backtest now prints a regime breakdown after its verdict. Regimes are tagge
 - Buckets accumulate the **arithmetic mean** of per-bar returns (annualized), never a compounded product, so non-contiguous / cross-symbol pooling stays meaningful.
 
 ```bash
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 cargo run --release --bin donchian_backtest       --target-dir target-local   # daily, fast
 cargo run --release --bin options_offline_verdict --target-dir target-local   # daily, fast
 cargo run --release --bin grid_backtest           --target-dir target-local   # ~minutes (5m load)

@@ -1,6 +1,6 @@
-# EpochalQuant Python SDK
+# Agon Trade Python SDK
 
-Official Python client for the EpochalQuant Business API. Wraps the
+Official Python client for the Agon Trade Business API. Wraps the
 REST surface used by white-label deployments — webhooks, desks, risk
 limits, SLA, branding, SAML SSO config, audit log, reports, and API
 keys — with typed `TypedDict` responses and a structured exception
@@ -9,7 +9,7 @@ hierarchy.
 ## Install
 
 ```bash
-pip install epochalquant
+pip install agontrade
 ```
 
 Requires Python 3.10+. The only runtime dependency is `httpx>=0.27`.
@@ -18,9 +18,9 @@ Requires Python 3.10+. The only runtime dependency is `httpx>=0.27`.
 
 ```python
 import os
-from epochalquant import EpochalQuantClient
+from agontrade import AgonTradeClient
 
-eq = EpochalQuantClient(api_key=os.environ["EQ_API_KEY"])
+eq = AgonTradeClient(api_key=os.environ["AGON_API_KEY"])
 
 org_id = "11111111-2222-3333-4444-555555555555"
 
@@ -34,7 +34,7 @@ print(sla["current_status"], sla["windows"])
 hook = eq.webhooks.create(
     org_id,
     name="prod-orders",
-    url="https://app.example.com/eq-hook",
+    url="https://app.example.com/agon-hook",
     event_types=["order.executed", "order.failed"],
 )
 print("store this:", hook["signing_secret"])
@@ -48,9 +48,9 @@ seats = eq.limits.users(org_id)
 For dedicated / on-prem deployments, override the host:
 
 ```python
-eq = EpochalQuantClient(
-    api_key=os.environ["EQ_API_KEY"],
-    base_url="https://api.acme.epochalquant.com",
+eq = AgonTradeClient(
+    api_key=os.environ["AGON_API_KEY"],
+    base_url="https://api.acme.agontrade.io",
 )
 ```
 
@@ -90,10 +90,10 @@ retains the Argon2id hash.
 ## Errors
 
 Every non-2xx response is converted to a typed subclass of
-`EpochalQuantError`:
+`AgonTradeError`:
 
 ```python
-from epochalquant import (
+from agontrade import (
     AuthenticationError,
     ConflictError,
     NotFoundError,
@@ -122,20 +122,20 @@ jitter. Default is 2 retries (3 total attempts). `Retry-After` is
 honored. Tune with:
 
 ```python
-eq = EpochalQuantClient(api_key="...", max_retries=5, timeout_seconds=60)
+eq = AgonTradeClient(api_key="...", max_retries=5, timeout_seconds=60)
 ```
 
 ## Verifying webhook signatures
 
 ```python
-from epochalquant import verify_signature
+from agontrade import verify_signature
 
 def on_webhook(headers, raw_body: bytes) -> bool:
     return verify_signature(
-        signing_secret=os.environ["EQ_WEBHOOK_SECRET"],
+        signing_secret=os.environ["AGON_WEBHOOK_SECRET"],
         raw_body=raw_body,
-        signature_header=headers.get("x-eq-signature"),
-        timestamp_header=headers.get("x-eq-timestamp"),
+        signature_header=headers.get("x-agon-signature"),
+        timestamp_header=headers.get("x-agon-timestamp"),
     )
 ```
 
@@ -168,7 +168,7 @@ The client owns an `httpx.Client` connection pool. Close it cleanly
 with a `with` block (or call `eq.close()` explicitly):
 
 ```python
-with EpochalQuantClient(api_key=os.environ["EQ_API_KEY"]) as eq:
+with AgonTradeClient(api_key=os.environ["AGON_API_KEY"]) as eq:
     eq.sla.get()
 ```
 

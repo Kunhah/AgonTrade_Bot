@@ -526,7 +526,7 @@ async fn handle_fire(
         .await
         .map_err(FireError::Rejected)?;
 
-    let event_bus = EventBus::from_env("epochalquant-bot.inbound-webhook").map_err(|err| {
+    let event_bus = EventBus::from_env("agontrade-bot.inbound-webhook").map_err(|err| {
         tracing::error!(error = %err, "webhook could not reach the execution bus");
         FireError::Unavailable("execution bus unavailable".to_string())
     })?;
@@ -896,7 +896,7 @@ fn decrypt_secret(encrypted: &str) -> anyhow::Result<String> {
 
 fn public_base_url() -> String {
     std::env::var("PUBLIC_API_BASE_URL")
-        .unwrap_or_else(|_| "https://api.epochalquant.com".to_string())
+        .unwrap_or_else(|_| "https://api.agontrade.io".to_string())
 }
 
 fn bad_request(message: &str) -> Response {

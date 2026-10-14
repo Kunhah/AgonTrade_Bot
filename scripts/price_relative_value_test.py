@@ -10,7 +10,7 @@ Each family selects ONE configuration using only the first 60% of observations,
 then reports the untouched final 40%.  Returns include 10 bps per unit of
 portfolio turnover.  This is research, not a deployment recommendation.
 
-Run from EpochalQuant_Bot/:
+Run from AgonTrade_Bot/:
   python3 scripts/price_relative_value_test.py
 """
 from __future__ import annotations

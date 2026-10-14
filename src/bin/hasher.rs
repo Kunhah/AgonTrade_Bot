@@ -1,6 +1,6 @@
 use std::io;
 
-use epochalquant::security::crypto::hash_password_secure;
+use agontrade::security::crypto::hash_password_secure;
 
 fn main() {
     println!("Enter password: ");

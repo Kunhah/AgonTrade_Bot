@@ -80,7 +80,7 @@ def search_xs_momentum(data, folds, min_wins):
                 pnl=(statistics.mean(fr(s) for s in L)-statistics.mean(fr(s) for s in S))/2 \
                     - 0.0010 - 0.5*0.11*(hold/365)
                 eq*=(1+pnl); i+=hold
-            fr_=(eq-1)*100; fold_rets.append(fr_)
+            fr_=(agon-1)*100; fold_rets.append(fr_)
             if fr_>0: wins+=1   # market-neutral: bar is positive
         results.append((f"L{lb}/H{hold}/k{k}/{'rev' if rev else 'mom'}", wins, fold_rets))
     return results, len(configs)
@@ -106,7 +106,7 @@ def search_holder_overlay(data, folds, min_wins):
                     prev=inv
                     if eq>peak:peak=eq
                     mdd=max(mdd,(peak-eq)/peak)
-                o_ret=(eq-1)*100
+                o_ret=(agon-1)*100
                 b_ret=(px[min(hi,n)-1]/px[lo]-1)*100 if lo<n else 0
                 # bh dd in window
                 bp=px[lo];bd=0
@@ -138,7 +138,7 @@ def search_volgate_mr(data, folds, min_wins):
                     take = rets[i-1] < -k*tv and tv>med and tv>0
                     eq*= (1+(rets[i]-0.0010)) if take else 1.0
                     i+=1
-                o=(eq-1)*100
+                o=(agon-1)*100
                 b=(px[min(hi,n)]/px[lo+1]-1)*100 if lo+1<len(px) else 0
                 if o>b: wins+=1
                 fr.append(round(o))

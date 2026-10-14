@@ -50,7 +50,7 @@ fn scim_user(user_id: Uuid, email: &str, active: bool, role: &str) -> Value {
         "emails": [{ "value": email, "primary": true }],
         // Non-standard but harmless extension so IdP admins can see the
         // org role SCIM granted.
-        "urn:epochalquant:params:scim:orgRole": role,
+        "urn:agontrade:params:scim:orgRole": role,
         "meta": { "resourceType": "User" },
     })
 }

@@ -15,17 +15,17 @@ from typing import Any, Optional, Union
 
 import httpx
 
-from epochalquant.errors import (
+from agontrade.errors import (
     NetworkError,
     RateLimitError,
     ServerError,
     error_from_response,
 )
 
-DEFAULT_BASE_URL = "https://api.epochalquant.com"
+DEFAULT_BASE_URL = "https://api.agontrade.io"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRIES = 2
-SDK_USER_AGENT = "epochalquant-sdk-py/0.1.0"
+SDK_USER_AGENT = "agontrade-sdk-py/0.1.0"
 
 QueryValue = Union[str, int, bool, None]
 

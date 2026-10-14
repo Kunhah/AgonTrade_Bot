@@ -1,6 +1,6 @@
-# EpochalQuant TypeScript SDK
+# Agon Trade TypeScript SDK
 
-Official TypeScript client for the EpochalQuant Business API. Wraps the
+Official TypeScript client for the Agon Trade Business API. Wraps the
 REST surface used by white-label deployments — webhooks, desks, risk
 limits, SLA, branding, SAML SSO config, audit log, and reports — with
 typed responses and structured errors.
@@ -8,7 +8,7 @@ typed responses and structured errors.
 ## Install
 
 ```bash
-npm install @epochalquant/sdk
+npm install @agontrade/sdk
 ```
 
 Requires Node 18+ (uses the global `fetch`).
@@ -16,13 +16,13 @@ Requires Node 18+ (uses the global `fetch`).
 ## Quickstart
 
 ```ts
-import { EpochalQuantClient } from "@epochalquant/sdk";
+import { AgonTradeClient } from "@agontrade/sdk";
 
-const eq = new EpochalQuantClient({
-  apiKey: process.env.EQ_API_KEY!,
+const eq = new AgonTradeClient({
+  apiKey: process.env.AGON_API_KEY!,
   // Optional. Defaults to the production endpoint; pass your own host
   // for dedicated or on-prem deployments.
-  baseUrl: "https://api.epochalquant.com",
+  baseUrl: "https://api.agontrade.io",
 });
 
 const orgId = "11111111-2222-3333-4444-555555555555";
@@ -35,7 +35,7 @@ console.log(sla.current_status, sla.windows);
 // exactly once at creation — store it on your side immediately.
 const hook = await eq.webhooks.create(orgId, {
   name: "prod-orders",
-  url: "https://app.example.com/eq-hook",
+  url: "https://app.example.com/agon-hook",
   event_types: ["order.executed", "order.failed"],
 });
 console.log("store this:", hook.signing_secret);
@@ -81,7 +81,7 @@ manager immediately. The API only retains an Argon2id hash.
 ## Errors
 
 Every non-2xx response is converted to a typed subclass of
-`EpochalQuantError`:
+`AgonTradeError`:
 
 ```ts
 import {
@@ -91,7 +91,7 @@ import {
   PermissionError,
   RateLimitError,
   ValidationError,
-} from "@epochalquant/sdk";
+} from "@agontrade/sdk";
 
 try {
   await eq.webhooks.create(orgId, { name: "x", url: "not-a-url" });
@@ -118,7 +118,7 @@ The client retries on `5xx` and `429` with exponential backoff + full
 jitter. Default is 2 retries (3 total attempts). Tune with:
 
 ```ts
-new EpochalQuantClient({ apiKey, maxRetries: 5 });
+new AgonTradeClient({ apiKey, maxRetries: 5 });
 ```
 
 `Retry-After` headers on 429 responses are honored.
@@ -159,8 +159,8 @@ A minimal verifier:
 import crypto from "node:crypto";
 
 function verifyWebhook(signingSecret: string, headers: Headers, rawBody: string) {
-  const ts = headers.get("x-eq-timestamp");
-  const sig = headers.get("x-eq-signature");
+  const ts = headers.get("x-agon-timestamp");
+  const sig = headers.get("x-agon-signature");
   if (!ts || !sig) return false;
   const match = sig.match(/v1=([0-9a-f]+)/);
   if (!match) return false;

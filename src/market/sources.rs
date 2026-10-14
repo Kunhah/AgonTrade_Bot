@@ -38,7 +38,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 static HTTP_CLIENT: Lazy<reqwest::Client> = Lazy::new(|| {
     reqwest::Client::builder()
         .timeout(REQUEST_TIMEOUT)
-        .user_agent("EpochalQuant/1.0 (market-analytics; read-only)")
+        .user_agent("AgonTrade/1.0 (market-analytics; read-only)")
         .build()
         .unwrap_or_default()
 });

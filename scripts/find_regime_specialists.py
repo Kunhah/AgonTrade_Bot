@@ -2,12 +2,12 @@
 """Find regime-specialist bots: tune existing configs to trade only during
 their assigned market moment, validate, keep winners.
 
-For each top (symbol, mode) config from /tmp/eq_multibot/:
+For each top (symbol, mode) config from /tmp/agon_multibot/:
   - Generate 3 regime-gated variants (bull-only, chop-only, bear-only)
   - Validate each via portfolio_backtest (single-bot)
   - Collect results; pick best variant per (symbol, regime)
 
-Output: /tmp/eq_regime_specialists/<SYMBOL>_<MODE>_<REGIME>.json + .txt,
+Output: /tmp/agon_regime_specialists/<SYMBOL>_<MODE>_<REGIME>.json + .txt,
 plus a summary CSV.
 
 Regime classifier uses ADX=15 + 3-day hysteresis (looser than default
@@ -23,9 +23,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/portfolio_backtest"
-IN_DIR = Path("/tmp/eq_multibot")
-OUT_DIR = Path("/tmp/eq_regime_specialists")
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/portfolio_backtest"
+IN_DIR = Path("/tmp/agon_multibot")
+OUT_DIR = Path("/tmp/agon_regime_specialists")
 
 # Regime gate definitions. Keyed by short name → trade_toggle dict.
 REGIME_GATES = {

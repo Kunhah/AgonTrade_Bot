@@ -15,9 +15,9 @@
 //! Usage: cargo run --release --bin options_improved_backtest
 
 use anyhow::Result;
-use epochalquant::brokers::deribit::DeribitBroker;
-use epochalquant::trading::options_pricer::{bs_call, bs_put};
-use epochalquant::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
+use agontrade::brokers::deribit::DeribitBroker;
+use agontrade::trading::options_pricer::{bs_call, bs_put};
+use agontrade::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
 
 const RV_WINDOW: usize = 30;
 const VRP_CAPACITY: usize = 30;
@@ -62,7 +62,7 @@ fn rv_series(closes: &[f64], w: usize) -> Vec<Option<f64>> {
 // Approx Black-Scholes delta via the pricer's call/put delta would be ideal, but
 // we only need a strike→target-delta inversion here, so search on a delta proxy
 // using the pricer directly.
-use epochalquant::trading::options_pricer::{call_delta, put_delta};
+use agontrade::trading::options_pricer::{call_delta, put_delta};
 fn strike(s: f64, t: f64, iv: f64, target: f64, is_call: bool) -> f64 {
     let (mut bk, mut be, mut k) = (s, f64::INFINITY, s * 0.3);
     while k <= s * 3.0 {

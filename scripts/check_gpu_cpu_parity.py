@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 CPU_BIN = ROOT / "target-local/release/cpu_param_search"
 GPU_BIN = ROOT / "target-local/release/gpu_param_search"
 DATA_DIR = ROOT / "past_data"

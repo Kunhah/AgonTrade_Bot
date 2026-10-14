@@ -31,15 +31,15 @@ use uuid::Uuid;
 #[allow(unused_imports)]
 use std::str::FromStr;
 
-use epochalquant::brokers::traits::{BrokerType, ContractType};
-use epochalquant::brokers::{
+use agontrade::brokers::traits::{BrokerType, ContractType};
+use agontrade::brokers::{
     BrokerFactory, ExecutionCosts, baseline_schedule,
     factory::BrokerConfig,
     fee_schedules::{parse_broker_type, parse_contract_type, resolve_gas_cost_quote},
 };
-use epochalquant::database::cassandra::CassandraClient;
-use epochalquant::database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal};
-use epochalquant::research::{infer_days_per_step, run_monte_carlo_on_klines, MonteCarloConfig};
+use agontrade::database::cassandra::CassandraClient;
+use agontrade::database::cassandra_helpers::{from_cassandra_decimal, to_cassandra_decimal};
+use agontrade::research::{infer_days_per_step, run_monte_carlo_on_klines, MonteCarloConfig};
 
 #[derive(Debug, DeserializeRow)]
 struct BacktestRow {
@@ -324,11 +324,11 @@ async fn rerun_backtests(cassandra: &CassandraClient, opts: &Options) -> Result<
             continue;
         }
 
-        let report = match epochalquant::research::run_backtest_on_klines(
+        let report = match agontrade::research::run_backtest_on_klines(
             &symbol,
             &interval,
             &klines,
-            epochalquant::research::BacktestConfig {
+            agontrade::research::BacktestConfig {
                 initial_balance,
                 short_window,
                 long_window,

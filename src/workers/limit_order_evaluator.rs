@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::event_bus::{EventBus, EventEnvelope};
 use crate::workers::WorkerContext;
 
-const LIMIT_ORDER_GROUP: &str = "epochalquant-limit-orders";
+const LIMIT_ORDER_GROUP: &str = "agontrade-limit-orders";
 const LIMIT_ORDER_CONSUMER_ENV: &str = "LIMIT_ORDER_CONSUMER";
 
 #[derive(Debug, FromRow)]
@@ -43,7 +43,7 @@ pub async fn run_limit_order_evaluator(context: Arc<WorkerContext>) {
             return;
         }
     };
-    let event_bus = EventBus::from_env("epochalquant-bot.limit-order-evaluator").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.limit-order-evaluator").ok();
     let db_polling_fallback = std::env::var("LIMIT_ORDER_DB_POLLING_FALLBACK")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);

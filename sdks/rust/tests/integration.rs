@@ -1,11 +1,11 @@
 //! Integration tests against a `wiremock` HTTP server. Each test
-//! spins up a real localhost server, points an `EpochalQuantClient`
+//! spins up a real localhost server, points an `AgonTradeClient`
 //! at it, and verifies the wire-level interaction.
 
 use std::time::Duration;
 
-use epochalquant::types::{CreateWebhookRequest, EngineStatus, NewApiKey, NewDesk};
-use epochalquant::{EpochalQuantClient, Error};
+use agontrade::types::{CreateWebhookRequest, EngineStatus, NewApiKey, NewDesk};
+use agontrade::{AgonTradeClient, Error};
 use uuid::Uuid;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -18,8 +18,8 @@ fn org_id() -> Uuid {
     Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap()
 }
 
-async fn client_against(server: &MockServer) -> EpochalQuantClient {
-    EpochalQuantClient::builder(api_key())
+async fn client_against(server: &MockServer) -> AgonTradeClient {
+    AgonTradeClient::builder(api_key())
         .base_url(server.uri())
         .max_retries(0)
         .timeout(Duration::from_secs(2))
@@ -144,7 +144,7 @@ async fn retries_5xx_then_succeeds() {
         .mount(&server)
         .await;
 
-    let eq = EpochalQuantClient::builder(api_key())
+    let eq = AgonTradeClient::builder(api_key())
         .base_url(server.uri())
         .max_retries(3)
         .timeout(Duration::from_secs(2))
@@ -162,7 +162,7 @@ async fn retries_5xx_exhausted_raises_server_error() {
         .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
         .mount(&server)
         .await;
-    let eq = EpochalQuantClient::builder(api_key())
+    let eq = AgonTradeClient::builder(api_key())
         .base_url(server.uri())
         .max_retries(1)
         .timeout(Duration::from_secs(2))
@@ -184,7 +184,7 @@ async fn rate_limit_exhausts_to_typed_error() {
         )
         .mount(&server)
         .await;
-    let eq = EpochalQuantClient::builder(api_key())
+    let eq = AgonTradeClient::builder(api_key())
         .base_url(server.uri())
         .max_retries(1)
         .timeout(Duration::from_secs(2))
@@ -448,9 +448,9 @@ async fn delete_returns_unit_on_204() {
 
 #[tokio::test]
 async fn builder_rejects_empty_api_key() {
-    // `EpochalQuantClient` doesn't impl Debug, so `expect_err` would
+    // `AgonTradeClient` doesn't impl Debug, so `expect_err` would
     // require us to format the Ok case — match instead.
-    match EpochalQuantClient::builder("").build() {
+    match AgonTradeClient::builder("").build() {
         Ok(_) => panic!("empty api_key must be rejected"),
         Err(Error::Config(_)) => (),
         Err(other) => panic!("expected Config error, got {other:?}"),

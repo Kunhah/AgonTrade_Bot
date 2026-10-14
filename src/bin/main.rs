@@ -1,4 +1,4 @@
-use epochalquant::*;
+use agontrade::*;
 
 use anyhow::Result;
 use axum::{
@@ -33,7 +33,7 @@ use crate::{
 fn main() -> Result<()> {
     // Tracing first: the runtime builder logs the sizing decision it made.
     fmt::init();
-    let runtime = epochalquant::utils::runtime::build()?;
+    let runtime = agontrade::utils::runtime::build()?;
     runtime.block_on(run())
 }
 
@@ -70,7 +70,7 @@ async fn run() -> Result<()> {
         }
     };
 
-    info!("🚀 Starting EpochalQuant Trading Bot Platform - Trading bots for a new era");
+    info!("🚀 Starting Agon Trade Bot Platform - Trading bots for a new era");
 
     // Optional migrations-only mode for CI/deployment jobs
     let migrations_only = env::var("RUN_MIGRATIONS_ONLY")
@@ -170,7 +170,7 @@ async fn run() -> Result<()> {
     let cassandra_nodes = env::var("CASSANDRA_NODES")
         .unwrap_or_else(|_| "127.0.0.1:9042".to_string());
     let cassandra_keyspace = env::var("CASSANDRA_KEYSPACE")
-        .unwrap_or_else(|_| "epochalquant".to_string());
+        .unwrap_or_else(|_| "agontrade".to_string());
     let cassandra_nodes: Vec<String> = cassandra_nodes
         .split(',')
         .map(|s| s.trim().to_string())
@@ -345,11 +345,11 @@ async fn run() -> Result<()> {
 
     // Start server
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{}", port)).await?;
-    info!("🌐 EpochalQuant API server listening on port {}", port);
+    info!("🌐 Agon Trade API server listening on port {}", port);
     info!("💡 WebSocket endpoint: ws://localhost:{}/ws/<bot_id>", port);
     info!("📡 API endpoints available at: http://localhost:{}/api/*", port);
     
-    println!("\n🎯 EpochalQuant Trading Platform Ready!");
+    println!("\n🎯 Agon Trade Platform Ready!");
     println!("   Trading bots for a new era");
     println!("   API: http://0.0.0.0:{}", port);
     println!("   Health: http://0.0.0.0:{}/health", port);

@@ -99,9 +99,9 @@ fn anchor_account_discriminator(name: &str) -> [u8; 8] {
 /* ------------------------------------------------------------------ */
 
 fn program_id() -> Result<Pubkey, String> {
-    let s = env::var("EPOCHAL_SWAP_PROGRAM_ID")
+    let s = env::var("AGON_SWAP_PROGRAM_ID")
         .unwrap_or_else(|_| "EpochSWaP1111111111111111111111111111111111".to_string());
-    Pubkey::from_str(s.trim()).map_err(|e| format!("invalid EPOCHAL_SWAP_PROGRAM_ID: {e}"))
+    Pubkey::from_str(s.trim()).map_err(|e| format!("invalid AGON_SWAP_PROGRAM_ID: {e}"))
 }
 
 fn protocol_config_pda(program: &Pubkey) -> Pubkey {

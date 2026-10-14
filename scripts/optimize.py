@@ -21,7 +21,7 @@ Spec file format (JSON):
         "DOGEUSDT": 2550.435
       },
       "binary": "/abs/path/to/historical_console",
-      "out_dir": "/tmp/eq_optimize",
+      "out_dir": "/tmp/agon_optimize",
       "explore_pct": 0.30,
       "explore_radius": 0.25,
       "param_ranges": {

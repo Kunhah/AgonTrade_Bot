@@ -1672,7 +1672,7 @@ mod tests {
     #[ignore] // Requires running Cassandra instance
     async fn test_cassandra_connection() {
         let client =
-            CassandraClient::new(vec!["127.0.0.1:9042".to_string()], "epochalquant_test").await;
+            CassandraClient::new(vec!["127.0.0.1:9042".to_string()], "agontrade_test").await;
 
         assert!(client.is_ok());
     }

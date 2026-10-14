@@ -12,8 +12,8 @@
 //! still parse, and that the contract→base-unit conversion lands on sane
 //! numbers against live instrument metadata.
 
-use epochalquant::brokers::blofin::BloFinBroker;
-use epochalquant::brokers::traits::Broker;
+use agontrade::brokers::blofin::BloFinBroker;
+use agontrade::brokers::traits::Broker;
 use rust_decimal::Decimal;
 
 fn public_broker() -> BloFinBroker {

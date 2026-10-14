@@ -33,11 +33,11 @@
 //!        [SYMBOL ...] [--maker-fee-bps F] [--timeframe TF]
 
 use anyhow::Result;
-use epochalquant::data::{load_klines_full, resample_klines_full, KlineFull};
-use epochalquant::trading::market_making::{
+use agontrade::data::{load_klines_full, resample_klines_full, KlineFull};
+use agontrade::trading::market_making::{
     apply_fill, desired_quotes, MarketMakingConfig, MarketMakingState, MmSide,
 };
-use epochalquant::validation_stats::{deflated_sharpe, series_sharpe};
+use agontrade::validation_stats::{deflated_sharpe, series_sharpe};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 
@@ -384,7 +384,7 @@ fn main() -> Result<()> {
 /// neutral so "beat buy&hold" doesn't apply — the question is whether ANY regime
 /// makes it net-positive per fill.
 fn mm_regime_breakdown(symbols: &[String], timeframe: &str, maker_fee: f64) {
-    use epochalquant::backtest_regime::{trend_label, vol_labels, year_of};
+    use agontrade::backtest_regime::{trend_label, vol_labels, year_of};
     use std::collections::BTreeMap;
     const SPR: f64 = 20.0;
     // 30-day windows in 5m bars (288/day).

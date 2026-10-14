@@ -999,7 +999,7 @@ pub async fn create_backtest(
 }
 
 /// Resolve where to look for past_data CSVs at runtime, in priority order:
-///   1. `EPOCHALQUANT_PAST_DATA_DIR` env var (set this in prod Docker to
+///   1. `AGONTRADE_PAST_DATA_DIR` env var (set this in prod Docker to
 ///      point at the mounted volume — e.g. `/app/past_data`).
 ///   2. `/app/past_data` — the conventional container path.
 ///   3. The compile-time `<repo>/past_data` baked into the binary
@@ -1008,7 +1008,7 @@ pub async fn create_backtest(
 /// in that order so the loader's "file not found" error is surfaced
 /// instead of silently falling back to the broker.
 pub(crate) fn resolve_runtime_data_dir() -> String {
-    if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
+    if let Ok(p) = std::env::var("AGONTRADE_PAST_DATA_DIR") {
         if !p.is_empty() {
             return p;
         }

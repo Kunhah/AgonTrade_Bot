@@ -12,10 +12,10 @@
 
 use std::path::Path;
 
-use epochalquant::vision::model::{CHART_CLASSES, MODEL_VERSION, VisionModel};
-use epochalquant::vision::render::render_chart;
-use epochalquant::vision::rng::Rng;
-use epochalquant::vision::{ReadOptions, image_ops, read_prepared};
+use agontrade::vision::model::{CHART_CLASSES, MODEL_VERSION, VisionModel};
+use agontrade::vision::render::render_chart;
+use agontrade::vision::rng::Rng;
+use agontrade::vision::{ReadOptions, image_ops, read_prepared};
 
 const MODEL_PATH: &str = "models/chart_reader_model.json";
 

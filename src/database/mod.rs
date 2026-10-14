@@ -65,7 +65,7 @@ fn apply_ssl(options: PgConnectOptions) -> PgConnectOptions {
 pub async fn create_pool(database_url: &str) -> Result<PgPool> {
     let connect_options = apply_ssl(
         PgConnectOptions::from_str(database_url)?
-            .application_name("epochalquant")
+            .application_name("agontrade")
             .statement_cache_capacity(1000),
     );
 
@@ -86,7 +86,7 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool> {
 pub fn create_pool_disabled(database_url: &str) -> Result<PgPool> {
     let connect_options = apply_ssl(
         PgConnectOptions::from_str(database_url)?
-            .application_name("epochalquant")
+            .application_name("agontrade")
             .statement_cache_capacity(1000),
     );
 
@@ -120,7 +120,7 @@ pub fn shared_pool(database_url: &str) -> Result<PgPool> {
     }
     let connect_options = apply_ssl(
         PgConnectOptions::from_str(database_url)?
-            .application_name("epochalquant")
+            .application_name("agontrade")
             .statement_cache_capacity(1000),
     );
     // `min_connections(0)` is deliberate. Every background worker in this

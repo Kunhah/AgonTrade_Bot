@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 import httpx
 
-from epochalquant import EpochalQuantClient
+from agontrade import AgonTradeClient
 
 API_KEY = f"eq_live_{'a' * 12}{'b' * 32}"
 BASE_URL = "https://api.example.test"
@@ -17,7 +17,7 @@ ORG = "11111111-2222-3333-4444-555555555555"
 
 def spy_client(
     responder: Callable[[httpx.Request], httpx.Response],
-) -> tuple[EpochalQuantClient, list[httpx.Request]]:
+) -> tuple[AgonTradeClient, list[httpx.Request]]:
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -26,7 +26,7 @@ def spy_client(
         captured.append(request)
         return responder(request)
 
-    eq = EpochalQuantClient(
+    eq = AgonTradeClient(
         api_key=API_KEY,
         base_url=BASE_URL,
         transport=httpx.MockTransport(handler),

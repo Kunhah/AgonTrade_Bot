@@ -16,8 +16,8 @@ use std::env;
 use std::path::Path;
 
 use anyhow::{anyhow, Result};
-use epochalquant::brokers::Kline;
-use epochalquant::research::{
+use agontrade::brokers::Kline;
+use agontrade::research::{
     build_trading_bot, load_klines_from_runner_config, resolve_costs_from_config,
     run_strategy_backtest_on_klines, HistoricalRunnerConfig,
 };
@@ -45,7 +45,7 @@ fn run_one(path: &Path) -> Result<BotRun> {
         }
     }
     let report = if config.bot.regime_filter.enabled {
-        epochalquant::regime::run_regime_filtered_backtest_from_config(&config, &klines)?
+        agontrade::regime::run_regime_filtered_backtest_from_config(&config, &klines)?
     } else {
         let bot = build_trading_bot(&config)?;
         let costs = resolve_costs_from_config(&config);

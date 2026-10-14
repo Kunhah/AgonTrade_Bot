@@ -30,7 +30,7 @@ struct BotSymbolRow {
 /// Monitors on-chain transactions for tracked wallets and replicates trades
 pub async fn run_wallet_monitor(context: Arc<WorkerContext>) {
     tracing::info!("Wallet monitor worker started");
-    let event_bus = EventBus::from_env("epochalquant-bot.wallet-monitor").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.wallet-monitor").ok();
     
     // 5 s while any copy-trading config exists - a follower should mirror a
     // leader promptly. With none configured there is no leader to mirror, so the

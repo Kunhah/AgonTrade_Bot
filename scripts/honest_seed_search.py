@@ -32,7 +32,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 DATA_DIR = ROOT / "past_data"
 
 # (symbol, quantity) — quantities sized for the $10k retail baseline,
@@ -123,7 +123,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0xC0FFEE,
                     help="RNG seed for config sampling; vary it across rounds to explore new configs")
     ap.add_argument("--symbols", type=str, default=",".join(SYMBOLS))
-    ap.add_argument("--out-dir", type=str, default="/tmp/eq_honest_search")
+    ap.add_argument("--out-dir", type=str, default="/tmp/agon_honest_search")
     ap.add_argument("--extra", type=str, default="", help="extra args passed verbatim to the sweep")
     args = ap.parse_args()
 

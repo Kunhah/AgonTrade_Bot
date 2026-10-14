@@ -4,14 +4,14 @@
 //! Usage: regime_diag <config.json>
 
 use anyhow::{Context, Result};
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
 use rust_decimal::prelude::ToPrimitive;
 
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).context("usage: regime_diag <config.json>")?;
     let config = HistoricalRunnerConfig::from_path(&path)?;
     let klines = load_klines_from_runner_config(&config)?;
-    let report = epochalquant::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
+    let report = agontrade::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
     let eq = &report.equity_curve;
 
     // Global max-DD trough location.
@@ -25,7 +25,7 @@ fn main() -> Result<()> {
         }
     }
     let _ = peak_at_trough;
-    println!("eq_points={} return={:+.2}% max_dd={:.2}%", eq.len(), report.return_pct, max_dd);
+    println!("agon_points={} return={:+.2}% max_dd={:.2}%", eq.len(), report.return_pct, max_dd);
     println!("max-DD: peak@bar {} (${:.0}) -> trough@bar {} (${:.0})  [{} bars = {:.0} days @1h]",
         peak_i, eq[peak_i], trough_i, eq[trough_i], trough_i - peak_i, (trough_i - peak_i) as f64 / 24.0);
 

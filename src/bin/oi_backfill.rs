@@ -20,8 +20,8 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use epochalquant::data_sources::bybit_open_interest::fetch_oi_range;
-use epochalquant::research::{load_klines_from_runner_config, HistoricalRunnerConfig};
+use agontrade::data_sources::bybit_open_interest::fetch_oi_range;
+use agontrade::research::{load_klines_from_runner_config, HistoricalRunnerConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -14,11 +14,11 @@
 //! Usage: cargo run --release --bin donchian_backtest --target-dir target-local
 
 use anyhow::Result;
-use epochalquant::data::{load_klines_full, resample_klines_full, KlineFull};
-use epochalquant::trading::donchian::{
+use agontrade::data::{load_klines_full, resample_klines_full, KlineFull};
+use agontrade::trading::donchian::{
     decide, DonchianAction, DonchianConfig, DonchianQuote, DonchianState,
 };
-use epochalquant::validation_stats::{deflated_sharpe, series_sharpe};
+use agontrade::validation_stats::{deflated_sharpe, series_sharpe};
 use rust_decimal::Decimal;
 
 const FIVE_MIN_MS: i64 = 300_000;
@@ -44,7 +44,7 @@ fn load_daily(symbol: &str) -> Option<Vec<KlineFull>> {
 /// Per-bar funding rates for a symbol (empty if the symbol has no funding data).
 /// A long pays `rate`, a short receives it — charged in `backtest` when `futures`.
 fn funding_for(symbol: &str, klines: &[KlineFull]) -> Vec<f64> {
-    use epochalquant::backtest_futures::{load_funding, per_bar_funding};
+    use agontrade::backtest_futures::{load_funding, per_bar_funding};
     match load_funding("past_data", symbol) {
         Ok(f) => {
             let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
@@ -288,7 +288,7 @@ fn main() -> Result<()> {
 /// / range / uptrend, each marked `*` when it beats buy&hold in that regime.
 /// Directly answers "which coins does this profit on, and when?".
 fn per_coin_regime(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label: &str) {
-    use epochalquant::backtest_regime::{trend_label, Bucket};
+    use agontrade::backtest_regime::{trend_label, Bucket};
     const PPY: f64 = 365.0;
     let warmup = cfg.max_lookback() + 1;
     println!("\n######## PER-COIN by trend regime — {label} (ann mean return in-regime; * = beats buy&hold) ########");
@@ -326,7 +326,7 @@ fn per_coin_regime(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label:
 /// Slice Donchian-vs-buy&hold by year and market regime (trend + vol) to expose
 /// when a long-only trend follower actually helps. Uses the classic 20/10 config.
 fn regime_breakdown(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label: &str) {
-    use epochalquant::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
+    use agontrade::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
     use std::collections::BTreeMap;
 
     println!("\n\n######## REGIME BREAKDOWN — {label} ########");
@@ -367,7 +367,7 @@ fn regime_breakdown(symbols: &[&str], cfg: &DonchianConfig, futures: bool, label
 
 fn print_group<K: std::fmt::Display + Ord>(
     title: &str,
-    m: &std::collections::BTreeMap<K, epochalquant::backtest_regime::Bucket>,
+    m: &std::collections::BTreeMap<K, agontrade::backtest_regime::Bucket>,
 ) {
     // Daily bars → 365 periods/year. Annualized MEAN return conditional on regime.
     const PPY: f64 = 365.0;

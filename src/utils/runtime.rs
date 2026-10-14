@@ -65,7 +65,7 @@ pub fn build() -> std::io::Result<tokio::runtime::Runtime> {
         .worker_threads(workers)
         .max_blocking_threads(blocking)
         .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
-        .thread_name("eq-worker")
+        .thread_name("agon-worker")
         .enable_all()
         .build()?;
     // Logged rather than silent: when a service is CPU-starved the first thing

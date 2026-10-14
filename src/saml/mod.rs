@@ -3,7 +3,7 @@
 // Phase 1 (this release):
 //   - org_saml_idp_configs table + validation + service
 //   - SP metadata XML generator (`metadata.rs`) — customers hand the
-//     emitted XML to their IdP team to register EpochalQuant as a
+//     emitted XML to their IdP team to register Agon Trade as a
 //     Service Provider on their side
 //   - Admin API to upsert / view / clear the per-org IdP config
 //
@@ -47,7 +47,7 @@ pub fn issuer_base_url() -> String {
         .ok()
         .map(|s| s.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://api.epochalquant.com".to_string())
+        .unwrap_or_else(|| "https://api.agontrade.io".to_string())
 }
 
 pub fn sp_entity_id_for(org_id: uuid::Uuid) -> String {

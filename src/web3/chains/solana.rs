@@ -119,10 +119,10 @@ impl SolanaChain {
     pub fn from_env() -> Result<Self> {
         let rpc_url = env::var("SOLANA_RPC_HTTP")
             .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".to_string());
-        let program_id_str = env::var("EPOCHAL_SWAP_PROGRAM_ID")
+        let program_id_str = env::var("AGON_SWAP_PROGRAM_ID")
             .unwrap_or_else(|_| "EpochSWaP1111111111111111111111111111111111".to_string());
         let program_id = Pubkey::from_str(program_id_str.trim())
-            .with_context(|| format!("invalid EPOCHAL_SWAP_PROGRAM_ID {program_id_str}"))?;
+            .with_context(|| format!("invalid AGON_SWAP_PROGRAM_ID {program_id_str}"))?;
         let signer = env::var("SOLANA_OWNER_SECRET_KEY")
             .ok()
             .and_then(|s| SolanaSigner::from_secret_str(&s).ok());

@@ -30,10 +30,10 @@
 
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
-use epochalquant::data::{load_klines_full, resample_klines_full};
-use epochalquant::trading::options_pricer::{bs_call, bs_put, call_delta, put_delta};
-use epochalquant::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
-use epochalquant::validation_stats::deflated_sharpe;
+use agontrade::data::{load_klines_full, resample_klines_full};
+use agontrade::trading::options_pricer::{bs_call, bs_put, call_delta, put_delta};
+use agontrade::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
+use agontrade::validation_stats::deflated_sharpe;
 use std::collections::BTreeMap;
 
 // ── Shared config ───────────────────────────────────────────────────────────
@@ -500,7 +500,7 @@ fn run_structure(st: &Structure, c: &[f64], iv: &[f64], z: &[Option<f64>]) -> St
 
 /// Bucket a structure's OOS trades by entry regime.
 fn regime_breakdown(closes: &[f64], iv: &[f64], trades: &[(usize, f64)]) {
-    use epochalquant::backtest_regime::vol_labels;
+    use agontrade::backtest_regime::vol_labels;
     if trades.is_empty() { return; }
     let mut sorted_iv: Vec<f64> = iv.iter().copied().filter(|x| x.is_finite()).collect();
     sorted_iv.sort_by(|a, b| a.partial_cmp(b).unwrap());

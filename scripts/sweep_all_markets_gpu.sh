@@ -13,7 +13,7 @@
 #   TRIALS=1000000 scripts/sweep_all_markets_gpu.sh  # bigger sweep
 set -euo pipefail
 
-ROOT="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot"
+ROOT="/home/kunhah/Code/AgonTrade/AgonTrade_Bot"
 BIN="$ROOT/target-local/release/gpu_param_search"
 DATA_DIR="$ROOT/past_data"
 OUT_DIR="${OUT_DIR:-/tmp/gpu_search_all}"

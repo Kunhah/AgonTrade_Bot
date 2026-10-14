@@ -1,10 +1,10 @@
-# EpochalQuant - Advanced Cryptocurrency Trading Bot Platform
+# Agon Trade - Advanced Cryptocurrency Trading Bot Platform
 
 > "Trading bots for a new era" - A sophisticated, production-ready trading bot platform supporting multiple brokers with horizontal scaling capabilities, database-based bot distribution, secure authentication, and WebSocket-driven real-time processing.
 
 ## 🛡️ Security-First Architecture
 
-EpochalQuant has been designed with enterprise-grade security from the ground up:
+Agon Trade has been designed with enterprise-grade security from the ground up:
 
 - **Argon2id Password Hashing** - Industry-standard secure password hashing with salt
 - **JWT Authentication** - Stateless authentication with secure token validation
@@ -45,8 +45,8 @@ EpochalQuant has been designed with enterprise-grade security from the ground up
 
 1. **Clone the repository:**
 ```bash
-git clone https://github.com/your-org/epochalquant
-cd epochalquant
+git clone https://github.com/your-org/agontrade
+cd agontrade
 ```
 
 2. **Set up environment variables:**
@@ -71,7 +71,7 @@ SERVER_PORT=8080
 RUST_LOG=info
 
 # Optional: Instance ID (auto-generated if not set)
-EPOCHALQUANT_INSTANCE_ID=production-1
+AGONTRADE_INSTANCE_ID=production-1
 ```
 
 3. **Run database migrations:**
@@ -87,11 +87,11 @@ sqlx migrate run
 4. **Build and run:**
 ```bash
 # Development
-cargo run --bin epochalquant
+cargo run --bin agontrade
 
 # Production
 cargo build --release
-./target/release/epochalquant
+./target/release/agontrade
 ```
 
 ## 📊 API Endpoints

@@ -3,9 +3,9 @@
 Validate every copy-trade seed by running its config through historical_console
 and capturing both backtest and Monte Carlo metrics. Outputs:
 
-  - /tmp/eq_seed_validation/<SEED>.json  — full HistoricalRunnerConfig used
-  - /tmp/eq_seed_validation/<SEED>.txt   — raw historical_console output
-  - /tmp/eq_seed_validation/results.csv  — one row per seed with metrics
+  - /tmp/agon_seed_validation/<SEED>.json  — full HistoricalRunnerConfig used
+  - /tmp/agon_seed_validation/<SEED>.txt   — raw historical_console output
+  - /tmp/agon_seed_validation/results.csv  — one row per seed with metrics
 
 Seeds are defined inline below (mirror copy_trading.rs PUBLIC_COPY_SOURCE_SEEDS).
 This is the "honest go/no-go per seed" check requested after the catalog
@@ -25,9 +25,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
-OUT_DIR = Path("/tmp/eq_seed_validation")
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
+OUT_DIR = Path("/tmp/agon_seed_validation")
 
 # Archetype recipes — keep in sync with copy_trading.rs.
 # 1h sweep winners from the all-knobs optimizer run (smoothed-blend engine

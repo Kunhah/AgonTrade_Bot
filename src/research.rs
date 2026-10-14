@@ -484,7 +484,7 @@ impl Default for HistoricalCsvConfig {
     fn default() -> Self {
         Self {
             path: None,
-            provider: "epochalquant".to_string(),
+            provider: "agontrade".to_string(),
             has_headers: None,
             delimiter: None,
             open_time_column: None,
@@ -710,7 +710,7 @@ impl HistoricalCsvConfig {
     fn resolved(&self) -> Result<ResolvedCsvConfig> {
         let provider = self.provider.trim().to_ascii_lowercase();
         let preset = match provider.as_str() {
-            "epochalquant" | "custom" => ResolvedCsvConfig {
+            "agontrade" | "custom" => ResolvedCsvConfig {
                 has_headers: false,
                 delimiter: b',',
                 open_time_column: ColumnSelector::Index(0),
@@ -748,7 +748,7 @@ impl HistoricalCsvConfig {
             },
             other => {
                 return Err(anyhow!(
-                    "Unsupported csv provider '{}'. Use epochalquant, yahoo, google, quandl, ninjatrader, or custom.",
+                    "Unsupported csv provider '{}'. Use agontrade, yahoo, google, quandl, ninjatrader, or custom.",
                     other
                 ));
             }
@@ -2661,12 +2661,12 @@ fn run_strategy_backtest_on_klines_inner(
     // no look-ahead.
     let mut recent_closes: VecDeque<f64> = VecDeque::with_capacity(vol_lookback + 1);
 
-    // Per-trade trace for kernel-parity debugging. Gated behind EQ_TRADE_TRACE
+    // Per-trade trace for kernel-parity debugging. Gated behind AGON_TRADE_TRACE
     // so it's a no-op in normal runs. Prints one line per BUY/SELL:
     //   TRACE bar=<i> side=BUY|SELL price=<p> lots=<n> buy=<b> sell=<s>
-    // Compare against the kernel's identical trace (set EQ_TRADE_TRACE=1 on both)
+    // Compare against the kernel's identical trace (set AGON_TRADE_TRACE=1 on both)
     // to find the first divergent trade. See src/bin/kernel_parity_check.rs.
-    let trade_trace = std::env::var("EQ_TRADE_TRACE").is_ok();
+    let trade_trace = std::env::var("AGON_TRADE_TRACE").is_ok();
 
     // Helper closure that liquidates the entire lot queue at `current_price`
     // and rolls realized P&L + cash forward, incrementing the appropriate
@@ -4723,7 +4723,7 @@ mod tests {
 
     #[test]
     fn yahoo_style_csv_is_supported() {
-        let temp_dir = unique_temp_dir("eq-yahoo");
+        let temp_dir = unique_temp_dir("agon-yahoo");
         fs::create_dir_all(&temp_dir).expect("temp dir");
         let csv_path = temp_dir.join("btc.csv");
         fs::write(

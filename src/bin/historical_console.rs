@@ -2,7 +2,7 @@ use std::env;
 use std::time::Instant;
 
 use anyhow::Result;
-use epochalquant::research::{
+use agontrade::research::{
     HistoricalRunnerConfig, format_backtest_report, format_event_profile,
     format_monte_carlo_report, hurst_exponent_from_klines, run_profiled_historical_suite,
 };

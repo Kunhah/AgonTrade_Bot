@@ -133,7 +133,7 @@ pub async fn get_overview(
 
 fn configured_data_dir() -> PathBuf {
     env::var("MARKET_INTELLIGENCE_DATA_DIR")
-        .or_else(|_| env::var("EPOCHALQUANT_MARKET_DATA_DIR"))
+        .or_else(|_| env::var("AGONTRADE_MARKET_DATA_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/app/past_data"))
 }
@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn overview_uses_only_recorded_rows_and_separates_liquidation_sides() {
-        let root = std::env::temp_dir().join(format!("eq-market-intelligence-{}", now_ms()));
+        let root = std::env::temp_dir().join(format!("agon-market-intelligence-{}", now_ms()));
         let symbol = "BTCUSDT";
         let oi_dir = root.join(symbol).join("open_interest");
         let liq_dir = root.join(symbol).join("liquidations");

@@ -1,6 +1,6 @@
 syntax = "proto3";
 
-package epochalquant.bot;
+package agontrade.bot;
 
 service BotService {
   rpc Health(HealthRequest) returns (HealthResponse);

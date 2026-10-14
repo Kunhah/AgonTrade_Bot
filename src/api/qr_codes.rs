@@ -454,7 +454,7 @@ fn public_base_url(headers: &HeaderMap) -> String {
             return format!("{scheme}://{host}");
         }
     }
-    "https://epochalquant.com".to_string()
+    "https://agontrade.io".to_string()
 }
 
 fn append_qr_param(target: &str, code: &str) -> String {

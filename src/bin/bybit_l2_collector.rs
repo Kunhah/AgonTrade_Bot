@@ -46,7 +46,7 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use epochalquant::research::l2_store::{DayWriter, L2Store};
+use agontrade::research::l2_store::{DayWriter, L2Store};
 
 const WS_URL: &str = "wss://stream.bybit.com/v5/public/linear";
 const PING_SECS: u64 = 20;
@@ -67,7 +67,7 @@ type BookMap = Arc<Mutex<HashMap<String, BookTick>>>;
 /// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
 /// core pool is almost entirely overhead.
 fn main() -> Result<()> {
-    epochalquant::utils::runtime::build()?.block_on(run())
+    agontrade::utils::runtime::build()?.block_on(run())
 }
 
 async fn run() -> Result<()> {
@@ -315,7 +315,7 @@ mod tests {
             {"T":2000,"p":"100.5","v":"1","S":"Sell"}]}"#;
         handle_market_msg(msg, &store, &books, &mut trades).await;
 
-        let date = epochalquant::research::l2_store::today_str();
+        let date = agontrade::research::l2_store::today_str();
         let raw = std::fs::read_to_string(store.raw_path("BTCUSDT", "trades", "aggtrade", &date))
             .expect("trade file");
         let lines: Vec<&str> = raw.lines().collect();

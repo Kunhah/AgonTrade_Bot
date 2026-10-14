@@ -33,7 +33,7 @@ pub const MAX_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 /// `api::market_intelligence`, which reads the same files.
 pub fn data_dir() -> PathBuf {
     std::env::var("MARKET_INTELLIGENCE_DATA_DIR")
-        .or_else(|_| std::env::var("EPOCHALQUANT_MARKET_DATA_DIR"))
+        .or_else(|_| std::env::var("AGONTRADE_MARKET_DATA_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/app/past_data"))
 }

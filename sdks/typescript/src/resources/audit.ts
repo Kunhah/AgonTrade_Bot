@@ -1,4 +1,4 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type { Uuid } from "../types.js";
 
 export interface AuditEvent {
@@ -13,7 +13,7 @@ export interface AuditEvent {
 }
 
 export class AuditResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   list(opts: { limit?: number; orgId?: Uuid } = {}): Promise<AuditEvent[]> {
     return this.client.request<AuditEvent[]>({

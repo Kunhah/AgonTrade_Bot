@@ -101,7 +101,7 @@ pub struct RiskLimits {
     /// as LIMIT-IOC at `quote × (1 ± bps/10000)` so a thin book can't fill them
     /// arbitrarily far from the price the risk checks were computed against; the
     /// unfilled remainder simply doesn't execute. `None` = unbounded (plain
-    /// MARKET). Operator floor: env `EQ_MAX_SLIPPAGE_BPS`.
+    /// MARKET). Operator floor: env `AGON_MAX_SLIPPAGE_BPS`.
     pub max_slippage_bps: Option<Decimal>,
 }
 

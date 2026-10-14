@@ -1,8 +1,8 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type { SamlIdpConfig, SamlIdpConfigInput, Uuid } from "../types.js";
 
 export class SamlResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   get(orgId: Uuid): Promise<SamlIdpConfig> {
     return this.client.request<SamlIdpConfig>({

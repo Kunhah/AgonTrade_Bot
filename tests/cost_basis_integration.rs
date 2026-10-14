@@ -17,9 +17,9 @@
 //! self-contained: it records trades under a fresh random `bot_id` and asserts
 //! the realized PnL.
 
-use epochalquant::brokers::traits::{BrokerType, OrderSide};
-use epochalquant::database::cassandra::CassandraClient;
-use epochalquant::trading::trade_recording::record_bot_trade;
+use agontrade::brokers::traits::{BrokerType, OrderSide};
+use agontrade::database::cassandra::CassandraClient;
+use agontrade::trading::trade_recording::record_bot_trade;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 

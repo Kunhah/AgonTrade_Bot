@@ -1,8 +1,8 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type { BotDeskAssignment, Desk, NewDesk, UpdateDesk, Uuid } from "../types.js";
 
 export class DesksResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   create(orgId: Uuid, body: NewDesk): Promise<Desk> {
     return this.client.request<Desk>({

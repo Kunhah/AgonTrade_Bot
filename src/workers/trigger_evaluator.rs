@@ -25,7 +25,7 @@ use crate::trading::triggers::{
 };
 use crate::workers::WorkerContext;
 
-const TRIGGER_GROUP: &str = "epochalquant-market-triggers";
+const TRIGGER_GROUP: &str = "agontrade-market-triggers";
 const TRIGGER_CONSUMER_ENV: &str = "MARKET_TRIGGER_CONSUMER";
 /// Bars fetched to evaluate a trigger's condition. Matches the scanner so any
 /// scanner metric is computable here.
@@ -73,7 +73,7 @@ pub async fn run_trigger_evaluator(context: Arc<WorkerContext>) {
         }
     };
 
-    let event_bus = match EventBus::from_env("epochalquant-bot.trigger-evaluator") {
+    let event_bus = match EventBus::from_env("agontrade-bot.trigger-evaluator") {
         Ok(bus) => bus,
         Err(err) => {
             tracing::error!("trigger evaluator: event bus unavailable: {err:?}");

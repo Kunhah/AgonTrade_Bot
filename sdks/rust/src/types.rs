@@ -1,4 +1,4 @@
-//! Response shapes returned by the EpochalQuant API. Keep in sync
+//! Response shapes returned by the Agon Trade API. Keep in sync
 //! with the Rust `Serialize` types on the server side.
 
 use chrono::{DateTime, Utc};

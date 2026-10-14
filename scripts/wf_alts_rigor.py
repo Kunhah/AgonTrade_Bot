@@ -1,6 +1,6 @@
 import json, subprocess, re, itertools, statistics, os, csv, glob
 
-CHK="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_param_search"
+CHK="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/cpu_param_search"
 # Use the directional honest sweep (CPU) per fold: tune on train, test on holdout.
 # We replicate the rigor by: sweep train -> pick best (blind) -> rerun that exact
 # config's params on the test fold via a single-config sweep is awkward; instead
@@ -8,8 +8,8 @@ CHK="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_pa
 # Simplest faithful path: run honest_seed_search-style sweep on each fold's TRAIN
 # dir (holdout inside train picks blind), then read the winner and re-run it on
 # the fold's TEST dir using historical_console for the true OOS number.
-HC="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
-SWEEP="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_param_search"
+HC="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
+SWEEP="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/cpu_param_search"
 
 QTY={"NEARUSDT":105.0,"UNIUSDT":106.0,"ETCUSDT":38.0,"ATOMUSDT":161.0,"FILUSDT":322.0,
      "AAVEUSDT":4.0,"VETUSDT":53267.0,"ICPUSDT":95.0,"ARBUSDT":3195.0}
@@ -76,7 +76,7 @@ print(f"{'symbol':9} | beats B&H | profitable | avg testRet | per-fold (ret/bh)"
 for sym in QTY:
     rows=[]
     for fold in FOLDS:
-        tr=f"/tmp/eq_wf/{fold}/train"; te=f"/tmp/eq_wf/{fold}/test"
+        tr=f"/tmp/agon_wf/{fold}/train"; te=f"/tmp/agon_wf/{fold}/test"
         if not os.path.isdir(f"{tr}/{sym}/5m") or not os.listdir(f"{tr}/{sym}/5m"): continue
         r=sweep_train(sym,tr)
         if not r: continue

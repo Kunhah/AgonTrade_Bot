@@ -5,7 +5,7 @@
 //! traditional SaaS pricing: higher tiers (more volume) pay a *lower* fee per
 //! trade. This rewards heavy users who generate more absolute fee revenue at
 //! smaller percentages, and matches the ladder enforced on-chain by the
-//! `epochal_swap` Solana program and the `ArbitrageExecutor` EVM contract.
+//! `agon_swap` Solana program and the `ArbitrageExecutor` EVM contract.
 //!
 //! Numbers are kept in basis points to match the on-chain contracts'
 //! `fee_bps` argument and the `users.performance_fee_bps` column (retained

@@ -1,4 +1,4 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 
 export interface TradeReportFilters {
   /** Org scope filter; omit for caller-scoped report. */
@@ -12,7 +12,7 @@ export interface TradeReportFilters {
 }
 
 export class ReportsResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Trades as structured JSON. */
   tradesJson(filters: TradeReportFilters = {}): Promise<unknown> {

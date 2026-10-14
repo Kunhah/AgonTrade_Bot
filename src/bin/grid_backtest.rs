@@ -26,12 +26,12 @@
 //!        [SYMBOL ...] [--maker-fee-bps F]
 
 use anyhow::Result;
-use epochalquant::data::{load_klines_full, resample_klines_full, KlineFull};
-use epochalquant::trading::grid::{
+use agontrade::data::{load_klines_full, resample_klines_full, KlineFull};
+use agontrade::trading::grid::{
     bootstrap, check_stops, compute_levels, on_fill, GridConfig, GridOrderStatus, GridSide,
     GridSpacing, GridState,
 };
-use epochalquant::validation_stats::{deflated_sharpe, series_sharpe};
+use agontrade::validation_stats::{deflated_sharpe, series_sharpe};
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use rust_decimal::Decimal;
 
@@ -191,7 +191,7 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
 
 /// Per-bar funding rates for a symbol (zeros if unavailable).
 fn funding_for(symbol: &str, klines: &[KlineFull]) -> Vec<f64> {
-    use epochalquant::backtest_futures::{load_funding, per_bar_funding};
+    use agontrade::backtest_futures::{load_funding, per_bar_funding};
     match load_funding("past_data", symbol) {
         Ok(f) => {
             let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
@@ -430,7 +430,7 @@ fn main() -> Result<()> {
 /// Per-coin regime table for the spot grid: annualized mean return in downtrend
 /// / range / uptrend for each coin, `*` = beats buy&hold in that regime.
 fn per_coin_regime(symbols: &[String], w: f64, maker_fee: f64) {
-    use epochalquant::backtest_regime::{trend_label, Bucket};
+    use agontrade::backtest_regime::{trend_label, Bucket};
     const PPY: f64 = 365.0;
     println!("\n######## PER-COIN by trend regime — spot grid ±{:.0}% (ann mean return; * = beats buy&hold) ########", w * 100.0);
     println!("  {:<9} {:>14} {:>14} {:>14}", "coin", "downtrend", "range", "uptrend");
@@ -464,7 +464,7 @@ fn per_coin_regime(symbols: &[String], w: f64, maker_fee: f64) {
 }
 
 fn regime_breakdown(symbols: &[String], w: f64, maker_fee: f64) {
-    use epochalquant::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
+    use agontrade::backtest_regime::{trend_label, vol_labels, year_of, Bucket};
     use std::collections::BTreeMap;
 
     let mut by_year: BTreeMap<i32, Bucket> = BTreeMap::new();
@@ -506,7 +506,7 @@ fn regime_breakdown(symbols: &[String], w: f64, maker_fee: f64) {
 
 fn print_group<K: std::fmt::Display + Ord>(
     title: &str,
-    m: &std::collections::BTreeMap<K, epochalquant::backtest_regime::Bucket>,
+    m: &std::collections::BTreeMap<K, agontrade::backtest_regime::Bucket>,
 ) {
     // Daily bars → 365 periods/year. Figures are annualized MEAN returns
     // conditional on being in the regime, so they compare like-for-like.

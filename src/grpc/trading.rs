@@ -23,8 +23,8 @@ use tonic::{Request, Response, Status};
 use crate::api::AppState;
 use crate::security::auth::{validate_access_token, Claims};
 
-use super::epochalquant_bot::trading_service_server::{TradingService, TradingServiceServer};
-use super::epochalquant_bot::{
+use super::agontrade_bot::trading_service_server::{TradingService, TradingServiceServer};
+use super::agontrade_bot::{
     CancelOrderRequest, CancelOrderResponse, PlaceOrderRequest, PlaceOrderResponse,
 };
 use super::{BotGrpcService, JwtAuthInterceptor};

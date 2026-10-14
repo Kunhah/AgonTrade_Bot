@@ -4,7 +4,7 @@
 // method/body shape.
 
 import { describe, expect, it, vi } from "vitest";
-import { EpochalQuantClient } from "../src/index.js";
+import { AgonTradeClient } from "../src/index.js";
 
 interface CapturedRequest {
   url: string;
@@ -39,7 +39,7 @@ describe("WebhooksResource", () => {
     const { fetch: f, calls } = spyFetch(
       () => new Response('{"webhook_id":"w1","signing_secret":"whsec_x"}', { status: 200 }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     await eq.webhooks.create(ORG, { name: "prod", url: "https://hook.example/cb" });
     expect(calls).toHaveLength(1);
     expect(calls[0]!.method).toBe("POST");
@@ -57,7 +57,7 @@ describe("WebhooksResource", () => {
           status: 200,
         }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const list = await eq.webhooks.listDeliveries(ORG, "w1", { limit: 25 });
     expect(list).toEqual([{ delivery_id: "d1" }]);
     expect(calls[0]!.url).toBe(
@@ -69,7 +69,7 @@ describe("WebhooksResource", () => {
     const { fetch: f, calls } = spyFetch(
       () => new Response('{"webhook_id":"w1","signing_secret":"new"}', { status: 200 }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const res = await eq.webhooks.rotateSecret(ORG, "w1");
     expect(res.signing_secret).toBe("new");
     expect(calls[0]!.url).toBe(`${baseUrl}/api/orgs/${ORG}/webhooks/w1/rotate-secret`);
@@ -81,7 +81,7 @@ describe("DesksResource", () => {
     const { fetch: f, calls } = spyFetch(
       () => new Response('{"bot_id":"b1","desk_id":"d1","org_id":"o","assigned_at":""}', { status: 200 }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     await eq.desks.assignBot(ORG, "desk-1", "bot-1");
     expect(calls[0]!.url).toBe(`${baseUrl}/api/orgs/${ORG}/desks/desk-1/bots`);
     expect(JSON.parse(calls[0]!.body!)).toEqual({ bot_id: "bot-1" });
@@ -89,7 +89,7 @@ describe("DesksResource", () => {
 
   it("list passes include_inactive only when true", async () => {
     const { fetch: f, calls } = spyFetch(() => new Response("[]", { status: 200 }));
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     await eq.desks.list(ORG);
     await eq.desks.list(ORG, { includeInactive: true });
     expect(calls[0]!.url).toBe(`${baseUrl}/api/orgs/${ORG}/desks`);
@@ -112,7 +112,7 @@ describe("LimitsResource", () => {
           { status: 200 },
         ),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const status = await eq.limits.exchanges(ORG);
     expect(status.in_use).toBe(2);
     expect(status.active_brokers).toContain("Coinbase");
@@ -131,7 +131,7 @@ describe("LimitsResource", () => {
           { status: 200 },
         ),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const status = await eq.limits.retention(ORG);
     expect(status.retention_days).toBe(90);
     expect(status.tables[0]?.row_count).toBe(42);
@@ -160,7 +160,7 @@ describe("SlaResource", () => {
           { status: 200 },
         ),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const report = await eq.sla.get();
     expect(report.current_status).toBe("up");
     expect(report.windows).toHaveLength(1);
@@ -184,7 +184,7 @@ describe("ApiKeysResource", () => {
           { status: 200 },
         ),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const created = await eq.apiKeys.create(ORG, { label: "ci-prod" });
     expect(created.api_key).toMatch(/^eq_live_/);
     expect(JSON.parse(calls[0]!.body!)).toEqual({ label: "ci-prod" });
@@ -194,7 +194,7 @@ describe("ApiKeysResource", () => {
     const { fetch: f, calls } = spyFetch(
       () => new Response('{"key_id":"k1","revoked":true}', { status: 200 }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     await eq.apiKeys.revoke(ORG, "k1");
     expect(calls[0]!.method).toBe("DELETE");
     expect(calls[0]!.url).toBe(`${baseUrl}/api/orgs/${ORG}/api-keys/k1`);
@@ -206,7 +206,7 @@ describe("BrandingResource", () => {
     const { fetch: f, calls } = spyFetch(
       () => new Response('{"org_id":"o","brand_name":"Acme"}', { status: 200 }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     await eq.branding.getPublic(ORG);
     expect(calls[0]!.url).toBe(`${baseUrl}/api/public/branding/${ORG}`);
   });
@@ -222,7 +222,7 @@ describe("SamlResource", () => {
           headers: { "content-type": "application/samlmetadata+xml" },
         }),
     );
-    const eq = new EpochalQuantClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
+    const eq = new AgonTradeClient({ apiKey, baseUrl, fetch: f, maxRetries: 0 });
     const out = await eq.saml.metadataXml(ORG);
     expect(out).toBe(xml);
     expect(calls[0]!.headers.get("accept")).toBe("application/samlmetadata+xml");

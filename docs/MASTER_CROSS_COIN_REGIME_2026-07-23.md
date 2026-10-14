@@ -185,7 +185,7 @@ buy&hold outright — because the edge in this market is defense, not prophecy.*
 ## 7. Reproduction
 
 ```bash
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 cargo run --release --bin donchian_backtest     --target-dir target-local  # per-coin regime, spot + futures L/S
 cargo run --release --bin grid_backtest         --target-dir target-local  # per-coin regime + futures two-sided
 cargo run --release --bin long_straddle_search  --target-dir target-local  # per-coin + walk-forward

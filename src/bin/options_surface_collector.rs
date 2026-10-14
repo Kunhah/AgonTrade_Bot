@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use epochalquant::brokers::options::{OptionInstrument, OptionKind, OptionQuote, OptionsMarketData};
-use epochalquant::brokers::DeribitBroker;
+use agontrade::brokers::options::{OptionInstrument, OptionKind, OptionQuote, OptionsMarketData};
+use agontrade::brokers::DeribitBroker;
 
 const DEFAULT_DATA_DIR: &str = "/app/past_data";
 const DEFAULT_INTERVAL_SECS: u64 = 300;
@@ -25,7 +25,7 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
 /// core pool is almost entirely overhead.
 fn main() -> Result<()> {
-    epochalquant::utils::runtime::build()?.block_on(run())
+    agontrade::utils::runtime::build()?.block_on(run())
 }
 
 async fn run() -> Result<()> {

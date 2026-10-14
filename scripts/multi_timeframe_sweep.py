@@ -17,13 +17,13 @@ less overfitting than piling trials onto the cheap timeframes).
 
 Usage:
   python3 scripts/multi_timeframe_sweep.py [--trials 30000] [--seeds 3]
-      [--timeframes 5m,15m,1h,4h] [--symbols ...] [--out-root /tmp/eq_mtf]
+      [--timeframes 5m,15m,1h,4h] [--symbols ...] [--out-root /tmp/agon_mtf]
 """
 from __future__ import annotations
 import argparse, csv, subprocess, sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 SCRIPTS = ROOT / "scripts"
 
 # Same retail-baseline quantities as honest_seed_search.py
@@ -67,7 +67,7 @@ def main() -> int:
     ap.add_argument("--segments", type=int, default=9)
     ap.add_argument("--holdout", type=int, default=3)
     ap.add_argument("--max-dd", type=float, default=25.0)
-    ap.add_argument("--out-root", default="/tmp/eq_mtf")
+    ap.add_argument("--out-root", default="/tmp/agon_mtf")
     args = ap.parse_args()
 
     tfs = [t.strip() for t in args.timeframes.split(",") if t.strip()]

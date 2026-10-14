@@ -22,7 +22,7 @@ use tokio::time::sleep;
 
 use crate::event_bus::{EventBus, EventEnvelope};
 
-const AUDIT_ARCHIVER_GROUP: &str = "epochalquant-audit-archiver";
+const AUDIT_ARCHIVER_GROUP: &str = "agontrade-audit-archiver";
 const AUDIT_ARCHIVER_CONSUMER_ENV: &str = "AUDIT_ARCHIVER_CONSUMER";
 
 const READ_BATCH: usize = 100;
@@ -41,7 +41,7 @@ pub async fn run_audit_archiver() {
         }
     };
 
-    let event_bus = match EventBus::from_env("epochalquant-bot.audit-archiver") {
+    let event_bus = match EventBus::from_env("agontrade-bot.audit-archiver") {
         Ok(bus) => bus,
         Err(err) => {
             tracing::warn!("audit archiver disabled: {err:?}");

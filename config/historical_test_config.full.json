@@ -1,5 +1,5 @@
 {
-  "data_dir": "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data",
+  "data_dir": "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data",
   "symbol": "BTCUSDT",
   "timeframe": "5m",
   "max_candles": 1500,
@@ -119,7 +119,7 @@
           "vwap"
         ],
         "data_timeframe": "5m",
-        "data_dir": "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data",
+        "data_dir": "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data",
         "horizon": 1,
         "min_samples": 200,
         "epochs": 200,

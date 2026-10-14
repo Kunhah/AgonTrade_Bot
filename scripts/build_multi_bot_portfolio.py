@@ -5,9 +5,9 @@ Build a multi-bot portfolio catalog from post-bugfix sweep CSVs.
 For each (symbol, strategy_mode) pair, picks the top-scored config from the
 sweep, then validates it via historical_console (backtest + Monte Carlo).
 Outputs:
-  /tmp/eq_multibot/<SYMBOL>_<MODE>.json   — runner config
-  /tmp/eq_multibot/<SYMBOL>_<MODE>.txt    — console output
-  /tmp/eq_multibot/results.csv            — flat summary of all 21 candidates
+  /tmp/agon_multibot/<SYMBOL>_<MODE>.json   — runner config
+  /tmp/agon_multibot/<SYMBOL>_<MODE>.txt    — console output
+  /tmp/agon_multibot/results.csv            — flat summary of all 21 candidates
 
 Usage:
   python3 scripts/build_multi_bot_portfolio.py [--parallel N]
@@ -23,10 +23,10 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
 SWEEP_DIR = Path("/tmp/gpu_search_postbugfix_2026-05-28")
-OUT_DIR = Path("/tmp/eq_multibot")
+OUT_DIR = Path("/tmp/agon_multibot")
 
 # Symbol → (USD-side quantity per lot). Same scaling as validate_seeds.py.
 QUANTITIES = {

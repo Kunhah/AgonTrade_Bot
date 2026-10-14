@@ -55,9 +55,9 @@ const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
     solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 fn program_id() -> Result<Pubkey, String> {
-    let s = env::var("EPOCHAL_SWAP_PROGRAM_ID")
+    let s = env::var("AGON_SWAP_PROGRAM_ID")
         .unwrap_or_else(|_| "EpochSWaP1111111111111111111111111111111111".to_string());
-    Pubkey::from_str(s.trim()).map_err(|e| format!("invalid EPOCHAL_SWAP_PROGRAM_ID: {e}"))
+    Pubkey::from_str(s.trim()).map_err(|e| format!("invalid AGON_SWAP_PROGRAM_ID: {e}"))
 }
 
 fn rpc_url() -> String {

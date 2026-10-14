@@ -54,7 +54,7 @@ def main() -> int:
     ap.add_argument("--min-alpha", type=float, default=0.0)
     ap.add_argument("--min-return", type=float, default=0.0)
     ap.add_argument("--per-symbol", type=int, default=5, help="top configs kept per symbol")
-    ap.add_argument("--out", type=str, default="/tmp/eq_honest_search/aggregated_survivors.csv")
+    ap.add_argument("--out", type=str, default="/tmp/agon_honest_search/aggregated_survivors.csv")
     args = ap.parse_args()
 
     by_symbol: dict[str, dict[tuple, dict]] = {}

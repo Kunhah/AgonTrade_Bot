@@ -1,11 +1,11 @@
-//! Official Rust SDK for the EpochalQuant Business API.
+//! Official Rust SDK for the Agon Trade Business API.
 //!
 //! Quickstart:
 //! ```no_run
-//! use epochalquant::EpochalQuantClient;
+//! use agontrade::AgonTradeClient;
 //!
-//! # async fn run() -> Result<(), epochalquant::Error> {
-//! let eq = EpochalQuantClient::new(std::env::var("EQ_API_KEY").unwrap())?;
+//! # async fn run() -> Result<(), agontrade::Error> {
+//! let eq = AgonTradeClient::new(std::env::var("AGON_API_KEY").unwrap())?;
 //! let sla = eq.sla().get().await?;
 //! println!("status: {:?}", sla.current_status);
 //! # Ok(())
@@ -18,6 +18,6 @@ pub mod resources;
 pub mod types;
 pub mod webhook_verify;
 
-pub use client::{EpochalQuantClient, EpochalQuantClientBuilder, HttpClient};
+pub use client::{AgonTradeClient, AgonTradeClientBuilder, HttpClient};
 pub use errors::Error;
 pub use webhook_verify::{verify_signature, VerifySignatureError};
