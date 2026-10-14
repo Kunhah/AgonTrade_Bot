@@ -34,6 +34,74 @@ use crate::{
     utils::validation::*,
 };
 
+/// Where a "wallet" bot actually trades.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalletRoute {
+    pub broker: String,
+    pub symbol: String,
+    pub chain: Option<String>,
+}
+
+/// Base asset of a symbol in any notation: "BTCUSDT", "BTC/USDC", "btc-usd" → "BTC".
+fn wallet_base_asset(symbol: &str) -> String {
+    let upper = symbol.trim().to_ascii_uppercase();
+    let base = upper
+        .split(|c| c == '/' || c == '-' || c == '_')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    for quote in ["USDT", "USDC", "USD"] {
+        if let Some(stripped) = base.strip_suffix(quote) {
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+    }
+    base
+}
+
+/// Pick the venue for a wallet bot:
+/// * leverage above 1x → the perps protocol (Hyperliquid, trade-only agent);
+/// * simulation → Hyperliquid's public market data (no keys, no wallet needed);
+/// * live spot → our swap contract on the default chain, which routes every
+///   order through the aggregator's cheapest DEX route, when that chain lists
+///   the asset; otherwise Hyperliquid, which fills spot as a 1x long-only perp.
+pub fn resolve_wallet_route(symbol: &str, leverage: i32, simulation: bool) -> WalletRoute {
+    let base = wallet_base_asset(symbol);
+    let perps = WalletRoute {
+        broker: "hyperliquid".to_string(),
+        symbol: format!("{base}USDC"),
+        chain: None,
+    };
+    if leverage > 1 || simulation {
+        return perps;
+    }
+    let chain = std::env::var("WALLET_SPOT_CHAIN")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "polygon".to_string());
+    let Ok(config) = crate::web3::ChainOnChainConfig::load(&chain) else {
+        return perps;
+    };
+    let tokens = config.token_map();
+    let candidates: Vec<String> = match base.as_str() {
+        "BTC" => vec!["WBTC".into()],
+        "ETH" => vec!["WETH".into()],
+        "POL" | "MATIC" => vec!["WPOL".into(), "WMATIC".into()],
+        other => vec![other.to_string(), format!("W{other}")],
+    };
+    let quote = ["USDC", "USDT"].into_iter().find(|q| tokens.contains_key(*q));
+    match (candidates.into_iter().find(|t| tokens.contains_key(t)), quote) {
+        (Some(token), Some(quote)) => WalletRoute {
+            broker: "onchain".to_string(),
+            symbol: format!("{token}/{quote}"),
+            chain: Some(chain),
+        },
+        _ => perps,
+    }
+}
+
 /// Converts a `Decimal` into Cassandra's `CqlDecimal` and surfaces conversion errors as a
 /// `400 Bad Request` instead of a panic. Used in bot-creation/update handlers where the
 /// `Decimal` values come from user JSON and may (rarely) be out of range for Cassandra.
@@ -1335,6 +1403,15 @@ fn parse_position_sizing_mode(raw: Option<&str>) -> Result<PositionSizingMode, S
 /// Reject grid bots whose config is missing or self-inconsistent. Returns `Some(reason)`
 /// to surface as a 400-style error to the user; `None` means the config is acceptable
 /// (including the common "this isn't a grid bot" case).
+/// The sentiment gate a create/update request would persist: the top-level
+/// field wins over one nested in `indicator_config`, matching the splice.
+fn sentiment_filter_of<'a>(
+    top_level: Option<&'a crate::trading::sentiment_gate::SentimentFilterConfig>,
+    indicator_config: Option<&'a crate::models::trading_bot::IndicatorConfig>,
+) -> Option<&'a crate::trading::sentiment_gate::SentimentFilterConfig> {
+    top_level.or_else(|| indicator_config.and_then(|c| c.sentiment_filter.as_ref()))
+}
+
 fn validate_grid_bot_config(
     indicator_config: Option<&crate::models::trading_bot::IndicatorConfig>,
 ) -> Option<String> {
@@ -2335,6 +2412,42 @@ pub async fn create_bot(
         })));
     }
 
+    // "wallet" is the venue users pick in the app; which DEX or perps
+    // protocol carries the order is ours to decide, never theirs.
+    if request.broker.trim().eq_ignore_ascii_case("wallet") {
+        let route = resolve_wallet_route(
+            &request.symbol,
+            request.leverage.unwrap_or(1),
+            request.simulation_mode.unwrap_or(true),
+        );
+        tracing::info!(user = %user_id, symbol = %request.symbol, broker = %route.broker, chain = ?route.chain, "create_bot: wallet venue routed");
+        request.broker = route.broker;
+        request.symbol = route.symbol;
+        request.chain = route.chain;
+        request.watchlist = None;
+        if request.broker == "onchain" {
+            // The user's linked wallet and token allowance carry on-chain
+            // trades; an exchange credential has no role there.
+            request.credential_id = None;
+        } else if request.credential_id.is_none() && !request.simulation_mode.unwrap_or(true) {
+            // Live perps need the trade-only agent the user approved from
+            // their wallet; attach it so the user never picks it by hand.
+            if let Ok(rows) = VaultService::new().list_credentials(user_id, None).await {
+                request.credential_id = rows
+                    .into_iter()
+                    .find(|(_, broker, _, active)| *active && broker.eq_ignore_ascii_case("hyperliquid"))
+                    .map(|(id, _, _, _)| id);
+            }
+            if request.credential_id.is_none() {
+                return Ok(Json(serde_json::json!({
+                    "success": false,
+                    "error": "wallet_not_connected",
+                    "message": "Connect your wallet for leveraged trading first (one signature, no withdrawals possible)."
+                })));
+            }
+        }
+    }
+
     // Normalize the symbol(s) to the broker's VENUE notation before anything
     // else touches them, so the DB stores exactly ONE form (e.g. "BTC/USDT" →
     // "BTCUSDT" for Binance, "BTC-USDT" for KuCoin/OKX, "BTC/USDT" for Kraken).
@@ -2379,7 +2492,14 @@ pub async fn create_bot(
         }
     }
 
-    if request.quantity <= Decimal::ZERO {
+    // Only fixed-quantity bots trade the stored quantity; every other sizing
+    // mode (fixed USD amount, % of equity, risk per trade, vol-targeted)
+    // derives the order size itself and the form sends 0 as a placeholder.
+    let sizes_by_quantity = matches!(
+        request.position_sizing_mode,
+        None | Some(PositionSizingMode::FixedQuantity)
+    );
+    if sizes_by_quantity && request.quantity <= Decimal::ZERO {
         tracing::info!(user = %user_id, quantity = %request.quantity, "create_bot: rejected, quantity <= 0");
         return Ok(Json(serde_json::json!({
             "success": false,
@@ -2447,6 +2567,14 @@ pub async fn create_bot(
             "error": err,
         })));
     }
+    if let Some(Err(err)) = sentiment_filter_of(
+        request.sentiment_filter.as_ref(),
+        request.indicator_config.as_ref(),
+    )
+    .map(|f| f.validate())
+    {
+        return Ok(Json(serde_json::json!({ "success": false, "error": err })));
+    }
 
     // Tier gate on the strategy type. Checked after config validation so a
     // malformed config still returns the specific validation error, but before
@@ -2498,6 +2626,12 @@ pub async fn create_bot(
         indicator_cfg_for_persist
             .get_or_insert_with(Default::default)
             .market_filter = Some(mf);
+    }
+    // Sentiment entry gate — same splice.
+    if let Some(sf) = request.sentiment_filter.clone() {
+        indicator_cfg_for_persist
+            .get_or_insert_with(Default::default)
+            .sentiment_filter = Some(sf);
     }
     let indicator_config_json = indicator_cfg_for_persist
         .as_ref()
@@ -2963,6 +3097,15 @@ pub async fn update_bot(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let user_id = Uuid::parse_str(&claims.sub).map_err(|_| StatusCode::UNAUTHORIZED)?;
 
+    if let Some(Err(err)) = sentiment_filter_of(
+        update.sentiment_filter.as_ref(),
+        update.indicator_config.as_ref(),
+    )
+    .map(|f| f.validate())
+    {
+        return Ok(Json(serde_json::json!({ "success": false, "error": err })));
+    }
+
     // BotOwnerRow has 6 fields — scylla's DeserializeRow requires SELECTed
     // columns to match the struct's field count and order.
     let select_q = "SELECT user_id, is_active, org_id, symbol, watchlist, only_best_signal FROM trading_bots WHERE id = ?";
@@ -3233,6 +3376,9 @@ pub async fn update_bot(
             }
             if let Some(mf) = update.market_filter.clone() {
                 merged.get_or_insert_with(Default::default).market_filter = Some(mf);
+            }
+            if let Some(sf) = update.sentiment_filter.clone() {
+                merged.get_or_insert_with(Default::default).sentiment_filter = Some(sf);
             }
             merged
                 .as_ref()
@@ -4148,4 +4294,33 @@ pub(crate) async fn deploy_fund_bot(
         .await;
 
     Ok(bot_id)
+}
+
+#[cfg(test)]
+mod wallet_route_tests {
+    use super::{resolve_wallet_route, wallet_base_asset};
+
+    #[test]
+    fn base_asset_from_any_notation() {
+        assert_eq!(wallet_base_asset("BTCUSDT"), "BTC");
+        assert_eq!(wallet_base_asset("eth/usdc"), "ETH");
+        assert_eq!(wallet_base_asset("SOL-USD"), "SOL");
+        assert_eq!(wallet_base_asset("kPEPE"), "KPEPE");
+    }
+
+    #[test]
+    fn leverage_and_simulation_go_to_perps() {
+        let route = resolve_wallet_route("BTCUSDT", 5, false);
+        assert_eq!(route.broker, "hyperliquid");
+        assert_eq!(route.symbol, "BTCUSDC");
+        assert_eq!(route.chain, None);
+        assert_eq!(resolve_wallet_route("ETH/USDC", 1, true).broker, "hyperliquid");
+    }
+
+    #[test]
+    fn live_spot_without_chain_token_falls_back_to_perps() {
+        // No chain lists this asset, so it fills as a 1x perp.
+        let route = resolve_wallet_route("DOGEUSDT", 1, false);
+        assert_eq!(route.broker, "hyperliquid");
+    }
 }

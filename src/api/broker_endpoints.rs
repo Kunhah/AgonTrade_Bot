@@ -177,6 +177,13 @@ pub async fn get_supported_brokers() -> Result<Json<SupportedBrokersResponse>, S
                     "gmx_v2".to_string(),
                     vec!["wallet_address".to_string()],
                 ),
+                // Wallet-native: the user signs one agent approval in their
+                // wallet; there is no key to paste.
+                BrokerType::Hyperliquid => (
+                    "Hyperliquid (on-chain perps)".to_string(),
+                    "hyperliquid".to_string(),
+                    vec!["wallet_address".to_string()],
+                ),
                 BrokerType::KrakenFutures => {
                     unreachable!("unsupported brokers must not be advertised")
                 }
@@ -231,6 +238,7 @@ pub async fn get_broker_symbols(
         "pancakeswap" => BrokerType::PancakeSwap,
         "sushiswap" => BrokerType::SushiSwap,
         "gmx" | "gmx_v2" | "gmxv2" => BrokerType::GmxV2,
+        "hyperliquid" => BrokerType::Hyperliquid,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
@@ -313,6 +321,7 @@ pub async fn get_market_data(
         "pancakeswap" => BrokerType::PancakeSwap,
         "sushiswap" => BrokerType::SushiSwap,
         "gmx" | "gmx_v2" | "gmxv2" => BrokerType::GmxV2,
+        "hyperliquid" => BrokerType::Hyperliquid,
         other => {
             tracing::warn!(broker_type = %other, "get_market_data: unsupported broker_type");
             return Err(StatusCode::BAD_REQUEST);

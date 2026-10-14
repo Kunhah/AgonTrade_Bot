@@ -210,6 +210,12 @@ pub struct IndicatorConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
 
+    /// "Only open new positions while the sentiment index is …" gate. Entries
+    /// only, fail-closed by default, live-only (backtests cannot replay it).
+    /// See [`crate::trading::sentiment_gate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentiment_filter: Option<crate::trading::sentiment_gate::SentimentFilterConfig>,
+
     /// Multi-indicator risk-off overlay. When its EMA/MACD/VWAP/Ichimoku
     /// confluence confirms a strong downtrend, the live engine exits spot
     /// longs and suppresses new entries until the condition clears. It is a
@@ -243,6 +249,12 @@ pub struct IndicatorConfig {
     /// Rides on the `indicator_config` JSON column — no Cassandra schema change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizing_equity_cap_usd: Option<Decimal>,
+
+    /// Catalog template this config was built from (`strategy_library` id,
+    /// e.g. "drawdown_shield"), stamped by `strategy_library::build_config`.
+    /// `None` for hand-built configs. Read by the bot-terminal analytics only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_template_id: Option<String>,
 
     /// Slow-trend exit-to-cash gate (the validated "Drawdown Shield" mechanism).
     /// When set, it's the lookback in BARS (bot timeframe) of a simple moving
@@ -555,6 +567,11 @@ pub struct CreateTradingBot {
     #[serde(default)]
     pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
 
+    /// Sentiment entry gate. Spliced into `indicator_config.sentiment_filter`
+    /// on insert, like `market_filter`. `None` = no gating.
+    #[serde(default)]
+    pub sentiment_filter: Option<crate::trading::sentiment_gate::SentimentFilterConfig>,
+
     // EVM chain (e.g. "ethereum", "polygon", "bsc") - required for `broker == "onchain"`.
     pub chain: Option<String>,
 }
@@ -596,6 +613,10 @@ pub struct UpdateTradingBot {
     /// market-filter block.
     #[serde(default)]
     pub market_filter: Option<crate::trading::market_filter::MarketFilterConfig>,
+    /// Sent as a top-level JSON field; on update, spliced into
+    /// `indicator_config.sentiment_filter`, overwriting the persisted block.
+    #[serde(default)]
+    pub sentiment_filter: Option<crate::trading::sentiment_gate::SentimentFilterConfig>,
     pub watchlist: Option<Vec<String>>,
     pub only_best_signal: Option<bool>,
     /// Toggle paper trading on/off for an existing bot. Some(true) = simulate,

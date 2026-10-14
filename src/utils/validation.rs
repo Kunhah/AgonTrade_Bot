@@ -42,19 +42,11 @@ pub fn validate_symbol(symbol: &str) -> bool {
 }
 
 pub fn validate_broker(broker: &str) -> bool {
-    matches!(
-        broker.to_lowercase().as_str(),
-        "binance"
-            | "binance_spot"
-            | "binance_futures"
-            | "coinbase"
-            | "kraken"
-            | "kucoin"
-            | "coinex"
-            | "pancakeswap"
-            | "sushiswap"
-            | "onchain"
-    )
+    // Every venue the engine can build is creatable. This list used to be
+    // hand-maintained and had fallen behind the broker factory (Bybit, OKX,
+    // Bitget, BloFin, MEXC and Hyperliquid bots were all rejected).
+    let name = broker.trim().to_ascii_lowercase();
+    name == "binance" || crate::brokers::fee_schedules::parse_broker_type(&name).is_some()
 }
 
 pub fn validate_order_type(order_type: &str) -> bool {

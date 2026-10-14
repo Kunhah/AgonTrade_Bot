@@ -46,7 +46,7 @@ use crate::{
 /// Only Binance Spot + Futures are paginated this way for now since they
 /// cover the entire catalog. Other brokers fall through to the legacy
 /// single-page fetch (≤1000 candles) below.
-async fn fetch_binance_klines_paginated(
+pub(crate) async fn fetch_binance_klines_paginated(
     broker_type: BrokerType,
     symbol: &str,
     interval: &str,

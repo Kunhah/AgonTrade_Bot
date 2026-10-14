@@ -793,6 +793,11 @@ fn build_brokers() -> Vec<BrokerInfo> {
                     "gmx_v2".to_string(),
                     vec!["wallet_address".to_string()],
                 ),
+                BrokerType::Hyperliquid => (
+                    "Hyperliquid (on-chain perps)".to_string(),
+                    "hyperliquid".to_string(),
+                    vec!["wallet_address".to_string()],
+                ),
                 BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),
             };
 

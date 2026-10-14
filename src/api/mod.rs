@@ -11,6 +11,7 @@ pub mod chart_reader;
 pub mod copy_trading;
 pub mod copytrade_live;
 pub mod credentials;
+pub mod hyperliquid_agent;
 pub mod dca;
 pub mod desks;
 pub mod evm_swaps;
@@ -26,6 +27,7 @@ pub mod options;
 pub mod org_research;
 pub mod orgs;
 pub mod performance;
+pub mod bot_terminal;
 pub mod portfolio;
 pub mod product_api;
 pub mod public_trading;
@@ -527,6 +529,16 @@ pub fn create_router(
             "/api/account/analytics",
             get(performance::get_account_analytics),
         )
+        // Bot terminal: whole fleet vs hold, pairs, correlation (one read).
+        .route(
+            "/api/account/bot-terminal",
+            get(bot_terminal::get_bot_terminal),
+        )
+        // Shared catalog strategy x pair backtest grid.
+        .route(
+            "/api/strategy-matrix",
+            get(bot_terminal::get_strategy_matrix),
+        )
         .route(
             "/api/bots/manual-order",
             post(trading_bots::manual_order).route_layer(middleware::from_fn_with_state(
@@ -612,6 +624,15 @@ pub fn create_router(
         )
         // Credential vault endpoints
         .route("/api/credentials", post(credentials::create_credential))
+        // Hyperliquid: wallet signs one agent approval → stored trade-only credential
+        .route(
+            "/api/brokers/hyperliquid/agent/prepare",
+            post(hyperliquid_agent::prepare_agent),
+        )
+        .route(
+            "/api/brokers/hyperliquid/agent/confirm",
+            post(hyperliquid_agent::confirm_agent),
+        )
         .route("/api/credentials", get(credentials::list_credentials))
         .route(
             "/api/credentials/{id}/rotate",
@@ -1723,7 +1744,7 @@ async fn admin_change_audit_middleware(
 async fn health_check() -> Json<Value> {
     Json(json!({
         "status": "healthy",
-        "service": "EpochalQuant Trading Bot Platform",
+        "service": "Agon Trade Trading Bot Platform",
         "motto": "Trading bots for a new era",
         "timestamp": chrono::Utc::now()
     }))

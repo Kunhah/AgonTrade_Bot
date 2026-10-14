@@ -183,7 +183,7 @@ fn metric_row(label: &str, value: String) -> String {
 pub fn render_report_html(report: &Value, branding: Option<&Branding>, verdict: &str) -> String {
     let brand_name = branding
         .and_then(|b| b.brand_name.clone())
-        .unwrap_or_else(|| "EpochalQuant".to_string());
+        .unwrap_or_else(|| "Agon Trade".to_string());
     let accent = branding
         .and_then(|b| b.accent_color.clone())
         .unwrap_or_else(|| "#00b685".to_string());

@@ -13,6 +13,7 @@ pub mod market_making;
 pub mod donchian;
 pub mod protective_exit;
 pub mod market_filter;
+pub mod sentiment_gate;
 pub mod confluence_risk;
 pub mod funding_yield;
 pub mod funding_fade;

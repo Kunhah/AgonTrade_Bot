@@ -459,22 +459,11 @@ async fn send_latest_indicator_snapshot(
         .map_err(|_| ())
 }
 
+/// Delegates to the crate-wide parser. This used to be a private copy that
+/// had drifted: it never learned bybit / bitget / blofin / gmx_v2, so live
+/// bots on those venues failed with "Unsupported broker".
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
-    match broker.trim().to_lowercase().as_str() {
-        "binance_spot" => Some(BrokerType::BinanceSpot),
-        "binance_futures" => Some(BrokerType::BinanceFutures),
-        "coinbase" => Some(BrokerType::Coinbase),
-        "kraken" => Some(BrokerType::Kraken),
-        "kraken_futures" => Some(BrokerType::KrakenFutures),
-        "kucoin" => Some(BrokerType::KuCoin),
-        "coinex" => Some(BrokerType::CoinEx),
-        "coinw" => Some(BrokerType::CoinW),
-        "mexc" => Some(BrokerType::MEXC),
-        "okx" => Some(BrokerType::OKX),
-        "pancakeswap" => Some(BrokerType::PancakeSwap),
-        "sushiswap" => Some(BrokerType::SushiSwap),
-        _ => None,
-    }
+    crate::brokers::parse_broker_type(broker.trim())
 }
 
 /// One shared upstream poll per `(broker, symbol)`, fanned out to every socket

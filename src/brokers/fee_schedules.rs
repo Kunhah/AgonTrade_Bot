@@ -94,6 +94,16 @@ impl FeeSchedule {
     }
 }
 
+/// Funding a long perp position pays per day, in bps, on order-book venues.
+///
+/// Realized history in `past_data/*/funding` (Binance USDT-M, 18 perps,
+/// 2022–2026) averages 1.5 bps/day at the median, with the highest symbol at
+/// 2.4. 3 bps/day is 2× the median — conservative without the ~7× overstatement
+/// of the 11–12 bps/day used before, which made every perp backtest look far
+/// worse than the venues' actual cost. `scripts/venue_cost_check.py` recomputes
+/// the history.
+pub const PERP_FUNDING_BPS_PER_DAY: f64 = 3.0;
+
 /// Resolve the published baseline fee schedule for a (broker, contract_type).
 ///
 /// Numbers reflect the publicly advertised retail tier as of late 2025 / early
@@ -118,9 +128,9 @@ impl FeeSchedule {
 /// Coinbase), 15–25 bps on lower-liquidity venues (CoinEx, CoinW, MEXC where
 /// many tickers have wide spreads).
 ///
-/// Perp funding is set per-venue: BTC/ETH perp funding has averaged ~10 bps/day
-/// long-run, but venues like Bybit and Binance can see 15–20 bps/day on
-/// trending pairs — we use 11–12 bps/day to lean conservative.
+/// Perp funding for order-book venues is `PERP_FUNDING_BPS_PER_DAY` (see its
+/// note for the data behind it). GMX V2 stays higher because it charges a
+/// borrow fee on top of funding.
 pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSchedule {
     match broker {
         // ---- Centralised spot venues ----
@@ -145,28 +155,25 @@ pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSched
         BrokerType::BinanceFutures => match contract {
             // Spot side of a futures account inherits spot schedule.
             ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 5.0),
-            // USDT-M perp retail: 2/5 bps. ~11 bps/day average funding cost
-            // across BTC/ETH (long-side) — 10 bps was too optimistic during
-            // bull-market trending tape.
-            _ => FeeSchedule::perp(2.0, 5.0, 6.0, 11.0),
+            // USDT-M perp retail: 2/5 bps.
+            _ => FeeSchedule::perp(2.0, 5.0, 6.0, PERP_FUNDING_BPS_PER_DAY),
         },
-        // Kraken Pro Futures: 2/5 bps; ~12 bps/day funding (volatile).
-        BrokerType::KrakenFutures => FeeSchedule::perp(2.0, 5.0, 10.0, 12.0),
+        // Kraken Pro Futures: 2/5 bps.
+        BrokerType::KrakenFutures => FeeSchedule::perp(2.0, 5.0, 10.0, PERP_FUNDING_BPS_PER_DAY),
         BrokerType::Bybit => match contract {
             ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 7.0),
-            // Bybit perp retail: 2/5.5 bps; funding similar to Binance.
-            _ => FeeSchedule::perp(2.0, 5.5, 6.0, 11.0),
+            // Bybit perp retail: 2/5.5 bps.
+            _ => FeeSchedule::perp(2.0, 5.5, 6.0, PERP_FUNDING_BPS_PER_DAY),
         },
         BrokerType::Bitget => match contract {
             ContractType::Spot => FeeSchedule::cex(10.0, 10.0, 8.0),
-            // Bitget USDT-M perp retail: 2/6 bps; funding similar to peers.
-            _ => FeeSchedule::perp(2.0, 6.0, 7.0, 11.0),
+            // Bitget USDT-M perp retail: 2/6 bps.
+            _ => FeeSchedule::perp(2.0, 6.0, 7.0, PERP_FUNDING_BPS_PER_DAY),
         },
         // BloFin lists no spot market, so every contract type is a USDT-M perp.
         // Retail tier: 2/6 bps. Liquidity is thinner than Binance/Bybit outside
-        // the majors, so slippage is set a notch wider at 9 bps; funding tracks
-        // peers at ~11 bps/day.
-        BrokerType::BloFin => FeeSchedule::perp(2.0, 6.0, 9.0, 11.0),
+        // the majors, so slippage is set a notch wider at 9 bps.
+        BrokerType::BloFin => FeeSchedule::perp(2.0, 6.0, 9.0, PERP_FUNDING_BPS_PER_DAY),
 
         // ---- DEX / on-chain ----
         // PancakeSwap V3 on BNB Chain: 0.01%, 0.05%, 0.25%, 1% pool tiers — most
@@ -180,11 +187,17 @@ pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSched
         BrokerType::OnChain => FeeSchedule::dex(30.0, 60.0, 3.50),
         // GMX V2 on Arbitrum: open/close 5 bps each + price impact + funding.
         // Slippage on perps is dominated by price-impact + borrow → 25 bps is a
-        // reasonable retail-position assumption; funding ~11 bps/day.
+        // reasonable retail-position assumption. 11 bps/day covers funding PLUS
+        // GMX's separate borrow fee, which order-book perps don't charge.
         BrokerType::GmxV2 => match contract {
             ContractType::Spot => FeeSchedule::dex(5.0, 25.0, 0.10),
             _ => FeeSchedule::dex_perp(7.0, 25.0, 0.10, 11.0),
         },
+        // Hyperliquid base tier: 1.5 bps maker / 4.5 bps taker, no gas per
+        // trade. Majors' books are CEX-deep; 8 bps slippage covers the alts.
+        // Spot-mode orders ride the 1x perp, so funding applies either way.
+        // Backtests charge taker; live maker-first orders usually pay less.
+        BrokerType::Hyperliquid => FeeSchedule::perp(1.5, 4.5, 8.0, PERP_FUNDING_BPS_PER_DAY),
     }
 }
 
@@ -318,6 +331,7 @@ pub fn parse_broker_type(broker: &str) -> Option<BrokerType> {
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
         "gmx" | "gmx_v2" | "gmxv2" => Some(BrokerType::GmxV2),
+        "hyperliquid" | "hl" => Some(BrokerType::Hyperliquid),
         _ => None,
     }
 }
@@ -452,6 +466,28 @@ mod tests {
         // 10000 - 25 (fee+slippage) - 1 gas = 9974
         let after = costs.apply_to_notional(10_000.0);
         assert!((after - 9974.0).abs() < 1e-8);
+    }
+
+    /// Every broker the factory advertises must parse from its slug — the
+    /// live order path resolves bots through `parse_broker_type`.
+    #[test]
+    fn every_supported_broker_slug_parses() {
+        for slug in [
+            "binance_spot", "binance_futures", "coinbase", "kraken", "kucoin", "coinex",
+            "coinw", "mexc", "okx", "bybit", "bitget", "blofin", "pancakeswap",
+            "sushiswap", "onchain", "gmx_v2", "hyperliquid",
+        ] {
+            assert!(parse_broker_type(slug).is_some(), "{slug} did not parse");
+            assert!(parse_broker_type(&slug.to_uppercase()).is_some(), "{slug} is case-sensitive");
+        }
+    }
+
+    #[test]
+    fn perp_funding_is_the_data_driven_default() {
+        for broker in [BrokerType::BinanceFutures, BrokerType::Bybit, BrokerType::Bitget, BrokerType::BloFin, BrokerType::Hyperliquid] {
+            let s = baseline_schedule(broker, ContractType::LinearPerpetual);
+            assert_eq!(s.funding_bps_per_day, PERP_FUNDING_BPS_PER_DAY, "{broker:?}");
+        }
     }
 
     #[test]

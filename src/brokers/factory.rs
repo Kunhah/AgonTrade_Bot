@@ -14,6 +14,7 @@ use crate::brokers::{
     mexc::MexcBroker,
     okx::OkxBroker,
     gmx_v2::GmxV2Broker,
+    hyperliquid::HyperliquidBroker,
     pancakeswap::PancakeSwapBroker,
     sushiswap::SushiSwapBroker,
 };
@@ -116,6 +117,11 @@ impl BrokerFactory {
                 let chain_id = config.gmx_chain_id.unwrap_or(42161);
                 Arc::new(GmxV2Broker::new(chain_id))
             },
+            BrokerType::Hyperliquid => {
+                // api_key = the user's wallet address, secret_key = the approved
+                // agent's private key (trade-only; cannot withdraw).
+                Arc::new(HyperliquidBroker::new(config.api_key, config.secret_key, config.is_testnet)?)
+            },
             BrokerType::PancakeSwap => {
                 match config.onchain {
                     Some(onchain) => Arc::new(PancakeSwapBroker::with_config(onchain)?),
@@ -143,7 +149,10 @@ impl BrokerFactory {
 
     /// Get supported broker types
     pub fn get_supported_brokers() -> Vec<BrokerType> {
+        // Order is the order the bot form lists them in: on-chain first, so a
+        // new user can start from a wallet instead of an exchange account.
         vec![
+            BrokerType::Hyperliquid,
             BrokerType::BinanceSpot,
             BrokerType::BinanceFutures,
             BrokerType::Coinbase,
@@ -173,6 +182,7 @@ impl BrokerFactory {
                 | BrokerType::Bitget
                 | BrokerType::BloFin
                 | BrokerType::GmxV2
+                | BrokerType::Hyperliquid
         )
     }
 
@@ -192,6 +202,9 @@ impl BrokerFactory {
             // lower on alts); 150 is the venue-wide ceiling.
             BrokerType::BloFin => Some((1, 150)),
             BrokerType::GmxV2 => Some((1, 50)),           // GMX V2 caps vary per market; 50x is the practical ceiling
+            // Per-asset caps from `meta` (40x BTC, 25x ETH, 3–20x alts); the
+            // broker clamps each order to its coin's cap.
+            BrokerType::Hyperliquid => Some((1, 40)),
             _ => None, // Spot trading doesn't support leverage
         }
     }
@@ -209,6 +222,15 @@ impl BrokerFactory {
                         other
                     )),
                 }?;
+            }
+            BrokerType::Hyperliquid => {
+                let addr = config.api_key.trim();
+                if !(addr.len() == 42 && addr.starts_with("0x")) {
+                    return Err("Hyperliquid needs the wallet address of the account to trade".to_string());
+                }
+                if config.secret_key.trim().is_empty() {
+                    return Err("Hyperliquid needs an approved agent wallet — connect your wallet to create one".to_string());
+                }
             }
             BrokerType::PancakeSwap | BrokerType::SushiSwap => {
                 if let Some(onchain) = config.onchain.as_ref() {

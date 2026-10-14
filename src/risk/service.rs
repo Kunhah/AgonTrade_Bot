@@ -215,6 +215,24 @@ struct RiskDailyPeakRow {
     pub peak_realized_pnl: Option<Decimal>,
 }
 
+/// One bot's daily-loss budget and blocking gates, from
+/// [`RiskService::bot_risk_usage`].
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct BotRiskUsage {
+    /// Bot-scope `max_daily_loss`, quote currency. `None` when no limit is set.
+    pub max_daily_loss: Option<f64>,
+    /// Today's (UTC) realized P&L at the bot scope.
+    pub realized_today: Option<f64>,
+    /// Share of the daily loss limit already lost, 0–100. `None` without a limit.
+    pub used_pct: Option<f64>,
+    pub kill_switch: bool,
+    pub paused: bool,
+    pub hard_halted: bool,
+    /// A rest-of-day / rest-of-week drawdown window is open for this bot.
+    pub breaker_halted: bool,
+    pub breaker_reason: Option<String>,
+}
+
 pub struct RiskService {
     cassandra: std::sync::Arc<CassandraClient>,
     pg_pool: PgPool,
@@ -1056,6 +1074,35 @@ impl RiskService {
 
     pub async fn get_limits(&self, user_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<RiskLimits> {
         self.load_limits(user_id, scope_type, scope_id).await
+    }
+
+    /// Read-only view of one bot's risk state for analytics panels: how much of
+    /// today's bot-scope loss limit is used, and whether any gate is currently
+    /// blocking it. Reads the same rows `check_pre_trade` reads for the bot
+    /// scope, so the panel and the gate cannot disagree. Never writes.
+    pub async fn bot_risk_usage(&self, user_id: Uuid, bot_id: Uuid) -> Result<BotRiskUsage> {
+        use rust_decimal::prelude::ToPrimitive;
+        let limits = self.load_limits(user_id, "bot", bot_id).await?;
+        let realized_today = self
+            .current_daily_pnl(user_id, "bot", bot_id)
+            .await?
+            .and_then(|d| d.to_f64());
+        let max_daily_loss = limits.max_daily_loss.and_then(|d| d.to_f64()).filter(|l| *l > 0.0);
+        let used_pct = max_daily_loss.map(|limit| {
+            let loss = (-realized_today.unwrap_or(0.0)).max(0.0);
+            (loss / limit * 100.0).min(100.0)
+        });
+        let breaker = self.read_breaker_runtime(user_id, "user", "bot", bot_id).await;
+        Ok(BotRiskUsage {
+            max_daily_loss,
+            realized_today,
+            used_pct,
+            kill_switch: limits.kill_switch.unwrap_or(false),
+            paused: limits.is_paused.unwrap_or(false),
+            hard_halted: limits.hard_halted.unwrap_or(false),
+            breaker_halted: breaker.halted,
+            breaker_reason: breaker.reason,
+        })
     }
 
     /// Resolve the *merged* effective limits a bot is operating under, walking

@@ -498,6 +498,7 @@ async fn execute_plan_live(broker: &dyn Broker, plan: &mirror::MirrorPlan) -> Re
                 margin_mode: None,
                 collateral: None,
                 client_order_id: None,
+                maker_first: false,
             };
             broker
                 .place_order(order)
@@ -533,6 +534,7 @@ async fn execute_plan_live(broker: &dyn Broker, plan: &mirror::MirrorPlan) -> Re
                 margin_mode: None,
                 collateral: None,
                 client_order_id: None,
+                maker_first: false,
             };
             broker
                 .place_order(order)

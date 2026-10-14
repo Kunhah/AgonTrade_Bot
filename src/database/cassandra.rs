@@ -1037,6 +1037,16 @@ impl CassandraClient {
             ) WITH CLUSTERING ORDER BY (leader_id ASC)
               AND comment = 'Featured leader strategy backtest + Monte Carlo metrics, recomputed periodically'
             "#,
+            // Strategy x pair backtest grid (bot terminal). One row per
+            // snapshot key holding the whole grid as JSON, rewritten by the
+            // strategy_matrix worker; served by GET /api/strategy-matrix.
+            r#"
+            CREATE TABLE IF NOT EXISTS strategy_pair_matrix (
+                snapshot text PRIMARY KEY,
+                computed_at timestamp,
+                payload text
+            ) WITH comment = 'Catalog strategy x pair backtest grid, recomputed periodically'
+            "#,
             // Real copy-trading: ranked cache of exchange lead traders
             // (OKX / Bitget / etc), refreshed by the copy_leaderboard_ingestor
             // worker. Partitioned by exchange so the leaders endpoint reads one

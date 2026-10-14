@@ -8,5 +8,6 @@
 //! per-bot endpoint, the account-wide aggregate, and the rollup worker, and is
 //! unit-tested in isolation.
 
+pub mod fleet;
 pub mod performance;
 pub mod timeseries;

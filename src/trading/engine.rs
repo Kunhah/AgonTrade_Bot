@@ -1805,6 +1805,30 @@ impl TradingEngine {
             }
             None => crate::trading::market_filter::FilterVerdict::Pass,
         };
+        // Sentiment entry gate, folded into the same verdict so every hold
+        // path below journals it and none of them can hold an exit. Consulted
+        // only while the market filter passes: one reason per held bar.
+        let sentiment_cfg = bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.sentiment_filter.clone())
+            .filter(|f| f.is_active());
+        let filter_verdict = match (filter_verdict, sentiment_cfg) {
+            (crate::trading::market_filter::FilterVerdict::Pass, Some(cfg)) => {
+                match crate::trading::sentiment_gate::check(&cfg).await {
+                    Some(reason) => {
+                        tracing::debug!(
+                            %bot_id,
+                            symbol = %signal.symbol,
+                            "sentiment gate holds entries: {reason}"
+                        );
+                        crate::trading::market_filter::FilterVerdict::Sentiment(reason)
+                    }
+                    None => crate::trading::market_filter::FilterVerdict::Pass,
+                }
+            }
+            (verdict, _) => verdict,
+        };
         let filter_allows_entry = filter_verdict.allows_entry();
         let filter_allows_exit = market_filter_cfg
             .as_ref()
@@ -2418,8 +2442,12 @@ impl TradingEngine {
                     // say so precisely and journal it under its own action so
                     // the user can see how often their band is binding.
                     strat_action = decision_log::action::FILTER_HOLD;
+                    let which = match filter_verdict {
+                        crate::trading::market_filter::FilterVerdict::Sentiment(_) => "sentiment gate",
+                        _ => "volatility / volume filter",
+                    };
                     format!(
-                        "{} signal held by your volatility / volume filter — {}",
+                        "{} signal held by your {which} — {}",
                         trading_signal.recommendation,
                         filter_verdict.reason().unwrap_or("market outside the configured band")
                     )
@@ -3868,6 +3896,20 @@ impl TradingEngine {
                 )
             }
             None => (true, true, None),
+        };
+        // Sentiment entry gate: entries only, and only consulted while the
+        // volatility / volume filter is letting entries through.
+        let (filter_allows_entry, filter_reason) = match bot
+            .indicator_config
+            .as_ref()
+            .and_then(|c| c.sentiment_filter.as_ref())
+            .filter(|f| f.is_active() && filter_allows_entry)
+        {
+            Some(sf) => match crate::trading::sentiment_gate::check(sf).await {
+                Some(reason) => (false, Some(reason)),
+                None => (filter_allows_entry, filter_reason),
+            },
+            None => (filter_allows_entry, filter_reason),
         };
 
         let q = DonchianQuote {

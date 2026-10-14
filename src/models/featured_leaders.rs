@@ -118,7 +118,7 @@ impl BrokerClass {
                     | "coinw"
             ),
             BrokerClass::Futures => matches!(broker_slug, "binance_futures"),
-            BrokerClass::OnChain => matches!(broker_slug, "pancakeswap" | "sushiswap" | "gmx_v2"),
+            BrokerClass::OnChain => matches!(broker_slug, "pancakeswap" | "sushiswap" | "gmx_v2" | "hyperliquid"),
         }
     }
 

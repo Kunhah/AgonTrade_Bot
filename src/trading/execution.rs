@@ -256,23 +256,11 @@ struct BotExecRow {
     pub indicator_config: Option<String>,
 }
 
+/// Delegates to the crate-wide parser. This used to be a private copy that
+/// had drifted: it never learned bybit / bitget / blofin / gmx_v2, so live
+/// bots on those venues failed with "Unsupported broker".
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
-    match broker.to_lowercase().as_str() {
-        "binance_spot" => Some(BrokerType::BinanceSpot),
-        "binance_futures" => Some(BrokerType::BinanceFutures),
-        "coinbase" => Some(BrokerType::Coinbase),
-        "kraken" => Some(BrokerType::Kraken),
-        "kraken_futures" => Some(BrokerType::KrakenFutures),
-        "kucoin" => Some(BrokerType::KuCoin),
-        "coinex" => Some(BrokerType::CoinEx),
-        "coinw" => Some(BrokerType::CoinW),
-        "mexc" => Some(BrokerType::MEXC),
-        "okx" => Some(BrokerType::OKX),
-        "pancakeswap" => Some(BrokerType::PancakeSwap),
-        "sushiswap" => Some(BrokerType::SushiSwap),
-        "onchain" => Some(BrokerType::OnChain),
-        _ => None,
-    }
+    crate::brokers::parse_broker_type(broker.trim())
 }
 
 /// Returns `(api_key, secret_key, passphrase, is_testnet)`. `is_testnet` is
@@ -1030,9 +1018,11 @@ async fn place_market_order(
     broker: Arc<dyn Broker>,
     side: OrderSide,
     quantity: Decimal,
+    maker_first: bool,
 ) -> Result<OrderResponse> {
     let result =
-        place_market_order_inner(cassandra, user_id, bot_id, bot, broker, side, quantity).await;
+        place_market_order_inner(cassandra, user_id, bot_id, bot, broker, side, quantity, maker_first)
+            .await;
     if let Err(ref err) = result {
         // attempted_price is unknown at this layer (the failure may have
         // happened before/after pricing), so record 0 — the error_message is
@@ -1065,6 +1055,7 @@ async fn place_market_order_inner(
     broker: Arc<dyn Broker>,
     side: OrderSide,
     quantity: Decimal,
+    maker_first: bool,
 ) -> Result<OrderResponse> {
     let venue_symbol =
         crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
@@ -1392,6 +1383,7 @@ async fn place_market_order_inner(
         margin_mode,
         collateral: None,
         client_order_id: Some(client_order_id.clone()),
+        maker_first,
     };
 
     // Single lifecycle handle reused across this order's submit / settle /
@@ -1823,6 +1815,7 @@ async fn place_perp_market_for_symbol_inner(
         margin_mode: None,
         collateral: None,
         client_order_id: None,
+        maker_first: false,
     };
 
     let lifecycle = OrderLifecycleService::new();
@@ -1929,6 +1922,7 @@ pub(crate) async fn flatten_perp_for_symbol(
         margin_mode: None,
         collateral: None,
         client_order_id: None,
+        maker_first: false,
     };
 
     // NB: a flatten is risk-reducing, so it is NOT subject to the pre-trade risk
@@ -2197,7 +2191,8 @@ pub async fn execute_market_order(
     quantity: Decimal,
 ) -> Result<OrderResponse> {
     let (bot, _broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
-    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
+    // Signal entry/exit on a bar close — not urgent, so try to earn the maker fee.
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity, true).await
 }
 
 pub async fn execute_market_order_for_bot(
@@ -2263,7 +2258,8 @@ pub async fn execute_market_order_for_bot_symbol(
             "execute_market_order_for_bot: computed quantity is zero/negative — order will not produce a fill and nothing will be recorded (check position sizing / balance allocation)"
         );
     }
-    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity).await
+    // Signal entry/exit on a bar close — not urgent, so try to earn the maker fee.
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, quantity, true).await
 }
 
 /// True if the bot currently holds a trend-gate position. Used to reconstruct
@@ -2409,7 +2405,8 @@ pub async fn execute_full_exit_for_bot(
         %bot_id, %user_id, symbol = %bot.symbol, base_free = %base_free,
         "trend-gate exit: price below trend MA — selling full base balance to cash"
     );
-    place_market_order(cassandra, user_id, bot_id, bot, broker, OrderSide::Sell, base_free)
+    // Full exit: fill now, taker.
+    place_market_order(cassandra, user_id, bot_id, bot, broker, OrderSide::Sell, base_free, false)
         .await
         .map(Some)
 }
@@ -2661,7 +2658,8 @@ async fn execute_protective_exit(
         return Ok(());
     }
     tracing::info!(%bot_id, %reason, %qty_to_close, "protective exit: partial spot close");
-    place_market_order(cassandra, user_id, bot_id, bot.clone(), broker.clone(), OrderSide::Sell, qty_to_close).await?;
+    // Protective exit (stop / take-profit): fill now, taker.
+    place_market_order(cassandra, user_id, bot_id, bot.clone(), broker.clone(), OrderSide::Sell, qty_to_close, false).await?;
     Ok(())
 }
 
@@ -2787,7 +2785,8 @@ pub async fn rebalance_to_target_weight_for_bot(
         %bot_id, %user_id, symbol = %bot.symbol, target_weight = tw, side = ?side, qty = %qty,
         "trend-gate rebalance: moving toward target exposure"
     );
-    place_market_order(cassandra, user_id, bot_id, bot, broker, side, qty)
+    // Rebalance toward a target weight: not urgent, maker first.
+    place_market_order(cassandra, user_id, bot_id, bot, broker, side, qty, true)
         .await
         .map(Some)
 }
@@ -3097,6 +3096,7 @@ pub async fn place_limit_order_for_bot(
         margin_mode: None,
         collateral: None,
         client_order_id: None,
+        maker_first: false,
     };
 
     // NOTE: Err-branch lifecycle capture is the caller's responsibility for

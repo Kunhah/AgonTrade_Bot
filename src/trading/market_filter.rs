@@ -231,6 +231,10 @@ pub enum FilterVerdict {
     Warmup(String),
     /// Measured and outside a band — entries held.
     Block(String),
+    /// Held by the sentiment gate ([`crate::trading::sentiment_gate`]).
+    /// Entries only: unlike `Block`, `block_exits` never applies, because the
+    /// sentiment gate is a participation control and must not trap a position.
+    Sentiment(String),
 }
 
 impl FilterVerdict {
@@ -245,7 +249,7 @@ impl FilterVerdict {
     pub fn allows_exit(&self, cfg: &MarketFilterConfig) -> bool {
         match self {
             Self::Pass => true,
-            Self::Warmup(_) => true,
+            Self::Warmup(_) | Self::Sentiment(_) => true,
             Self::Block(_) => !cfg.block_exits,
         }
     }
@@ -255,7 +259,7 @@ impl FilterVerdict {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Pass => None,
-            Self::Warmup(r) | Self::Block(r) => Some(r),
+            Self::Warmup(r) | Self::Block(r) | Self::Sentiment(r) => Some(r),
         }
     }
 }

@@ -667,6 +667,14 @@ pub fn get(id: &str) -> Option<StrategyTemplate> {
 /// Build the validated `IndicatorConfig` for a template id, applying any
 /// per-asset overrides from `params`. Errors if the id isn't in the catalog.
 pub fn build_config(id: &str, params: &serde_json::Value) -> Result<IndicatorConfig, String> {
+    let mut cfg = build_template_config(id, params)?;
+    // Stamp the template so analytics can tell which catalog strategy a bot
+    // runs (the strategy x pair matrix outlines the cells a user has live).
+    cfg.strategy_template_id = Some(id.to_string());
+    Ok(cfg)
+}
+
+fn build_template_config(id: &str, params: &serde_json::Value) -> Result<IndicatorConfig, String> {
     match id {
         "vol_gated_mean_reversion" => Ok(vol_gated_mean_reversion(params)),
         "vol_gated_mean_reversion_wide" => Ok(vol_gated_mean_reversion_wide(params)),

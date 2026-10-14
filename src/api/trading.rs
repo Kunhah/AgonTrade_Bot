@@ -178,6 +178,7 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "sushiswap" => Some(BrokerType::SushiSwap),
         "onchain" => Some(BrokerType::OnChain),
         "gmx" | "gmx_v2" | "gmxv2" => Some(BrokerType::GmxV2),
+        "hyperliquid" | "hl" => Some(BrokerType::Hyperliquid),
         _ => None,
     }
 }
@@ -721,6 +722,7 @@ fn build_order_request(
         margin_mode,
         collateral: request.collateral,
         client_order_id: None,
+        maker_first: false,
     })
 }
 
@@ -2636,6 +2638,7 @@ pub async fn gmx_prepare_order(
         margin_mode: Some(MarginMode::Isolated),
         collateral: Some(request.collateral),
         client_order_id: None,
+        maker_first: false,
     };
 
     let broker_config = BrokerConfig {

@@ -420,7 +420,7 @@ pub async fn enqueue_test_ping(
         "user_id": null,
         "correlation_id": null,
         "data": {
-            "message": "EpochalQuant webhook test ping",
+            "message": "Agon Trade webhook test ping",
             "webhook_id": hook.webhook_id,
         }
     });

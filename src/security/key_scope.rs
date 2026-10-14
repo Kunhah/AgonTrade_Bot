@@ -458,9 +458,45 @@ pub async fn withdrawal_scope(
             Some(pass) => bitget_withdrawal_scope(api_key, secret_key, pass).await,
             None => WithdrawalScope::Unknown,
         }
+    } else if broker.starts_with("hyperliquid") {
+        hyperliquid_withdrawal_scope(api_key, secret_key).await
     } else {
         WithdrawalScope::Unknown
     }
+}
+
+/// Hyperliquid agent wallets cannot withdraw by protocol design, but the
+/// user's MASTER key can. `api_key` is the account address, `secret_key` the
+/// signing key: if the key's address is the account itself it is the master
+/// key (can withdraw); if it is one of the account's approved agents it is
+/// trade-only.
+pub async fn hyperliquid_withdrawal_scope(api_key: &str, secret_key: &str) -> WithdrawalScope {
+    use ethers::signers::{LocalWallet, Signer};
+    let Ok(wallet) = secret_key.trim().trim_start_matches("0x").parse::<LocalWallet>() else {
+        return WithdrawalScope::Unknown;
+    };
+    let signer = format!("{:#x}", wallet.address());
+    let account = api_key.trim().to_ascii_lowercase();
+    if signer == account {
+        return WithdrawalScope::Enabled;
+    }
+    let resp = crate::brokers::http_client::build_low_latency_client()
+        .post("https://api.hyperliquid.xyz/info")
+        .json(&serde_json::json!({ "type": "extraAgents", "user": account }))
+        .send()
+        .await;
+    let Ok(resp) = resp else { return WithdrawalScope::Unknown };
+    let Ok(body) = resp.json::<serde_json::Value>().await else { return WithdrawalScope::Unknown };
+    parse_hyperliquid_extra_agents(&body, &signer)
+}
+
+pub fn parse_hyperliquid_extra_agents(body: &serde_json::Value, signer: &str) -> WithdrawalScope {
+    let approved = body.as_array().into_iter().flatten().any(|agent| {
+        agent["address"]
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case(signer))
+    });
+    if approved { WithdrawalScope::Disabled } else { WithdrawalScope::Unknown }
 }
 
 #[cfg(test)]
@@ -601,6 +637,19 @@ mod tests {
         );
         assert_eq!(
             parse_bitget_account_info(&json!({ "code": "00000", "data": { "userId": "1" } })),
+            WithdrawalScope::Unknown
+        );
+    }
+
+    #[test]
+    fn hyperliquid_listed_agent_is_trade_only() {
+        let body = json!([{ "name": "EpochalQuant", "address": "0xAbC0000000000000000000000000000000000001", "validUntil": 0 }]);
+        assert_eq!(
+            parse_hyperliquid_extra_agents(&body, "0xabc0000000000000000000000000000000000001"),
+            WithdrawalScope::Disabled
+        );
+        assert_eq!(
+            parse_hyperliquid_extra_agents(&body, "0xdef0000000000000000000000000000000000002"),
             WithdrawalScope::Unknown
         );
     }

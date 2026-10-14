@@ -585,6 +585,7 @@ async fn place_order_with_guards(
         margin_mode: None,
         collateral: None,
         client_order_id: None,
+        maker_first: false,
     };
     let response = broker
         .place_order(request)

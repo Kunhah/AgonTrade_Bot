@@ -3618,6 +3618,7 @@ impl HistoricalIndicatorConfig {
             // AUM equity cap is a live Fund-tier deployment concern, not a
             // research/backtest one; backtests size against the simulated equity.
             sizing_equity_cap_usd: None,
+            strategy_template_id: None,
             // Funding-fade strategy is a live-bot concern the research config
             // doesn't expose (same rationale as regime_filter).
             funding_fade_config: None,
@@ -3636,6 +3637,10 @@ impl HistoricalIndicatorConfig {
             // filter off `IndicatorConfig::market_filter`, so it has to survive
             // the research -> persisted-model conversion.
             market_filter: self.market_filter.clone(),
+            // The sentiment gate is live-only: breadth, positioning and news
+            // have no stored history a backtest could replay. See
+            // `crate::trading::sentiment_gate`.
+            sentiment_filter: None,
             // The confluence overlay is live-only until the historical runner
             // gains the same target-exposure transition semantics.
             confluence_risk: None,

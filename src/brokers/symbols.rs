@@ -227,6 +227,9 @@ pub fn canonical_broker_symbol(broker: BrokerType, input: &str) -> String {
         | BrokerType::SushiSwap
         | BrokerType::OnChain
         | BrokerType::GmxV2 => input.to_string(),
+
+        // Hyperliquid addresses perps by coin (BTC, kPEPE); everything is USDC-quoted.
+        BrokerType::Hyperliquid => crate::brokers::hyperliquid::coin_for_symbol(input),
     }
 }
 

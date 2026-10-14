@@ -11,6 +11,7 @@ pub mod factory;
 pub mod fee_schedules;
 pub mod gmx_v2;
 pub mod http_client;
+pub mod hyperliquid;
 pub mod kraken;
 pub mod kucoin;
 pub mod mexc;
@@ -39,6 +40,7 @@ pub use fee_schedules::{
     resolve_gas_cost_quote, schedule_as_decimals,
 };
 pub use gmx_v2::GmxV2Broker as GmxV2;
+pub use hyperliquid::HyperliquidBroker as Hyperliquid;
 pub use kraken::KrakenBroker as Kraken;
 pub use kucoin::KuCoinBroker as KuCoin;
 pub use mexc::MexcBroker as MEXC;

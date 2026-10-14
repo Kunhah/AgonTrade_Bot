@@ -695,6 +695,7 @@ pub(crate) fn pretty_broker_label(slug: &str) -> String {
         "pancakeswap" => "PancakeSwap".to_string(),
         "sushiswap" => "SushiSwap".to_string(),
         "gmx" | "gmx_v2" | "gmxv2" => "GMX".to_string(),
+        "hyperliquid" => "Hyperliquid".to_string(),
         "onchain" => "On-chain DEX".to_string(),
         other => other.to_string(),
     }

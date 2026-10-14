@@ -6,6 +6,7 @@ pub mod trade_executor;
 pub mod rebalance_scheduler;
 pub mod portfolio_sync;
 pub mod featured_leaders_recompute;
+pub mod strategy_matrix;
 pub mod webhook_dispatcher;
 pub mod audit_archiver;
 pub mod audit_retention_cleanup;
@@ -142,6 +143,12 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let featured_leaders_context = context.clone();
     tokio::spawn(async move {
         featured_leaders_recompute::run_featured_leaders_recompute(featured_leaders_context).await;
+    });
+
+    // Shared strategy x pair backtest grid for the bot terminal.
+    let strategy_matrix_context = context.clone();
+    tokio::spawn(async move {
+        strategy_matrix::run_strategy_matrix(strategy_matrix_context).await;
     });
 
     // Spawn webhook dispatcher (independent of WorkerContext — uses its

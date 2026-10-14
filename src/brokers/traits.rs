@@ -27,6 +27,14 @@ pub struct OrderRequest {
     /// support it ignore the field.
     #[serde(default)]
     pub client_order_id: Option<String>,
+    /// Try to fill as a MAKER first (post-only at the touch), falling back to
+    /// taker only for whatever is still unfilled after a short wait. Saves the
+    /// maker/taker fee difference on non-urgent orders (signal entries,
+    /// rebalances). Leave false for protective exits and user-clicked trades,
+    /// where filling now matters more than the fee. Brokers without a
+    /// post-only path ignore it and trade as before.
+    #[serde(default)]
+    pub maker_first: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -262,6 +270,7 @@ pub enum BrokerType {
     SushiSwap,
     OnChain,
     GmxV2,
+    Hyperliquid,
 }
 
 /// A venue's order-sizing filters for one symbol, distilled from its

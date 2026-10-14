@@ -494,7 +494,7 @@ pub async fn onchain(Query(query): Query<MarketQuery>) -> Response {
 
 pub async fn sentiment(Query(query): Query<MarketQuery>) -> Response {
     let venue = guard!(query.venue());
-    ok(fear_greed::computed(venue, query.universe.unwrap_or(50)).await)
+    ok(fear_greed::cached(venue, query.universe.unwrap_or(50)).await)
 }
 
 pub async fn market_news(Query(query): Query<MarketQuery>) -> Response {
