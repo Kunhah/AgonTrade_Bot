@@ -11,7 +11,7 @@ use crate::event_bus::EventBus;
 /// Executes recurring dollar-cost averaging buys at scheduled intervals
 pub async fn run_dca_scheduler(context: Arc<WorkerContext>) {
     tracing::info!("DCA scheduler worker started");
-    let event_bus = EventBus::from_env("epochalquant-bot.dca-scheduler").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.dca-scheduler").ok();
     
     // 10 s while any DCA strategy is active. DCA intervals are minutes to days,
     // so with none configured there is nothing this scan can ever find, and it

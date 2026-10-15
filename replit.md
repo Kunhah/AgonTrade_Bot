@@ -1,6 +1,6 @@
 # Overview
 
-"EpochalQuant" is a production-ready cryptocurrency trading bot platform designed for high performance and scalability. It supports multiple major brokers (Binance Spot/Futures, Coinbase, Kraken), features horizontal scaling through a **Cassandra-only** database architecture (RF=3, QUORUM consistency), and includes a robust 6-tier JWT authentication system. The platform uses **Valkey** for bot state caching and **GraphQL** for real-time data updates.
+"AgonTrade" is a production-ready cryptocurrency trading bot platform designed for high performance and scalability. It supports multiple major brokers (Binance Spot/Futures, Coinbase, Kraken), features horizontal scaling through a **Cassandra-only** database architecture (RF=3, QUORUM consistency), and includes a robust 6-tier JWT authentication system. The platform uses **Valkey** for bot state caching and **GraphQL** for real-time data updates.
 
 Key capabilities include:
 - Multi-broker support with real-time data.

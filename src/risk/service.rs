@@ -242,7 +242,7 @@ impl RiskService {
     pub fn new(cassandra: std::sync::Arc<CassandraClient>) -> Self {
         let database_url = std::env::var("POSTGRES_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/agontrade".to_string());
         // Shared, memoized pool — built once per URL, reused across every
         // per-order RiskService (was a fresh single-connection pool per call).
         let pg_pool = crate::database::shared_pool(&database_url)

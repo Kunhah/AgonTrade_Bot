@@ -81,7 +81,7 @@ if __name__ == "__main__":
         "2026-01", "2026-02", "2026-03", "2026-04"
     ]
     
-    output_dir = os.environ.get("EPOCHALQUANT_PAST_DATA_DIR", "past_data")
+    output_dir = os.environ.get("agontrade_PAST_DATA_DIR", "past_data")
 
     for symbol in symbols:
         download_and_extract(symbol, "5m", months, output_dir=output_dir)

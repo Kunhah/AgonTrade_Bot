@@ -66,10 +66,10 @@ impl VaultService {
                 Err(_) => {
                     warn!(
                         "vault.new: neither POSTGRES_DATABASE_URL nor DATABASE_URL set — \
-                         falling back to localhost:5432/epochalquant (this WILL fail in prod)"
+                         falling back to localhost:5432/agontrade (this WILL fail in prod)"
                     );
                     (
-                        "postgres://postgres:postgres@localhost:5432/epochalquant".to_string(),
+                        "postgres://postgres:postgres@localhost:5432/agontrade".to_string(),
                         "fallback-localhost",
                     )
                 }

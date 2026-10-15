@@ -2,7 +2,7 @@
 // is converted to one of these — callers `catch` on the class
 // they care about rather than parsing strings.
 
-export class EpochalQuantError extends Error {
+export class AgonTradeError extends Error {
   public readonly status?: number;
   public readonly code?: string;
   public readonly responseBody?: unknown;
@@ -14,35 +14,35 @@ export class EpochalQuantError extends Error {
     responseBody?: unknown;
   }) {
     super(opts.message);
-    this.name = "EpochalQuantError";
+    this.name = "AgonTradeError";
     this.status = opts.status;
     this.code = opts.code;
     this.responseBody = opts.responseBody;
   }
 }
 
-export class AuthenticationError extends EpochalQuantError {
+export class AuthenticationError extends AgonTradeError {
   constructor(opts: { message: string; status: number; responseBody?: unknown }) {
     super({ ...opts, code: "authentication_failed" });
     this.name = "AuthenticationError";
   }
 }
 
-export class PermissionError extends EpochalQuantError {
+export class PermissionError extends AgonTradeError {
   constructor(opts: { message: string; status: number; responseBody?: unknown }) {
     super({ ...opts, code: "permission_denied" });
     this.name = "PermissionError";
   }
 }
 
-export class NotFoundError extends EpochalQuantError {
+export class NotFoundError extends AgonTradeError {
   constructor(opts: { message: string; status: number; responseBody?: unknown }) {
     super({ ...opts, code: "not_found" });
     this.name = "NotFoundError";
   }
 }
 
-export class ConflictError extends EpochalQuantError {
+export class ConflictError extends AgonTradeError {
   constructor(opts: {
     message: string;
     status: number;
@@ -54,7 +54,7 @@ export class ConflictError extends EpochalQuantError {
   }
 }
 
-export class ValidationError extends EpochalQuantError {
+export class ValidationError extends AgonTradeError {
   constructor(opts: {
     message: string;
     status: number;
@@ -66,7 +66,7 @@ export class ValidationError extends EpochalQuantError {
   }
 }
 
-export class RateLimitError extends EpochalQuantError {
+export class RateLimitError extends AgonTradeError {
   public readonly retryAfterSeconds?: number;
   constructor(opts: {
     message: string;
@@ -80,14 +80,14 @@ export class RateLimitError extends EpochalQuantError {
   }
 }
 
-export class ServerError extends EpochalQuantError {
+export class ServerError extends AgonTradeError {
   constructor(opts: { message: string; status: number; responseBody?: unknown }) {
     super({ ...opts, code: "server_error" });
     this.name = "ServerError";
   }
 }
 
-export class NetworkError extends EpochalQuantError {
+export class NetworkError extends AgonTradeError {
   constructor(opts: { message: string; cause?: unknown }) {
     super({ ...opts, code: "network_error" });
     this.name = "NetworkError";
@@ -105,7 +105,7 @@ export function errorFromResponse(
   status: number,
   retryAfter: string | null,
   bodyText: string,
-): EpochalQuantError {
+): AgonTradeError {
   let body: unknown = bodyText;
   let code: string | undefined;
   let message = bodyText || `HTTP ${status}`;

@@ -1,4 +1,4 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type {
   ExchangeCapStatus,
   RetentionStatus,
@@ -7,7 +7,7 @@ import type {
 } from "../types.js";
 
 export class LimitsResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Org's exchange-count cap status. */
   exchanges(orgId: Uuid): Promise<ExchangeCapStatus> {

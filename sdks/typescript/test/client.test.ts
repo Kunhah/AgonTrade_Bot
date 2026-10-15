@@ -3,7 +3,7 @@
 // is touched.
 
 import { describe, expect, it, vi } from "vitest";
-import { EpochalQuant } from "../src/client.js";
+import { AgonTrade } from "../src/client.js";
 import {
   AuthenticationError,
   ConflictError,
@@ -25,7 +25,7 @@ function mockFetch(handler: (input: string, init: RequestInit) => Response | Pro
 const baseUrl = "https://api.example.test";
 const apiKey = `eq_live_${"a".repeat(12)}${"b".repeat(32)}`;
 
-describe("EpochalQuant base client", () => {
+describe("AgonTrade base client", () => {
   it("sets Authorization, Accept, User-Agent on every request", async () => {
     let captured: { url: string; headers: Headers } | undefined;
     const fetchImpl = mockFetch((url, init) => {
@@ -35,13 +35,13 @@ describe("EpochalQuant base client", () => {
         headers: { "content-type": "application/json" },
       });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await client.request({ method: "GET", path: "/api/sla" });
     expect(captured).toBeDefined();
     expect(captured!.url).toBe(`${baseUrl}/api/sla`);
     expect(captured!.headers.get("authorization")).toBe(`Bearer ${apiKey}`);
     expect(captured!.headers.get("accept")).toBe("application/json");
-    expect(captured!.headers.get("user-agent")).toMatch(/epochalquant-sdk-ts/);
+    expect(captured!.headers.get("user-agent")).toMatch(/agontrade-sdk-ts/);
   });
 
   it("attaches JSON content-type only when there is a body", async () => {
@@ -50,7 +50,7 @@ describe("EpochalQuant base client", () => {
       seenHeaders.push(new Headers(init.headers));
       return new Response("{}", { status: 200 });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await client.request({ method: "GET", path: "/api/sla" });
     await client.request({
       method: "POST",
@@ -67,7 +67,7 @@ describe("EpochalQuant base client", () => {
       capturedUrl = url;
       return new Response("[]", { status: 200 });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await client.request({
       method: "GET",
       path: "/api/orgs/abc/desks",
@@ -87,7 +87,7 @@ describe("EpochalQuant base client", () => {
     const fetchImpl = mockFetch(() =>
       new Response(JSON.stringify({ error: "no_auth", message: "nope" }), { status: 401 }),
     );
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await expect(
       client.request({ method: "GET", path: "/api/sla" }),
     ).rejects.toBeInstanceOf(AuthenticationError);
@@ -98,7 +98,7 @@ describe("EpochalQuant base client", () => {
       const status = url.endsWith("/missing") ? 404 : 403;
       return new Response("{}", { status });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await expect(
       client.request({ method: "GET", path: "/api/orgs/abc/desks" }),
     ).rejects.toBeInstanceOf(PermissionError);
@@ -119,7 +119,7 @@ describe("EpochalQuant base client", () => {
         { status: 409 },
       ),
     );
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     try {
       await client.request({ method: "POST", path: "/api/credentials", body: {} });
       throw new Error("should have thrown");
@@ -137,7 +137,7 @@ describe("EpochalQuant base client", () => {
         status: 400,
       }),
     );
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     try {
       await client.request({ method: "PUT", path: "/api/orgs/x/sso/saml", body: {} });
       throw new Error("should have thrown");
@@ -153,7 +153,7 @@ describe("EpochalQuant base client", () => {
       calls++;
       return new Response("boom", { status: 500 });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 2 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 2 });
     await expect(
       client.request({ method: "GET", path: "/api/sla" }),
     ).rejects.toBeInstanceOf(ServerError);
@@ -173,7 +173,7 @@ describe("EpochalQuant base client", () => {
       }
       return new Response('{"ok": true}', { status: 200 });
     });
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 3 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 3 });
     const result = await client.request<{ ok: boolean }>({
       method: "GET",
       path: "/api/sla",
@@ -186,7 +186,7 @@ describe("EpochalQuant base client", () => {
     const fetchImpl = mockFetch(
       () => new Response("nope", { status: 429, headers: { "retry-after": "0" } }),
     );
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 1 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 1 });
     try {
       await client.request({ method: "GET", path: "/api/sla" });
       throw new Error("should have thrown");
@@ -200,7 +200,7 @@ describe("EpochalQuant base client", () => {
     const fetchImpl = vi.fn(async () => {
       throw new Error("ECONNREFUSED");
     }) as unknown as typeof fetch;
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     await expect(
       client.request({ method: "GET", path: "/api/sla" }),
     ).rejects.toBeInstanceOf(NetworkError);
@@ -208,7 +208,7 @@ describe("EpochalQuant base client", () => {
 
   it("returns undefined for 204 No Content responses", async () => {
     const fetchImpl = mockFetch(() => new Response(null, { status: 204 }));
-    const client = new EpochalQuant({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
+    const client = new AgonTrade({ apiKey, baseUrl, fetch: fetchImpl, maxRetries: 0 });
     const result = await client.request({
       method: "DELETE",
       path: "/api/orgs/x/desks/y",
@@ -222,7 +222,7 @@ describe("EpochalQuant base client", () => {
       capturedUrl = url;
       return new Response("{}", { status: 200 });
     });
-    const client = new EpochalQuant({
+    const client = new AgonTrade({
       apiKey,
       baseUrl: "https://api.example.test///",
       fetch: fetchImpl,
@@ -233,6 +233,6 @@ describe("EpochalQuant base client", () => {
   });
 
   it("rejects construction without an apiKey", () => {
-    expect(() => new EpochalQuant({ apiKey: "" })).toThrow(/apiKey is required/);
+    expect(() => new AgonTrade({ apiKey: "" })).toThrow(/apiKey is required/);
   });
 });

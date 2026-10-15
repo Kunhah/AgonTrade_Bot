@@ -224,7 +224,7 @@ pub async fn get_sp_metadata(
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        format!("inline; filename=\"epochalquant-sp-metadata-{org_id}.xml\"")
+        format!("inline; filename=\"agontrade-sp-metadata-{org_id}.xml\"")
             .parse()
             .unwrap(),
     );

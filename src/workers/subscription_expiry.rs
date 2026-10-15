@@ -22,7 +22,7 @@ pub async fn run_subscription_expiry(context: Arc<WorkerContext>) {
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap_or_else(|_| {
-            "postgres://postgres:postgres@localhost:5432/epochalquant".to_string()
+            "postgres://postgres:postgres@localhost:5432/agontrade".to_string()
         });
     // WorkerContext has no Postgres pool, so build our own (lazy — same pattern
     // as AuditService::new).

@@ -1,7 +1,7 @@
 """High-level SDK client. Composes the HTTP layer with every resource
 module so callers get a Stripe-style nested API surface:
 
-    eq = EpochalQuantClient(api_key=os.environ["EQ_API_KEY"])
+    eq = AgonTradeClient(api_key=os.environ["EQ_API_KEY"])
     eq.webhooks.create(org_id, name="prod", url="https://...")
     eq.sla.get()
 """
@@ -12,13 +12,13 @@ from typing import Optional
 
 import httpx
 
-from epochalquant._http import (
+from agontrade._http import (
     DEFAULT_BASE_URL,
     DEFAULT_MAX_RETRIES,
     DEFAULT_TIMEOUT_SECONDS,
     HttpClient,
 )
-from epochalquant.resources import (
+from agontrade.resources import (
     ApiKeysResource,
     AuditResource,
     BrandingResource,
@@ -31,8 +31,8 @@ from epochalquant.resources import (
 )
 
 
-class EpochalQuantClient:
-    """The public entry point for the EpochalQuant Business SDK."""
+class AgonTradeClient:
+    """The public entry point for the AgonTrade Business SDK."""
 
     def __init__(
         self,
@@ -71,7 +71,7 @@ class EpochalQuantClient:
         when the client is used as a context manager."""
         self._http.close()
 
-    def __enter__(self) -> "EpochalQuantClient":
+    def __enter__(self) -> "AgonTradeClient":
         return self
 
     def __exit__(self, *exc_info: object) -> None:

@@ -58,7 +58,7 @@ impl<'a> SamlResource<'a> {
     }
 
     /// SP metadata XML — hand this to your IdP team to register
-    /// EpochalQuant as a Service Provider.
+    /// AgonTrade as a Service Provider.
     pub async fn metadata_xml(&self, org_id: Uuid) -> Result<String, Error> {
         self.http
             .request_text(

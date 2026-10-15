@@ -25,7 +25,7 @@ use crate::trading::triggers::{
 };
 use crate::workers::WorkerContext;
 
-const TRIGGER_GROUP: &str = "epochalquant-market-triggers";
+const TRIGGER_GROUP: &str = "agontrade-market-triggers";
 const TRIGGER_CONSUMER_ENV: &str = "MARKET_TRIGGER_CONSUMER";
 /// Bars fetched to evaluate a trigger's condition. Matches the scanner so any
 /// scanner metric is computable here.
@@ -62,7 +62,7 @@ pub async fn run_trigger_evaluator(context: Arc<WorkerContext>) {
 
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/agontrade".to_string());
     // Shared, lazily-connected pool rather than a private one — see
     // `database::shared_pool`.
     let pg_pool = match crate::database::shared_pool(&database_url) {
@@ -73,7 +73,7 @@ pub async fn run_trigger_evaluator(context: Arc<WorkerContext>) {
         }
     };
 
-    let event_bus = match EventBus::from_env("epochalquant-bot.trigger-evaluator") {
+    let event_bus = match EventBus::from_env("agontrade-bot.trigger-evaluator") {
         Ok(bus) => bus,
         Err(err) => {
             tracing::error!("trigger evaluator: event bus unavailable: {err:?}");

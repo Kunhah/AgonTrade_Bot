@@ -49,7 +49,7 @@ use anyhow::{Result, anyhow};
 use rayon::prelude::*;
 use serde_json::{Map, Value};
 
-use epochalquant::research::{HistoricalRunnerConfig, run_strategy_backtest_from_config};
+use agontrade::research::{HistoricalRunnerConfig, run_strategy_backtest_from_config};
 
 /// Set a value at a dotted JSON path. Intermediate objects are created as
 /// needed; intermediate non-objects abort the assignment.

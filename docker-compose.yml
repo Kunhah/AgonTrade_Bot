@@ -29,7 +29,7 @@ services:
       - PASSWORD_PEPPER=${PASSWORD_PEPPER:?PASSWORD_PEPPER not set}
       # Cassandra / ScyllaDB
       - CASSANDRA_NODES=cassandra:9042
-      - CASSANDRA_KEYSPACE=epochalquant
+      - CASSANDRA_KEYSPACE=agontrade
       - CASSANDRA_REPLICATION_FACTOR=1
       # Valkey
       - VALKEY_URL=redis://valkey:6379
@@ -146,7 +146,7 @@ services:
     init: true
     image: cassandra:4.1
     environment:
-      - CASSANDRA_CLUSTER_NAME=EpochalQuantCluster
+      - CASSANDRA_CLUSTER_NAME=AgonTradeCluster
       - MAX_HEAP_SIZE=1G
       - HEAP_NEWSIZE=256M
     ports:

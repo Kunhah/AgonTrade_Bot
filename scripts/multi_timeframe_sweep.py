@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse, csv, subprocess, sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 SCRIPTS = ROOT / "scripts"
 
 # Same retail-baseline quantities as honest_seed_search.py

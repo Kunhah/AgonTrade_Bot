@@ -220,7 +220,7 @@ negative *before fees*.
 ## 4. Reproduction
 
 ```bash
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 
 # Options: 6-structure sweep, offline, non-overlapping trades + deflated Sharpe
 cargo run --release --bin options_offline_verdict --target-dir target-local

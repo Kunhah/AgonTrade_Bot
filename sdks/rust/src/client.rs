@@ -16,10 +16,10 @@ use crate::resources::{
     ReportsResource, SamlResource, SlaResource, WebhooksResource,
 };
 
-pub const DEFAULT_BASE_URL: &str = "https://api.epochalquant.com";
+pub const DEFAULT_BASE_URL: &str = "https://api.agontrade.com";
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
-const SDK_USER_AGENT: &str = concat!("epochalquant-sdk-rs/", env!("CARGO_PKG_VERSION"));
+const SDK_USER_AGENT: &str = concat!("agontrade-sdk-rs/", env!("CARGO_PKG_VERSION"));
 
 /// Low-level HTTP client used by every resource module.
 #[derive(Clone)]
@@ -285,8 +285,8 @@ async fn sleep_for_backoff(attempt: u32, retry_after_seconds: Option<u64>) {
 
 // -- Builder + top-level client ---------------------------------------------
 
-/// Configurable builder for [`EpochalQuantClient`].
-pub struct EpochalQuantClientBuilder {
+/// Configurable builder for [`AgonTradeClient`].
+pub struct AgonTradeClientBuilder {
     api_key: String,
     base_url: String,
     timeout: Duration,
@@ -294,7 +294,7 @@ pub struct EpochalQuantClientBuilder {
     http: Option<reqwest::Client>,
 }
 
-impl EpochalQuantClientBuilder {
+impl AgonTradeClientBuilder {
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
@@ -327,7 +327,7 @@ impl EpochalQuantClientBuilder {
         self
     }
 
-    pub fn build(self) -> Result<EpochalQuantClient, Error> {
+    pub fn build(self) -> Result<AgonTradeClient, Error> {
         if self.api_key.is_empty() {
             return Err(Error::Config("api_key is required".to_string()));
         }
@@ -345,7 +345,7 @@ impl EpochalQuantClientBuilder {
             max_retries: self.max_retries,
             http,
         };
-        Ok(EpochalQuantClient {
+        Ok(AgonTradeClient {
             http: HttpClient {
                 inner: Arc::new(inner),
             },
@@ -356,17 +356,17 @@ impl EpochalQuantClientBuilder {
 /// Top-level SDK entry point. Composes the HTTP layer with every
 /// resource module.
 #[derive(Clone)]
-pub struct EpochalQuantClient {
+pub struct AgonTradeClient {
     http: HttpClient,
 }
 
-impl EpochalQuantClient {
+impl AgonTradeClient {
     pub fn new(api_key: impl Into<String>) -> Result<Self, Error> {
-        EpochalQuantClientBuilder::new(api_key).build()
+        AgonTradeClientBuilder::new(api_key).build()
     }
 
-    pub fn builder(api_key: impl Into<String>) -> EpochalQuantClientBuilder {
-        EpochalQuantClientBuilder::new(api_key)
+    pub fn builder(api_key: impl Into<String>) -> AgonTradeClientBuilder {
+        AgonTradeClientBuilder::new(api_key)
     }
 
     pub fn raw(&self) -> &HttpClient {

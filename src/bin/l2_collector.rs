@@ -47,8 +47,8 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use epochalquant::research::l2_store::{DayWriter, L2Store};
-use epochalquant::research::HistoricalRunnerConfig;
+use agontrade::research::l2_store::{DayWriter, L2Store};
+use agontrade::research::HistoricalRunnerConfig;
 
 const WS_URL: &str = "wss://fstream.binance.com/ws";
 
@@ -68,7 +68,7 @@ type BookMap = Arc<Mutex<HashMap<String, BookTick>>>;
 /// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
 /// core pool is almost entirely overhead.
 fn main() -> Result<()> {
-    epochalquant::utils::runtime::build()?.block_on(run())
+    agontrade::utils::runtime::build()?.block_on(run())
 }
 
 async fn run() -> Result<()> {

@@ -25,8 +25,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
 OUT_DIR = Path("/tmp/eq_seed_validation")
 
 # Archetype recipes — keep in sync with copy_trading.rs.

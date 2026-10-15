@@ -26,12 +26,12 @@ use std::time::Instant;
 use anyhow::{Context, Result, anyhow};
 use rayon::prelude::*;
 
-use epochalquant::brokers::Kline;
-use epochalquant::research::{
+use agontrade::brokers::Kline;
+use agontrade::research::{
     HistoricalRunnerConfig, build_trading_bot, compute_subset_metrics,
     load_klines_from_runner_config, resolve_costs_from_config, run_walk_forward_on_klines,
 };
-use epochalquant::strategy_search::{
+use agontrade::strategy_search::{
     SampledParams, apply_sampled, build_base_config, perturb, sample,
 };
 

@@ -1,10 +1,10 @@
-"""Official Python SDK for the EpochalQuant Business API."""
+"""Official Python SDK for the AgonTrade Business API."""
 
-from epochalquant.client import EpochalQuantClient
-from epochalquant.errors import (
+from agontrade.client import AgonTradeClient
+from agontrade.errors import (
     AuthenticationError,
     ConflictError,
-    EpochalQuantError,
+    AgonTradeError,
     NetworkError,
     NotFoundError,
     PermissionError,
@@ -13,11 +13,11 @@ from epochalquant.errors import (
     ValidationError,
 )
 
-from epochalquant.webhooks_verify import verify_signature
+from agontrade.webhooks_verify import verify_signature
 
 __all__ = [
-    "EpochalQuantClient",
-    "EpochalQuantError",
+    "AgonTradeClient",
+    "AgonTradeError",
     "AuthenticationError",
     "PermissionError",
     "NotFoundError",

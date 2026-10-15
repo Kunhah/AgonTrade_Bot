@@ -241,7 +241,7 @@ pub async fn get_overview(
 
 fn configured_data_dir() -> PathBuf {
     env::var("MARKET_INTELLIGENCE_DATA_DIR")
-        .or_else(|_| env::var("EPOCHALQUANT_MARKET_DATA_DIR"))
+        .or_else(|_| env::var("agontrade_MARKET_DATA_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/app/past_data"))
 }

@@ -17,9 +17,9 @@
 //! Usage: cargo run --release --bin options_vol_search -- [BTC|ETH]
 
 use anyhow::Result;
-use epochalquant::brokers::deribit::DeribitBroker;
-use epochalquant::trading::options_pricer::{bs_call, bs_put, call_delta, put_delta};
-use epochalquant::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
+use agontrade::brokers::deribit::DeribitBroker;
+use agontrade::trading::options_pricer::{bs_call, bs_put, call_delta, put_delta};
+use agontrade::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
 
 const RV_WINDOW: usize = 30;
 const VRP_CAPACITY: usize = 30;

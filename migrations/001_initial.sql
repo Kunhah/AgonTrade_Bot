@@ -1,4 +1,4 @@
--- EpochalQuant Trading Bot Platform Database Schema
+-- AgonTrade Bot Platform Database Schema
 -- Trading bots for a new era
 -- PostgreSQL: User management only (trading data moved to Cassandra)
 

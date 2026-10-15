@@ -1,8 +1,8 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type { Branding, BrandingPatch, Uuid } from "../types.js";
 
 export class BrandingResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Read the org's branding config (auth required). */
   get(orgId: Uuid): Promise<Branding> {

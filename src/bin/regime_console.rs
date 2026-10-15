@@ -13,12 +13,12 @@
 
 use anyhow::{Context, Result};
 
-use epochalquant::brokers::Kline;
-use epochalquant::regime::{
+use agontrade::brokers::Kline;
+use agontrade::regime::{
     Regime, RegimeFeatures, RegimePoint, RegimeThresholds, classify_history, occupancy,
 };
-use epochalquant::research::load_klines_from_runner_config;
-use epochalquant::strategy_search::build_base_config;
+use agontrade::research::load_klines_from_runner_config;
+use agontrade::strategy_search::build_base_config;
 
 const TARGETS: &[(&str, f64)] = &[
     ("BTCUSDT", 0.0005),
@@ -128,7 +128,7 @@ fn main() -> Result<()> {
         base.max_candles = None;
         let klines = load_klines_from_runner_config(&base)
             .with_context(|| format!("load klines for {sym}"))?;
-        let bars_per_year = epochalquant::trading::vol_targeting::bars_per_year(&base.timeframe);
+        let bars_per_year = agontrade::trading::vol_targeting::bars_per_year(&base.timeframe);
         let history = classify_history(&klines, WINDOW, STEP, ADX_PERIOD, &thr, bars_per_year);
         print_symbol(sym, &klines, &history);
         // Suppress unused-warning on RegimeFeatures import — kept for callers.

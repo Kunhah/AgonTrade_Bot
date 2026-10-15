@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/portfolio_backtest"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/portfolio_backtest"
 IN_DIR = Path("/tmp/eq_multibot")
 OUT_DIR = Path("/tmp/eq_regime_specialists")
 

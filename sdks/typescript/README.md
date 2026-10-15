@@ -1,6 +1,6 @@
-# EpochalQuant TypeScript SDK
+# AgonTrade TypeScript SDK
 
-Official TypeScript client for the EpochalQuant Business API. Wraps the
+Official TypeScript client for the AgonTrade Business API. Wraps the
 REST surface used by white-label deployments — webhooks, desks, risk
 limits, SLA, branding, SAML SSO config, audit log, and reports — with
 typed responses and structured errors.
@@ -8,7 +8,7 @@ typed responses and structured errors.
 ## Install
 
 ```bash
-npm install @epochalquant/sdk
+npm install @agontrade/sdk
 ```
 
 Requires Node 18+ (uses the global `fetch`).
@@ -16,13 +16,13 @@ Requires Node 18+ (uses the global `fetch`).
 ## Quickstart
 
 ```ts
-import { EpochalQuantClient } from "@epochalquant/sdk";
+import { AgonTradeClient } from "@agontrade/sdk";
 
-const eq = new EpochalQuantClient({
+const eq = new AgonTradeClient({
   apiKey: process.env.EQ_API_KEY!,
   // Optional. Defaults to the production endpoint; pass your own host
   // for dedicated or on-prem deployments.
-  baseUrl: "https://api.epochalquant.com",
+  baseUrl: "https://api.agontrade.com",
 });
 
 const orgId = "11111111-2222-3333-4444-555555555555";
@@ -81,7 +81,7 @@ manager immediately. The API only retains an Argon2id hash.
 ## Errors
 
 Every non-2xx response is converted to a typed subclass of
-`EpochalQuantError`:
+`AgonTradeError`:
 
 ```ts
 import {
@@ -91,7 +91,7 @@ import {
   PermissionError,
   RateLimitError,
   ValidationError,
-} from "@epochalquant/sdk";
+} from "@agontrade/sdk";
 
 try {
   await eq.webhooks.create(orgId, { name: "x", url: "not-a-url" });
@@ -118,7 +118,7 @@ The client retries on `5xx` and `429` with exponential backoff + full
 jitter. Default is 2 retries (3 total attempts). Tune with:
 
 ```ts
-new EpochalQuantClient({ apiKey, maxRetries: 5 });
+new AgonTradeClient({ apiKey, maxRetries: 5 });
 ```
 
 `Retry-After` headers on 429 responses are honored.

@@ -18,7 +18,7 @@
 //! charts, so read them as an upper bound on real screenshots, never as a
 //! promise about them.
 
-use epochalquant::vision::train::{TrainingConfig, train};
+use agontrade::vision::train::{TrainingConfig, train};
 
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);

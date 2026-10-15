@@ -216,7 +216,7 @@ the framing that has blown up every retail vol-seller in history.
 python3 scripts/fetch_dvol.py     # see marketing/ or scratchpad copy
 
 # 2. Re-run the sweep on the extended window
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 cargo run --release --bin options_offline_verdict --target-dir target-local
 ```
 

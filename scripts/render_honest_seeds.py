@@ -29,7 +29,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path("/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot")
+ROOT = Path("/home/kunhah/Code/AgonTrade/AgonTrade_Bot")
 DATA_DIR = ROOT / "past_data"
 HC = ROOT / "target-local" / "release" / "historical_console"
 WORK = Path("/tmp/eq_render_seeds")

@@ -1,5 +1,5 @@
 [package]
-name = "epochalquant"
+name = "agontrade"
 version = "0.1.0"
 edition = "2024"
 
@@ -45,7 +45,7 @@ ci = "clippy -- -W clippy::all -W clippy::pedantic"
 fmt-check = "fmt -- --check"
 fix = "clippy --fix --allow-dirty --allow-staged"
 
-# EpochalQuant Trading Bot Platform - Trading bots for a new era
+# AgonTrade Bot Platform - Trading bots for a new era
 
 [dependencies]
 # Core async runtime
@@ -174,7 +174,7 @@ ethers-signers = "2.0"
 
 # Solana integration. Used by web3::chains::solana to construct and sign the
 # `swap_via_jupiter` instruction defined in
-# EpochalQuant_Frontend/solana_program/. Pinned to 2.1.x because that's the
+# AgonTrade_Frontend/solana_program/. Pinned to 2.1.x because that's the
 # line that builds clean against modern ethers; 2.0.x has historically
 # clashed with curve25519-dalek versions used by ed25519-dalek 2.x.
 solana-sdk = "2.2"

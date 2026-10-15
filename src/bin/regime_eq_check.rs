@@ -6,7 +6,7 @@
 //! Usage: regime_eq_check <config.json>
 
 use anyhow::{Context, Result};
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
 use rust_decimal::prelude::ToPrimitive;
 
 fn main() -> Result<()> {
@@ -14,7 +14,7 @@ fn main() -> Result<()> {
     let config = HistoricalRunnerConfig::from_path(&path)?;
     let klines = load_klines_from_runner_config(&config)?;
 
-    let report = epochalquant::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
+    let report = agontrade::regime::run_regime_filtered_backtest_from_config(&config, &klines)?;
     let eq = &report.equity_curve;
 
     // True bar-by-bar max drawdown.

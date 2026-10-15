@@ -1,8 +1,8 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type { SlaReport } from "../types.js";
 
 export class SlaResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Engine uptime report over 1h / 24h / 7d / 30d / 90d windows
    *  plus a current-status liveness signal. */

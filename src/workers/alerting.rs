@@ -69,7 +69,7 @@ async fn fire_alert(
     last_fired.insert(key, Instant::now());
     tracing::error!(alert = key, "ALERT: {message}");
     if let Some(url) = webhook_url {
-        let body = serde_json::json!({ "text": format!("🚨 EpochalQuant: {message}") });
+        let body = serde_json::json!({ "text": format!("🚨 AgonTrade: {message}") });
         match client.post(url).json(&body).send().await {
             Ok(resp) if resp.status().is_success() => {}
             Ok(resp) => tracing::warn!("alerting: webhook returned {}", resp.status()),

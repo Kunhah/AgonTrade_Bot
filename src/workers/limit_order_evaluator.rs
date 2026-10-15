@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::event_bus::{EventBus, EventEnvelope};
 use crate::workers::WorkerContext;
 
-const LIMIT_ORDER_GROUP: &str = "epochalquant-limit-orders";
+const LIMIT_ORDER_GROUP: &str = "agontrade-limit-orders";
 const LIMIT_ORDER_CONSUMER_ENV: &str = "LIMIT_ORDER_CONSUMER";
 
 #[derive(Debug, FromRow)]
@@ -32,7 +32,7 @@ pub async fn run_limit_order_evaluator(context: Arc<WorkerContext>) {
 
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/agontrade".to_string());
     // Shared, lazily-connected pool rather than a private one — see
     // `database::shared_pool`. A per-worker pool pins `min_connections` idle
     // backends open for the process's lifetime.
@@ -43,7 +43,7 @@ pub async fn run_limit_order_evaluator(context: Arc<WorkerContext>) {
             return;
         }
     };
-    let event_bus = EventBus::from_env("epochalquant-bot.limit-order-evaluator").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.limit-order-evaluator").ok();
     let db_polling_fallback = std::env::var("LIMIT_ORDER_DB_POLLING_FALLBACK")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);

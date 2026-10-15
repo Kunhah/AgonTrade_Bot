@@ -1,4 +1,4 @@
-// Response shapes returned by the EpochalQuant API. These mirror the
+// Response shapes returned by the AgonTrade API. These mirror the
 // Rust `Serialize` types on the server — keep them in sync when the
 // API surface changes.
 

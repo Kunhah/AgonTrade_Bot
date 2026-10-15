@@ -95,7 +95,7 @@ impl DeribitBroker {
     pub fn with_base_url(base_url: String) -> Self {
         let http = Client::builder()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-            .user_agent("epochalquant-bot/deribit")
+            .user_agent("agontrade-bot/deribit")
             .build()
             .expect("failed to build reqwest client");
         Self {

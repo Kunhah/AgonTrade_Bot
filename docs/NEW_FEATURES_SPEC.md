@@ -1,4 +1,4 @@
-# EpochalQuant Trading Bot - New Features Specification
+# AgonTrade Bot - New Features Specification
 
 ## Overview
 This document outlines the architecture and implementation plan for 5 major new trading features:

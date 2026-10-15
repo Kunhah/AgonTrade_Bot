@@ -643,7 +643,7 @@ mod tests {
 
     #[test]
     fn hyperliquid_listed_agent_is_trade_only() {
-        let body = json!([{ "name": "EpochalQuant", "address": "0xAbC0000000000000000000000000000000000001", "validUntil": 0 }]);
+        let body = json!([{ "name": "AgonTrade", "address": "0xAbC0000000000000000000000000000000000001", "validUntil": 0 }]);
         assert_eq!(
             parse_hyperliquid_extra_agents(&body, "0xabc0000000000000000000000000000000000001"),
             WithdrawalScope::Disabled

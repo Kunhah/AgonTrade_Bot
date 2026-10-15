@@ -46,7 +46,7 @@ use serde_json::Value;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-use epochalquant::research::HistoricalRunnerConfig;
+use agontrade::research::HistoricalRunnerConfig;
 
 const OI_URL: &str = "https://fapi.binance.com/fapi/v1/openInterest";
 const OI_MAX_ATTEMPTS: u8 = 4;
@@ -61,7 +61,7 @@ const LIQ_STREAM: &str = "!forceOrder@arr";
 /// Collectors run under a 0.20-CPU limit, where the default one-worker-per-host-
 /// core pool is almost entirely overhead.
 fn main() -> Result<()> {
-    epochalquant::utils::runtime::build()?.block_on(run())
+    agontrade::utils::runtime::build()?.block_on(run())
 }
 
 async fn run() -> Result<()> {
@@ -176,7 +176,7 @@ async fn oi_poll_loop(symbols: Vec<String>, data_dir: String, interval_secs: u64
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
-        .user_agent("epochalquant-bot/live-collector")
+        .user_agent("agontrade-bot/live-collector")
         .build()
         .expect("build reqwest client");
     let interval = Duration::from_secs(interval_secs.max(60));

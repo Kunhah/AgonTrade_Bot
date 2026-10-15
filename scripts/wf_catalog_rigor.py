@@ -1,6 +1,6 @@
 import json, subprocess, re, itertools, statistics, os, csv, glob
 
-CHK="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_param_search"
+CHK="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/cpu_param_search"
 # Use the directional honest sweep (CPU) per fold: tune on train, test on holdout.
 # We replicate the rigor by: sweep train -> pick best (blind) -> rerun that exact
 # config's params on the test fold via a single-config sweep is awkward; instead
@@ -8,8 +8,8 @@ CHK="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_pa
 # Simplest faithful path: run honest_seed_search-style sweep on each fold's TRAIN
 # dir (holdout inside train picks blind), then read the winner and re-run it on
 # the fold's TEST dir using historical_console for the true OOS number.
-HC="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
-SWEEP="/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/cpu_param_search"
+HC="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
+SWEEP="/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/cpu_param_search"
 
 QTY={"DOGEUSDT":1000.0,"SOLUSDT":2.0,"AVAXUSDT":33.0,"LINKUSDT":34.0}
 FOLDS=["f1_test2024H1","f2_test2024H2","f3_test2025H1","f4_test2025H2","f5_test2026Q1"]

@@ -11,10 +11,10 @@ from typing import Any, Callable
 import httpx
 import pytest
 
-from epochalquant import (
+from agontrade import (
     AuthenticationError,
     ConflictError,
-    EpochalQuantClient,
+    AgonTradeClient,
     NetworkError,
     NotFoundError,
     PermissionError,
@@ -28,9 +28,9 @@ BASE_URL = "https://api.example.test"
 ORG = "11111111-2222-3333-4444-555555555555"
 
 
-def make_client(handler: Callable[[httpx.Request], httpx.Response], **kwargs: Any) -> EpochalQuantClient:
+def make_client(handler: Callable[[httpx.Request], httpx.Response], **kwargs: Any) -> AgonTradeClient:
     transport = httpx.MockTransport(handler)
-    return EpochalQuantClient(
+    return AgonTradeClient(
         api_key=API_KEY,
         base_url=BASE_URL,
         max_retries=kwargs.get("max_retries", 0),
@@ -52,7 +52,7 @@ def test_sets_auth_accept_user_agent_on_every_request() -> None:
     assert captured["url"] == f"{BASE_URL}/api/sla"
     assert captured["headers"]["authorization"] == f"Bearer {API_KEY}"
     assert captured["headers"]["accept"] == "application/json"
-    assert "epochalquant-sdk-py" in captured["headers"]["user-agent"]
+    assert "agontrade-sdk-py" in captured["headers"]["user-agent"]
 
 
 def test_content_type_only_when_there_is_a_body() -> None:
@@ -143,7 +143,7 @@ def test_other_4xx_raises_validation_error() -> None:
 
 
 def test_5xx_retries_then_raises_server_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("epochalquant._http.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("agontrade._http.time.sleep", lambda _seconds: None)
     calls = {"n": 0}
 
     def handler(_: httpx.Request) -> httpx.Response:
@@ -157,7 +157,7 @@ def test_5xx_retries_then_raises_server_error(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_429_recovers_on_later_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("epochalquant._http.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("agontrade._http.time.sleep", lambda _seconds: None)
     calls = {"n": 0}
 
     def handler(_: httpx.Request) -> httpx.Response:
@@ -173,7 +173,7 @@ def test_429_recovers_on_later_attempt(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_429_exhausts_to_rate_limit_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("epochalquant._http.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("agontrade._http.time.sleep", lambda _seconds: None)
 
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(429, text="nope", headers={"retry-after": "0"})
@@ -208,7 +208,7 @@ def test_base_url_trailing_slash_normalized() -> None:
         captured["url"] = str(request.url)
         return httpx.Response(200, json={})
 
-    eq = EpochalQuantClient(
+    eq = AgonTradeClient(
         api_key=API_KEY,
         base_url=f"{BASE_URL}///",
         transport=httpx.MockTransport(handler),
@@ -220,7 +220,7 @@ def test_base_url_trailing_slash_normalized() -> None:
 
 def test_construction_without_api_key_raises() -> None:
     with pytest.raises(ValueError, match="api_key is required"):
-        EpochalQuantClient(api_key="")
+        AgonTradeClient(api_key="")
 
 
 def test_context_manager_closes_client() -> None:
@@ -228,7 +228,7 @@ def test_context_manager_closes_client() -> None:
         return httpx.Response(200, json={"ok": True})
 
     transport = httpx.MockTransport(handler)
-    with EpochalQuantClient(
+    with AgonTradeClient(
         api_key=API_KEY,
         base_url=BASE_URL,
         transport=transport,

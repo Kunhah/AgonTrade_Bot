@@ -2469,7 +2469,7 @@ fn stop_loss_live_enabled() -> bool {
 fn exec_pg_pool() -> Result<sqlx::PgPool> {
     let database_url = std::env::var("POSTGRES_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/epochalquant".to_string());
+        .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/agontrade".to_string());
     crate::database::create_pool_disabled(&database_url)
 }
 

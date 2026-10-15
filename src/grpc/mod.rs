@@ -19,15 +19,15 @@ use crate::brokers::traits::BrokerType;
 use crate::security::auth::{validate_access_token, Claims};
 use crate::security::vault::VaultService;
 
-pub mod epochalquant_bot {
-    tonic::include_proto!("epochalquant.bot");
+pub mod agontrade_bot {
+    tonic::include_proto!("agontrade.bot");
 }
 
 pub mod trading;
 pub use trading::trading_grpc_service;
 
-use epochalquant_bot::bot_service_server::{BotService, BotServiceServer};
-use epochalquant_bot::{
+use agontrade_bot::bot_service_server::{BotService, BotServiceServer};
+use agontrade_bot::{
     BotActionRequest, BotActionResponse, BotSummary, BotStreamEvent, BotStreamRequest, BrokerInfo,
     DashboardSnapshotRequest, DashboardSnapshotResponse, DashboardStats, HealthRequest,
     HealthResponse, ListBrokersRequest, ListBrokersResponse, ListBotsRequest, ListBotsResponse,

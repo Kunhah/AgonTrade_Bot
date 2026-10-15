@@ -338,7 +338,7 @@ fn baseline_costs() -> ExecutionCosts {
 /// (Docker, k8s, bare binary on a server) that path doesn't exist, so
 /// the operator must point at the runtime location via env var.
 fn past_data_dir() -> String {
-    if let Ok(p) = std::env::var("EPOCHALQUANT_PAST_DATA_DIR") {
+    if let Ok(p) = std::env::var("agontrade_PAST_DATA_DIR") {
         return p;
     }
     // HistoricalRunnerConfig::default() uses this same compile-time path.

@@ -28,7 +28,7 @@ for y in range(2022, 2027):
         MONTHS.append(f"{y:04d}-{m:02d}")
 
 if __name__ == "__main__":
-    out = os.environ.get("EPOCHALQUANT_PAST_DATA_DIR", "past_data")
+    out = os.environ.get("agontrade_PAST_DATA_DIR", "past_data")
     for sym in NEW_ALTS:
         try:
             download_and_extract(sym, "5m", MONTHS, output_dir=out)

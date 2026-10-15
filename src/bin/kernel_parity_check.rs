@@ -24,13 +24,13 @@ use std::env;
 
 use anyhow::{Context, Result, anyhow};
 
-use epochalquant::brokers::Kline;
-use epochalquant::regime::run_regime_filtered_backtest_from_config;
-use epochalquant::research::{
+use agontrade::brokers::Kline;
+use agontrade::regime::run_regime_filtered_backtest_from_config;
+use agontrade::research::{
     HistoricalBotConfig, HistoricalIndicatorConfig, HistoricalRunnerConfig,
     load_klines_from_runner_config,
 };
-use epochalquant::walk_forward_kernel::{BacktestEnv, SampledConfig, run_segment};
+use agontrade::walk_forward_kernel::{BacktestEnv, SampledConfig, run_segment};
 use rust_decimal::prelude::ToPrimitive;
 
 fn main() -> Result<()> {
@@ -147,7 +147,7 @@ fn diff_indicators(
     cfg: &SampledConfig,
     closes: &[f64], opens: &[f64], highs: &[f64], lows: &[f64], vols: &[f64],
 ) {
-    use epochalquant::trading::indicators::TechnicalIndicatorCalculator;
+    use agontrade::trading::indicators::TechnicalIndicatorCalculator;
     use rust_decimal::Decimal;
     use rust_decimal::prelude::FromPrimitive;
 
@@ -183,7 +183,7 @@ fn diff_indicators(
                 .map(|c| (c.cloud_top().to_f64().unwrap_or(f64::NAN), c.cloud_bottom().to_f64().unwrap_or(f64::NAN))).unwrap_or((f64::NAN, f64::NAN));
 
             // Kernel values.
-            let k = epochalquant::walk_forward_kernel::snapshot_at(highs, lows, closes, vols, 0, bar, cfg);
+            let k = agontrade::walk_forward_kernel::snapshot_at(highs, lows, closes, vols, 0, bar, cfg);
 
             let flag = |a: f64, b: f64| -> &'static str {
                 if a.is_nan() && b.is_nan() { "both NaN" }

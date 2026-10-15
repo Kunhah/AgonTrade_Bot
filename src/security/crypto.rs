@@ -22,7 +22,7 @@ const PASSWORD_PEPPER_ENV: &str = "PASSWORD_PEPPER";
 /// AES-256-GCM is unchanged, so only the KDF differs.
 const KDF_VERSION_HKDF: u8 = 2;
 /// HKDF context-separation label. Must never change without a new version.
-const HKDF_INFO: &[u8] = b"epochalquant-credential-key-v2";
+const HKDF_INFO: &[u8] = b"agontrade-credential-key-v2";
 
 /// JSON map of `{kid: secret}` of ALL known master keys (current primary +
 /// retired keys still referenced by at-rest ciphertext). When unset, the system

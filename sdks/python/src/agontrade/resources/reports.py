@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from epochalquant._http import HttpClient
+from agontrade._http import HttpClient
 
 
 class ReportsResource:

@@ -1,4 +1,4 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type {
   CreateWebhookRequest,
   CreateWebhookResponse,
@@ -9,7 +9,7 @@ import type {
 } from "../types.js";
 
 export class WebhooksResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Create a new webhook subscription. The plaintext signing
    *  secret is returned in the response **once** — store it on your

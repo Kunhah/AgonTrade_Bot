@@ -41,8 +41,8 @@
 use std::env;
 
 use anyhow::{Context, Result};
-use epochalquant::models::trading_bot::MlConfig;
-use epochalquant::research::{
+use agontrade::models::trading_bot::MlConfig;
+use agontrade::research::{
     BacktestRules, HistoricalRunnerConfig, MlBacktestReport, build_trading_bot,
     load_klines_from_runner_config, resolve_costs_from_config,
     run_strategy_backtest_on_klines_with_rules, train_and_backtest_ml_for_bot,
@@ -900,7 +900,7 @@ struct Overrides {
 /// Exercise the production train+validate pipeline (ml::train_and_validate_for_bot)
 /// for BOTH targets, printing the honest verdict — the same data the API returns.
 fn run_validate(config: &HistoricalRunnerConfig) -> Result<()> {
-    use epochalquant::trading::ml;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let indicator_cfg = bot
@@ -949,7 +949,7 @@ fn run_validate(config: &HistoricalRunnerConfig) -> Result<()> {
 /// strategy_library.rs). Only the regime/strategy-mode knobs differ; all base
 /// trade params stay equal so the comparison is apples-to-apples.
 fn apply_preset(base: &HistoricalRunnerConfig, preset: &str) -> HistoricalRunnerConfig {
-    use epochalquant::regime::RegimeFilterConfig;
+    use agontrade::regime::RegimeFilterConfig;
     let rf = |bull, bear, calm, vol| RegimeFilterConfig {
         enabled: true,
         hysteresis_days: 2,
@@ -989,7 +989,7 @@ fn apply_preset(base: &HistoricalRunnerConfig, preset: &str) -> HistoricalRunner
 /// sequential out-of-sample 1h windows, fixed config (no per-fold tuning, so
 /// every window is OOS by construction), benchmarked vs buy & hold.
 fn run_preset_wf(base: &HistoricalRunnerConfig, symbol: &str) -> Result<()> {
-    use epochalquant::regime::run_regime_filtered_backtest_from_config;
+    use agontrade::regime::run_regime_filtered_backtest_from_config;
     use rust_decimal::prelude::ToPrimitive;
 
     let mut cfg0 = base.clone();
@@ -1134,7 +1134,7 @@ fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Res
         config.timeframe,
         n_bars / bars_per_day.max(1)
     );
-    let line = |label: &str, r: &epochalquant::research::BacktestReport| {
+    let line = |label: &str, r: &agontrade::research::BacktestReport| {
         let sharpe = r
             .sharpe_ratio
             .map(|s| format!("{s:.2}"))
@@ -1180,7 +1180,7 @@ fn run_ddtest(config: &HistoricalRunnerConfig, trend_bars: Option<usize>) -> Res
 /// with per-fold sign-stability and the per-year 2025 rescue.
 fn run_fstack(configs: &[HistoricalRunnerConfig]) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
     use std::collections::BTreeMap;
 
@@ -1203,7 +1203,7 @@ fn run_fstack(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         }
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -1213,7 +1213,7 @@ fn run_fstack(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         let fz = ic::align_funding(&times, &funding, 30, 8).zscore;
         let cum = ic::align_funding(&times, &funding, 30, 21).cumulative; // ~7d at 8h
         let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe).to_string();
-        let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
+        let target_ms = agontrade::research::bar_duration_ms(&config.timeframe);
         let ofi_z = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
             Ok(p) if !p.is_empty() => ic::align_taker_flow(&times, &p, 96, 8).ofi_z,
             _ => continue,
@@ -1391,10 +1391,10 @@ fn run_fstack(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 ///   * shield — hold above the 200d MA, cash below, vol-targeted (the validated DD
 ///     reducer). This is the long-exposure / "beta" sleeve.
 fn run_book(configs: &[HistoricalRunnerConfig]) -> Result<()> {
-    use epochalquant::data_sources::binance_funding::load_funding_csv;
-    use epochalquant::portfolio::bandit_allocator::{allocate, AllocPolicy};
-    use epochalquant::research::ic;
-    use epochalquant::trading::vol_targeting;
+    use agontrade::data_sources::binance_funding::load_funding_csv;
+    use agontrade::portfolio::bandit_allocator::{allocate, AllocPolicy};
+    use agontrade::research::ic;
+    use agontrade::trading::vol_targeting;
     use rust_decimal::prelude::ToPrimitive;
     use std::collections::HashMap;
 
@@ -1407,7 +1407,7 @@ fn run_book(configs: &[HistoricalRunnerConfig]) -> Result<()> {
     let mut btc_dc: Vec<f64> = Vec::new();
     let mut dts: Vec<i64> = Vec::new();
     let mut eth_map: HashMap<i64, f64> = HashMap::new();
-    let mut fund: HashMap<String, Vec<epochalquant::data_sources::binance_funding::FundingPoint>> =
+    let mut fund: HashMap<String, Vec<agontrade::data_sources::binance_funding::FundingPoint>> =
         HashMap::new();
     for config in configs {
         let klines = match load_klines_from_runner_config(config) {
@@ -1660,7 +1660,7 @@ fn run_book(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 /// sign-stability. A regime is only worth gating on if one tercile is clearly
 /// better AND sign-stable (the multiple-testing guard — we're eyeballing buckets).
 fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
     use std::collections::HashMap;
 
@@ -1681,14 +1681,14 @@ fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
             .collect();
         if sym == "BTCUSDT" {
             btc_times = klines.iter().map(|k| k.open_time).collect();
-            let f = epochalquant::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym);
+            let f = agontrade::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym);
             if let Ok(p) = f {
                 fz_btc = ic::align_funding(&btc_times, &p, 30, 8).zscore;
             }
         }
         if sym == "ETHUSDT" {
             let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-            if let Ok(p) = epochalquant::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym) {
+            if let Ok(p) = agontrade::data_sources::binance_funding::load_funding_csv(&config.data_dir, &sym) {
                 // aligned to BTC grid later; keep the ETH-grid z for now, realign below
                 fz_eth = ic::align_funding(&times, &p, 30, 8).zscore;
                 let _ = fz_eth; // placeholder; realigned to BTC grid below
@@ -1710,7 +1710,7 @@ fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
     // Re-derive ETH funding_z on the BTC grid so it lines up with the trades.
     let fz_eth_grid: Vec<f64> = {
         if let Some(cfg) = configs.iter().find(|c| c.symbol == "ETHUSDT") {
-            match epochalquant::data_sources::binance_funding::load_funding_csv(&cfg.data_dir, "ETHUSDT") {
+            match agontrade::data_sources::binance_funding::load_funding_csv(&cfg.data_dir, "ETHUSDT") {
                 Ok(p) if !p.is_empty() => ic::align_funding(&btc_times, &p, 30, 8).zscore,
                 _ => vec![f64::NAN; n],
             }
@@ -1912,7 +1912,7 @@ fn run_fregime(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 /// bar, then lock a position for its 24-hour holding period. The exploratory
 /// sweep instead inherited its decision cadence from fold boundaries.
 fn run_ofilter_locked(configs: &[HistoricalRunnerConfig]) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     // The prior corpus ends on 2026-03-31. This checks the event-driven rule,
@@ -1936,7 +1936,7 @@ fn run_ofilter_locked(configs: &[HistoricalRunnerConfig]) -> Result<()> {
             .iter()
             .map(|k| k.close.to_f64().unwrap_or(0.0))
             .collect();
-        let funding = epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         )?;
@@ -1946,13 +1946,13 @@ fn run_ofilter_locked(configs: &[HistoricalRunnerConfig]) -> Result<()> {
             &config.data_dir,
             &config.symbol,
             base_tf,
-            epochalquant::research::bar_duration_ms(&config.timeframe),
+            agontrade::research::bar_duration_ms(&config.timeframe),
         )?;
         let ofi_z = ic::align_taker_flow(
             &times,
             &flow,
-            epochalquant::data::spec::DEFAULT_Z_WINDOW,
-            epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+            agontrade::data::spec::DEFAULT_Z_WINDOW,
+            agontrade::data::spec::DEFAULT_CUM_WINDOW,
         )
         .ofi_z;
 
@@ -2029,7 +2029,7 @@ fn run_ofilter_locked(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 
 fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
     use std::collections::BTreeMap;
 
@@ -2052,7 +2052,7 @@ fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         }
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let fz = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let fz = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -2063,13 +2063,13 @@ fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
             }
         };
         let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe).to_string();
-        let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
+        let target_ms = agontrade::research::bar_duration_ms(&config.timeframe);
         let ofi_z = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
             Ok(p) if !p.is_empty() => ic::align_taker_flow(
                 &times,
                 &p,
-                epochalquant::data::spec::DEFAULT_Z_WINDOW,
-                epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+                agontrade::data::spec::DEFAULT_Z_WINDOW,
+                agontrade::data::spec::DEFAULT_CUM_WINDOW,
             )
             .ofi_z,
             _ => {
@@ -2273,7 +2273,7 @@ fn run_ofilter(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 ///      funding_z, and their standardized sum, plus the signal correlation and an
 ///      "agreement-only" trade gate.
 fn run_osweep(configs: &[HistoricalRunnerConfig]) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     struct Sym {
@@ -2296,14 +2296,14 @@ fn run_osweep(configs: &[HistoricalRunnerConfig]) -> Result<()> {
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
         let base_tf = config.data_timeframe.as_deref().unwrap_or(&config.timeframe).to_string();
-        let target_ms = epochalquant::research::bar_duration_ms(&config.timeframe);
+        let target_ms = agontrade::research::bar_duration_ms(&config.timeframe);
         let (ofi, ofi_z) = match ic::load_taker_flow_csv(&config.data_dir, &config.symbol, &base_tf, target_ms) {
             Ok(p) if !p.is_empty() => {
                 let f = ic::align_taker_flow(
                     &times,
                     &p,
-                    epochalquant::data::spec::DEFAULT_Z_WINDOW,
-                    epochalquant::data::spec::DEFAULT_CUM_WINDOW,
+                    agontrade::data::spec::DEFAULT_Z_WINDOW,
+                    agontrade::data::spec::DEFAULT_CUM_WINDOW,
                 );
                 (f.ofi_cum, f.ofi_z)
             }
@@ -2312,7 +2312,7 @@ fn run_osweep(configs: &[HistoricalRunnerConfig]) -> Result<()> {
                 continue;
             }
         };
-        let fz = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let fz = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -2610,8 +2610,8 @@ fn run_osweep(configs: &[HistoricalRunnerConfig]) -> Result<()> {
 /// pays for moving capital BETWEEN strategies. No look-ahead: weights at day t use
 /// only returns through t-1.
 fn run_bandit(config: &HistoricalRunnerConfig) -> Result<()> {
-    use epochalquant::portfolio::bandit_allocator::{allocate, AllocPolicy};
-    use epochalquant::trading::vol_targeting;
+    use agontrade::portfolio::bandit_allocator::{allocate, AllocPolicy};
+    use agontrade::trading::vol_targeting;
     use rust_decimal::prelude::ToPrimitive;
 
     let ann = 365.0_f64;
@@ -2645,14 +2645,14 @@ fn run_bandit(config: &HistoricalRunnerConfig) -> Result<()> {
     }
 
     // Funding z aligned to the daily grid (best-effort; BTC/ETH/DOGE have CSVs).
-    let funding = epochalquant::data_sources::binance_funding::load_funding_csv(
+    let funding = agontrade::data_sources::binance_funding::load_funding_csv(
         &config.data_dir,
         &config.symbol,
     )
     .ok();
     let fz: Vec<f64> = match &funding {
         Some(pts) if !pts.is_empty() => {
-            epochalquant::research::ic::align_funding(&dts, pts, 30, 8).zscore
+            agontrade::research::ic::align_funding(&dts, pts, 30, 8).zscore
         }
         _ => vec![f64::NAN; d],
     };
@@ -2848,7 +2848,7 @@ fn run_bandit(config: &HistoricalRunnerConfig) -> Result<()> {
 }
 
 fn run_ddwf(configs: &[HistoricalRunnerConfig], trend_bars: Option<usize>) -> Result<()> {
-    use epochalquant::trading::vol_targeting;
+    use agontrade::trading::vol_targeting;
     use rust_decimal::prelude::ToPrimitive;
 
     let ma_days = trend_bars.unwrap_or(200); // slow trend MA, in days
@@ -3167,7 +3167,7 @@ fn run_target_study(
     _train_frac: f64,
     overrides: &Overrides,
 ) -> Result<()> {
-    use epochalquant::trading::ml;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let klines = load_klines_from_runner_config(config)?;
@@ -3343,7 +3343,7 @@ fn run_volsize(
     train_frac: f64,
     overrides: &Overrides,
 ) -> Result<()> {
-    use epochalquant::trading::ml;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let klines = load_klines_from_runner_config(config)?;
@@ -3482,7 +3482,7 @@ fn run_volsize(
 /// vol baseline's R² on the same target — the ML is only worth using if it beats
 /// that free baseline robustly across folds.
 fn run_walk_forward(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
-    use epochalquant::trading::ml;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let klines = load_klines_from_runner_config(config)?;
@@ -3665,7 +3665,7 @@ fn xgb_dataset(
     config: &HistoricalRunnerConfig,
     horizon: usize,
 ) -> Result<(Vec<String>, Vec<Vec<f64>>, Vec<f64>)> {
-    use epochalquant::trading::ml;
+    use agontrade::trading::ml;
     use rust_decimal::prelude::ToPrimitive;
 
     let bot = build_trading_bot(config)?;
@@ -3720,7 +3720,7 @@ fn xgb_dataset(
     // features — usable as regime inputs, not fine-grained predictors.
     let times_ms: Vec<i64> = kept_idx.iter().map(|&i| klines[i].open_time).collect();
     {
-        use epochalquant::data::{self as dl, FeatureSpec, SeriesKind};
+        use agontrade::data::{self as dl, FeatureSpec, SeriesKind};
         let spot_close: Vec<f64> = kept_idx
             .iter()
             .map(|&i| klines[i].close.to_f64().unwrap_or(0.0))
@@ -3774,10 +3774,10 @@ fn xgb_wf_oos(
     y: &[f64],
     folds: usize,
     horizon: usize,
-    params: &epochalquant::research::gbrt::GbrtParams,
+    params: &agontrade::research::gbrt::GbrtParams,
     mut imp: Option<&mut [f64]>,
 ) -> (f64, f64, f64, usize) {
-    use epochalquant::research::{gbrt::Gbrt, ic};
+    use agontrade::research::{gbrt::Gbrt, ic};
     let n = x.len().min(y.len());
     let chunk = n / folds;
     if chunk == 0 {
@@ -3844,7 +3844,7 @@ fn xgb_wf_oos(
 /// coins — then a nonlinear model finds no more usable signal than the linear
 /// screen did, and the "just use a bigger model" hope is closed off honestly.
 fn run_xgb(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::gbrt::GbrtParams;
+    use agontrade::research::gbrt::GbrtParams;
 
     let horizon = overrides.horizon.unwrap_or(288).max(1); // 24h at 5m by default
     let folds = 5usize;
@@ -3968,8 +3968,8 @@ fn run_xgb(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<
 }
 
 fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool) -> Result<()> {
-    use epochalquant::research::ic;
-    use epochalquant::trading::ml;
+    use agontrade::research::ic;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let klines = load_klines_from_runner_config(config)?;
@@ -4034,7 +4034,7 @@ fn run_ic(config: &HistoricalRunnerConfig, overrides: &Overrides, permtest: bool
     // only the final fold(s) — read the coverage lines before trusting an OI
     // IC. Macro is meaningful only at a DAILY timeframe (`--timeframe 1d
     // --horizon 1`); at 1h it's a piecewise-constant step.
-    use epochalquant::data::{self as dl, FeatureSpec, SeriesKind};
+    use agontrade::data::{self as dl, FeatureSpec, SeriesKind};
     use rust_decimal::prelude::ToPrimitive as _;
     let spot_close: Vec<f64> = kept_idx
         .iter()
@@ -4276,8 +4276,8 @@ fn is_level_feature(name: &str) -> bool {
 /// This is the "does combining independent axes beat one feature, and does it
 /// make money?" gate that comes after the IC screen flags a candidate.
 fn run_fmodel(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::ic;
-    use epochalquant::trading::ml;
+    use agontrade::research::ic;
+    use agontrade::trading::ml;
 
     let bot = build_trading_bot(config)?;
     let klines = load_klines_from_runner_config(config)?;
@@ -4322,7 +4322,7 @@ fn run_fmodel(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<
     let times_ms: Vec<i64> = kept_idx.iter().map(|&i| klines[i].open_time).collect();
 
     // Funding z-score, joined causally (prefer full on-disk history).
-    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+    let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
         &config.data_dir,
         &config.symbol,
     ) {
@@ -4587,7 +4587,7 @@ fn run_fmodel(config: &HistoricalRunnerConfig, overrides: &Overrides) -> Result<
 /// the maker figure assumes your limit order actually fills, which for a patient
 /// multi-day entry is plausible but not guaranteed.
 fn run_fsweep(config: &HistoricalRunnerConfig, _overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     let klines = load_klines_from_runner_config(config)?;
@@ -4599,7 +4599,7 @@ fn run_fsweep(config: &HistoricalRunnerConfig, _overrides: &Overrides) -> Result
     let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
 
     // Funding z-score on every candle (prefer the full on-disk history).
-    let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+    let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
         &config.data_dir,
         &config.symbol,
     ) {
@@ -4749,7 +4749,7 @@ fn run_fsweep(config: &HistoricalRunnerConfig, _overrides: &Overrides) -> Result
 /// threshold from the train prefix), but concatenates trades across symbols into
 /// one significance test. See the `--fpool` flag comment for rationale.
 fn run_fpool(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     if configs.is_empty() {
@@ -4784,7 +4784,7 @@ fn run_fpool(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resul
         let n = klines.len();
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -4917,7 +4917,7 @@ fn run_fpool(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resul
 /// — leverage scales both return and drawdown ~linearly. Same no-look-ahead
 /// methodology as --fsweep/--fpool (per-fold train-prefix gate threshold).
 fn run_fequity(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     if configs.is_empty() {
@@ -4946,7 +4946,7 @@ fn run_fequity(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Res
         };
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times_ms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -5148,7 +5148,7 @@ fn run_fequity(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Res
 /// WHY a given year worked or failed. Same no-look-ahead methodology as the rest.
 fn run_fdiag(configs: &[HistoricalRunnerConfig], overrides: &Overrides, year: i32) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     let bar_min = infer_bar_minutes(&configs[0].timeframe);
@@ -5175,7 +5175,7 @@ fn run_fdiag(configs: &[HistoricalRunnerConfig], overrides: &Overrides, year: i3
         };
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let times: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -5382,7 +5382,7 @@ fn run_fdiag(configs: &[HistoricalRunnerConfig], overrides: &Overrides, year: i3
 /// without sacrificing the 2022/2026 liquidation-reversal winners.
 fn run_ftrend(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::research::ic;
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     let bar_min = infer_bar_minutes(&configs[0].timeframe);
@@ -5407,7 +5407,7 @@ fn run_ftrend(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resu
         };
         let close: Vec<f64> = klines.iter().map(|k| k.close.to_f64().unwrap_or(0.0)).collect();
         let tms: Vec<i64> = klines.iter().map(|k| k.open_time).collect();
-        let funding = match epochalquant::data_sources::binance_funding::load_funding_csv(
+        let funding = match agontrade::data_sources::binance_funding::load_funding_csv(
             &config.data_dir,
             &config.symbol,
         ) {
@@ -5570,8 +5570,8 @@ fn run_ftrend(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resu
 /// reports per-year, to see if it rescues 2025 without killing 2022/2026.
 fn run_fpersist(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::data_sources::binance_funding::{load_funding_csv, FundingPoint};
-    use epochalquant::research::ic;
+    use agontrade::data_sources::binance_funding::{load_funding_csv, FundingPoint};
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     let bar_min = infer_bar_minutes(&configs[0].timeframe);
@@ -5775,8 +5775,8 @@ fn run_fpersist(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Re
 /// data at a given time simply don't participate in that rebalance's ranking.
 fn run_xfund(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::data_sources::binance_funding::{load_funding_csv, FundingPoint};
-    use epochalquant::research::ic;
+    use agontrade::data_sources::binance_funding::{load_funding_csv, FundingPoint};
+    use agontrade::research::ic;
     use rust_decimal::prelude::ToPrimitive;
 
     let bar_min = infer_bar_minutes(&configs[0].timeframe);
@@ -5964,8 +5964,8 @@ fn run_xfund(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Resul
 /// beat equal-weight hold in a MAJORITY of folds), and the long-short block now
 /// reports raw vs vol-targeted side by side so the overlay's effect is visible.
 fn run_xmom(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result<()> {
-    use epochalquant::research::ic;
-    use epochalquant::trading::vol_targeting;
+    use agontrade::research::ic;
+    use agontrade::trading::vol_targeting;
     use rust_decimal::prelude::ToPrimitive;
 
     let bar_min = infer_bar_minutes(&configs[0].timeframe);
@@ -6355,7 +6355,7 @@ fn run_xmom(configs: &[HistoricalRunnerConfig], overrides: &Overrides) -> Result
 /// hits when the basis blows out during liquidation cascades.
 fn run_carry(configs: &[HistoricalRunnerConfig], _overrides: &Overrides) -> Result<()> {
     use chrono::{DateTime, Datelike, Utc};
-    use epochalquant::data_sources::binance_funding::load_funding_csv;
+    use agontrade::data_sources::binance_funding::load_funding_csv;
 
     // 8h funding → 3 settlements/day. Annualization + a modest operational drag
     // (periodic hedge rebalancing / rolls); carry is hold-not-trade so this is small.
@@ -6610,7 +6610,7 @@ fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
 /// past 2 is already a strong candidate, and most rows should read "noise".
 /// Non-stationary level features are never promoted to STABLE — their IC is a
 /// drift artifact regardless of how stable it looks.
-fn ic_verdict(name: &str, s: &epochalquant::research::ic::IcSummary) -> &'static str {
+fn ic_verdict(name: &str, s: &agontrade::research::ic::IcSummary) -> &'static str {
     let a = s.mean_ic.abs();
     let strong = a >= 0.03 && s.sign_stability >= 0.75 && s.t_stat.abs() >= 2.0;
     if is_level_feature(name) {
@@ -6633,8 +6633,8 @@ fn ic_verdict(name: &str, s: &epochalquant::research::ic::IcSummary) -> &'static
 /// drift is exactly the artifact the IC screen already warns about.
 fn perm_verdict(
     name: &str,
-    s: &epochalquant::research::ic::IcSummary,
-    p: &epochalquant::research::ic::PermIc,
+    s: &agontrade::research::ic::IcSummary,
+    p: &agontrade::research::ic::PermIc,
 ) -> &'static str {
     let significant = p.p_value < 0.05;
     let stable = s.sign_stability >= 0.625;
@@ -6657,8 +6657,8 @@ fn perm_verdict(
 /// treat any error as "no funding data".
 fn fetch_funding_blocking(
     symbol: &str,
-) -> Result<Vec<epochalquant::data_sources::binance_funding::FundingPoint>> {
-    use epochalquant::data_sources::binance_funding::fetch_funding_history;
+) -> Result<Vec<agontrade::data_sources::binance_funding::FundingPoint>> {
+    use agontrade::data_sources::binance_funding::fetch_funding_history;
     let rt = tokio::runtime::Runtime::new().context("building tokio runtime for funding fetch")?;
     rt.block_on(async { fetch_funding_history(symbol, 1000).await })
 }
@@ -6889,7 +6889,7 @@ fn evaluate_symbol(
 /// Buy-and-hold over the same test slice the report scored. Mirrors the
 /// split/clamp logic inside `train_and_backtest_ml_for_bot` so the reference is
 /// apples-to-apples.
-fn buy_and_hold_return_pct(klines: &[epochalquant::brokers::traits::Kline], train_frac: f64) -> f64 {
+fn buy_and_hold_return_pct(klines: &[agontrade::brokers::traits::Kline], train_frac: f64) -> f64 {
     let frac = train_frac.clamp(0.3, 0.9);
     let split = ((klines.len() as f64) * frac).round() as usize;
     let split = split.clamp(50, klines.len().saturating_sub(20));
@@ -6973,7 +6973,7 @@ fn print_report(report: &MlBacktestReport, buy_hold_pct: f64) {
     );
 }
 
-fn print_backtest_line(label: &str, r: &epochalquant::research::BacktestReport) {
+fn print_backtest_line(label: &str, r: &agontrade::research::BacktestReport) {
     let sharpe = r
         .sharpe_ratio
         .map(|s| format!("{s:.2}"))

@@ -1,4 +1,4 @@
-# EpochalQuant B2B Architecture (Target State)
+# AgonTrade B2B Architecture (Target State)
 
 This document captures the proposed refactor from a single-user trading bot into a multi-tenant, API-first trading infrastructure platform without removing existing strategies.
 
@@ -42,17 +42,17 @@ Supporting services: Secrets Vault, Metrics/Tracing, Event Bus, Scheduler, Data 
 
 ## Current Codebase Mapping
 
-- Execution + brokers: `EpochalQuant_Bot/src/trading/execution.rs`, `EpochalQuant_Bot/src/brokers/*`
-- Strategy engine: `EpochalQuant_Bot/src/trading/engine.rs`, `EpochalQuant_Bot/src/trading/strategies/*`
-- Security: `EpochalQuant_Bot/src/security/*`
-- APIs: `EpochalQuant_Bot/src/api/*`, `EpochalQuant_Bot/src/grpc/*`, `EpochalQuant_Bot/src/graphql/*`
-- Observability: partial logs in `EpochalQuant_Bot/src/utils/*`, DB history in `EpochalQuant_Bot/src/models/*`
+- Execution + brokers: `AgonTrade_Bot/src/trading/execution.rs`, `AgonTrade_Bot/src/brokers/*`
+- Strategy engine: `AgonTrade_Bot/src/trading/engine.rs`, `AgonTrade_Bot/src/trading/strategies/*`
+- Security: `AgonTrade_Bot/src/security/*`
+- APIs: `AgonTrade_Bot/src/api/*`, `AgonTrade_Bot/src/grpc/*`, `AgonTrade_Bot/src/graphql/*`
+- Observability: partial logs in `AgonTrade_Bot/src/utils/*`, DB history in `AgonTrade_Bot/src/models/*`
 - Multi-tenant: not yet implemented
 
 ## Proposed Module Layout
 
 ```
-EpochalQuant_Bot/src
+AgonTrade_Bot/src
   core/
     execution.rs
     risk.rs

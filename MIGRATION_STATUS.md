@@ -1,4 +1,4 @@
-# EpochalQuant WebSocket & Cassandra Migration Status
+# AgonTrade WebSocket & Cassandra Migration Status
 
 ## ✅ COMPLETED (November 7, 2025)
 

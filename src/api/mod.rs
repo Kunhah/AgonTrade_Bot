@@ -214,7 +214,7 @@ pub fn create_router(
             get(branding::get_public_branding),
         )
         // SP metadata XML — public so the customer's IdP team can fetch
-        // it without an EpochalQuant account.
+        // it without an AgonTrade account.
         .route(
             "/api/orgs/{org_id}/sso/saml/metadata.xml",
             get(saml::get_sp_metadata),
@@ -1744,7 +1744,7 @@ async fn admin_change_audit_middleware(
 async fn health_check() -> Json<Value> {
     Json(json!({
         "status": "healthy",
-        "service": "Agon Trade Trading Bot Platform",
+        "service": "AgonTrade Trading Bot Platform",
         "motto": "Trading bots for a new era",
         "timestamp": chrono::Utc::now()
     }))

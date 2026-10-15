@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from epochalquant._http import HttpClient
-from epochalquant.types import SlaReport
+from agontrade._http import HttpClient
+from agontrade.types import SlaReport
 
 
 class SlaResource:

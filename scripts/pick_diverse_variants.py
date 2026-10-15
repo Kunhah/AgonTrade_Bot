@@ -22,7 +22,7 @@ from pathlib import Path
 
 SWEEP_DIR = Path("/tmp/gpu_search_postbugfix_2026-05-28")
 OUT_DIR = Path("/tmp/eq_diverse_variants")
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
 QUANTITIES = {
     "BTCUSDT": 0.0005, "ETHUSDT": 0.05, "DOGEUSDT": 1000.0,
     "SOLUSDT": 2.0, "BNBUSDT": 0.2, "ADAUSDT": 500.0, "DOTUSDT": 30.0,

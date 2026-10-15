@@ -18,7 +18,7 @@ Usage:
 On the VPS the volume can be checked without a Python image on the host:
 
     docker run --rm \\
-      -v epochalquant-full-stack-ibvubd_past_data:/data \\
+      -v agontrade-full-stack-ibvubd_past_data:/data \\
       -v "$PWD/scripts":/s python:3.12-slim \\
       python3 /s/collection_health.py --data-dir /data
 """

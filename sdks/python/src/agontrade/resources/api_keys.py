@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from epochalquant._http import HttpClient
-from epochalquant.types import ApiKeyView, CreateApiKeyResponse
+from agontrade._http import HttpClient
+from agontrade.types import ApiKeyView, CreateApiKeyResponse
 
 
 class ApiKeysResource:

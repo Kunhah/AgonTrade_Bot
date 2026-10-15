@@ -362,7 +362,7 @@ def main() -> int:
     has_gpu = GPU_MC_BIN.exists()
     print(f"[optimize_mc] {'GPU MC enabled' if has_gpu else 'CPU MC only (GPU binary not built)'}", flush=True)
     if not has_gpu:
-        print(f"             To enable: cd EpochalQuant_Bot && cargo build --release --features gpu --bin gpu_monte_carlo", flush=True)
+        print(f"             To enable: cd AgonTrade_Bot && cargo build --release --features gpu --bin gpu_monte_carlo", flush=True)
     print(f"[optimize_mc] backtest binary: {HISTORICAL_CONSOLE}", flush=True)
     if not HISTORICAL_CONSOLE.exists():
         print(f"[optimize_mc] ERROR: missing historical_console. Run: cargo build --release --bin historical_console", flush=True)

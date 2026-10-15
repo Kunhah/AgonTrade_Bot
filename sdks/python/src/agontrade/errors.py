@@ -1,4 +1,4 @@
-"""Typed exception hierarchy for the EpochalQuant SDK.
+"""Typed exception hierarchy for the AgonTrade SDK.
 
 Every non-2xx response from the API surfaces as one of these. Callers
 catch on the specific subclass they care about rather than parsing
@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 
-class EpochalQuantError(Exception):
+class AgonTradeError(Exception):
     """Base class. Always carries the HTTP status (when applicable) and
     the parsed response body so callers can introspect both."""
 
@@ -28,27 +28,27 @@ class EpochalQuantError(Exception):
         self.response_body = response_body
 
 
-class AuthenticationError(EpochalQuantError):
+class AuthenticationError(AgonTradeError):
     """Raised on HTTP 401."""
 
 
-class PermissionError(EpochalQuantError):  # noqa: A001 — shadows builtin intentionally
+class PermissionError(AgonTradeError):  # noqa: A001 — shadows builtin intentionally
     """Raised on HTTP 403."""
 
 
-class NotFoundError(EpochalQuantError):
+class NotFoundError(AgonTradeError):
     """Raised on HTTP 404."""
 
 
-class ConflictError(EpochalQuantError):
+class ConflictError(AgonTradeError):
     """Raised on HTTP 409. Server-side `error` code is preserved in `.code`."""
 
 
-class ValidationError(EpochalQuantError):
+class ValidationError(AgonTradeError):
     """Raised on other 4xx responses."""
 
 
-class RateLimitError(EpochalQuantError):
+class RateLimitError(AgonTradeError):
     """Raised on HTTP 429. `retry_after_seconds` carries the Retry-After header."""
 
     def __init__(
@@ -68,11 +68,11 @@ class RateLimitError(EpochalQuantError):
         self.retry_after_seconds = retry_after_seconds
 
 
-class ServerError(EpochalQuantError):
+class ServerError(AgonTradeError):
     """Raised on 5xx."""
 
 
-class NetworkError(EpochalQuantError):
+class NetworkError(AgonTradeError):
     """Raised on transport-layer failures (timeout, connection refused)."""
 
     def __init__(self, message: str, *, cause: Optional[BaseException] = None) -> None:
@@ -85,7 +85,7 @@ def error_from_response(
     status: int,
     retry_after: Optional[str],
     body_text: str,
-) -> EpochalQuantError:
+) -> AgonTradeError:
     """Build the right error subclass from an HTTP response."""
     import json
 

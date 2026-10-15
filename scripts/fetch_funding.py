@@ -17,7 +17,7 @@ import argparse, csv, time, urllib.request, json, os, sys
 from datetime import datetime, timezone
 
 API = "https://fapi.binance.com/fapi/v1/fundingRate"
-ROOT = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
+ROOT = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
 
 def ms(dt_str):
     return int(datetime.strptime(dt_str, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()*1000)

@@ -22,9 +22,9 @@ use rand::rngs::StdRng;
 use rayon::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
-use epochalquant::brokers::Kline;
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
-use epochalquant::walk_forward_kernel::{BacktestEnv, run_segment, sample_config};
+use agontrade::brokers::Kline;
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::walk_forward_kernel::{BacktestEnv, run_segment, sample_config};
 
 fn arrays(klines: &[Kline]) -> (Vec<f64>,Vec<f64>,Vec<f64>,Vec<f64>,Vec<f64>) {
     let mut o=vec![];let mut h=vec![];let mut l=vec![];let mut c=vec![];let mut v=vec![];

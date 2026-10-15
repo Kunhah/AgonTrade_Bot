@@ -53,7 +53,7 @@ pub fn http_client() -> reqwest::Client {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(15))
-                .user_agent("EpochalQuant-CopyTrade/1.0")
+                .user_agent("AgonTrade-CopyTrade/1.0")
                 .build()
                 .unwrap_or_default()
         })

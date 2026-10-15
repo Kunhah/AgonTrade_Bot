@@ -13,7 +13,7 @@ use crate::event_bus::EventBus;
 /// Monitors DEX pair creation events and executes snipes based on safety criteria
 pub async fn run_launch_detector(context: Arc<WorkerContext>) {
     tracing::info!("Token launch detector worker started");
-    let event_bus = EventBus::from_env("epochalquant-bot.token-launch-detector").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.token-launch-detector").ok();
     
     // 2 s while any sniper config exists - sniping is latency-sensitive and that
     // cadence is the feature. When nobody has one configured there is nothing to

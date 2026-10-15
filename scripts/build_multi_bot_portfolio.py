@@ -23,8 +23,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-DATA_DIR = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/past_data"
-BINARY = "/home/kunhah/Code/EpochalQuant/EpochalQuant_Bot/target-local/release/historical_console"
+DATA_DIR = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/past_data"
+BINARY = "/home/kunhah/Code/AgonTrade/AgonTrade_Bot/target-local/release/historical_console"
 SWEEP_DIR = Path("/tmp/gpu_search_postbugfix_2026-05-28")
 OUT_DIR = Path("/tmp/eq_multibot")
 

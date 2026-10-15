@@ -30,7 +30,7 @@ pub fn hash_chain_enabled() -> bool {
 
 fn event_bus() -> Option<&'static EventBus> {
     static BUS: OnceLock<Option<EventBus>> = OnceLock::new();
-    BUS.get_or_init(|| EventBus::from_env("epochalquant-bot.org-audit").ok())
+    BUS.get_or_init(|| EventBus::from_env("agontrade-bot.org-audit").ok())
         .as_ref()
 }
 

@@ -1,4 +1,4 @@
-"""Response shapes returned by the EpochalQuant API.
+"""Response shapes returned by the AgonTrade API.
 
 These are `TypedDict`s so the SDK stays Pythonic (dict-like access)
 while still giving type-checkers something to verify against. Keep in

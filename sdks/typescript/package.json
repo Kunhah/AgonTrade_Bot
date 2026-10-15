@@ -1,7 +1,7 @@
 {
-  "name": "@epochalquant/sdk",
+  "name": "@agontrade/sdk",
   "version": "0.1.0",
-  "description": "Official TypeScript SDK for the EpochalQuant Business API",
+  "description": "Official TypeScript SDK for the AgonTrade Business API",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",

@@ -1,4 +1,4 @@
-import type { EpochalQuant } from "../client.js";
+import type { AgonTrade } from "../client.js";
 import type {
   ApiKeyView,
   CreateApiKeyRequest,
@@ -7,7 +7,7 @@ import type {
 } from "../types.js";
 
 export class ApiKeysResource {
-  constructor(private readonly client: EpochalQuant) {}
+  constructor(private readonly client: AgonTrade) {}
 
   /** Issue a new API key. Plaintext is in the response **once**. */
   create(orgId: Uuid, body: CreateApiKeyRequest = {}): Promise<CreateApiKeyResponse> {

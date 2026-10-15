@@ -26,9 +26,9 @@
 use std::env;
 
 use anyhow::{Context, Result};
-use epochalquant::data_sources::binance_funding::load_funding_csv;
-use epochalquant::research::ic;
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::data_sources::binance_funding::load_funding_csv;
+use agontrade::research::ic;
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
 use rust_decimal::prelude::ToPrimitive;
 
 const TAKER_RT: f64 = 0.0010; // 5 bps one-way → 10 bps round trip (conservative)

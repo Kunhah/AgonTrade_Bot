@@ -484,7 +484,7 @@ impl Default for HistoricalCsvConfig {
     fn default() -> Self {
         Self {
             path: None,
-            provider: "epochalquant".to_string(),
+            provider: "agontrade".to_string(),
             has_headers: None,
             delimiter: None,
             open_time_column: None,
@@ -710,7 +710,7 @@ impl HistoricalCsvConfig {
     fn resolved(&self) -> Result<ResolvedCsvConfig> {
         let provider = self.provider.trim().to_ascii_lowercase();
         let preset = match provider.as_str() {
-            "epochalquant" | "custom" => ResolvedCsvConfig {
+            "agontrade" | "custom" => ResolvedCsvConfig {
                 has_headers: false,
                 delimiter: b',',
                 open_time_column: ColumnSelector::Index(0),
@@ -748,7 +748,7 @@ impl HistoricalCsvConfig {
             },
             other => {
                 return Err(anyhow!(
-                    "Unsupported csv provider '{}'. Use epochalquant, yahoo, google, quandl, ninjatrader, or custom.",
+                    "Unsupported csv provider '{}'. Use agontrade, yahoo, google, quandl, ninjatrader, or custom.",
                     other
                 ));
             }

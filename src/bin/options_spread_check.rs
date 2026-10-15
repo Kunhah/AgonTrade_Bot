@@ -9,11 +9,11 @@
 //! Usage: cargo run --release --bin options_spread_check
 
 use anyhow::Result;
-use epochalquant::brokers::deribit::DeribitBroker;
-use epochalquant::brokers::options::{OptionInstrument, OptionKind, OptionQuote, OptionsMarketData};
-use epochalquant::trading::options_pricer::{call_delta, put_delta};
-use epochalquant::trading::options_strategy::pick_expiry;
-use epochalquant::trading::vrp::iv_from_deribit_mark_iv;
+use agontrade::brokers::deribit::DeribitBroker;
+use agontrade::brokers::options::{OptionInstrument, OptionKind, OptionQuote, OptionsMarketData};
+use agontrade::trading::options_pricer::{call_delta, put_delta};
+use agontrade::trading::options_strategy::pick_expiry;
+use agontrade::trading::vrp::iv_from_deribit_mark_iv;
 
 const MS_PER_YEAR: f64 = 365.0 * 86_400_000.0;
 // Backtest assumptions we're checking:

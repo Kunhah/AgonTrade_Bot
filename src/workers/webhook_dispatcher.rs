@@ -31,7 +31,7 @@ use crate::event_bus::{EventBus, EventEnvelope};
 use crate::webhooks::{Webhook, WebhookService};
 use crate::webhooks::signing::signature_header;
 
-const WEBHOOK_DISPATCHER_GROUP: &str = "epochalquant-webhook-dispatcher";
+const WEBHOOK_DISPATCHER_GROUP: &str = "agontrade-webhook-dispatcher";
 const WEBHOOK_DISPATCHER_CONSUMER_ENV: &str = "WEBHOOK_DISPATCHER_CONSUMER";
 
 const FAN_OUT_BATCH: usize = 50;
@@ -62,7 +62,7 @@ pub async fn run_webhook_dispatcher() {
         }
     };
 
-    let event_bus = match EventBus::from_env("epochalquant-bot.webhook-dispatcher") {
+    let event_bus = match EventBus::from_env("agontrade-bot.webhook-dispatcher") {
         Ok(bus) => Some(bus),
         Err(err) => {
             tracing::warn!("webhook dispatcher fan-out disabled: {err:?}");
@@ -72,7 +72,7 @@ pub async fn run_webhook_dispatcher() {
 
     let http_client = Client::builder()
         .timeout(Duration::from_secs(DELIVERY_TIMEOUT_SECS))
-        .user_agent("EpochalQuant-Webhooks/1")
+        .user_agent("AgonTrade-Webhooks/1")
         .build()
         .expect("reqwest client should build");
 
@@ -332,7 +332,7 @@ async fn perform_post(
     let response = client
         .post(&hook.url)
         .header("Content-Type", "application/json")
-        .header("User-Agent", "EpochalQuant-Webhooks/1")
+        .header("User-Agent", "AgonTrade-Webhooks/1")
         .header("X-EQ-Event", &delivery.event_type)
         .header("X-EQ-Event-Id", delivery.event_id.to_string())
         .header("X-EQ-Delivery-Id", delivery.delivery_id.to_string())
@@ -420,7 +420,7 @@ pub async fn enqueue_test_ping(
         "user_id": null,
         "correlation_id": null,
         "data": {
-            "message": "Agon Trade webhook test ping",
+            "message": "AgonTrade webhook test ping",
             "webhook_id": hook.webhook_id,
         }
     });

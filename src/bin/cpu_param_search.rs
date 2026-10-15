@@ -30,9 +30,9 @@ use rand::rngs::StdRng;
 use rayon::prelude::*;
 use rust_decimal::prelude::ToPrimitive;
 
-use epochalquant::brokers::Kline;
-use epochalquant::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
-use epochalquant::walk_forward_kernel::{
+use agontrade::brokers::Kline;
+use agontrade::research::{HistoricalRunnerConfig, load_klines_from_runner_config};
+use agontrade::walk_forward_kernel::{
     BacktestEnv, SampledConfig, SegmentResult, make_segments, run_segment, sample_config,
 };
 
@@ -138,7 +138,7 @@ fn klines_to_arrays(klines: &[Kline]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>
     (opens, highs, lows, closes, volumes)
 }
 
-use epochalquant::param_search_common::{
+use agontrade::param_search_common::{
     csv_row, finalize_validation, mode_name, print_validation_summary, rank_one, RankedConfig,
     ValidationInputs, CSV_HEADER,
 };

@@ -2,7 +2,7 @@
 //
 // Output conforms to SAML 2.0 Metadata Spec (OASIS SSTC sstc-saml-
 // metadata-2.0-os.pdf, section 2.4.2). The XML is what a customer
-// hands to their IdP admin so they can register EpochalQuant as a
+// hands to their IdP admin so they can register AgonTrade as a
 // Service Provider on their side.
 //
 // We deliberately keep the schema minimal:

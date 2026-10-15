@@ -1,6 +1,6 @@
-# EpochalQuant Rust SDK
+# AgonTrade Rust SDK
 
-Official Rust client for the EpochalQuant Business API. Wraps the
+Official Rust client for the AgonTrade Business API. Wraps the
 REST surface used by white-label deployments — webhooks, desks, risk
 limits, SLA, branding, SAML SSO config, audit log, reports, and API
 keys — with strongly-typed responses (`serde` + `chrono::DateTime` +
@@ -10,7 +10,7 @@ keys — with strongly-typed responses (`serde` + `chrono::DateTime` +
 
 ```toml
 [dependencies]
-epochalquant = "0.1"
+agontrade = "0.1"
 tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -20,11 +20,11 @@ in `reqwest` with `rustls-tls`; no `openssl-sys` system dep.
 ## Quickstart
 
 ```rust
-use epochalquant::EpochalQuantClient;
+use agontrade::AgonTradeClient;
 
 #[tokio::main]
-async fn main() -> Result<(), epochalquant::Error> {
-    let eq = EpochalQuantClient::new(std::env::var("EQ_API_KEY").unwrap())?;
+async fn main() -> Result<(), agontrade::Error> {
+    let eq = AgonTradeClient::new(std::env::var("EQ_API_KEY").unwrap())?;
 
     let org_id = uuid::Uuid::parse_str("11111111-2222-3333-4444-555555555555")?;
     // Engine SLA over the standard windows.
@@ -37,7 +37,7 @@ async fn main() -> Result<(), epochalquant::Error> {
         .webhooks()
         .create(
             org_id,
-            epochalquant::types::CreateWebhookRequest {
+            agontrade::types::CreateWebhookRequest {
                 name: "prod-orders".into(),
                 url: "https://app.example.com/eq-hook".into(),
                 event_types: Some(vec!["order.executed".into()]),
@@ -58,8 +58,8 @@ async fn main() -> Result<(), epochalquant::Error> {
 For dedicated / on-prem deployments use the builder:
 
 ```rust
-let eq = EpochalQuantClient::builder(api_key)
-    .base_url("https://api.acme.epochalquant.com")
+let eq = AgonTradeClient::builder(api_key)
+    .base_url("https://api.acme.agontrade.com")
     .timeout(std::time::Duration::from_secs(60))
     .max_retries(5)
     .build()?;
@@ -92,7 +92,7 @@ Every non-2xx response is converted to one of the
 [`Error`](crate::Error) variants:
 
 ```rust
-use epochalquant::Error;
+use agontrade::Error;
 
 match eq.webhooks().create(org_id, body).await {
     Ok(hook) => { /* ... */ }
@@ -116,12 +116,12 @@ Every variant carries the HTTP status, the server's `error` code
 
 The client retries on 5xx and 429 with exponential backoff + full
 jitter; `Retry-After` is honored. Default is 2 retries (3 total
-attempts). Tune via `EpochalQuantClient::builder(...).max_retries(...)`.
+attempts). Tune via `AgonTradeClient::builder(...).max_retries(...)`.
 
 ## Verifying webhook signatures
 
 ```rust
-use epochalquant::{verify_signature, VerifySignatureError};
+use agontrade::{verify_signature, VerifySignatureError};
 
 fn on_webhook(
     signing_secret: &str,
@@ -139,7 +139,7 @@ fn on_webhook(
         sig_header,
         ts_header,
         now,
-        epochalquant::webhook_verify::DEFAULT_TOLERANCE_SECONDS,
+        agontrade::webhook_verify::DEFAULT_TOLERANCE_SECONDS,
     )
 }
 ```

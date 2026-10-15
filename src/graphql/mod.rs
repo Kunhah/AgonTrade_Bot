@@ -419,13 +419,13 @@ impl SubscriptionRoot {
     }
 }
 
-pub type EpochalQuantSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
+pub type AgonTradeSchema = Schema<QueryRoot, MutationRoot, SubscriptionRoot>;
 
 pub fn create_schema(
     bot_cache: Arc<BotCacheValkey>,
     cassandra: Arc<CassandraClient>,
     broadcast_tx: broadcast::Sender<String>,
-) -> EpochalQuantSchema {
+) -> AgonTradeSchema {
     Schema::build(QueryRoot, MutationRoot, SubscriptionRoot)
         .data(bot_cache)
         .data(cassandra)
@@ -434,7 +434,7 @@ pub fn create_schema(
 }
 
 pub async fn graphql_handler(
-    State(schema): State<EpochalQuantSchema>,
+    State(schema): State<AgonTradeSchema>,
     req: GraphQLRequest,
 ) -> GraphQLResponse {
     schema.execute(req.into_inner()).await.into()
@@ -447,7 +447,7 @@ pub async fn graphql_playground() -> impl IntoResponse {
     ))
 }
 
-pub fn create_graphql_router(schema: EpochalQuantSchema) -> Router {
+pub fn create_graphql_router(schema: AgonTradeSchema) -> Router {
     Router::new()
         .route("/graphql", get(graphql_playground).post(graphql_handler))
         .route_service("/graphql/ws", GraphQLSubscription::new(schema.clone()))

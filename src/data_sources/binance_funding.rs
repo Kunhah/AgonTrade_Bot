@@ -38,7 +38,7 @@ struct RawBinanceFunding {
 fn build_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
-        .user_agent("epochalquant-bot/featured-leaders")
+        .user_agent("agontrade-bot/featured-leaders")
         .build()
         .context("failed to build reqwest client")
 }

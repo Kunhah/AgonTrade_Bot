@@ -5,8 +5,8 @@
 //! Usage:
 //!     cargo run --release --bin bench_featured_leaders
 
-use epochalquant::models::featured_leaders::featured_leaders;
-use epochalquant::workers::featured_leaders_recompute::{
+use agontrade::models::featured_leaders::featured_leaders;
+use agontrade::workers::featured_leaders_recompute::{
     compute_metrics_with_ingestion, LeaderStatus,
 };
 

@@ -17,14 +17,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use epochalquant::api::options::{execute_multi_leg, LegSpec};
-use epochalquant::brokers::deribit::DeribitBroker;
-use epochalquant::brokers::options::{nearest_strike, OptionKind, OptionsMarketData};
-use epochalquant::trading::options_strategy::{
+use agontrade::api::options::{execute_multi_leg, LegSpec};
+use agontrade::brokers::deribit::DeribitBroker;
+use agontrade::brokers::options::{nearest_strike, OptionKind, OptionsMarketData};
+use agontrade::trading::options_strategy::{
     evaluate_vrp_strangle, pick_expiry, OptionAction, VolDirection, VrpStraddleParams,
 };
-use epochalquant::trading::options_pricer::{call_delta, put_delta};
-use epochalquant::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
+use agontrade::trading::options_pricer::{call_delta, put_delta};
+use agontrade::trading::vrp::{iv_from_deribit_mark_iv, VrpTracker};
 
 const HISTORY_DAYS: i64 = 90;
 const RV_WINDOW: usize = 30;
@@ -72,7 +72,7 @@ async fn main() -> Result<()> {
     let place_straddle = args.iter().any(|a| a == "--straddle");
 
     let broker = DeribitBroker::from_env();
-    println!("== EpochalQuant options probe ==");
+    println!("== AgonTrade options probe ==");
     println!("underlying       : {underlying}");
     println!(
         "deribit base url : {}",
@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
     let pick = |cands: &[_], target: f64, is_call: bool| -> Option<(String, f64, f64)> {
         cands
             .iter()
-            .filter_map(|i: &epochalquant::brokers::options::OptionInstrument| {
+            .filter_map(|i: &agontrade::brokers::options::OptionInstrument| {
                 let iv = iv_of(&i.instrument_name)?;
                 let d = if is_call {
                     call_delta(spot, i.strike, t_years, 0.0, iv)

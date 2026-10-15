@@ -169,7 +169,7 @@ async fn window_klines(symbol: &str) -> Result<(Vec<Kline>, bool)> {
             timeframe: TIMEFRAME.to_string(),
             data_timeframe: Some("5m".to_string()),
             max_candles: Some(WINDOW_DAYS * 24),
-            data_dir: std::env::var("EPOCHALQUANT_PAST_DATA_DIR")
+            data_dir: std::env::var("agontrade_PAST_DATA_DIR")
                 .unwrap_or_else(|_| format!("{}/past_data", env!("CARGO_MANIFEST_DIR"))),
             ..Default::default()
         };

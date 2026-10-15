@@ -68,7 +68,7 @@ impl CassandraClient {
             std::env::var("CASSANDRA_NODES").unwrap_or_else(|_| "127.0.0.1:9042".to_string());
         let nodes: Vec<String> = nodes_str.split(',').map(|s| s.to_string()).collect();
         let keyspace =
-            std::env::var("CASSANDRA_KEYSPACE").unwrap_or_else(|_| "epochalquant".to_string());
+            std::env::var("CASSANDRA_KEYSPACE").unwrap_or_else(|_| "agontrade".to_string());
 
         Self::new(nodes, &keyspace).await
     }
@@ -1682,7 +1682,7 @@ mod tests {
     #[ignore] // Requires running Cassandra instance
     async fn test_cassandra_connection() {
         let client =
-            CassandraClient::new(vec!["127.0.0.1:9042".to_string()], "epochalquant_test").await;
+            CassandraClient::new(vec!["127.0.0.1:9042".to_string()], "agontrade_test").await;
 
         assert!(client.is_ok());
     }

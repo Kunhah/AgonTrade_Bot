@@ -1066,8 +1066,8 @@ pub async fn jwt_auth_middleware(
             username: format!("api_key:{}", verified.key_id),
             tier: user.tier.clone(),
             token_use: TokenUse::Access,
-            iss: "epochalquant-api-key".to_string(),
-            aud: "epochalquant".to_string(),
+            iss: "agontrade-api-key".to_string(),
+            aud: "agontrade".to_string(),
             exp: (now + Duration::hours(1)).timestamp(),
             iat: now.timestamp(),
             jti: verified.key_id.to_string(),
@@ -1294,8 +1294,8 @@ mod tests {
         unsafe {
             env::set_var("JWT_ACCESS_SECRET", "-----BEGIN PRIVATE KEY-----\\nMC4CAQAwBQYDK2VwBCIEIEdv4at39c08CgtprJ85cu9YxS0l8FTFs5KUdN8+ZG/0\\n-----END PRIVATE KEY-----");
             env::set_var("JWT_PUBLIC_SECRET", "-----BEGIN PUBLIC KEY-----\\nMCowBQYDK2VwAyEAzQA3RQNbgxSAMu+qtDdi3r9GkaIT9wtmON1RiAca+Ww=\\n-----END PUBLIC KEY-----");
-            env::set_var("JWT_ISSUER", "epochalquant-tests");
-            env::set_var("JWT_AUDIENCE", "epochalquant-tests");
+            env::set_var("JWT_ISSUER", "agontrade-tests");
+            env::set_var("JWT_AUDIENCE", "agontrade-tests");
         }
         
         let user_id = Uuid::new_v4();

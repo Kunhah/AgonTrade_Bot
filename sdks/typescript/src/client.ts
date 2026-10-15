@@ -4,14 +4,14 @@
 
 import { errorFromResponse, NetworkError, RateLimitError, ServerError } from "./errors.js";
 
-export interface EpochalQuantOptions {
+export interface AgonTradeOptions {
   /**
    * Long-lived API key issued under your org. Start with `eq_live_`.
    * See `POST /api/orgs/{org_id}/api-keys` to create one.
    */
   apiKey: string;
   /**
-   * Base URL of the EpochalQuant API. Default: production endpoint.
+   * Base URL of the AgonTrade API. Default: production endpoint.
    * Customers on a dedicated cluster pass their own host here.
    */
   baseUrl?: string;
@@ -45,18 +45,18 @@ export interface RequestOptions {
   timeoutMs?: number;
 }
 
-const DEFAULT_BASE_URL = "https://api.epochalquant.com";
+const DEFAULT_BASE_URL = "https://api.agontrade.com";
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_RETRIES = 2;
-const SDK_USER_AGENT = "epochalquant-sdk-ts/0.1.0";
+const SDK_USER_AGENT = "agontrade-sdk-ts/0.1.0";
 
-export class EpochalQuant {
-  public readonly options: Required<Omit<EpochalQuantOptions, "apiKey" | "fetch">> & {
+export class AgonTrade {
+  public readonly options: Required<Omit<AgonTradeOptions, "apiKey" | "fetch">> & {
     apiKey: string;
     fetch: typeof fetch;
   };
 
-  constructor(options: EpochalQuantOptions) {
+  constructor(options: AgonTradeOptions) {
     if (!options.apiKey) {
       throw new Error("apiKey is required");
     }

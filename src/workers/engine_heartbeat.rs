@@ -21,7 +21,7 @@ use tokio::time::{sleep, Instant};
 use crate::observability::sla::{prune_old_heartbeats, record_heartbeat};
 
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 30;
-const HEARTBEAT_SOURCE: &str = "epochalquant-bot.engine-heartbeat";
+const HEARTBEAT_SOURCE: &str = "agontrade-bot.engine-heartbeat";
 const HEARTBEAT_RETAIN_DAYS: i64 = 100;
 const PRUNE_INTERVAL_SECS: u64 = 3_600;
 

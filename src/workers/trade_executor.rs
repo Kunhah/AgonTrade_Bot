@@ -17,7 +17,7 @@ use crate::database::cassandra_helpers::{
 use crate::event_bus::{EventBus, EventEnvelope};
 use crate::trading::execute_market_order;
 
-const TRADE_EXECUTOR_GROUP: &str = "epochalquant-trade-executor";
+const TRADE_EXECUTOR_GROUP: &str = "agontrade-trade-executor";
 const TRADE_EXECUTOR_CONSUMER_ENV: &str = "TRADE_EXECUTOR_CONSUMER";
 
 #[derive(Debug, Deserialize)]
@@ -35,7 +35,7 @@ struct TradeExecutionRequest {
 /// Processes queued trades from Copy Trading and Sniper features
 pub async fn run_trade_executor(context: Arc<WorkerContext>) {
     tracing::info!("Trade executor worker started");
-    let event_bus = EventBus::from_env("epochalquant-bot.trade-executor").ok();
+    let event_bus = EventBus::from_env("agontrade-bot.trade-executor").ok();
     let pg_pool = create_optional_pg_pool().await;
     let db_polling_fallback = std::env::var("TRADE_EXECUTOR_DB_POLLING_FALLBACK")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))

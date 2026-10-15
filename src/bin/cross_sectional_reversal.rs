@@ -14,8 +14,8 @@
 //! Usage: cargo run --release --bin cross_sectional_reversal --target-dir target-local
 
 use anyhow::Result;
-use epochalquant::data::{load_klines_full, resample_klines_full, KlineFull};
-use epochalquant::research::ic::pearson;
+use agontrade::data::{load_klines_full, resample_klines_full, KlineFull};
+use agontrade::research::ic::pearson;
 use std::collections::HashMap;
 
 const FIVE_MIN_MS: i64 = 300_000;

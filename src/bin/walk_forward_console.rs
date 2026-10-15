@@ -11,7 +11,7 @@
 use std::env;
 
 use anyhow::Result;
-use epochalquant::research::{HistoricalRunnerConfig, run_walk_forward_from_config};
+use agontrade::research::{HistoricalRunnerConfig, run_walk_forward_from_config};
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);

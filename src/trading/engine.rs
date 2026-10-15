@@ -295,7 +295,7 @@ impl TradingEngine {
             instance_manager.get_instance_id().to_string(),
         );
         let bot_distributor = BotDistributor::new(cassandra.clone(), membership.clone());
-        let event_bus = EventBus::from_env("epochalquant-bot.trading-engine").ok();
+        let event_bus = EventBus::from_env("agontrade-bot.trading-engine").ok();
         let aggregation_enabled = crate::trading::symbol_subscription::aggregation_enabled();
         let symbol_subscriptions =
             crate::trading::symbol_subscription::SymbolSubscriptionManager::new(websocket_tx.clone());

@@ -120,7 +120,7 @@ ideas — but it has not earned belief yet.
 ## 5. Reproduction
 
 ```bash
-cd EpochalQuant_Bot
+cd AgonTrade_Bot
 cargo run --release --bin long_straddle_search --target-dir target-local
 ```
 
