@@ -38,5 +38,26 @@ pub fn build_indicator_config(
             deployable_kinds()
         ));
     }
+    if !params.is_null() && params.as_object().is_none_or(|p| !p.is_empty()) {
+        return Err("validated fund presets require their exact catalog parameters".into());
+    }
     crate::strategy_library::build_config(kind, params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_unverified_preset_can_be_deployed_to_a_fund() {
+        assert!(deployable_kinds().is_empty());
+        for id in [
+            "vol_gated_mean_reversion",
+            "trend_participation",
+            "regime_defensive",
+            "drawdown_shield",
+        ] {
+            assert!(build_indicator_config(id, &serde_json::Value::Null).is_err(), "{id}");
+        }
+    }
 }

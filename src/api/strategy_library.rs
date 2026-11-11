@@ -173,11 +173,16 @@ fn badges_for_template(
 
     let mut badges = Vec::with_capacity(5);
 
-    // ── Walk-forward validated ──
+    // ── Historical validation ──
+    let wf_label = if template_id == "drawdown_shield" {
+        "Historical risk tested"
+    } else {
+        "Walk-forward validated"
+    };
     badges.push(match (&wf_verdict, run) {
         (Some(v), Some(r)) if v == "Validated" => BadgeDto {
             key: "walk_forward",
-            label: "Walk-forward validated",
+            label: wf_label,
             earned: true,
             detail: format!(
                 "Stored engine run on {} ({} {}): out-of-sample verdict '{v}'.",
@@ -188,7 +193,7 @@ fn badges_for_template(
         },
         (Some(v), Some(r)) => BadgeDto {
             key: "walk_forward",
-            label: "Walk-forward validated",
+            label: wf_label,
             earned: false,
             detail: format!(
                 "Newest stored engine run on {} ({} {}) returned '{v}' — the registry study stands, but this run did not confirm it.",
@@ -199,21 +204,27 @@ fn badges_for_template(
         },
         _ => BadgeDto {
             key: "walk_forward",
-            label: "Walk-forward validated",
-            earned: static_validation.starts_with("Validated"),
-            detail: format!(
-                "From the registry study (no stored engine run yet): {static_validation}"
-            ),
+            label: wf_label,
+            earned: static_validation.starts_with("Validated")
+                || static_validation.starts_with("Historically supported risk control"),
+            detail: if template_id == "drawdown_shield" {
+                format!("From the documented retrospective replay (no stored engine run yet): {static_validation}")
+            } else {
+                format!("From the registry study (no stored engine run yet): {static_validation}")
+            },
         },
     });
 
-    // ── Costs included: structural — the engine cannot run a costless
-    // backtest, so this is a property of the methodology, always true. ──
+    // ── Costs included: describe the actual study for this template. ──
     badges.push(BadgeDto {
         key: "costs_included",
         label: "Costs included",
         earned: true,
-        detail: "Every backtest and walk-forward charges fees, slippage and funding inside the simulation — structural, not optional.".to_string(),
+        detail: if template_id == "drawdown_shield" {
+            "Independent hourly replay charged 15 bps per entry and exit; it did not separately model slippage or funding.".to_string()
+        } else {
+            "The backtest engine charges fees, slippage and funding inside the simulation.".to_string()
+        },
     });
 
     // ── Statistically significant ──
@@ -250,7 +261,9 @@ fn badges_for_template(
         key: "cross_asset",
         label: "Cross-asset",
         earned: cross,
-        detail: if cross {
+        detail: if template_id == "drawdown_shield" {
+            "The latest independent hourly replay reduced drawdown on 14/18 assets and 74/90 folds; the older 35-asset claim was not reproduced at its reported rate.".to_string()
+        } else if cross {
             "Validated across the 35-alt sweep / pooled majors in the registry study, not on a single symbol.".to_string()
         } else {
             "Validated on a limited symbol set.".to_string()
@@ -284,12 +297,36 @@ fn badges_for_template(
     (badges, last_validated)
 }
 
+/// Offer research-supported risk tools separately from the stricter fund
+/// deployment allow-list. A newer failing engine run still removes a tool.
+/// A newer failing or unreadable engine run removes a preset from the public
+/// picker until it is investigated. The full catalog remains available to
+/// internal research and existing bot configurations.
+fn show_as_recommended(
+    template: &crate::strategy_library::StrategyTemplate,
+    run: Option<&CatalogRunRow>,
+) -> bool {
+    if template.id != "drawdown_shield" || template.is_variant {
+        return false;
+    }
+    if let Some(run) = run {
+        let verdict = serde_json::from_str::<Value>(&run.report)
+            .ok()
+            .and_then(|report| report.get("validation")?.get("verdict")?.as_str().map(str::to_owned));
+        return verdict.as_deref() == Some("Validated");
+    }
+    template.validation.starts_with("Historically supported risk control")
+}
+
 /// GET /api/strategy-library — the curated catalog with evidence badges, plus
 /// the rejection log. Public.
 pub async fn list_strategy_library(State(app_state): State<AppState>) -> impl IntoResponse {
     let mut templates = Vec::new();
     for t in crate::strategy_library::catalog() {
         let run = latest_catalog_run(&app_state, t.id).await;
+        if !show_as_recommended(&t, run.as_ref()) {
+            continue;
+        }
         let (badges, last_validated) = badges_for_template(t.id, t.validation, run.as_ref());
         templates.push(StrategyTemplateDto {
             id: t.id,
@@ -353,6 +390,43 @@ fn default_segments() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_choices_require_validated_evidence() {
+        let catalog = crate::strategy_library::catalog();
+        let visible: Vec<_> = catalog.iter().filter(|t| show_as_recommended(t, None))
+            .map(|t| t.id).collect();
+        assert_eq!(visible, vec!["drawdown_shield"]);
+        let passing = CatalogRunRow {
+            created_at: CqlTimestamp(1_780_000_000_000),
+            run_id: Uuid::new_v4(),
+            symbol: "BTCUSDT".into(),
+            timeframe: "1h".into(),
+            engine_version: "1.0.0".into(),
+            verdict: "APPROVED".into(),
+            report: json!({"validation": {"verdict": "Validated"}}).to_string(),
+        };
+        let mut failing = CatalogRunRow { report: json!({"validation": {"verdict": "Likely no edge"}}).to_string(), ..passing };
+        let shield = catalog.iter().find(|t| t.id == "drawdown_shield").unwrap();
+        assert!(!show_as_recommended(shield, Some(&failing)));
+        failing.report = "not json".into();
+        assert!(!show_as_recommended(shield, Some(&failing)));
+    }
+
+    #[test]
+    fn shield_badge_describes_risk_evidence_without_claiming_live_validation() {
+        let shield = crate::strategy_library::catalog()
+            .into_iter().find(|t| t.id == "drawdown_shield").unwrap();
+        let (badges, _) = badges_for_template(shield.id, shield.validation, None);
+        let wf = badges.iter().find(|b| b.key == "walk_forward").unwrap();
+        assert!(wf.earned);
+        assert_eq!(wf.label, "Historical risk tested");
+        assert!(wf.detail.contains("14/18"));
+        let costs = badges.iter().find(|b| b.key == "costs_included").unwrap();
+        assert!(costs.detail.contains("15 bps"));
+        assert!(!badges.iter().find(|b| b.key == "live_tested").unwrap().earned);
+        assert!(!shield.fund_deployable);
+    }
 
     #[test]
     fn catalog_subject_ids_are_deterministic_and_distinct() {

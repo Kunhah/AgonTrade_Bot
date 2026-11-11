@@ -2,13 +2,12 @@
 //! for the named strategy "choices" shown in the frontend (bot-creation form and
 //! fund deployment).
 //!
-//! Every template here maps to LIVE behaviour that survived honest validation
-//! (rolling multi-fold walk-forward + the multiple-testing guard — see
-//! saved_results/STRATEGY_REGISTRY.md), OR is honestly flagged as a not-fully-
-//! guarded middle ground. We deliberately do NOT surface directional indicator
-//! timing (EMA/MACD/RSI/Bollinger/Ichimoku) as a curated choice: 160k configs
-//! across 8 symbols proved it has no durable edge. Users can still hand-build
-//! anything in the raw bot form — this library is the *honest recommended set*.
+//! Research candidates and their executable configs live here. A template is
+//! recommended or fund-deployable only after its exact executed rule clears
+//! validation; as of the 2026-11 audit none does. The earlier registry studies
+//! often tested a related mechanism rather than the catalog config. Users may
+//! still build custom bots, but no candidate should inherit another rule's
+//! validated label.
 //!
 //! The two validated mechanisms underneath every template:
 //!   * vol-gated mean-reversion — buy dips only in the high-vol regime where the
@@ -56,30 +55,21 @@ pub struct LibraryNotes {
 pub fn library_notes() -> LibraryNotes {
     LibraryNotes {
         situational:
-            "These presets are situational TOOLS, not always-on money machines. Each one \
-             earns its keep only in the specific market regime it was built for — and in the \
-             wrong regime it bleeds fees, lags a simple buy-and-hold, or sits uselessly in \
-             cash. None of them works all the time, and none reliably beats just holding \
-             through a clean bull run. Deciding WHEN to switch each one on is your job, not \
-             the bot's: it needs your read of what regime the market is actually in. The \
-             fastest way to lose money with a good strategy is to leave it running through \
-             the regime it was never meant for.",
+            "The Drawdown Shield is a situational risk tool: it may reduce losses in a downturn \
+             and can lag badly in a bull market. The current AI assistant may explain when \
+             it fits, but no automatic strategy-switching policy has passed walk-forward \
+             validation. Choose your risk goal and test on paper before using it live.",
         regime_filter:
-            "About the automatic regime filter: it is a LAGGING classifier, not a crystal \
-             ball. It only confirms a regime after that regime has already been underway for \
-             several bars — and it deliberately holds (hysteresis) to avoid flip-flopping — \
-             so it very often switches TOO LATE: entering after a move has largely played \
-             out, and stepping aside only after a reversal has already cost you. Treat it as \
-             a coarse guardrail that keeps you out of the worst conditions on average, NOT \
-             as a timing signal. Your own judgement about the current regime will often beat \
-             it, so use these presets deliberately rather than trusting the filter to time \
-             the switch for you.",
+            "The automatic regime classifier can lag and switch late. Historical results \
+             for a strategy inside a named regime do not prove that an AI can identify \
+             the regime early enough to profit after switching costs. Automatic selection \
+             remains a research candidate.",
     }
 }
 
-/// Metadata for one curated strategy, plus the concrete validated config the
-/// frontend pre-fills / the deployer builds. `config` is the exact
-/// `IndicatorConfig` whose live behaviour matches what was validated.
+/// Metadata for one research candidate and the concrete config used by the
+/// frontend. Validation status applies to this config only when the evidence
+/// actually tests its executed rule.
 #[derive(Debug, Clone, Serialize)]
 pub struct StrategyTemplate {
     /// Stable id used by the API + bot/fund config (e.g. "vol_gated_mean_reversion").
@@ -269,14 +259,15 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             calm range there's nothing to harvest, so it mostly holds cash \
                             and earns nothing.",
             is_variant: false,
-            validation: "Validated — 28/35 alts profitable in ≥4/5 unseen walk-forward folds (Tier-1)",
+            validation: "Research mechanism passed walk-forward; this ADX-gated live preset has NOT been validated against that study.",
             metrics: vec![
                 stat("Tested on", "35 alts · 5-fold walk-forward · ≥25bps costs"),
                 stat("Profitable", "28 / 35 alts in ≥4 of 5 unseen folds"),
-                stat("Best in", "choppy & falling markets"),
-                stat("Trade-off", "lags in a strong bull run"),
+                stat("vs. buy & hold", "defensive in downturns; lags a strong bull"),
             ],
-            fund_deployable: true,
+            // The cited study used a trailing-volatility gate, whereas this
+            // live config uses an ADX ceiling. Exact-rule validation is owed.
+            fund_deployable: false,
             config: vol_gated_mean_reversion(&empty),
         },
         StrategyTemplate {
@@ -343,14 +334,16 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             late and exiting late (see the note on the regime filter), so you \
                             pay fees for round-trips that go nowhere.",
             is_variant: false,
-            validation: "Validated drawdown overlay (Tier-1) — reduces drawdown on nearly all of 35 alts; does NOT reliably beat holding",
+            validation: "Research MA overlay reduced drawdown; this regime-classifier preset has NOT been validated as the same rule.",
             metrics: vec![
                 stat("Tested on", "35 alts · walk-forward"),
                 stat("Drawdown", "reduced on nearly all alts"),
                 stat("vs. buy & hold", "matched or beat on only ~half (18/35) — no reliable edge"),
                 stat("Trade-off", "plain holding still wins a steady bull"),
             ],
-            fund_deployable: true,
+            // The holder-overlay study used an MA gate; this preset uses the
+            // regime classifier and has no matching execution-faithful study.
+            fund_deployable: false,
             config: trend_participation(&empty),
         },
         // ── Defensive / all-weather ─────────────────────────────────────────
@@ -381,14 +374,15 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                             downside is opportunity cost: it gives up the upside of any move \
                             that happens while it's sitting in cash.",
             is_variant: false,
-            validation: "Validated defensive profile, confirmed 3 independent ways (Tier-1)",
+            validation: "Defensive mechanisms have research support; this exact bull-plus-calm-chop live rule has NOT been validated.",
             metrics: vec![
                 stat("Tested on", "35 alts · multi-fold walk-forward"),
                 stat("Confirmed", "defensive edge, 3 independent ways"),
-                stat("In cash during", "bear trends + volatile chop"),
-                stat("Goal", "preserve capital across a full cycle"),
+                stat("vs. buy & hold", "less downside exposure; not a bull return edge"),
             ],
-            fund_deployable: true,
+            // The three defensive studies do not validate this exact live
+            // bull-plus-calm-chop classifier configuration.
+            fund_deployable: false,
             config: regime_defensive(&empty),
         },
         StrategyTemplate {
@@ -401,9 +395,8 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                       price drops below the trend it SELLS TO CASH — buying back only when \
                       price reclaims the trend. It does nothing else; it just rides the \
                       trend and steps aside in downturns. What it's trying to do: take the \
-                      deepest drawdowns out of simply holding crypto. In testing it cut the \
-                      typical worst drawdown from ~67% to ~39% and reduced drawdown on 94% \
-                      of 35 coins, net of fees.",
+                      deepest drawdowns out of simply holding crypto. In the latest replay \
+                      it reduced full-period drawdown on 14 of 18 assets, net of fees.",
             honest_caveat: "It is a drawdown tool, not a return engine: it does NOT improve \
                             risk-adjusted return (Sharpe) on average — cash days and whipsaws \
                             around the trend cost you — and it lags a clean bull market. Use \
@@ -417,28 +410,23 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                          fees and can sell the bottom of a shakeout — so it lags plain \
                          holding when the trend never really breaks.",
             in_regime: "Holds while price is above its long-term trend, sells to cash the \
-                        moment it drops below, buys back on reclaim — cutting the typical \
-                        worst drawdown from ~67% to ~39%.",
+                        moment it drops below, buys back on reclaim. It reduced drawdown \
+                        in 74 of 90 contiguous test folds, but not on every asset.",
             out_of_regime: "In a choppy market that keeps crossing the trend line it whipsaws: \
                             it sells after the drop and buys back after the recovery (the gate \
                             lags), so you repeatedly lock in the round-trip cost.",
             is_variant: false,
-            validation: "Walk-forward validated (35 assets): cuts max drawdown on ~95% of coins, median ~40-58% of buy&hold's drawdown. Live two-sided trend gate + the offline backtest both run the same pure-hold rule (verified end-to-end).",
+            validation: "Historically supported risk control — MA400/vol70 hourly entry replay cut full-period drawdown on 14/18 assets and 74/90 contiguous folds, net of 15bps per leg. Earlier ~95% claim was not reproduced. AI timing and live performance are unvalidated.",
             metrics: vec![
-                stat("Tested on", "35 coins · 6 walk-forward folds · net of fees"),
-                stat("Max drawdown", "~67% → ~39% (median)"),
-                stat("Cut drawdown on", "~95% of coins"),
-                stat("Return kept (bull)", "~46% of buy & hold"),
-                stat("Trade-off", "biggest protection, gives up the most upside"),
+                stat("Replay", "18 assets · 5 contiguous folds · 15bps per leg"),
+                stat("Lower drawdown", "14/18 assets; 74/90 folds"),
+                stat("vs. buy & hold", "BTC −28.6% vs +49.0% return; lower drawdown"),
+                stat("Limit", "spot sizing assumption; no new-data holdout"),
             ],
-            // Fully validated for client money: the LIVE two-sided gate (engine.rs
-            // trend_gate_action) and the offline backtest (research.rs pure-hold
-            // override) run the IDENTICAL rule — hold above the MA / cash below,
-            // vol-target sized — and a cross-asset backtest reproduced the
-            // drawdown cut (10/10 coins, median DD ratio 0.42). Honest caveat in
-            // the copy above: it reduces drawdown, it does NOT improve Sharpe and
-            // lags a clean bull.
-            fund_deployable: true,
+            // Research-supported defensive tool, but not cleared for fund money:
+            // the latest independent replay did not reproduce the older 95%
+            // cross-asset claim and the spot sizing/live path needs parity work.
+            fund_deployable: false,
             config: drawdown_shield(&empty),
         },
         StrategyTemplate {
@@ -1020,15 +1008,14 @@ mod tests {
     }
 
     #[test]
-    fn fund_deployable_set_is_the_validated_ones() {
+    fn fund_deployable_set_requires_exact_rule_evidence() {
         let deployable: Vec<&str> =
             catalog().iter().filter(|t| t.fund_deployable).map(|t| t.id).collect();
-        assert!(deployable.contains(&"vol_gated_mean_reversion"));
-        assert!(deployable.contains(&"trend_participation"));
-        assert!(deployable.contains(&"regime_defensive"));
-        // drawdown_shield is fund-deployable: live gate + backtest both run the
-        // identical pure-hold rule, drawdown cut verified end-to-end.
-        assert!(deployable.contains(&"drawdown_shield"));
+        assert!(!deployable.contains(&"vol_gated_mean_reversion"));
+        assert!(!deployable.contains(&"trend_participation"));
+        assert!(!deployable.contains(&"regime_defensive"));
+        assert!(!deployable.contains(&"drawdown_shield"));
+        assert!(deployable.is_empty(), "no exact-rule preset currently clears the evidence gate");
         // balanced_growth is NOT fund-deployable (not fully guarded).
         assert!(!is_fund_deployable("balanced_growth"));
         // Variants are never fund-deployable.

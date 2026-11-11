@@ -652,6 +652,11 @@ impl FundService {
                 req.strategy_kind
             )));
         }
+        if req.timeframe != "1h" || req.broker != "binance_spot" {
+            return Err(FundError::Invalid(
+                "validated fund presets require 1h Binance spot execution".into(),
+            ));
+        }
         if req.target_account_ids.is_empty() {
             return Err(FundError::Invalid("no target accounts".into()));
         }
