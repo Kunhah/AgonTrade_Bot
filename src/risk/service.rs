@@ -1476,6 +1476,13 @@ impl RiskService {
         Ok(())
     }
 
+    /// Halt new entries for this bot after a confirmed execution-quality breach.
+    /// The ordinary pre-trade gate observes this persisted switch; exits remain
+    /// available so an operator can reduce exposure while investigating.
+    pub async fn trip_bot_kill_switch(&self, user_id: Uuid, bot_id: Uuid) -> Result<()> {
+        self.set_kill_switch(user_id, "bot", bot_id).await
+    }
+
     async fn set_org_kill_switch(&self, org_id: Uuid, scope_type: &str, scope_id: Uuid) -> Result<()> {
         // See `set_kill_switch`: UPSERT so an inherited-scope trip can't no-op.
         let result = sqlx::query(

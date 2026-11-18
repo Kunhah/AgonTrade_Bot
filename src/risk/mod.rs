@@ -3,6 +3,7 @@ pub mod exposure;
 pub mod correlation;
 pub mod circuit_breaker;
 pub mod portfolio_limits;
+pub mod agon_overlay;
 
 pub use service::*;
 pub use exposure::{check_aggregate_exposure, check_correlation_adjusted_exposure, AggregateExposureCheck};

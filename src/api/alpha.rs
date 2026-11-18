@@ -512,6 +512,40 @@ pub async fn market_news(Query(query): Query<MarketQuery>) -> Response {
     ok(news::feed(symbol.as_deref(), query.limit.unwrap_or(30)).await)
 }
 
+/// Whether the AI news brief is on. Never calls the model, so the dashboard
+/// can ask on every load to decide whether to show the tab.
+pub async fn ai_news_status() -> Response {
+    ok(market::ai_news::status())
+}
+
+/// The AI news brief: model sentiment per headline, overall score, summary
+/// and opinion. Off (200, `enabled: false`) when no model key is configured.
+pub async fn ai_news_brief(
+    axum::extract::State(state): axum::extract::State<crate::api::AppState>,
+    Query(query): Query<MarketQuery>,
+) -> Response {
+    use market::ai_news::BriefError;
+    let symbol = match query.symbol.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        Some(value) => Some(guard!(market::validate_symbol(value).map_err(bad_request))),
+        None => None,
+    };
+    match market::ai_news::brief(Some(state.pg_writer()), symbol.as_deref()).await {
+        Ok(brief) => ok(&*brief),
+        Err(BriefError::Disabled) => ok(json!({ "enabled": false })),
+        Err(e) => {
+            let status = match e {
+                BriefError::NoHeadlines => StatusCode::NOT_FOUND,
+                BriefError::OverBudget => StatusCode::TOO_MANY_REQUESTS,
+                _ => {
+                    tracing::warn!(error = %e, "ai news brief failed");
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            };
+            (status, Json(json!({ "success": false, "enabled": true, "error": e.to_string() }))).into_response()
+        }
+    }
+}
+
 /// Score headlines the caller supplies.
 ///
 /// A POST because the body is arbitrary text. It exists so the tone score can

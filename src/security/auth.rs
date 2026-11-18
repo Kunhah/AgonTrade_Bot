@@ -1026,10 +1026,10 @@ pub async fn jwt_auth_middleware(
     let token = match bearer_or_cookie_access_token(&headers) {
         Ok(token) => token,
         Err(message) => {
-            return Ok(Json(json!({
+            return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                 "error": "Authentication required",
                 "message": message
-            })).into_response());
+            }))).into_response());
         }
     };
 
@@ -1041,19 +1041,19 @@ pub async fn jwt_auth_middleware(
         let verified = match svc.verify(&token).await {
             Ok(v) => v,
             Err(err) => {
-                return Ok(Json(json!({
+                return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                     "error": "Invalid API key",
                     "message": err.to_string(),
-                })).into_response());
+                }))).into_response());
             }
         };
         let user = match auth_service.get_user(&verified.user_id.to_string()).await {
             Some(user) => user,
             None => {
-                return Ok(Json(json!({
+                return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                     "error": "API key issuer not found",
                     "message": "The user who issued this key no longer exists"
-                })).into_response());
+                }))).into_response());
             }
         };
         // Synthesize a Claims value so downstream middleware
@@ -1120,10 +1120,10 @@ pub async fn jwt_auth_middleware(
     let claims = match validate_access_token(&token) {
         Ok(claims) => claims,
         Err(e) => {
-            return Ok(Json(json!({
+            return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                 "error": "Invalid token",
                 "message": e.to_string()
-            })).into_response());
+            }))).into_response());
         }
     };
 
@@ -1131,10 +1131,10 @@ pub async fn jwt_auth_middleware(
     let user = match auth_service.get_user(&claims.sub).await {
         Some(user) => user,
         None => {
-            return Ok(Json(json!({
+            return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                 "error": "User not found",
                 "message": "User account not found in database"
-            })).into_response());
+            }))).into_response());
         }
     };
 
@@ -1210,10 +1210,10 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
             let claims = match request.extensions().get::<Claims>() {
                 Some(claims) => claims.clone(),
                 None => {
-                    return Ok(Json(json!({
+                    return Ok((StatusCode::UNAUTHORIZED, Json(json!({
                         "error": "Authentication required",
                         "message": "JWT authentication middleware must run first"
-                    })).into_response());
+                    }))).into_response());
                 }
             };
             
@@ -1221,10 +1221,10 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
             let can_proceed = match auth_service.check_rate_limit(&claims.sub, action).await {
                 Ok(allowed) => allowed,
                 Err(e) => {
-                    return Ok(Json(json!({
+                    return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(json!({
                         "error": "Rate limit check failed",
                         "message": e.to_string()
-                    })).into_response());
+                    }))).into_response());
                 }
             };
             
@@ -1254,7 +1254,7 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
                     )
                 };
                 
-                return Ok(Json(json!({
+                return Ok((StatusCode::TOO_MANY_REQUESTS, Json(json!({
                     "error": "Rate limit exceeded",
                     "message": format!("You have exceeded your daily limit of {} {} actions for {} tier", 
                                      limit, action, tier_name),
@@ -1262,7 +1262,7 @@ pub fn create_rate_limit_middleware(action: &'static str) -> impl Clone + Fn(Sta
                     "limit": limit,
                     "tier": claims.tier,
                     "current_usage": current_usage
-                })).into_response());
+                }))).into_response());
             }
             
             Ok(next.run(request).await)

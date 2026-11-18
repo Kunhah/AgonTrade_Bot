@@ -38,6 +38,7 @@ pub mod reports;
 pub mod research_data;
 pub mod research_report;
 pub mod risk;
+pub mod agon;
 pub mod saml;
 pub mod scanner;
 pub mod scim;
@@ -801,6 +802,30 @@ pub fn create_router(
         .route("/api/risk/limits", post(risk::upsert_risk_limits))
         .route("/api/risk/limits", get(risk::get_risk_limits))
         .route("/api/risk/reset-hard-halt", post(risk::reset_hard_halt))
+        // Agon risk desk: events, the caller's opt-in, the settled scorecard
+        .route("/api/agon/events", get(agon::list_events))
+        .route("/api/agon/prefs", get(agon::get_prefs))
+        .route("/api/agon/prefs", put(agon::put_prefs))
+        .route("/api/agon/scorecard", get(agon::get_scorecard))
+        .route("/api/agon/alerts", get(agon::get_alerts))
+        .route("/api/agon/alerts", put(agon::put_alerts))
+        .route("/api/agon/alerts", delete(agon::delete_alerts))
+        .route("/api/agon/alerts/test", post(agon::test_alerts))
+        .route("/api/agon/reductions", get(agon::list_reductions))
+        .route("/api/agon/options", get(agon::options))
+        .route("/api/agon/strategist/prefs", get(agon::get_strategist_prefs))
+        .route("/api/agon/strategist/prefs", put(agon::put_strategist_prefs))
+        .route("/api/agon/strategist/calls", get(agon::list_strategist_calls))
+        .route("/api/agon/strategist/calls/{id}/accept", post(agon::accept_strategist_call))
+        .route("/api/agon/strategist/calls/{id}/reject", post(agon::reject_strategist_call))
+        .route("/api/agon/strategist/calls/{id}/revert", post(agon::revert_strategist_call))
+        .route("/api/agon/strategist/scorecard", get(agon::strategist_scorecard))
+        .route("/api/agon/strategist/catalog", get(agon::strategist_catalog))
+        .route("/api/agon/trader", get(agon::get_trader))
+        .route("/api/agon/trader", put(agon::put_trader))
+        .route("/api/agon/trader/log", get(agon::trader_log))
+        .route("/api/agon/trader/bots/{bot_id}/enable", post(agon::enable_ai_trader))
+        .route("/api/agon/trader/bots/{bot_id}/disable", post(agon::disable_ai_trader))
         // Reporting & audit endpoints
         .route("/api/reports/trades", get(reports::export_trades_json))
         .route("/api/reports/trades.csv", get(reports::export_trades_csv))
@@ -1202,6 +1227,15 @@ pub fn create_router(
         .route(
             "/api/market/news",
             get(alpha::market_news).route_layer(market_meter.clone()),
+        )
+        // AI brief on the trading AI's model key; `enabled: false` without one.
+        .route(
+            "/api/market/news/ai/status",
+            get(alpha::ai_news_status).route_layer(market_meter.clone()),
+        )
+        .route(
+            "/api/market/news/ai",
+            get(alpha::ai_news_brief).route_layer(market_meter.clone()),
         )
         // POST because the body is arbitrary text the caller chose. It exists so
         // the tone classifier can be checked against text a reader picks rather

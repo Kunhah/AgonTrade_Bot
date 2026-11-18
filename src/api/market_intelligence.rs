@@ -10,6 +10,12 @@
 //! venue's predicted next funding rate. The ticker is what turns open interest,
 //! which the collector records in coin units, into a dollar figure that can be
 //! compared across symbols.
+//!
+//! A market the collector does not record can still be asked for (`symbols=`
+//! or `top=`). Its open interest and settled funding then come from the
+//! venue's own published history, and `coverage.*_source` says `venue`
+//! instead of `recorded`. Liquidations and microstructure have no public
+//! history, so for those markets they stay empty and are reported as such.
 
 use std::{
     collections::HashMap,
@@ -25,13 +31,17 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::market::sources::{self, Venue};
+use crate::market::sources::{self, Interval, Venue};
 use crate::security::auth::UserInfo;
 
 const DEFAULT_SYMBOLS: &[&str] = &["BTCUSDT", "ETHUSDT", "SOLUSDT"];
 const DEFAULT_WINDOW_MINUTES: u64 = 60;
 const MAX_WINDOW_MINUTES: u64 = 24 * 60;
 const MAX_SYMBOLS: usize = 20;
+/// Bases that are dollar stand-ins; their perps say nothing about positioning.
+const STABLE_BASES: &[&str] = &["USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "USDE"];
+/// Settled prints asked of the venue: seven days even at a 1h interval.
+const VENUE_FUNDING_PRINTS: usize = 7 * 24 + 1;
 /// Bars in the liquidation timeline, whatever the window.
 const LIQUIDATION_BUCKETS: usize = 12;
 /// Open-interest history returned for the sparkline.
@@ -50,6 +60,9 @@ pub struct OverviewQuery {
     /// exchange symbols, so user input cannot become a filesystem path. When
     /// omitted, every symbol the collector is recording is returned.
     pub symbols: Option<String>,
+    /// Without `symbols`: pad the recorded markets with the venue's most
+    /// liquid USDT perpetuals up to this many rows (at most 20).
+    pub top: Option<usize>,
     pub window_minutes: Option<u64>,
 }
 
@@ -96,7 +109,7 @@ pub struct SeriesPoint {
     pub v: f64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct OpenInterestSnapshot {
     /// In base-asset units, as the venue reports it.
     pub value: f64,
@@ -112,7 +125,7 @@ pub struct OpenInterestSnapshot {
     pub history: Vec<SeriesPoint>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Clone)]
 pub struct FundingSnapshot {
     /// Last settled rate the collector recorded.
     pub rate: f64,
@@ -188,6 +201,10 @@ pub struct Coverage {
     /// First recorded open-interest point still on disk.
     pub open_interest_since_ms: Option<i64>,
     pub price_available: bool,
+    /// `recorded` (this deployment's collector) or `venue` (the exchange's
+    /// published history); absent when neither answered.
+    pub open_interest_source: Option<&'static str>,
+    pub funding_source: Option<&'static str>,
 }
 
 const DISCLAIMER: &str = "Recorded market context, not a signal or a recommendation. Open interest and liquidation coverage begins when this deployment's collector started; missing or stale values are not estimates. Price, turnover and predicted funding are live Binance figures.";
@@ -197,6 +214,13 @@ const DISCLAIMER: &str = "Recorded market context, not a signal or a recommendat
 struct LiveInputs {
     tickers: HashMap<String, PriceSnapshot>,
     predicted_funding: HashMap<String, (f64, Option<i64>)>,
+}
+
+/// Venue-published series for markets the collector has no file for.
+#[derive(Default)]
+struct VenueSeries {
+    open_interest: HashMap<String, OpenInterestSnapshot>,
+    funding: HashMap<String, FundingSnapshot>,
 }
 
 /// Return the current view over collector output. Authentication is intentional:
@@ -209,24 +233,30 @@ pub async fn get_overview(
     let data_dir = configured_data_dir();
     let symbols = match query.symbols.as_deref() {
         Some(raw) => parse_symbols(Some(raw))?,
-        None => discover_symbols(&data_dir),
+        None => {
+            let recorded = discover_symbols(&data_dir);
+            match query.top.filter(|top| *top > 0) {
+                Some(top) => with_liquid_markets(recorded, top).await,
+                None => recorded,
+            }
+        }
     };
     let window_minutes = query
         .window_minutes
         .unwrap_or(DEFAULT_WINDOW_MINUTES)
         .clamp(1, MAX_WINDOW_MINUTES);
-    let live = fetch_live_inputs(&symbols).await;
     let now_ms = now_ms();
     let window_start_ms = now_ms.saturating_sub((window_minutes * 60 * 1000) as i64);
-    let snapshots = symbols
+    let mut snapshots: Vec<SymbolOverview> = symbols
         .iter()
-        .map(|symbol| {
-            let mut overview = read_symbol_overview(&data_dir, symbol, window_start_ms, now_ms);
-            apply_live_inputs(&mut overview, &live);
-            overview.readings = derive_readings(&overview, window_minutes);
-            overview
-        })
+        .map(|symbol| read_symbol_overview(&data_dir, symbol, window_start_ms, now_ms))
         .collect();
+    let (live, venue) = futures::join!(fetch_live_inputs(&symbols), fetch_venue_series(&snapshots));
+    for overview in &mut snapshots {
+        apply_venue_series(overview, &venue);
+        apply_live_inputs(overview, &live);
+        overview.readings = derive_readings(overview, window_minutes);
+    }
 
     Ok(Json(OverviewResponse {
         success: true,
@@ -280,6 +310,29 @@ fn discover_symbols(data_dir: &Path) -> Vec<String> {
     });
     found.truncate(MAX_SYMBOLS);
     found
+}
+
+/// The recorded markets first, then the venue's most liquid USDT perpetuals
+/// until there are `top` rows. A venue failure leaves the recorded list as is.
+async fn with_liquid_markets(mut symbols: Vec<String>, top: usize) -> Vec<String> {
+    let target = top.min(MAX_SYMBOLS).max(symbols.len());
+    if let Ok(liquid) = sources::liquid_symbols(Venue::Binance, 100).await {
+        for symbol in liquid {
+            if symbols.len() >= target {
+                break;
+            }
+            if valid_symbol(&symbol) && is_directional_usdt_perp(&symbol) && !symbols.contains(&symbol) {
+                symbols.push(symbol);
+            }
+        }
+    }
+    symbols
+}
+
+fn is_directional_usdt_perp(symbol: &str) -> bool {
+    symbol
+        .strip_suffix("USDT")
+        .is_some_and(|base| !base.is_empty() && !STABLE_BASES.contains(&base))
 }
 
 fn parse_symbols(raw: Option<&str>) -> Result<Vec<String>, (StatusCode, Json<serde_json::Value>)> {
@@ -360,6 +413,77 @@ async fn fetch_live_inputs(symbols: &[String]) -> LiveInputs {
     live
 }
 
+/// Open-interest and funding history from the venue, for every market whose
+/// recorded file is missing. Recorded series are never replaced.
+async fn fetch_venue_series(overviews: &[SymbolOverview]) -> VenueSeries {
+    let oi_wanted: Vec<&str> = overviews
+        .iter()
+        .filter(|overview| overview.open_interest.is_none())
+        .map(|overview| overview.symbol.as_str())
+        .collect();
+    let funding_wanted: Vec<&str> = overviews
+        .iter()
+        .filter(|overview| overview.funding.is_none())
+        .map(|overview| overview.symbol.as_str())
+        .collect();
+    let open_interest = futures::future::join_all(oi_wanted.into_iter().map(|symbol| async move {
+        let (history, current) = futures::join!(
+            sources::open_interest_history(Venue::Binance, symbol, Interval::OneHour, OI_HISTORY_HOURS as usize + 1),
+            sources::open_interest(Venue::Binance, symbol),
+        );
+        let mut points: Vec<(i64, f64)> = history
+            .unwrap_or_default()
+            .into_iter()
+            .map(|point| (point.time_ms, point.value))
+            .collect();
+        if let Ok(current) = current {
+            if points.last().is_none_or(|(time, _)| current.time_ms > *time) {
+                points.push((current.time_ms, current.value));
+            }
+        }
+        (symbol.to_string(), open_interest_from_points(&points))
+    }));
+    let funding = futures::future::join_all(funding_wanted.into_iter().map(|symbol| async move {
+        let prints = sources::funding_history(Venue::Binance, symbol, VENUE_FUNDING_PRINTS)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|point| point.rate.is_finite())
+            .map(|point| (point.time_ms, point.rate))
+            .collect();
+        (symbol.to_string(), funding_from_prints(prints))
+    }));
+    let (open_interest, funding) = futures::join!(open_interest, funding);
+
+    let mut venue = VenueSeries::default();
+    for (symbol, snapshot) in open_interest {
+        if let Some(snapshot) = snapshot {
+            venue.open_interest.insert(symbol, snapshot);
+        }
+    }
+    for (symbol, snapshot) in funding {
+        if let Some(snapshot) = snapshot {
+            venue.funding.insert(symbol, snapshot);
+        }
+    }
+    venue
+}
+
+fn apply_venue_series(overview: &mut SymbolOverview, venue: &VenueSeries) {
+    if overview.open_interest.is_none() {
+        if let Some(snapshot) = venue.open_interest.get(&overview.symbol) {
+            overview.open_interest = Some(snapshot.clone());
+            overview.coverage.open_interest_source = Some("venue");
+        }
+    }
+    if overview.funding.is_none() {
+        if let Some(snapshot) = venue.funding.get(&overview.symbol) {
+            overview.funding = Some(snapshot.clone());
+            overview.coverage.funding_source = Some("venue");
+        }
+    }
+}
+
 fn apply_live_inputs(overview: &mut SymbolOverview, live: &LiveInputs) {
     if let Some(price) = live.tickers.get(&overview.symbol) {
         if let Some(oi) = overview.open_interest.as_mut() {
@@ -417,6 +541,8 @@ fn read_symbol_overview(
             .as_ref()
             .and_then(|row| row.history.first().map(|point| point.t)),
         price_available: false,
+        open_interest_source: open_interest.as_ref().map(|_| "recorded"),
+        funding_source: funding.as_ref().map(|_| "recorded"),
     };
     SymbolOverview {
         symbol: symbol.to_string(),
@@ -434,7 +560,7 @@ fn read_funding(path: &Path) -> Option<FundingSnapshot> {
     use crate::market::collector::read_tail;
 
     let (contents, _) = read_tail(path, FUNDING_TAIL_BYTES)?;
-    let mut prints: Vec<(i64, f64)> = contents
+    let prints: Vec<(i64, f64)> = contents
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(',');
@@ -443,6 +569,11 @@ fn read_funding(path: &Path) -> Option<FundingSnapshot> {
             rate.is_finite().then_some((time, rate))
         })
         .collect();
+    funding_from_prints(prints)
+}
+
+/// Summarise settled funding prints (`(time_ms, rate)`, any order).
+fn funding_from_prints(mut prints: Vec<(i64, f64)>) -> Option<FundingSnapshot> {
     prints.sort_by_key(|(time, _)| *time);
     prints.dedup_by_key(|(time, _)| *time);
     let (observed_at_ms, rate) = *prints.last()?;
@@ -521,7 +652,11 @@ fn read_open_interest(data_dir: &Path, symbol: &str) -> Option<OpenInterestSnaps
     use crate::market::collector;
 
     let read = collector::read_open_interest(data_dir, symbol, 0);
-    let points: Vec<(i64, f64)> = read.rows;
+    open_interest_from_points(&read.rows)
+}
+
+/// Summarise open-interest points (`(time_ms, coins)`, oldest first).
+fn open_interest_from_points(points: &[(i64, f64)]) -> Option<OpenInterestSnapshot> {
     let (observed_at_ms, value) = *points.last()?;
     let change_since = |offset_ms: i64| {
         let cutoff = observed_at_ms.saturating_sub(offset_ms);
@@ -933,6 +1068,41 @@ mod tests {
         assert_eq!(out.len(), 10);
         assert_eq!(out.first().unwrap().t, 0);
         assert_eq!(out.last().unwrap().t, 199);
+    }
+
+    #[test]
+    fn liquid_padding_skips_stablecoin_and_non_usdt_markets() {
+        assert!(is_directional_usdt_perp("SOLUSDT"));
+        assert!(!is_directional_usdt_perp("USDCUSDT"));
+        assert!(!is_directional_usdt_perp("BTCUSDC"));
+        assert!(!is_directional_usdt_perp("USDT"));
+    }
+
+    #[test]
+    fn venue_series_fill_gaps_but_never_replace_recordings() {
+        let root = temp_root("venue");
+        let oi_dir = root.join("BTCUSDT").join("open_interest");
+        fs::create_dir_all(&oi_dir).unwrap();
+        fs::write(oi_dir.join("BTCUSDT-oi-live.csv"), "timeMs,openInterest\n1000,100\n").unwrap();
+        let mut recorded = read_symbol_overview(&root, "BTCUSDT", 0, 2000);
+        let mut unrecorded = read_symbol_overview(&root, "DOGEUSDT", 0, 2000);
+
+        let mut venue = VenueSeries::default();
+        for symbol in ["BTCUSDT", "DOGEUSDT"] {
+            venue.open_interest.insert(symbol.into(), open_interest_from_points(&[(1, 5.0), (2, 7.0)]).unwrap());
+            venue.funding.insert(symbol.into(), funding_from_prints(vec![(2, 0.0002), (1, 0.0001)]).unwrap());
+        }
+        apply_venue_series(&mut recorded, &venue);
+        apply_venue_series(&mut unrecorded, &venue);
+
+        assert_eq!(recorded.open_interest.as_ref().unwrap().value, 100.0);
+        assert_eq!(recorded.coverage.open_interest_source, Some("recorded"));
+        assert_eq!(recorded.coverage.funding_source, Some("venue"));
+        assert_eq!(unrecorded.open_interest.as_ref().unwrap().value, 7.0);
+        assert_eq!(unrecorded.coverage.open_interest_source, Some("venue"));
+        assert!(!unrecorded.coverage.open_interest_available, "venue data is not a recording");
+        assert!((unrecorded.funding.as_ref().unwrap().rate_bps - 2.0).abs() < 1e-9);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

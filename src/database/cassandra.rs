@@ -1599,6 +1599,14 @@ impl CassandraClient {
             .await
             .context("Failed executing Cassandra query")?;
 
+        // A write (INSERT/UPDATE/DELETE without IF) succeeds with no rows.
+        // Report that as an empty result, not an error: callers record trades
+        // and counters through this helper, and treating a successful write
+        // as a failure produced false "failed to record" errors.
+        if !qr.is_rows() {
+            return Ok(Vec::new());
+        }
+
         // Convert QueryResult → QueryRowsResult
         let rows_result = qr
             .into_rows_result()
@@ -1631,6 +1639,11 @@ impl CassandraClient {
             .execute_unpaged(&prepared, params)
             .await
             .context("Failed executing Cassandra query")?;
+
+        // See `execute_rows`: a successful write returns no rows.
+        if !qr.is_rows() {
+            return Ok(Vec::new());
+        }
 
         let rows_result = qr
             .into_rows_result()

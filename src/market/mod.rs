@@ -30,6 +30,7 @@
 //! a symbol, the response says so in [`Coverage`] rather than quietly
 //! returning a shorter series that looks complete.
 
+pub mod ai_news;
 pub mod cache;
 pub mod collector;
 pub mod community;

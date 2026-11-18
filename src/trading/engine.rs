@@ -1684,6 +1684,34 @@ impl TradingEngine {
         }
         }
 
+        // Agon AI trader bots: the AI desk worker decides the position every
+        // few hours and rebalances; the engine runs no strategy of its own.
+        if matches!(bot_type_of(&bot), Some(crate::agon::trader::AI_BOT_TYPE)) {
+            // The AI decides the target (agon desk worker); this engine owns
+            // the bot and moves it there. The rebalance ignores gaps under 2%
+            // of equity, so running it every bar does not churn, and its
+            // orders pass the normal risk gates (incl. the Agon risk desk).
+            let (action, reason) = match crate::agon::trader::current_target(bot.id).await {
+                None => (decision_log::action::HOLD, "Agon AI trader: waiting for its first decision".to_string()),
+                Some(w) => {
+                    // While the Agon risk desk holds entries on this market,
+                    // the AI trader may only reduce: no refused buy each bar.
+                    let held = matches!(
+                        crate::risk::agon_overlay::entry_verdict(bot.user_id, &bot.broker, &bot.symbol).await,
+                        crate::risk::agon_overlay::AgonVerdict::Block { .. }
+                    );
+                    match crate::trading::execution::rebalance_to_target_weight_limited(&self.cassandra, bot.user_id, bot.id, w, !held).await {
+                        Ok(Some(_)) => (decision_log::action::REBALANCE, format!("Agon AI trader: moved toward its {:.0}% target", w * 100.0)),
+                        Ok(None) if held => (decision_log::action::FILTER_HOLD, format!("Agon AI trader: {:.0}% target, but the risk desk holds new entries here", w * 100.0)),
+                        Ok(None) => (decision_log::action::HOLD, format!("Agon AI trader: at its {:.0}% target", w * 100.0)),
+                        Err(e) => (decision_log::action::ERROR, format!("Agon AI trader: could not reach its {:.0}% target: {e}", w * 100.0)),
+                    }
+                }
+            };
+            self.record_decision(bot_id, true, DecisionRecord::new(action, reason, &signal.symbol, signal.kline.close)).await;
+            return Ok(());
+        }
+
         // Grid bots take a completely different path — no indicator strategy, no signal scoring.
         if matches!(bot_type_of(&bot), Some("grid")) {
             if let Err(err) = self.process_grid_for_bot(&bot, signal.kline.close).await {

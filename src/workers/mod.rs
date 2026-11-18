@@ -21,6 +21,7 @@ pub mod analytics_rollup;
 pub mod risk_monitor;
 pub mod stop_loss_monitor;
 pub mod trigger_evaluator;
+pub mod agon_desk;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -184,6 +185,13 @@ pub async fn start_all_workers(context: Arc<WorkerContext>) {
     let stop_loss_context = context.clone();
     tokio::spawn(async move {
         stop_loss_monitor::run_stop_loss_monitor(stop_loss_context).await;
+    });
+
+    // Agon risk desk: collects exchange/peg/news/governance/X signals, proposes
+    // de-risking, settles every call. Opt-in via AGON_DESK_ENABLED=1.
+    let agon_context = context.clone();
+    tokio::spawn(async move {
+        agon_desk::run_agon_desk(agon_context).await;
     });
 
     // Spawn engine heartbeat (writes a minute-bucketed row that

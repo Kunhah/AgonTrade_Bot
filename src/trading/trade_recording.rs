@@ -487,7 +487,37 @@ pub async fn record_failed_trade(
             Consistency::Quorum,
         )
         .await
-        .map_err(|e| anyhow!("insert failed trading_history: {e}"))?;
+        .map_err(|e| anyhow!("insert failed trading_history: {e:#}"))?;
 
     Ok(())
+}
+
+/// Real-Cassandra check that a failed attempt is written AND reported as
+/// written. Skipped unless `AGON_TEST_CASSANDRA` (e.g. `127.0.0.1:19042`) is set:
+/// `AGON_TEST_CASSANDRA=127.0.0.1:19042 cargo test --lib failed_trade_is_recorded -- --ignored`
+#[cfg(test)]
+mod cassandra_write_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn failed_trade_is_recorded() {
+        let Ok(node) = std::env::var("AGON_TEST_CASSANDRA") else { return };
+        let client = CassandraClient::new(vec![node], "writetest").await.expect("connect");
+        let bot_id = Uuid::new_v4();
+        record_failed_trade(&client, bot_id, OrderSide::Buy, Decimal::new(1, 2), Decimal::new(64000, 0), "test rejection")
+            .await
+            .unwrap_or_else(|e| panic!("a successful INSERT must not be reported as a failure: {e:#}"));
+        let rows: Vec<(Option<String>, Option<String>)> = client
+            .execute_typed(
+                "SELECT status, error_message FROM trading_history WHERE bot_id = ?",
+                (bot_id,),
+                Consistency::Quorum,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the failed attempt is in the history");
+        assert_eq!(rows[0].1.as_deref(), Some("test rejection"));
+        println!("recorded: status={:?} error={:?}", rows[0].0, rows[0].1);
+    }
 }

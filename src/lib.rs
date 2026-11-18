@@ -39,3 +39,4 @@ pub mod saml;
 pub mod api_keys;
 pub mod market;
 pub mod vision;
+pub mod agon;

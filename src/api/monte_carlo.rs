@@ -122,6 +122,11 @@ pub struct SimulationResponse {
     pub student_t_df: Option<f64>,
     /// "stochastic" or "strategy_replay" — which engine produced this result.
     pub engine_mode: Option<String>,
+    /// How per-step shocks were generated: "block_bootstrap" (real historical
+    /// returns resampled in contiguous blocks, preserving volatility
+    /// clustering) or "parametric" (independent Student-t draws).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resampling: Option<String>,
     // ── Buy-and-hold comparison ──
     /// Per-path B&H distribution (strategy_replay mode). `None` in stochastic.
     pub bh_avg_ending: Option<f64>,
@@ -191,6 +196,9 @@ struct MonteCarloAnalysis {
     /// "stochastic" (parametric GBM) or "strategy_replay" (real strategy on
     /// synthetic OHLC). Surfaced in the UI so the user knows what was tested.
     engine_mode: Option<String>,
+    /// "block_bootstrap" or "parametric" — see `SimulationResponse::resampling`.
+    #[serde(default)]
+    resampling: Option<String>,
     // ── Buy-and-hold baseline (strategy_replay: per-path distribution) ──
     bh_avg_ending: Option<f64>,
     bh_p05_ending: Option<f64>,
@@ -525,6 +533,9 @@ pub async fn create_simulation(
     // reflects the strategy's fee-net returns, so the per-step trade-cost
     // drag below must NOT be applied (would double-charge fees).
     let mut strategy_aware_calibrated = false;
+    // Historical log returns from the calibration window. Feeds the
+    // block-bootstrap shock source; stays None when no history was loaded.
+    let mut calibration_log_returns: Option<Vec<f64>> = None;
 
     if request
         .parameters
@@ -708,8 +719,9 @@ pub async fn create_simulation(
         // supplied explicit mu/sigma (the catalog presets bake validated 2y
         // values into the envelope's `monte_carlo.mu/sigma` — those are
         // strictly better than re-deriving from broker-fetched klines).
+        let log_returns = crate::research::compute_log_returns(&closes);
+        calibration_log_returns = Some(log_returns.clone());
         if user_mu.is_none() || user_sigma.is_none() {
-            let log_returns = crate::research::compute_log_returns(&closes);
             if log_returns.len() >= 10 {
                 let (hist_mu, hist_sigma) = mean_std(&log_returns);
                 if user_mu.is_none() {
@@ -988,6 +1000,7 @@ pub async fn create_simulation(
             .unwrap_or("1h"),
     );
 
+    let mut shock_source = ShockSource::StudentT { df: student_t_df };
     let mc = if strategy_replay_mode {
         // Strategy-replay mode requires a real bot config so we can build a
         // TradingBot and run the indicator engine against synthetic OHLC.
@@ -1080,6 +1093,25 @@ pub async fn create_simulation(
         }
         aggregate_strategy_replay(&paths, effective_initial_balance, student_t_df)
     } else {
+        let requested_resampling = request
+            .parameters
+            .get("resampling")
+            .and_then(Value::as_str)
+            .unwrap_or("block_bootstrap")
+            .to_lowercase();
+        let requested_block_len = request
+            .parameters
+            .get("block_length")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize);
+        shock_source = if requested_resampling == "parametric" {
+            ShockSource::StudentT { df: student_t_df }
+        } else {
+            calibration_log_returns
+                .as_deref()
+                .and_then(|r| ShockSource::block_bootstrap(r, requested_block_len))
+                .unwrap_or(ShockSource::StudentT { df: student_t_df })
+        };
         run_monte_carlo(
             effective_initial_balance,
             effective_iterations as usize,
@@ -1089,7 +1121,7 @@ pub async fn create_simulation(
             costs,
             trades_per_step,
             days_per_step,
-            student_t_df,
+            &shock_source,
             bars_per_year_for_mc,
         )
         .ok_or_else(|| {
@@ -1130,6 +1162,9 @@ pub async fn create_simulation(
     analysis.final_max = Some(mc.final_max);
     analysis.fat_tails = Some(mc.fat_tails);
     analysis.student_t_df = Some(student_t_df);
+    if !strategy_replay_mode {
+        analysis.resampling = Some(shock_source.label().to_string());
+    }
     analysis.engine_mode = Some(
         if strategy_replay_mode {
             "strategy_replay"
@@ -1560,6 +1595,75 @@ struct McRun {
     strategy_beats_hold_pct: Option<f64>,
 }
 
+/// Where per-step shocks come from. Every shock has mean 0 and variance 1;
+/// the path then applies `mu + sigma * z`, so calibration stays identical
+/// across sources and only the *shape and ordering* of shocks differ.
+enum ShockSource {
+    /// Independent Student-t draws: fat tails, but calm/stormy periods never
+    /// cluster, so long bad runs are too rare.
+    StudentT { df: f64 },
+    /// Circular block bootstrap of real standardized log returns. Contiguous
+    /// blocks keep volatility clustering and short-term autocorrelation.
+    BlockBootstrap { pool: Vec<f64>, block_len: usize },
+}
+
+/// Per-path position inside the current bootstrap block.
+#[derive(Default)]
+struct BootstrapCursor {
+    idx: usize,
+    left: usize,
+}
+
+/// Minimum history needed before a bootstrap is more trustworthy than a
+/// parametric model.
+const MIN_BOOTSTRAP_POOL: usize = 100;
+
+impl ShockSource {
+    /// Standardize `log_returns` to mean 0 / std 1 and wrap them as a pool.
+    /// Returns `None` when history is too short or degenerate, so the caller
+    /// can fall back to the parametric source. `block_len` defaults to
+    /// round(sqrt(n)) clamped to [5, 50], never more than n/2.
+    fn block_bootstrap(log_returns: &[f64], block_len: Option<usize>) -> Option<Self> {
+        let n = log_returns.len();
+        if n < MIN_BOOTSTRAP_POOL {
+            return None;
+        }
+        let (mean, std) = mean_std(log_returns);
+        // Tolerance, not `<= 0.0`: a constant series has std ~1e-19 from float
+        // rounding, and dividing by that would blow the pool up.
+        if !std.is_finite() || std < 1e-12 {
+            return None;
+        }
+        let pool: Vec<f64> = log_returns.iter().map(|r| (r - mean) / std).collect();
+        let default_len = ((n as f64).sqrt().round() as usize).clamp(5, 50);
+        let block_len = block_len.unwrap_or(default_len).clamp(1, n / 2);
+        Some(Self::BlockBootstrap { pool, block_len })
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::StudentT { .. } => "parametric",
+            Self::BlockBootstrap { .. } => "block_bootstrap",
+        }
+    }
+
+    fn next_shock<R: Rng + ?Sized>(&self, rng: &mut R, cursor: &mut BootstrapCursor) -> f64 {
+        match self {
+            Self::StudentT { df } => crate::research::student_t_sample(rng, *df),
+            Self::BlockBootstrap { pool, block_len } => {
+                if cursor.left == 0 {
+                    cursor.idx = rng.random_range(0..pool.len());
+                    cursor.left = *block_len;
+                }
+                let z = pool[cursor.idx];
+                cursor.idx = (cursor.idx + 1) % pool.len();
+                cursor.left -= 1;
+                z
+            }
+        }
+    }
+}
+
 /// Monte Carlo path simulator.
 ///
 /// Realism over the previous version:
@@ -1586,7 +1690,7 @@ fn run_monte_carlo(
     costs: ExecutionCosts,
     trades_per_step: f64,
     days_per_step: f64,
-    student_t_df: f64,
+    shocks: &ShockSource,
     bars_per_year: f64,
 ) -> Option<McRun> {
     if iterations == 0 || steps < 2 || initial_balance <= 0.0 || sigma_log <= 0.0 {
@@ -1609,12 +1713,14 @@ fn run_monte_carlo(
             let mut peak = initial_balance;
             let mut worst_dd = 0.0_f64;
             let mut funding_accum_days = 0.0_f64;
+            let mut cursor = BootstrapCursor::default();
 
             for _ in 0..steps {
-                // Fat-tailed shock: Student-t with `df` degrees of freedom,
-                // rescaled to unit variance so sigma keeps its meaning as the
-                // std-dev of the per-step log return.
-                let z = crate::research::student_t_sample(&mut rng, student_t_df);
+                // Unit-variance shock `z`. Either an independent Student-t draw
+                // (fat tails, no clustering) or the next value from a block of
+                // real standardized historical returns (fat tails AND clustering).
+                // Either way sigma keeps its meaning as the per-step log-return std.
+                let z = shocks.next_shock(&mut rng, &mut cursor);
                 balance *= (mu_log + sigma_log * z).exp();
 
                 // Discrete per-trade cost events. trades_per_step can be < 1
@@ -1799,6 +1905,7 @@ fn build_simulation_response(
         fat_tails: analysis.fat_tails,
         student_t_df: analysis.student_t_df,
         engine_mode: analysis.engine_mode.clone(),
+        resampling: analysis.resampling.clone(),
         bh_avg_ending: analysis.bh_avg_ending,
         bh_p05_ending: analysis.bh_p05_ending,
         bh_median_ending: analysis.bh_median_ending,
@@ -1879,6 +1986,7 @@ fn monte_carlo_analysis_from_finals(
         fat_tails: None,
         student_t_df: None,
         engine_mode: None,
+        resampling: None,
         // B&H comparison filled in by the create_simulation handler from McRun
         // (per-path distribution) and the historical calibration window.
         bh_avg_ending: None,
@@ -2094,5 +2202,92 @@ mod tests {
         );
         // A naive "steps as days" reading would have said ~288 months.
         assert!(!s.contains("288"), "must not treat step count as days: {s}");
+    }
+
+    // ── Block-bootstrap shock source ──
+
+    /// Alternating calm / stormy regimes, 50 bars each: strong vol clustering.
+    fn clustered_returns(n: usize) -> Vec<f64> {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(7);
+        (0..n)
+            .map(|i| {
+                let sigma = if (i / 50) % 2 == 0 { 0.005 } else { 0.04 };
+                sigma * standard_normal(&mut rng)
+            })
+            .collect()
+    }
+
+    /// Lag-1 autocorrelation of |z|: ~0 for independent shocks, clearly
+    /// positive when volatility clusters.
+    fn abs_lag1_autocorr(shocks: &[f64]) -> f64 {
+        let a: Vec<f64> = shocks.iter().map(|z| z.abs()).collect();
+        let mean = a.iter().sum::<f64>() / a.len() as f64;
+        let var: f64 = a.iter().map(|x| (x - mean).powi(2)).sum();
+        let cov: f64 = a.windows(2).map(|w| (w[0] - mean) * (w[1] - mean)).sum();
+        cov / var
+    }
+
+    fn draw_shocks(src: &ShockSource, n: usize) -> Vec<f64> {
+        use rand::{rngs::StdRng, SeedableRng};
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut cursor = BootstrapCursor::default();
+        (0..n).map(|_| src.next_shock(&mut rng, &mut cursor)).collect()
+    }
+
+    #[test]
+    fn bootstrap_pool_is_standardized() {
+        let src = ShockSource::block_bootstrap(&clustered_returns(400), None).expect("pool");
+        let ShockSource::BlockBootstrap { pool, .. } = src else {
+            panic!("expected bootstrap source");
+        };
+        let (mean, std) = mean_std(&pool);
+        assert!(mean.abs() < 1e-9, "pool mean should be 0, got {mean}");
+        assert!((std - 1.0).abs() < 1e-9, "pool std should be 1, got {std}");
+    }
+
+    #[test]
+    fn bootstrap_rejects_short_or_flat_history() {
+        assert!(ShockSource::block_bootstrap(&clustered_returns(MIN_BOOTSTRAP_POOL - 1), None).is_none());
+        assert!(ShockSource::block_bootstrap(&vec![0.001; 500], None).is_none());
+    }
+
+    #[test]
+    fn bootstrap_block_length_is_clamped() {
+        let ShockSource::BlockBootstrap { block_len, .. } =
+            ShockSource::block_bootstrap(&clustered_returns(200), Some(10_000)).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(block_len, 100, "block length must not exceed n/2");
+    }
+
+    #[test]
+    fn block_bootstrap_preserves_volatility_clustering() {
+        let returns = clustered_returns(2_000);
+        let blocks = ShockSource::block_bootstrap(&returns, Some(50)).unwrap();
+        // block_len = 1 degenerates to an i.i.d. bootstrap: same marginal
+        // distribution, no ordering.
+        let iid = ShockSource::block_bootstrap(&returns, Some(1)).unwrap();
+        let ac_blocks = abs_lag1_autocorr(&draw_shocks(&blocks, 20_000));
+        let ac_iid = abs_lag1_autocorr(&draw_shocks(&iid, 20_000));
+        assert!(ac_iid.abs() < 0.05, "iid shocks should not cluster, got {ac_iid}");
+        assert!(
+            ac_blocks > ac_iid + 0.3,
+            "block bootstrap should cluster volatility: blocks={ac_blocks}, iid={ac_iid}"
+        );
+    }
+
+    #[test]
+    fn run_monte_carlo_accepts_both_shock_sources() {
+        let costs = ExecutionCosts::from_bps(0.0, 0.0);
+        let boot = ShockSource::block_bootstrap(&clustered_returns(400), None).unwrap();
+        let param = ShockSource::StudentT { df: 4.0 };
+        for src in [&boot, &param] {
+            let run = run_monte_carlo(10_000.0, 200, 100, 0.0, 0.01, costs, 0.0, 1.0, src, 365.0)
+                .expect("run");
+            assert_eq!(run.finals.len(), 200);
+            assert!(run.finals.iter().all(|f| f.is_finite() && *f > 0.0));
+        }
     }
 }

@@ -1452,13 +1452,6 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    // Trade-count cap: number of FILLED entries recorded per scope per day.
-    for tbl in ["risk_daily_metrics", "org_risk_daily_metrics"] {
-        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS trades_count INTEGER NOT NULL DEFAULT 0"))
-            .execute(pool)
-            .await?;
-    }
-
     // Cross-symbol return correlations, refreshed periodically by a worker and
     // read live by the correlation-adjusted exposure check. `symbol_a < symbol_b`
     // (uppercased) is enforced by the writer so each pair is stored once.
@@ -1512,9 +1505,14 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    // Intraday high-water mark of realized PnL, for the give-back breaker.
+    // Intraday high-water mark of realized PnL, for the give-back breaker, and
+    // the trade-count cap (FILLED entries per scope per day). Both run after
+    // the CREATE TABLEs above: altering first broke every fresh database.
     for tbl in ["risk_daily_metrics", "org_risk_daily_metrics"] {
         sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS peak_realized_pnl NUMERIC NOT NULL DEFAULT 0"))
+            .execute(pool)
+            .await?;
+        sqlx::query(&format!("ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS trades_count INTEGER NOT NULL DEFAULT 0"))
             .execute(pool)
             .await?;
     }
@@ -2212,6 +2210,9 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+
+    // Agon risk desk: events, evidence, proposals, settlements, preferences.
+    crate::agon::store::ensure_schema(pool).await?;
 
     Ok(())
 }

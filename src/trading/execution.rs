@@ -77,6 +77,31 @@ fn effective_max_slippage_bps(limit_bps: Option<Decimal>) -> Option<Decimal> {
     }
 }
 
+/// Adverse execution versus the executable side of the quote. Price improvement
+/// returns zero; missing prices are not evidence of good or bad execution.
+fn adverse_fill_slippage_bps(
+    side: OrderSide,
+    quoted_price: Decimal,
+    filled_price: Decimal,
+) -> Option<Decimal> {
+    if quoted_price <= Decimal::ZERO || filled_price <= Decimal::ZERO {
+        return None;
+    }
+    let adverse = match side {
+        OrderSide::Buy => filled_price - quoted_price,
+        OrderSide::Sell => quoted_price - filled_price,
+    };
+    Some((adverse.max(Decimal::ZERO) / quoted_price) * Decimal::from(10_000))
+}
+
+fn quote_for_side(side: OrderSide, market: &crate::brokers::traits::MarketData) -> Option<Decimal> {
+    let price = match side {
+        OrderSide::Buy => market.ask_price,
+        OrderSide::Sell => market.bid_price,
+    };
+    (price > Decimal::ZERO).then_some(price)
+}
+
 /// Why a settle failed, and — critically — whether the order is provably no
 /// longer live on the venue. `order_resolved == false` (our cancel attempt
 /// failed, outcome unknown) must leave the pending-orders safety-net row in
@@ -532,6 +557,16 @@ async fn risk_management_entry_gates(
     symbol: &str,
     notional: Decimal,
 ) -> Result<()> {
+    // Agon risk desk (levels 1–3): hold new entries on a venue or asset the
+    // desk has flagged. Entries only, like every gate here; reads bot.symbol
+    // (canonical) rather than the venue spelling so base/quote split cleanly.
+    if let crate::risk::agon_overlay::AgonVerdict::Block { reason } =
+        crate::risk::agon_overlay::entry_verdict(user_id, &bot.broker, &bot.symbol).await
+    {
+        record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_agon", &reason).await;
+        return Err(anyhow!("Risk check failed: {}", reason));
+    }
+
     // Mandatory stop-loss: refuse entries with no positive stop configured.
     // Self-managed strategies (grid / market-making / cash-carry / funding-fade)
     // are exempt — they control drawdown intrinsically and carry no per-position
@@ -1020,6 +1055,50 @@ async fn place_market_order(
     quantity: Decimal,
     maker_first: bool,
 ) -> Result<OrderResponse> {
+    // Agon AI entry check (mode A): approve, shrink or skip an entry, never
+    // enlarge it. Runs here, BEFORE the per-account lock in the inner
+    // function, so an AI call can never delay another bot's exit. Paper bots
+    // (and unlocked live ones) wait for the answer; other live bots only
+    // record it in the background (shadow), so their orders are not delayed.
+    let mut quantity = quantity;
+    let is_entry = matches!(side, OrderSide::Buy) || !is_long_only_spot(&bot.broker, bot.leverage);
+    if is_entry
+        && !is_self_managed_strategy(&bot)
+        && !crate::agon::trader::is_ai_bot(bot.indicator_config.as_deref())
+        && crate::agon::trader::wants_entry_check(user_id, bot_id).await
+    {
+        let venue_symbol = crate::brokers::canonical_broker_symbol(broker.get_type(), &bot.symbol);
+        let price = broker.get_market_data(&venue_symbol).await.map(|m| m.price).unwrap_or(Decimal::ZERO);
+        let is_buy = matches!(side, OrderSide::Buy);
+        let (broker_s, symbol_s, sim, cfg) =
+            (bot.broker.clone(), bot.symbol.clone(), bot.simulation_mode, bot.indicator_config.clone());
+        if sim || crate::agon::trader::live_entry_check_applies(user_id).await {
+            if let Some(v) = crate::agon::trader::entry_check(
+                user_id, bot_id, &broker_s, &symbol_s, sim, is_buy, price, cfg.as_deref(),
+            )
+            .await
+            {
+                if v.applied && v.size_mult.is_zero() {
+                    let reason = format!("Agon AI skipped this entry: {}", v.rationale);
+                    record_risk_reject(user_id, bot.org_id, bot_id, &bot.symbol, "pre_trade_agon_ai", &reason).await;
+                    return Err(anyhow!("Risk check failed: {}", reason));
+                }
+                if v.applied && v.size_mult < Decimal::ONE {
+                    tracing::info!(%bot_id, original = %quantity, mult = %v.size_mult, decision = %v.decision,
+                        "agon AI entry check: scaling entry size down");
+                    quantity *= v.size_mult;
+                }
+            }
+        } else {
+            tokio::spawn(async move {
+                let _ = crate::agon::trader::entry_check(
+                    user_id, bot_id, &broker_s, &symbol_s, sim, is_buy, price, cfg.as_deref(),
+                )
+                .await;
+            });
+        }
+    }
+
     let result =
         place_market_order_inner(cassandra, user_id, bot_id, bot, broker, side, quantity, maker_first)
             .await;
@@ -1089,10 +1168,11 @@ async fn place_market_order_inner(
             anyhow!(e.to_string())
         })?;
 
-    // "Risk Management Layer" gates below apply to ENTRIES only (buys / opens);
-    // exits always pass so a position can always be closed. The RiskService and
-    // merged limits are resolved once here and reused by every gate.
-    let is_entry = matches!(side, OrderSide::Buy);
+    // A spot SELL reduces exposure and must remain possible after a bot's
+    // kill switch trips. A derivative SELL may open a short, so it still needs
+    // the complete risk gate.
+    let is_entry = matches!(side, OrderSide::Buy)
+        || !is_long_only_spot(&bot.broker, bot.leverage);
     let risk_service = RiskService::new(cassandra.clone());
     let effective_limits = risk_service
         .effective_limits_for_bot(bot.org_id, user_id, Some(bot_id), bot.strategy_id)
@@ -1103,11 +1183,23 @@ async fn place_market_order_inner(
     // to the venue's step. Self-managed strategies are exempt — scaling one leg
     // of a delta-neutral / fixed-notional strategy would break its sizing model.
     let quantity = if is_entry && !is_self_managed_strategy(&bot) {
-        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
+        // An Agon risk-desk hold refuses the entry with its own reason
+        // (instead of shrinking it to zero and failing on lot size).
+        let agon_mult = match crate::risk::agon_overlay::entry_verdict(user_id, &bot.broker, &bot.symbol).await {
+            crate::risk::agon_overlay::AgonVerdict::Block { reason } => {
+                record_risk_reject(user_id, bot.org_id, bot_id, &bot.symbol, "pre_trade_agon", &reason).await;
+                return Err(anyhow!("Risk check failed: {}", reason));
+            }
+            crate::risk::agon_overlay::AgonVerdict::Scale { mult, .. } => mult,
+            crate::risk::agon_overlay::AgonVerdict::Pass => Decimal::ONE,
+        };
+        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id)
+            .await
+            .min(agon_mult);
         if mult < Decimal::ONE {
             let scaled = quantity * mult;
             tracing::info!(%bot_id, original = %quantity, %mult, scaled = %scaled,
-                "risk breaker: reduce tier active — scaling entry size down");
+                "risk breaker / agon desk: reduce tier active — scaling entry size down");
             scaled
         } else {
             quantity
@@ -1167,6 +1259,7 @@ async fn place_market_order_inner(
     };
 
     let notional = quantity * market_data.price;
+    if is_entry {
     match risk_service
         .check_pre_trade(
             bot.org_id,
@@ -1265,7 +1358,6 @@ async fn place_market_order_inner(
 
     // "Risk Management Layer" entry gates — shared with the perp-open and
     // limit-order paths so every bot type is held to the same limits.
-    if is_entry {
         risk_management_entry_gates(
             &risk_service,
             &effective_limits,
@@ -1386,6 +1478,20 @@ async fn place_market_order_inner(
         maker_first,
     };
 
+    // Only a recent, executable bid/ask can substantiate a post-fill breach.
+    // Maker-first orders may rest before filling, so their initial quote is not
+    // a fair reference for an automatic halt.
+    let quote_age = chrono::Utc::now().signed_duration_since(market_data.timestamp);
+    let fill_reference = if !maker_first
+        && quote_age >= chrono::Duration::zero()
+        && quote_age <= chrono::Duration::seconds(10)
+    {
+        quote_for_side(side, &market_data)
+    } else {
+        None
+    };
+    let post_fill_limit = effective_max_slippage_bps(effective_limits.max_slippage_bps);
+
     // Single lifecycle handle reused across this order's submit / settle /
     // record path (it owns its own pool).
     let lifecycle = OrderLifecycleService::new();
@@ -1490,7 +1596,7 @@ async fn place_market_order_inner(
     // Market orders return status=New from the broker layer for ~ms while the
     // venue resolves; poll-and-confirm before reporting back, and cancel any
     // order that stays stuck at New so we don't leak a resting order.
-    let response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
+    let mut response = match settle_ioc_or_market_order(&broker, &venue_symbol, submitted).await {
         Ok(resp) => resp,
         Err(failure) => {
             // Only resolve the safety-net row when the order is provably no
@@ -1558,6 +1664,10 @@ async fn place_market_order_inner(
         return Err(anyhow!(reason));
     }
 
+    // The broker adapters normally leave quoted_price empty. Persist the
+    // executable pre-submit quote alongside the actual fill for later review.
+    response.quoted_price = response.quoted_price.or(fill_reference);
+
     let _ = lifecycle
         .record_event(
             user_id,
@@ -1588,6 +1698,48 @@ async fn place_market_order_inner(
         "place_market_order: LIVE fill confirmed — recording to trading_history"
     );
     record_filled_trade(cassandra, user_id, bot.org_id, bot_id, broker.get_type(), bot.chain.as_deref(), &response).await;
+
+    if let (Some(reference), Some(limit)) = (fill_reference, post_fill_limit) {
+        if let Some(actual_bps) = adverse_fill_slippage_bps(side, reference, response.price) {
+            if actual_bps > limit {
+                let halt_persisted = match risk_service.trip_bot_kill_switch(user_id, bot_id).await {
+                    Ok(()) => true,
+                    Err(err) => {
+                        tracing::error!(%bot_id, error = %err,
+                            "post-fill slippage breached limit but kill switch could not be persisted");
+                        false
+                    }
+                };
+                let reason = format!(
+                    "Adverse fill slippage {actual_bps:.2} bps exceeded {limit} bps; bot kill switch persisted: {halt_persisted}"
+                );
+                if let Err(err) = lifecycle
+                    .record_event(
+                        user_id,
+                        bot.org_id,
+                        &response.id,
+                        "slippage_breach",
+                        Some(&reason),
+                        json!({
+                            "bot_id": bot_id.to_string(),
+                            "symbol": venue_symbol,
+                            "side": format!("{:?}", side).to_lowercase(),
+                            "quoted_price": reference.to_string(),
+                            "filled_price": response.price.to_string(),
+                            "actual_bps": actual_bps.to_string(),
+                            "limit_bps": limit.to_string(),
+                            "halt_persisted": halt_persisted,
+                        }),
+                    )
+                    .await
+                {
+                    tracing::error!(%bot_id, order_id = %response.id, error = %err,
+                        "post-fill slippage breached limit but audit event could not be persisted");
+                }
+                tracing::error!(%bot_id, order_id = %response.id, %reason);
+            }
+        }
+    }
 
     // Fill is confirmed and recorded — clear the in-flight safety-net row.
     if let Some(pid) = pending_id {
@@ -2663,6 +2815,50 @@ async fn execute_protective_exit(
     Ok(())
 }
 
+/// Agon risk desk, levels 4–5: close `fraction` of one bot's open position.
+///
+/// Reuses the protective-exit close path, so the same paper gate applies: a
+/// live bot only sends an order when `STOP_LOSS_LIVE_ENABLED` is set. Callers
+/// (the desk's reducer) must already have checked the readiness unlock and the
+/// user's own opt-in. Returns a short outcome for the reducer's ledger.
+///
+/// Skipped, never approximated:
+/// * self-managed strategies (funding fade, cash-carry, grid, market making):
+///   two-leg or inventory-managed, and closing one leg alone adds directional
+///   risk;
+/// * a partial reduction on a perp: the protective path would round it up to a
+///   full flatten, which is a stronger action than the one granted.
+pub async fn run_agon_reduction_for_bot(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    fraction: Decimal,
+    reason: &str,
+) -> Result<String> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    if is_self_managed_strategy(&bot) {
+        return Ok("skipped: self-managed strategy (multi-leg or own risk logic)".into());
+    }
+    let full = fraction >= Decimal::ONE;
+    if !full && !is_spot_broker(broker_type) {
+        return Ok("skipped: partial reduction on a perp is not supported".into());
+    }
+    let (_side, qty, _) = read_open_position(&broker, broker_type, &bot).await?;
+    if qty <= Decimal::ZERO {
+        return Ok("flat: nothing to close".into());
+    }
+    let pool = exec_pg_pool()?;
+    execute_protective_exit(cassandra, &pool, user_id, bot_id, &bot, &broker, broker_type, qty, fraction.min(Decimal::ONE), reason)
+        .await?;
+    Ok(if bot.simulation_mode {
+        "paper bot: simulated close".into()
+    } else if stop_loss_live_enabled() {
+        "live: close order sent".into()
+    } else {
+        "paper: STOP_LOSS_LIVE_ENABLED is off, no live order".into()
+    })
+}
+
 /// Rebalance a SPOT bot to hold `target_weight` (0..1) of its account equity in
 /// the base asset, trading ONLY the delta vs current holdings. This is the
 /// "Balanced Shield" primitive: the trend gate targets a full position above the
@@ -2725,6 +2921,19 @@ pub async fn rebalance_to_target_weight_for_bot(
     bot_id: Uuid,
     target_weight: f64,
 ) -> Result<Option<OrderResponse>> {
+    rebalance_to_target_weight_limited(cassandra, user_id, bot_id, target_weight, true).await
+}
+
+/// [`rebalance_to_target_weight_for_bot`], optionally only allowed to reduce
+/// exposure (used while an entry hold is in force: sells still go through,
+/// buys wait without filling the history with refused orders).
+pub async fn rebalance_to_target_weight_limited(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+    target_weight: f64,
+    allow_increase: bool,
+) -> Result<Option<OrderResponse>> {
     let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
     if !is_spot_broker(broker_type) {
         return Ok(None);
@@ -2771,6 +2980,9 @@ pub async fn rebalance_to_target_weight_for_bot(
     let band = (equity * 0.02).max(5.0);
     if delta_val.abs() < band {
         return Ok(None); // already within band — no churn
+    }
+    if delta_val > 0.0 && !allow_increase {
+        return Ok(None); // an entry hold is in force: no buying for now
     }
     let (side, qty_f) = if delta_val > 0.0 {
         (OrderSide::Buy, (delta_val.min(quote_free * 0.99)) / price_f)
@@ -2963,11 +3175,23 @@ pub async fn place_limit_order_for_bot(
     // their ladders themselves, so the generic reduce multiplier is NOT applied
     // (it would fight the strategy's own inventory math). Exempt here.
     let quantity = if matches!(side, OrderSide::Buy) && !is_self_managed_strategy(&bot) {
-        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id).await;
+        // An Agon risk-desk hold refuses the entry with its own reason
+        // (instead of shrinking it to zero and failing on lot size).
+        let agon_mult = match crate::risk::agon_overlay::entry_verdict(user_id, &bot.broker, &bot.symbol).await {
+            crate::risk::agon_overlay::AgonVerdict::Block { reason } => {
+                record_risk_reject(user_id, bot.org_id, bot_id, &bot.symbol, "pre_trade_agon", &reason).await;
+                return Err(anyhow!("Risk check failed: {}", reason));
+            }
+            crate::risk::agon_overlay::AgonVerdict::Scale { mult, .. } => mult,
+            crate::risk::agon_overlay::AgonVerdict::Pass => Decimal::ONE,
+        };
+        let mult = breaker_reduce_multiplier(&risk_service, &effective_limits, user_id, bot_id)
+            .await
+            .min(agon_mult);
         if mult < Decimal::ONE {
             let scaled = quantity * mult;
             tracing::info!(%bot_id, original = %quantity, %mult, scaled = %scaled,
-                "risk breaker: reduce tier active — scaling resting limit entry down");
+                "risk breaker / agon desk: reduce tier active — scaling resting limit entry down");
             scaled
         } else {
             quantity
@@ -3462,5 +3686,28 @@ mod settle_money_path_tests {
             OrderStatus::Canceled,
             Decimal::new(5, 1)
         )));
+    }
+
+    #[test]
+    fn adverse_slippage_is_directional_and_ignores_missing_prices() {
+        let quote = Decimal::new(100, 0);
+        assert_eq!(
+            adverse_fill_slippage_bps(OrderSide::Buy, quote, Decimal::new(101, 0)),
+            Some(Decimal::new(100, 0))
+        );
+        assert_eq!(
+            adverse_fill_slippage_bps(OrderSide::Sell, quote, Decimal::new(99, 0)),
+            Some(Decimal::new(100, 0))
+        );
+        assert_eq!(
+            adverse_fill_slippage_bps(OrderSide::Buy, quote, Decimal::new(99, 0)),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(
+            adverse_fill_slippage_bps(OrderSide::Sell, quote, Decimal::new(101, 0)),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(adverse_fill_slippage_bps(OrderSide::Buy, Decimal::ZERO, quote), None);
+        assert_eq!(adverse_fill_slippage_bps(OrderSide::Buy, quote, Decimal::ZERO), None);
     }
 }

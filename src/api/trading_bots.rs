@@ -4044,6 +4044,8 @@ pub async fn get_mm_state(
         "avg_entry_price": state.avg_entry_price.to_string(),
         "quotes": state.quotes,
         "realized_quote_pnl": state.realized_quote_pnl.to_string(),
+        "fees_quote_paid": state.fees_quote_paid.to_string(),
+        "last_quote_mid": state.last_quote_mid.to_string(),
     })))
 }
 
