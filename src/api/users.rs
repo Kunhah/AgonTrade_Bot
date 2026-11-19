@@ -1500,7 +1500,7 @@ pub async fn internal_sync_subscription_tier(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if provided_secret != configured_secret {
+    if !crate::security::constant_time_eq(provided_secret.as_bytes(), configured_secret.as_bytes()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
@@ -1629,7 +1629,7 @@ pub async fn internal_upsert_mirror_user(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or(StatusCode::UNAUTHORIZED)?;
-    if provided_secret != configured_secret {
+    if !crate::security::constant_time_eq(provided_secret.as_bytes(), configured_secret.as_bytes()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 

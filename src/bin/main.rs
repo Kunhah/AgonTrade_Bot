@@ -309,7 +309,7 @@ async fn run() -> Result<()> {
         .merge(ws_router)
         .merge(public_ws_router)
         .merge(graphql_router)
-        .layer(CorsLayer::permissive());
+        .layer(agontrade::security::http_cors_layer());
 
     // Start gRPC (with gRPC-web) server on a separate port
     let grpc_port = env::var("GRPC_PORT")
@@ -441,7 +441,9 @@ fn build_grpc_cors() -> CorsLayer {
         .collect();
 
     if origins.is_empty() {
-        CorsLayer::permissive()
+        // Fail closed: an empty/invalid allowlist must not become allow-all.
+        tracing::warn!("ALLOWED_ORIGINS is empty or invalid: gRPC-web cross-origin access disabled");
+        CorsLayer::new()
     } else {
         CorsLayer::new()
             .allow_origin(origins)

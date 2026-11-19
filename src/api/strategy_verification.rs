@@ -107,7 +107,7 @@ pub async fn verify_strategy(
         .get("x-internal-sync-secret")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if provided_secret != configured_secret {
+    if !crate::security::constant_time_eq(provided_secret.as_bytes(), configured_secret.as_bytes()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
 

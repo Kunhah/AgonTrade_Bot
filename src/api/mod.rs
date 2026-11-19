@@ -78,7 +78,6 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tower_http::catch_panic::CatchPanicLayer;
-use tower_http::cors::CorsLayer;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -824,6 +823,8 @@ pub fn create_router(
         .route("/api/agon/trader", get(agon::get_trader))
         .route("/api/agon/trader", put(agon::put_trader))
         .route("/api/agon/trader/log", get(agon::trader_log))
+        .route("/api/agon/value/bots", get(agon::value_bots))
+        .route("/api/agon/value/summary", get(agon::value_summary))
         .route("/api/agon/trader/bots/{bot_id}/enable", post(agon::enable_ai_trader))
         .route("/api/agon/trader/bots/{bot_id}/disable", post(agon::disable_ai_trader))
         // Reporting & audit endpoints
@@ -1688,7 +1689,7 @@ pub fn create_router(
         .layer(middleware::from_fn(log_server_errors))
         .layer(Extension(app_state.clone()))
         .with_state(app_state)
-        .layer(CorsLayer::permissive())
+        .layer(crate::security::http_cors_layer())
         // Turn any handler panic into a logged 500 response instead of killing the task.
         // This is a last-resort containment layer — real unwrap/expect fixes still belong in
         // the handlers themselves; this just prevents a single malformed request from taking

@@ -10,9 +10,11 @@ pub mod exchange_cap;
 pub mod audit_retention;
 pub mod user_cap;
 pub mod ip_allowlist;
+pub mod http_hardening;
 
 pub use auth::*;
 pub use crypto::*;
 pub use validation::*;
 pub use rate_limiting::*;
 pub use vault::*;
+pub use http_hardening::{constant_time_eq, http_cors_layer};

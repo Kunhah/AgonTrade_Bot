@@ -802,7 +802,7 @@ pub async fn analyze_chart_photo_public(
         .get("x-internal-sync-secret")
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if provided_secret != configured_secret {
+    if !crate::security::constant_time_eq(provided_secret.as_bytes(), configured_secret.as_bytes()) {
         return error(StatusCode::UNAUTHORIZED, "Unauthorized.");
     }
 
