@@ -485,7 +485,8 @@ pub async fn enable_ai_trader(
     }
     if !bot.simulation {
         let prefs = trader::load_prefs(app.pg_reader(), user_id).await.map_err(|e| (internal(e), "could not load".into()))?;
-        let passes = trader::scorecard(app.pg_reader()).await.map(|s| s.ai_trader.passes).unwrap_or(false);
+        let passes = crate::agon::value::verdict(app.pg_reader(), crate::agon::value::Mode::AiTrader).await
+            == crate::agon::value::Verdict::AddsValue;
         if !trader::live_unlocked(&prefs, passes) {
             return Err((
                 StatusCode::CONFLICT,
@@ -583,6 +584,77 @@ pub async fn trader_log(State(app): State<AppState>, Extension(user): Extension<
     out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     out.truncate(60);
     Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// Value: is the AI adding value? (AI vs twins, after fees and AI cost)
+// ---------------------------------------------------------------------------
+
+use crate::agon::value;
+
+pub async fn value_bots(State(app): State<AppState>, Extension(user): Extension<UserInfo>) -> Result<Json<Vec<value::BotReport>>, StatusCode> {
+    Ok(Json(value::reports_for_user(app.pg_reader(), uid(&user)?).await.map_err(internal)?))
+}
+
+#[derive(Debug, Serialize)]
+pub struct EntryCheckBotValue {
+    pub bot_id: Uuid,
+    pub symbol: String,
+    pub checks: i64,
+    pub changed: i64,
+    pub graded: i64,
+    pub helped: i64,
+    pub hurt: i64,
+    /// Sum of graded effects, in percent of the affected entries.
+    pub net_effect_pct: f64,
+    pub ai_cost_usd: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ValueSummary {
+    pub rules_version: &'static str,
+    pub modes: Vec<value::ModeStatus>,
+    pub entry_check_by_bot: Vec<EntryCheckBotValue>,
+}
+
+pub async fn value_summary(State(app): State<AppState>, Extension(user): Extension<UserInfo>) -> Result<Json<ValueSummary>, StatusCode> {
+    use rust_decimal::prelude::ToPrimitive;
+    use sqlx::Row;
+    let user_id = uid(&user)?;
+    let pool = app.pg_reader();
+    let rows = sqlx::query(
+        "SELECT c.bot_id, MAX(c.symbol) AS symbol, COUNT(*) AS checks, \
+                COUNT(*) FILTER (WHERE c.decision <> 'full') AS changed, \
+                COUNT(c.effect_trade) AS graded, \
+                COUNT(*) FILTER (WHERE c.verdict = 'helped') AS helped, \
+                COUNT(*) FILTER (WHERE c.verdict = 'hurt') AS hurt, \
+                COALESCE(SUM(c.effect_trade), 0) AS net, \
+                COALESCE((SELECT SUM(cost_usd) FROM agon_bot_ai_costs k WHERE k.bot_id = c.bot_id AND k.feature = 'entry_check'), 0) AS cost \
+         FROM agon_entry_checks c WHERE c.user_id = $1 GROUP BY c.bot_id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(internal)?;
+    let entry_check_by_bot = rows
+        .into_iter()
+        .map(|r| EntryCheckBotValue {
+            bot_id: r.get("bot_id"),
+            symbol: r.get("symbol"),
+            checks: r.get("checks"),
+            changed: r.get("changed"),
+            graded: r.get("graded"),
+            helped: r.get("helped"),
+            hurt: r.get("hurt"),
+            net_effect_pct: r.get::<Decimal, _>("net").to_f64().unwrap_or(0.0) * 100.0,
+            ai_cost_usd: r.get::<Decimal, _>("cost").to_f64().unwrap_or(0.0),
+        })
+        .collect();
+    Ok(Json(ValueSummary {
+        rules_version: value::RULES_VERSION,
+        modes: value::statuses(pool).await.map_err(internal)?,
+        entry_check_by_bot,
+    }))
 }
 
 #[cfg(test)]

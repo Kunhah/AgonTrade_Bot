@@ -246,19 +246,6 @@ pub fn live_unlocked(prefs: &TraderPrefs, record_passes: bool) -> bool {
     prefs.allow_live && operator_allows_live() && record_passes
 }
 
-static SCORE: Lazy<tokio::sync::RwLock<Option<(Instant, TraderScorecard)>>> = Lazy::new(|| tokio::sync::RwLock::new(None));
-
-async fn cached_scorecard(pool: &PgPool) -> Option<TraderScorecard> {
-    if let Some((at, s)) = SCORE.read().await.as_ref() {
-        if at.elapsed() < StdDuration::from_secs(300) {
-            return Some(s.clone());
-        }
-    }
-    let s = scorecard(pool).await.ok()?;
-    *SCORE.write().await = Some((Instant::now(), s.clone()));
-    Some(s)
-}
-
 // ---------------------------------------------------------------------------
 // Shared context
 // ---------------------------------------------------------------------------
@@ -341,8 +328,8 @@ pub async fn wants_entry_check(user_id: Uuid, bot_id: Uuid) -> bool {
 pub async fn live_entry_check_applies(user_id: Uuid) -> bool {
     let Ok(pool) = super::store::shared_pool() else { return false };
     let prefs = cached_prefs(&pool, user_id).await;
-    let passes = cached_scorecard(&pool).await.map(|s| s.entry_check.passes).unwrap_or(false);
-    live_unlocked(&prefs, passes)
+    let verdict = super::value::verdict(&pool, super::value::Mode::EntryCheck).await;
+    live_unlocked(&prefs, verdict == super::value::Verdict::AddsValue)
 }
 
 /// Ask the AI about one entry. Fail-open: any error lets the strategy's entry
@@ -396,11 +383,16 @@ pub async fn entry_check(
             return None;
         }
     };
+    super::value::record_cost(&pool, bot_id, user_id, "entry_check", super::value::reply_cost(&cfg, Role::Strong, &reply)).await;
     let v: Value = serde_json::from_str(&reply.text).unwrap_or_default();
     let decision = v["decision"].as_str().filter(|d| ["full", "half", "quarter", "skip"].contains(d)).unwrap_or("full").to_string();
     let rationale: String = v["rationale"].as_str().unwrap_or("").chars().take(800).collect();
-    let record_passes = cached_scorecard(&pool).await.map(|s| s.entry_check.passes).unwrap_or(false);
-    let applied = simulation || live_unlocked(&prefs, record_passes);
+    // Pre-registered verdict: no value → recording only, everywhere.
+    let mode_verdict = super::value::verdict(&pool, super::value::Mode::EntryCheck).await;
+    let applied = match mode_verdict {
+        super::value::Verdict::NoValue => false,
+        v => simulation || live_unlocked(&prefs, v == super::value::Verdict::AddsValue),
+    };
     let verdict = EntryVerdict { size_mult: mult_for(&decision), decision: decision.clone(), rationale: rationale.clone(), applied };
     let _ = sqlx::query(
         "INSERT INTO agon_entry_checks (id, bot_id, user_id, symbol, side, price, decision, size_mult, applied, rationale, created_at) \
@@ -505,6 +497,7 @@ pub async fn decide(pool: &PgPool, cfg: &LlmConfig, bot: &BotInfo, prefs: &Trade
     );
     let system = format!("{TRADER_SYSTEM}\n\n{TRADER_KNOWLEDGE}");
     let reply = complete_with(Some(pool), cfg, Role::Strong, &system, &user, &trader_schema(), 8_000, true).await?;
+    super::value::record_cost(pool, bot.bot_id, bot.user_id, "ai_trader", super::value::reply_cost(cfg, Role::Strong, &reply)).await;
     let v: Value = serde_json::from_str(&reply.text).map_err(|e| LlmError::Other(e.into()))?;
     let w = clamp_weight(v["target_weight"].as_f64().unwrap_or(prev), prefs.max_weight);
     Ok((w, v))
@@ -574,7 +567,8 @@ pub async fn run(ctx: &crate::workers::WorkerContext, pool: &PgPool, cfg: &LlmCo
         .into_iter()
         .map(|r| (r.get("bot_id"), r.get("user_id")))
         .collect();
-    let record_passes = cached_scorecard(pool).await.map(|s| s.ai_trader.passes).unwrap_or(false);
+    let mode_verdict = super::value::verdict(pool, super::value::Mode::AiTrader).await;
+    let record_passes = mode_verdict == super::value::Verdict::AddsValue;
     let mut done = 0;
     for (bot_id, user_id) in bots {
         if done >= 20 {
@@ -600,7 +594,10 @@ pub async fn run(ctx: &crate::workers::WorkerContext, pool: &PgPool, cfg: &LlmCo
             }
         };
         done += 1;
-        let mode = if bot.simulation {
+        let mode = if mode_verdict == super::value::Verdict::NoValue {
+            // The pre-registered rule found no value: record, do not trade.
+            "shadow"
+        } else if bot.simulation {
             "paper"
         } else if live_unlocked(&prefs, record_passes) {
             "live"
@@ -676,26 +673,7 @@ async fn ret_24h(symbol: &str, at: DateTime<Utc>, now: DateTime<Utc>) -> Option<
 
 pub async fn settle(pool: &PgPool, now: DateTime<Utc>) -> Result<usize> {
     let mut done = 0;
-    let checks = sqlx::query(
-        "SELECT id, symbol, side, size_mult, created_at FROM agon_entry_checks WHERE verdict IS NULL AND created_at < $1 AND created_at > $2 LIMIT 25",
-    )
-    .bind(now - Duration::hours(24))
-    .bind(now - Duration::days(8))
-    .fetch_all(pool)
-    .await?;
-    for r in checks {
-        let Some(ret) = ret_24h(&r.get::<String, _>("symbol"), r.get("created_at"), now).await else { continue };
-        let sign = if r.get::<String, _>("side") == "buy" { 1.0 } else { -1.0 };
-        let mult = r.get::<Decimal, _>("size_mult").to_f64().unwrap_or(1.0);
-        let e = entry_effect(mult, sign, ret);
-        sqlx::query("UPDATE agon_entry_checks SET effect_24h = $2, verdict = $3 WHERE id = $1")
-            .bind(r.get::<Uuid, _>("id"))
-            .bind(Decimal::from_f64(e).unwrap_or_default())
-            .bind(verdict(e))
-            .execute(pool)
-            .await?;
-        done += 1;
-    }
+    // Entry checks are graded over the whole trade in `value::settle_entry_checks`.
     let decisions = sqlx::query(
         "SELECT id, symbol, prev_weight, target_weight, created_at FROM agon_trader_decisions WHERE verdict IS NULL AND created_at < $1 AND created_at > $2 LIMIT 25",
     )

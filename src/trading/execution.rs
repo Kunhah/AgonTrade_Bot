@@ -2871,7 +2871,7 @@ pub async fn run_agon_reduction_for_bot(
 /// venue balance; paper bots have no account, so they rebalance against this
 /// fixed virtual bankroll (and the position they've built up in their own
 /// recorded synthetic fills).
-const PAPER_BANKROLL_USD: f64 = 10_000.0;
+pub const PAPER_BANKROLL_USD: f64 = 10_000.0;
 
 /// Reconstruct a paper bot's spot holdings — `(base_free, quote_free)` — from
 /// its recorded synthetic fills in `trading_history`, starting from a fixed

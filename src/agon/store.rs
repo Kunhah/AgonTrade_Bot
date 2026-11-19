@@ -126,6 +126,7 @@ pub async fn ensure_schema(pool: &PgPool) -> Result<()> {
     super::llm::ensure_schema(pool).await?;
     super::strategist::ensure_schema(pool).await?;
     super::trader::ensure_schema(pool).await?;
+    super::value::ensure_schema(pool).await?;
     Ok(())
 }
 

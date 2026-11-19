@@ -86,6 +86,7 @@ pub mod settlement;
 pub mod store;
 pub mod strategist;
 pub mod trader;
+pub mod value;
 
 #[cfg(test)]
 mod integration_tests;

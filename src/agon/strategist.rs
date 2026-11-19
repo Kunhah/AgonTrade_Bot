@@ -850,6 +850,7 @@ pub async fn review(
     );
     let ids: Vec<String> = template_ids().into_iter().filter(|t| prefs.allows(t) || Some(t) == current.as_ref()).collect();
     let reply = complete_with(Some(pool), cfg, Role::Strong, &system, &user, &schema(&ids), 8_000, true).await?;
+    super::value::record_cost(pool, bot.bot_id, bot.user_id, "strategist", super::value::reply_cost(cfg, Role::Strong, &reply)).await;
     let rec = parse_recommendation(&reply.text, current.as_deref(), prefs).ok_or_else(|| LlmError::Other(anyhow!("unreadable strategist reply")))?;
     let _ = sqlx::query(
         "INSERT INTO agon_strategy_reviews (cache_key, decided_at, reply) VALUES ($1, $2, $3) \
@@ -881,7 +882,8 @@ pub async fn run(ctx: &crate::workers::WorkerContext, pool: &PgPool, cfg: &LlmCo
     if users.is_empty() {
         return Ok(0);
     }
-    let record_passes = scorecard(pool).await.map(|s| s.record_passes).unwrap_or(false);
+    let mode_verdict = super::value::verdict(pool, super::value::Mode::Strategist).await;
+    let record_passes = mode_verdict == super::value::Verdict::AddsValue;
     let live_ok = operator_allows_live();
     let mut reviewed = 0;
     for b in ctx.bot_cache.get_active_bots().await.unwrap_or_default() {
@@ -938,7 +940,9 @@ pub async fn run(ctx: &crate::workers::WorkerContext, pool: &PgPool, cfg: &LlmCo
             effect_30d: None,
             verdict_30d: None,
         };
-        if rec.decision == "switch" {
+        if rec.decision == "switch" && mode_verdict == super::value::Verdict::NoValue {
+            call.blocked_reason = Some("the strategist's graded record shows no value: suggestions only".into());
+        } else if rec.decision == "switch" {
             match auto_guard(prefs, &bot, &rec, &history, now, live_ok, record_passes) {
                 Ok(()) => match apply_switch(&ctx.cassandra, &ctx.bot_cache, &bot, &rec.template_id).await {
                     Ok(prev) => {
@@ -965,7 +969,7 @@ const WARMUP_BARS: i64 = 900;
 const FEE_BPS: f64 = 6.0;
 const SLIPPAGE_BPS: f64 = 10.0;
 
-fn backtest_return(config: &IndicatorConfig, symbol: &str, klines: &[Kline]) -> Option<f64> {
+pub(crate) fn backtest_return(config: &IndicatorConfig, symbol: &str, klines: &[Kline]) -> Option<f64> {
     let mut bot_map = serde_json::Map::new();
     bot_map.insert("broker".into(), Value::String("binance".into()));
     bot_map.insert("indicator_config".into(), serde_json::to_value(config).ok()?);

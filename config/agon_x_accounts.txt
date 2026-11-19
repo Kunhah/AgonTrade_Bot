@@ -1,0 +1,51 @@
+# Agon risk desk: X accounts to follow.
+#
+# One handle per line, "@" optional, "#" starts a comment. Review this list
+# before setting X_BEARER_TOKEN: every account here costs money in proportion
+# to how much it posts (about $0.005 per post read). Handles that no longer
+# exist are logged once and skipped.
+#
+# Starter list (~35). The lean budget assumes roughly 150 accounts; grow it by
+# adding first-party accounts for every exchange your users trade on, and
+# issuers of every stablecoin they hold.
+
+# Security researchers and incident alerts
+zachxbt
+PeckShieldAlert
+CertiKAlert
+SlowMist_Team
+BlockSecTeam
+CyversAlerts
+Hacken_io
+SecurityAlliance
+
+# Fast crypto news
+WuBlockchain
+tier10k
+WatcherGuru
+lookonchain
+whale_alert
+EmberCN
+
+# Exchanges (official). Treated as social: an account can be hijacked.
+binance
+Bybit_Official
+okx
+kucoincom
+bitgetglobal
+HTX_Global
+gate
+krakenfx
+coinbase
+MEXC_Official
+Hyperliquid
+BinanceHelpDesk
+BybitHelp
+
+# Stablecoin issuers and major protocols
+Tether_to
+circle
+ethena_labs
+SkyEcosystem
+aave
+LidoFinance

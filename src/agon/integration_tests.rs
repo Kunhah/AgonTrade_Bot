@@ -30,6 +30,7 @@ async fn db() -> Option<PgPool> {
         "agon_user_prefs", "agon_user_alerts", "agon_alerts_sent", "agon_user_rulings", "agon_x_accounts",
         "agon_x_usage", "agon_llm_usage", "agon_strategy_prefs", "agon_strategy_reviews", "agon_strategy_calls",
         "agon_trader_prefs", "agon_entry_checks", "agon_trader_bots", "agon_trader_decisions",
+        "agon_bot_ai_costs", "agon_value_reports", "agon_mode_status",
     ] {
         sqlx::query(&format!("TRUNCATE {t} CASCADE")).execute(&pool).await.expect("truncate");
     }
@@ -471,15 +472,18 @@ async fn trader_storage_and_real_price_grading() {
     sqlx::query("INSERT INTO agon_trader_decisions (id, bot_id, user_id, symbol, price, prev_weight, target_weight, mode, conviction, rationale, change_mind, created_at) \
                  VALUES ($1, $2, $3, 'ETHUSDT', 0, 1.0, 0.5, 'paper', 'medium', 'test', 'test', $4)")
         .bind(Uuid::new_v4()).bind(bot).bind(user).bind(at).execute(&pool).await.unwrap();
+    // The AI trader decision is graded on the real 24h price path. The entry
+    // check is not: entry checks are graded over the whole trade from the
+    // bot's trade history (`value::settle_entry_checks`, needs Cassandra).
     let graded = trader::settle(&pool, Utc::now()).await.unwrap();
-    assert_eq!(graded, 2, "both graded from real 24h price paths");
-    let row = sqlx::query("SELECT effect_24h, verdict FROM agon_entry_checks").fetch_one(&pool).await.unwrap();
-    println!("skipped BTC buy 30h ago: {} ({})", row.get::<rust_decimal::Decimal, _>("effect_24h"), row.get::<String, _>("verdict"));
+    assert_eq!(graded, 1, "the decision is graded from the real 24h price path");
+    let ungraded: Option<String> = sqlx::query("SELECT verdict FROM agon_entry_checks").fetch_one(&pool).await.unwrap().get("verdict");
+    assert!(ungraded.is_none(), "entry checks wait for the trade to close");
     let row = sqlx::query("SELECT value_24h, verdict FROM agon_trader_decisions").fetch_one(&pool).await.unwrap();
     println!("ETH 100%→50% 30h ago: {} ({})", row.get::<rust_decimal::Decimal, _>("value_24h"), row.get::<String, _>("verdict"));
     let card = trader::scorecard(&pool).await.unwrap();
-    assert_eq!(card.entry_check.graded + card.ai_trader.graded, 2);
-    assert!(!card.entry_check.passes && !card.ai_trader.passes);
+    assert_eq!(card.ai_trader.graded, 1);
+    assert!(!card.ai_trader.passes);
 }
 
 /// Replay: one entry check and one AI trader decision on today's BTC.
@@ -518,4 +522,84 @@ async fn replay_buy_decisions() {
     println!("REPLAY:   why: {}", reply["rationale"]);
     println!("REPLAY:   would change its mind if: {}", reply["what_would_change_my_mind"]);
     assert!(w <= 0.75, "the user's maximum caps the AI");
+}
+
+
+async fn seed_ai_bot(pool: &PgPool) -> (Uuid, Uuid) {
+    let (bot, user) = (Uuid::new_v4(), Uuid::new_v4());
+    let now = Utc::now();
+    sqlx::query("INSERT INTO agon_trader_bots (bot_id, user_id, prev_config, enabled_at, active) VALUES ($1, $2, '{}', $3, TRUE)")
+        .bind(bot).bind(user).bind(now - Duration::days(3)).execute(pool).await.unwrap();
+    for (w, days) in [(0.25, 3), (0.5, 2), (0.0, 1)] {
+        sqlx::query(
+            "INSERT INTO agon_trader_decisions (id, bot_id, user_id, symbol, price, prev_weight, target_weight, mode, conviction, rationale, change_mind, created_at) \
+             VALUES ($1, $2, $3, 'BTCUSDT', 0, 0, $4, 'paper', 'low', 'test', 'test', $5)",
+        )
+        .bind(Uuid::new_v4()).bind(bot).bind(user).bind(w).bind(now - Duration::days(days) + Duration::minutes(5))
+        .execute(pool).await.unwrap();
+    }
+    for c in [0.03, 0.04] {
+        sqlx::query("INSERT INTO agon_bot_ai_costs (bot_id, user_id, feature, cost_usd, at) VALUES ($1, $2, 'ai_trader', $3, $4)")
+            .bind(bot).bind(user).bind(rust_decimal::Decimal::from_f64_retain(c).unwrap()).bind(now - Duration::days(2))
+            .execute(pool).await.unwrap();
+    }
+    (bot, user)
+}
+
+#[tokio::test]
+#[ignore]
+async fn value_report_against_real_prices() {
+    use super::value;
+    let pool = need_db!();
+    let (bot, _) = seed_ai_bot(&pool).await;
+    let r = value::bot_report(&pool, bot, Utc::now()).await.unwrap().expect("report");
+    assert!(r.days >= 2, "days {}", r.days);
+    assert_eq!(r.decisions, 3);
+    assert!((r.ai_cost_usd - 0.07).abs() < 1e-6, "cost {}", r.ai_cost_usd);
+    assert!(r.drawdown_shield.is_some(), "shield twin needs warm-up bars");
+    assert!(!r.daily.is_empty());
+    assert!(r.label.contains("not a forecast"));
+    println!(
+        "BTC REPORT: days {} ai {:+.3}% (dd {:.3}%) hold {:+.3}% (dd {:.3}%) shield {:+.3}% | ai cost {:.4}% | net vs hold {:+.3} pts, vs shield {:+.3} pts",
+        r.days, r.ai.return_pct, r.ai.max_drawdown_pct, r.buy_and_hold.return_pct, r.buy_and_hold.max_drawdown_pct,
+        r.drawdown_shield.as_ref().unwrap().return_pct, r.ai_cost_pct, r.net_vs_hold_pts, r.net_vs_shield_pts.unwrap()
+    );
+    println!("LABEL: {}", r.label);
+}
+
+#[tokio::test]
+#[ignore]
+async fn evaluate_stores_verdicts() {
+    use super::value;
+    let pool = need_db!();
+    let (_, user) = seed_ai_bot(&pool).await;
+    value::evaluate(&pool, Utc::now()).await.unwrap();
+    let rows = sqlx::query("SELECT mode, verdict FROM agon_mode_status").fetch_all(&pool).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    let ai = rows.iter().find(|r| r.get::<String, _>("mode") == "ai_trader").unwrap();
+    assert_eq!(ai.get::<String, _>("verdict"), "collecting", "3 days is far below the 28-day rule");
+    let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM agon_value_reports").fetch_one(&pool).await.unwrap().get("n");
+    assert_eq!(n, 1);
+    assert_eq!(value::statuses(&pool).await.unwrap().len(), 3);
+    assert_eq!(value::reports_for_user(&pool, user).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+#[ignore]
+async fn no_value_triggers_shadow_fallback() {
+    use super::value::{self, Mode, Verdict};
+    let pool = need_db!();
+    let now = Utc::now();
+    for i in 0..60 {
+        sqlx::query(
+            "INSERT INTO agon_entry_checks (id, bot_id, user_id, symbol, side, price, decision, size_mult, applied, rationale, created_at, effect_trade, verdict) \
+             VALUES ($1, $2, $3, 'BTCUSDT', 'buy', 64000, 'skip', 0, TRUE, 'test', $4, -0.01, 'hurt')",
+        )
+        .bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(Uuid::new_v4()).bind(now - Duration::hours(i * 8))
+        .execute(&pool).await.unwrap();
+    }
+    value::evaluate(&pool, now).await.unwrap();
+    let v: String = sqlx::query("SELECT verdict FROM agon_mode_status WHERE mode = 'entry_check'").fetch_one(&pool).await.unwrap().get("verdict");
+    assert_eq!(v, "no_value");
+    assert_eq!(value::verdict(&pool, Mode::EntryCheck).await, Verdict::NoValue, "the fallback sees the verdict at once");
 }

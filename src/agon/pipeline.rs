@@ -131,6 +131,12 @@ impl Desk {
             if let Err(e) = super::trader::settle(pool, now).await {
                 tracing::warn!(error = %e, "agon trader: grading pass failed");
             }
+            if let Err(e) = super::value::settle_entry_checks(&ctx.cassandra, pool, now).await {
+                tracing::warn!(error = %e, "agon value: entry-check grading failed");
+            }
+            if let Err(e) = super::value::evaluate(pool, now).await {
+                tracing::warn!(error = %e, "agon value: evaluation failed");
+            }
         }
         // AI trader bots: each re-decided on its own interval (default 4h).
         if every(15) {
