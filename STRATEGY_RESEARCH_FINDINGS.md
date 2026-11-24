@@ -16,6 +16,8 @@ _Last updated: 2026-06-27. Scope: the strategy/regime/allocation work done in re
 
 **One-sentence summary:** after the 2026-08-08 audit there is **no validated new edge** — the OFI divergence filter was withdrawn (§2.3b), and the funding fade itself is now only *unrefuted*, not confirmed, pending a `--fpool` re-audit under an execution-faithful protocol.
 
+> **Update 2026-11-22 — funding fade re-audited, NOT confirmed.** An execution-faithful replay of the live rule (hourly checks, trailing-1,000-settlement gate, 24h holds, 10 bps round trip plus perp funding payments; BTC+ETH, 2022-02→2026-03) made +15.9%/yr but bootstrap p = 0.20, −8.9%/yr at double fees, and a 59% worst drawdown. The t≈3.36 is not reproduced. The same replay shows the cash-and-carry bot's "exit when funding < 0" rule churns about 170 times a year and loses ~20%/yr after fees; its simulation charges none. Details: docs/STRATEGIES_VS_BUY_AND_HOLD.md §25, scripts/research/buy_and_hold_study/profit_gate.py.
+
 ---
 
 ## 1. The mental model that kept being confirmed

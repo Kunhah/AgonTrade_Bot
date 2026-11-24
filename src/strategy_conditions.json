@@ -1,0 +1,5033 @@
+{
+ "generated": "2026-11-24",
+ "source": "scripts/research/buy_and_hold_study/conditions.py (docs/STRATEGIES_VS_BUY_AND_HOLD.md section 26)",
+ "caution": "Descriptive, in-sample statistics from 2022-02..2026-03 (one market cycle). Each day is labelled with conditions known at the previous day's close. At that lag no strategy's best-vs-worst regime spread beat a random-label placebo (regime_persistence.py), so regime differences may be noise. A condition where a strategy did well is a hypothesis, not a proven edge. Returns are arithmetic annualized means of daily returns, net of the costs in each study. 'hold' is buy-and-hold of the same coins on the same days; 'excess' = strategy - hold.",
+ "thresholds": {
+  "market_trend": "BTC daily close vs its 200-day simple average",
+  "market_vol_annualized": 0.464,
+  "market_vol": "BTC 30-day realized volatility (annualized, daily log returns); high if >= threshold",
+  "funding_low_max_annualized": 0.0427,
+  "funding_mid_max_annualized": 0.0787,
+  "funding": "BTC 7-day average funding rate, annualized (rate x 3 x 365)",
+  "coin_trend": "coin daily close vs its own 200-day average",
+  "coin_vol": "coin 30-day realized volatility vs its own 2022-2026 median"
+ },
+ "strategies": {
+  "drawdown_shield": {
+   "template_id": "drawdown_shield",
+   "status": "shown: validated",
+   "rule": "Hourly close vs 400-hour average; long (vol-sized) above, cash below.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.068,
+    "hold_ann_return": 0.0857,
+    "excess": -0.0177,
+    "up_days": 0.233,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.0619,
+      "hold_ann_return": 0.1557,
+      "excess": -0.2177,
+      "up_days": 0.188,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": 0.1434,
+      "hold_ann_return": 0.2102,
+      "excess": -0.0668,
+      "up_days": 0.266,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.0564,
+      "hold_ann_return": 0.2108,
+      "excess": -0.2672,
+      "up_days": 0.234,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.1877,
+      "hold_ann_return": -0.0348,
+      "excess": 0.2225,
+      "up_days": 0.232,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3388,
+      "hold_ann_return": 0.5238,
+      "excess": -0.8626,
+      "up_days": 0.195,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": 0.252,
+      "hold_ann_return": -0.2616,
+      "excess": 0.5136,
+      "up_days": 0.179,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": 0.1105,
+      "hold_ann_return": 0.3434,
+      "excess": -0.2329,
+      "up_days": 0.283,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.1638,
+      "hold_ann_return": 0.1274,
+      "excess": 0.0364,
+      "up_days": 0.256,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.494,
+      "hold_ann_return": 0.2002,
+      "excess": 0.2938,
+      "up_days": 0.295,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": -0.0532,
+      "hold_ann_return": 0.5505,
+      "excess": -0.6037,
+      "up_days": 0.195,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.248,
+      "hold_ann_return": -0.4967,
+      "excess": 0.2488,
+      "up_days": 0.207,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.2137,
+      "hold_ann_return": -0.8191,
+      "excess": 0.6054,
+      "up_days": 0.194,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.5561,
+      "hold_ann_return": 1.1601,
+      "excess": -0.604,
+      "up_days": 0.284,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.5065,
+      "hold_ann_return": 0.7663,
+      "excess": -0.2598,
+      "up_days": 0.256,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.5125,
+      "hold_ann_return": -0.6099,
+      "excess": 0.0974,
+      "up_days": 0.203,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.3367,
+      "hold_ann_return": -1.0875,
+      "excess": 0.7508,
+      "up_days": 0.186,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0718,
+      "hold_ann_return": 0.0712,
+      "excess": -0.143,
+      "up_days": 0.195,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.2791,
+      "hold_ann_return": 0.3586,
+      "excess": -0.0795,
+      "up_days": 0.31,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.0626,
+      "hold_ann_return": 0.051,
+      "excess": -0.1136,
+      "up_days": 0.213,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1985,
+      "hold_ann_return": 0.1203,
+      "excess": 0.0782,
+      "up_days": 0.253,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "balanced_shield": {
+   "template_id": "balanced_shield",
+   "status": "shown: validated",
+   "rule": "100% invested above the 800-hour average, 50% below.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.053,
+    "hold_ann_return": 0.0857,
+    "excess": -0.0326,
+    "up_days": 0.474,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.103,
+      "hold_ann_return": 0.1557,
+      "excess": -0.2587,
+      "up_days": 0.469,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": 0.2363,
+      "hold_ann_return": 0.2102,
+      "excess": 0.0262,
+      "up_days": 0.476,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.0596,
+      "hold_ann_return": 0.2108,
+      "excess": -0.1512,
+      "up_days": 0.467,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.0467,
+      "hold_ann_return": -0.0348,
+      "excess": 0.0815,
+      "up_days": 0.48,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.0064,
+      "hold_ann_return": 0.5238,
+      "excess": -0.5174,
+      "up_days": 0.465,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": -0.2271,
+      "hold_ann_return": -0.2616,
+      "excess": 0.0345,
+      "up_days": 0.473,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": 0.2884,
+      "hold_ann_return": 0.3434,
+      "excess": -0.055,
+      "up_days": 0.462,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.204,
+      "hold_ann_return": 0.1274,
+      "excess": 0.0766,
+      "up_days": 0.484,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.4183,
+      "hold_ann_return": 0.2002,
+      "excess": 0.2182,
+      "up_days": 0.48,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": 0.1542,
+      "hold_ann_return": 0.5505,
+      "excess": -0.3963,
+      "up_days": 0.471,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.4229,
+      "hold_ann_return": -0.4967,
+      "excess": 0.0738,
+      "up_days": 0.469,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.5819,
+      "hold_ann_return": -0.8191,
+      "excess": 0.2372,
+      "up_days": 0.461,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.9239,
+      "hold_ann_return": 1.1601,
+      "excess": -0.2362,
+      "up_days": 0.505,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.5636,
+      "hold_ann_return": 0.7663,
+      "excess": -0.2028,
+      "up_days": 0.473,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.5461,
+      "hold_ann_return": -0.6099,
+      "excess": 0.0637,
+      "up_days": 0.47,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.905,
+      "hold_ann_return": -1.0875,
+      "excess": 0.1825,
+      "up_days": 0.408,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0492,
+      "hold_ann_return": 0.0712,
+      "excess": -0.1204,
+      "up_days": 0.472,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.3562,
+      "hold_ann_return": 0.3586,
+      "excess": -0.0024,
+      "up_days": 0.476,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.0092,
+      "hold_ann_return": 0.051,
+      "excess": -0.0602,
+      "up_days": 0.463,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1153,
+      "hold_ann_return": 0.1203,
+      "excess": -0.0051,
+      "up_days": 0.484,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "composite": {
+   "template_id": "trend_composite",
+   "status": "shown: validated",
+   "rule": "Composite bot: 400h trend, 200h trend, bull regime, Donchian 480/240h vote; vol target 70%.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.0083,
+    "hold_ann_return": 0.0861,
+    "excess": -0.0778,
+    "up_days": 0.288,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.104,
+      "hold_ann_return": 0.156,
+      "excess": -0.26,
+      "up_days": 0.245,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": 0.0692,
+      "hold_ann_return": 0.2102,
+      "excess": -0.141,
+      "up_days": 0.319,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.0976,
+      "hold_ann_return": 0.2116,
+      "excess": -0.3092,
+      "up_days": 0.29,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.1103,
+      "hold_ann_return": -0.0348,
+      "excess": 0.1451,
+      "up_days": 0.286,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2771,
+      "hold_ann_return": 0.5243,
+      "excess": -0.8015,
+      "up_days": 0.253,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": 0.0923,
+      "hold_ann_return": -0.2616,
+      "excess": 0.3539,
+      "up_days": 0.235,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.0183,
+      "hold_ann_return": 0.3434,
+      "excess": -0.3616,
+      "up_days": 0.333,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.1235,
+      "hold_ann_return": 0.1274,
+      "excess": -0.0039,
+      "up_days": 0.31,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.2454,
+      "hold_ann_return": 0.2001,
+      "excess": 0.0453,
+      "up_days": 0.336,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": -0.042,
+      "hold_ann_return": 0.5517,
+      "excess": -0.5937,
+      "up_days": 0.265,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.1846,
+      "hold_ann_return": -0.4966,
+      "excess": 0.312,
+      "up_days": 0.263,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.2074,
+      "hold_ann_return": -0.8172,
+      "excess": 0.6098,
+      "up_days": 0.248,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.4014,
+      "hold_ann_return": 1.1601,
+      "excess": -0.7587,
+      "up_days": 0.335,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.1881,
+      "hold_ann_return": 0.7663,
+      "excess": -0.5783,
+      "up_days": 0.314,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.2905,
+      "hold_ann_return": -0.6099,
+      "excess": 0.3194,
+      "up_days": 0.267,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.3325,
+      "hold_ann_return": -1.0875,
+      "excess": 0.755,
+      "up_days": 0.22,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0728,
+      "hold_ann_return": 0.0712,
+      "excess": -0.144,
+      "up_days": 0.254,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.1331,
+      "hold_ann_return": 0.3586,
+      "excess": -0.2255,
+      "up_days": 0.357,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.1132,
+      "hold_ann_return": 0.0517,
+      "excess": -0.1649,
+      "up_days": 0.276,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1298,
+      "hold_ann_return": 0.1204,
+      "excess": 0.0094,
+      "up_days": 0.3,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "donchian_480_240": {
+   "template_id": "breakout_composite",
+   "status": "shown: validated",
+   "rule": "Composite bot, Donchian only: in on a 20-day high, out on a 10-day low; vol target 70%.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.104,
+    "hold_ann_return": 0.0861,
+    "excess": 0.018,
+    "up_days": 0.156,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.1546,
+      "hold_ann_return": 0.156,
+      "excess": -0.3106,
+      "up_days": 0.103,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": 0.2541,
+      "hold_ann_return": 0.2102,
+      "excess": 0.044,
+      "up_days": 0.198,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.0089,
+      "hold_ann_return": 0.2116,
+      "excess": -0.2205,
+      "up_days": 0.144,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.2127,
+      "hold_ann_return": -0.0348,
+      "excess": 0.2476,
+      "up_days": 0.168,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2667,
+      "hold_ann_return": 0.5243,
+      "excess": -0.791,
+      "up_days": 0.094,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": -0.0276,
+      "hold_ann_return": -0.2616,
+      "excess": 0.234,
+      "up_days": 0.114,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": 0.1467,
+      "hold_ann_return": 0.3434,
+      "excess": -0.1967,
+      "up_days": 0.208,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.3209,
+      "hold_ann_return": 0.1274,
+      "excess": 0.1935,
+      "up_days": 0.192,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.4348,
+      "hold_ann_return": 0.2001,
+      "excess": 0.2347,
+      "up_days": 0.248,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": -0.0745,
+      "hold_ann_return": 0.5517,
+      "excess": -0.6263,
+      "up_days": 0.089,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.0567,
+      "hold_ann_return": -0.4966,
+      "excess": 0.4399,
+      "up_days": 0.128,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.1899,
+      "hold_ann_return": -0.8172,
+      "excess": 0.6273,
+      "up_days": 0.106,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.5354,
+      "hold_ann_return": 1.1601,
+      "excess": -0.6248,
+      "up_days": 0.222,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.2454,
+      "hold_ann_return": 0.7663,
+      "excess": -0.521,
+      "up_days": 0.186,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.1113,
+      "hold_ann_return": -0.6099,
+      "excess": 0.4986,
+      "up_days": 0.112,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.3137,
+      "hold_ann_return": -1.0875,
+      "excess": 0.7738,
+      "up_days": 0.114,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0545,
+      "hold_ann_return": 0.0712,
+      "excess": -0.1257,
+      "up_days": 0.109,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.3708,
+      "hold_ann_return": 0.3586,
+      "excess": 0.0122,
+      "up_days": 0.255,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": 0.0602,
+      "hold_ann_return": 0.0517,
+      "excess": 0.0085,
+      "up_days": 0.144,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1478,
+      "hold_ann_return": 0.1204,
+      "excess": 0.0274,
+      "up_days": 0.168,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "bull_regime": {
+   "template_id": "bull_regime_composite",
+   "status": "hidden: failed G3 at 15 tests",
+   "rule": "Composite bot, bull-regime only: in during a confirmed steady uptrend; vol target 70%.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.0372,
+    "hold_ann_return": 0.0861,
+    "excess": -0.0489,
+    "up_days": 0.088,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": 0.0177,
+      "hold_ann_return": 0.156,
+      "excess": -0.1383,
+      "up_days": 0.07,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": 0.0669,
+      "hold_ann_return": 0.2102,
+      "excess": -0.1432,
+      "up_days": 0.098,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.0439,
+      "hold_ann_return": 0.2116,
+      "excess": -0.2555,
+      "up_days": 0.084,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.1153,
+      "hold_ann_return": -0.0348,
+      "excess": 0.1501,
+      "up_days": 0.091,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0538,
+      "hold_ann_return": 0.5243,
+      "excess": -0.5781,
+      "up_days": 0.08,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": 0.0988,
+      "hold_ann_return": -0.2616,
+      "excess": 0.3604,
+      "up_days": 0.059,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.0432,
+      "hold_ann_return": 0.3434,
+      "excess": -0.3865,
+      "up_days": 0.088,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.1353,
+      "hold_ann_return": 0.1274,
+      "excess": 0.0079,
+      "up_days": 0.105,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.1676,
+      "hold_ann_return": 0.2001,
+      "excess": -0.0325,
+      "up_days": 0.109,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": 0.0362,
+      "hold_ann_return": 0.5517,
+      "excess": -0.5155,
+      "up_days": 0.076,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.0956,
+      "hold_ann_return": -0.4966,
+      "excess": 0.401,
+      "up_days": 0.078,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.0927,
+      "hold_ann_return": -0.8172,
+      "excess": 0.7245,
+      "up_days": 0.081,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.3437,
+      "hold_ann_return": 1.1601,
+      "excess": -0.8165,
+      "up_days": 0.101,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.0344,
+      "hold_ann_return": 0.7663,
+      "excess": -0.7319,
+      "up_days": 0.076,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.1062,
+      "hold_ann_return": -0.6099,
+      "excess": 0.5037,
+      "up_days": 0.1,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.1341,
+      "hold_ann_return": -1.0875,
+      "excess": 0.9534,
+      "up_days": 0.057,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": 0.0292,
+      "hold_ann_return": 0.0712,
+      "excess": -0.042,
+      "up_days": 0.07,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.0709,
+      "hold_ann_return": 0.3586,
+      "excess": -0.2877,
+      "up_days": 0.119,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.0293,
+      "hold_ann_return": 0.0517,
+      "excess": -0.081,
+      "up_days": 0.089,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1037,
+      "hold_ann_return": 0.1204,
+      "excess": -0.0167,
+      "up_days": 0.086,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "trend_200_member": {
+   "template_id": "drawdown_shield_fast",
+   "status": "hidden: failed G1",
+   "rule": "Composite member alone: 200-hour trend with continuous vol sizing (Fast Shield rule).",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": -0.1116,
+    "hold_ann_return": 0.0861,
+    "excess": -0.1976,
+    "up_days": 0.252,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.2381,
+      "hold_ann_return": 0.156,
+      "excess": -0.3941,
+      "up_days": 0.22,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": -0.0548,
+      "hold_ann_return": 0.2102,
+      "excess": -0.2649,
+      "up_days": 0.275,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.2212,
+      "hold_ann_return": 0.2116,
+      "excess": -0.4328,
+      "up_days": 0.252,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": -0.006,
+      "hold_ann_return": -0.0348,
+      "excess": 0.0288,
+      "up_days": 0.253,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.4926,
+      "hold_ann_return": 0.5243,
+      "excess": -1.017,
+      "up_days": 0.222,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": 0.0506,
+      "hold_ann_return": -0.2616,
+      "excess": 0.3122,
+      "up_days": 0.217,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.0977,
+      "hold_ann_return": 0.3434,
+      "excess": -0.441,
+      "up_days": 0.283,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": -0.0281,
+      "hold_ann_return": 0.1274,
+      "excess": -0.1555,
+      "up_days": 0.27,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.1207,
+      "hold_ann_return": 0.2001,
+      "excess": -0.0794,
+      "up_days": 0.281,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": -0.1132,
+      "hold_ann_return": 0.5517,
+      "excess": -0.6649,
+      "up_days": 0.242,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.3483,
+      "hold_ann_return": -0.4966,
+      "excess": 0.1483,
+      "up_days": 0.233,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.406,
+      "hold_ann_return": -0.8172,
+      "excess": 0.4111,
+      "up_days": 0.217,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.2891,
+      "hold_ann_return": 1.1601,
+      "excess": -0.871,
+      "up_days": 0.29,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.2063,
+      "hold_ann_return": 0.7663,
+      "excess": -0.56,
+      "up_days": 0.28,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.4637,
+      "hold_ann_return": -0.6099,
+      "excess": 0.1462,
+      "up_days": 0.231,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.5727,
+      "hold_ann_return": -1.0875,
+      "excess": 0.5148,
+      "up_days": 0.196,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.1927,
+      "hold_ann_return": 0.0712,
+      "excess": -0.2639,
+      "up_days": 0.226,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": -0.0076,
+      "hold_ann_return": 0.3586,
+      "excess": -0.3662,
+      "up_days": 0.304,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.3298,
+      "hold_ann_return": 0.0517,
+      "excess": -0.3815,
+      "up_days": 0.234,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1066,
+      "hold_ann_return": 0.1204,
+      "excess": -0.0138,
+      "up_days": 0.271,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "trend_400_member": {
+   "template_id": null,
+   "status": "reference: composite member",
+   "rule": "Composite member alone: 400-hour trend with continuous vol sizing.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": -0.0211,
+    "hold_ann_return": 0.0861,
+    "excess": -0.1071,
+    "up_days": 0.233,
+    "n": 51085
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.0572,
+      "hold_ann_return": 0.156,
+      "excess": -0.2133,
+      "up_days": 0.187,
+      "n": 16678
+     },
+     "bull": {
+      "ann_return": -0.0135,
+      "hold_ann_return": 0.2102,
+      "excess": -0.2237,
+      "up_days": 0.267,
+      "n": 29381
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.1582,
+      "hold_ann_return": 0.2116,
+      "excess": -0.3697,
+      "up_days": 0.234,
+      "n": 25059
+     },
+     "low": {
+      "ann_return": 0.111,
+      "hold_ann_return": -0.0348,
+      "excess": 0.1458,
+      "up_days": 0.232,
+      "n": 26026
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3069,
+      "hold_ann_return": 0.5243,
+      "excess": -0.8313,
+      "up_days": 0.195,
+      "n": 8862
+     },
+     "bear/low": {
+      "ann_return": 0.2258,
+      "hold_ann_return": -0.2616,
+      "excess": 0.4874,
+      "up_days": 0.179,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.1382,
+      "hold_ann_return": 0.3434,
+      "excess": -0.4816,
+      "up_days": 0.284,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": 0.064,
+      "hold_ann_return": 0.1274,
+      "excess": -0.0634,
+      "up_days": 0.256,
+      "n": 18120
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.2281,
+      "hold_ann_return": 0.2001,
+      "excess": 0.0281,
+      "up_days": 0.295,
+      "n": 17319
+     },
+     "low": {
+      "ann_return": -0.0401,
+      "hold_ann_return": 0.5517,
+      "excess": -0.5919,
+      "up_days": 0.195,
+      "n": 16884
+     },
+     "mid": {
+      "ann_return": -0.2576,
+      "hold_ann_return": -0.4966,
+      "excess": 0.239,
+      "up_days": 0.207,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.1794,
+      "hold_ann_return": -0.8172,
+      "excess": 0.6377,
+      "up_days": 0.195,
+      "n": 10182
+     },
+     "2023": {
+      "ann_return": 0.3868,
+      "hold_ann_return": 1.1601,
+      "excess": -0.7733,
+      "up_days": 0.285,
+      "n": 12168
+     },
+     "2024": {
+      "ann_return": 0.2422,
+      "hold_ann_return": 0.7663,
+      "excess": -0.5242,
+      "up_days": 0.256,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.4766,
+      "hold_ann_return": -0.6099,
+      "excess": 0.1333,
+      "up_days": 0.203,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.3078,
+      "hold_ann_return": -1.0875,
+      "excess": 0.7798,
+      "up_days": 0.185,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0955,
+      "hold_ann_return": 0.0712,
+      "excess": -0.1667,
+      "up_days": 0.195,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": 0.0711,
+      "hold_ann_return": 0.3586,
+      "excess": -0.2875,
+      "up_days": 0.311,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.198,
+      "hold_ann_return": 0.0517,
+      "excess": -0.2498,
+      "up_days": 0.213,
+      "n": 25543
+     },
+     "low": {
+      "ann_return": 0.1559,
+      "hold_ann_return": 0.1204,
+      "excess": 0.0356,
+      "up_days": 0.253,
+      "n": 25542
+     }
+    }
+   }
+  },
+  "grid_10": {
+   "template_id": null,
+   "status": "hidden: grid bot preset not offered",
+   "rule": "Spot grid, 21 lines within \u00b110%, restarted on breach (daily bars).",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": -0.3756,
+    "hold_ann_return": 0.0678,
+    "excess": -0.4433,
+    "up_days": 0.386,
+    "n": 51051
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.3957,
+      "hold_ann_return": 0.1583,
+      "excess": -0.554,
+      "up_days": 0.387,
+      "n": 16677
+     },
+     "bull": {
+      "ann_return": -0.3088,
+      "hold_ann_return": 0.2082,
+      "excess": -0.517,
+      "up_days": 0.386,
+      "n": 29379
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.3159,
+      "hold_ann_return": 0.1583,
+      "excess": -0.4742,
+      "up_days": 0.386,
+      "n": 25027
+     },
+     "low": {
+      "ann_return": -0.4329,
+      "hold_ann_return": -0.0193,
+      "excess": -0.4137,
+      "up_days": 0.386,
+      "n": 26024
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2488,
+      "hold_ann_return": 0.4806,
+      "excess": -0.7294,
+      "up_days": 0.392,
+      "n": 8861
+     },
+     "bear/low": {
+      "ann_return": -0.5622,
+      "hold_ann_return": -0.2071,
+      "excess": -0.3552,
+      "up_days": 0.381,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.2116,
+      "hold_ann_return": 0.3555,
+      "excess": -0.5671,
+      "up_days": 0.383,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": -0.3693,
+      "hold_ann_return": 0.1167,
+      "excess": -0.486,
+      "up_days": 0.388,
+      "n": 18118
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": -0.3097,
+      "hold_ann_return": 0.2925,
+      "excess": -0.6022,
+      "up_days": 0.388,
+      "n": 17317
+     },
+     "low": {
+      "ann_return": -0.2927,
+      "hold_ann_return": 0.4215,
+      "excess": -0.7142,
+      "up_days": 0.38,
+      "n": 16852
+     },
+     "mid": {
+      "ann_return": -0.5258,
+      "hold_ann_return": -0.5159,
+      "excess": -0.0099,
+      "up_days": 0.39,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.601,
+      "hold_ann_return": -0.8976,
+      "excess": 0.2966,
+      "up_days": 0.382,
+      "n": 10150
+     },
+     "2023": {
+      "ann_return": -0.0546,
+      "hold_ann_return": 1.1615,
+      "excess": -1.2161,
+      "up_days": 0.397,
+      "n": 12166
+     },
+     "2024": {
+      "ann_return": -0.1979,
+      "hold_ann_return": 0.7739,
+      "excess": -0.9717,
+      "up_days": 0.386,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.5962,
+      "hold_ann_return": -0.6276,
+      "excess": 0.0315,
+      "up_days": 0.382,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.7166,
+      "hold_ann_return": -1.0968,
+      "excess": 0.3803,
+      "up_days": 0.365,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.3989,
+      "hold_ann_return": 0.0794,
+      "excess": -0.4782,
+      "up_days": 0.39,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": -0.2544,
+      "hold_ann_return": 0.3492,
+      "excess": -0.6037,
+      "up_days": 0.378,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.2997,
+      "hold_ann_return": -0.005,
+      "excess": -0.2948,
+      "up_days": 0.398,
+      "n": 25512
+     },
+     "low": {
+      "ann_return": -0.4513,
+      "hold_ann_return": 0.1404,
+      "excess": -0.5917,
+      "up_days": 0.373,
+      "n": 25539
+     }
+    }
+   }
+  },
+  "grid_20": {
+   "template_id": null,
+   "status": "hidden: grid bot preset not offered",
+   "rule": "Spot grid, 21 lines within \u00b120%.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": -0.2514,
+    "hold_ann_return": 0.0678,
+    "excess": -0.3192,
+    "up_days": 0.39,
+    "n": 51051
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.1849,
+      "hold_ann_return": 0.1583,
+      "excess": -0.3432,
+      "up_days": 0.403,
+      "n": 16677
+     },
+     "bull": {
+      "ann_return": -0.218,
+      "hold_ann_return": 0.2082,
+      "excess": -0.4262,
+      "up_days": 0.381,
+      "n": 29379
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.2147,
+      "hold_ann_return": 0.1583,
+      "excess": -0.373,
+      "up_days": 0.38,
+      "n": 25027
+     },
+     "low": {
+      "ann_return": -0.2867,
+      "hold_ann_return": -0.0193,
+      "excess": -0.2674,
+      "up_days": 0.399,
+      "n": 26024
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0445,
+      "hold_ann_return": 0.4806,
+      "excess": -0.5252,
+      "up_days": 0.389,
+      "n": 8861
+     },
+     "bear/low": {
+      "ann_return": -0.3441,
+      "hold_ann_return": -0.2071,
+      "excess": -0.137,
+      "up_days": 0.42,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.1766,
+      "hold_ann_return": 0.3555,
+      "excess": -0.5321,
+      "up_days": 0.366,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": -0.2437,
+      "hold_ann_return": 0.1167,
+      "excess": -0.3603,
+      "up_days": 0.39,
+      "n": 18118
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": -0.3342,
+      "hold_ann_return": 0.2925,
+      "excess": -0.6267,
+      "up_days": 0.379,
+      "n": 17317
+     },
+     "low": {
+      "ann_return": -0.0501,
+      "hold_ann_return": 0.4215,
+      "excess": -0.4717,
+      "up_days": 0.393,
+      "n": 16852
+     },
+     "mid": {
+      "ann_return": -0.3674,
+      "hold_ann_return": -0.5159,
+      "excess": 0.1485,
+      "up_days": 0.397,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.5423,
+      "hold_ann_return": -0.8976,
+      "excess": 0.3553,
+      "up_days": 0.387,
+      "n": 10150
+     },
+     "2023": {
+      "ann_return": 0.0375,
+      "hold_ann_return": 1.1615,
+      "excess": -1.1239,
+      "up_days": 0.39,
+      "n": 12166
+     },
+     "2024": {
+      "ann_return": -0.1033,
+      "hold_ann_return": 0.7739,
+      "excess": -0.8772,
+      "up_days": 0.396,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.3678,
+      "hold_ann_return": -0.6276,
+      "excess": 0.2598,
+      "up_days": 0.394,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.5602,
+      "hold_ann_return": -1.0968,
+      "excess": 0.5366,
+      "up_days": 0.355,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.2168,
+      "hold_ann_return": 0.0794,
+      "excess": -0.2962,
+      "up_days": 0.404,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": -0.192,
+      "hold_ann_return": 0.3492,
+      "excess": -0.5413,
+      "up_days": 0.362,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.2903,
+      "hold_ann_return": -0.005,
+      "excess": -0.2853,
+      "up_days": 0.386,
+      "n": 25512
+     },
+     "low": {
+      "ann_return": -0.2126,
+      "hold_ann_return": 0.1404,
+      "excess": -0.353,
+      "up_days": 0.393,
+      "n": 25539
+     }
+    }
+   }
+  },
+  "grid_40": {
+   "template_id": null,
+   "status": "hidden: grid bot preset not offered",
+   "rule": "Spot grid, 21 lines within \u00b140%.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": -0.0397,
+    "hold_ann_return": 0.0678,
+    "excess": -0.1075,
+    "up_days": 0.395,
+    "n": 51051
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": 0.0324,
+      "hold_ann_return": 0.1583,
+      "excess": -0.126,
+      "up_days": 0.422,
+      "n": 16677
+     },
+     "bull": {
+      "ann_return": -0.02,
+      "hold_ann_return": 0.2082,
+      "excess": -0.2282,
+      "up_days": 0.373,
+      "n": 29379
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.0045,
+      "hold_ann_return": 0.1583,
+      "excess": -0.1627,
+      "up_days": 0.398,
+      "n": 25027
+     },
+     "low": {
+      "ann_return": -0.0735,
+      "hold_ann_return": -0.0193,
+      "excess": -0.0543,
+      "up_days": 0.391,
+      "n": 26024
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.2246,
+      "hold_ann_return": 0.4806,
+      "excess": -0.2561,
+      "up_days": 0.423,
+      "n": 8861
+     },
+     "bear/low": {
+      "ann_return": -0.1856,
+      "hold_ann_return": -0.2071,
+      "excess": 0.0215,
+      "up_days": 0.421,
+      "n": 7816
+     },
+     "bull/high": {
+      "ann_return": -0.0372,
+      "hold_ann_return": 0.3555,
+      "excess": -0.3927,
+      "up_days": 0.363,
+      "n": 11261
+     },
+     "bull/low": {
+      "ann_return": -0.0093,
+      "hold_ann_return": 0.1167,
+      "excess": -0.126,
+      "up_days": 0.379,
+      "n": 18118
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": -0.1623,
+      "hold_ann_return": 0.2925,
+      "excess": -0.4549,
+      "up_days": 0.366,
+      "n": 17317
+     },
+     "low": {
+      "ann_return": 0.1515,
+      "hold_ann_return": 0.4215,
+      "excess": -0.27,
+      "up_days": 0.418,
+      "n": 16852
+     },
+     "mid": {
+      "ann_return": -0.1048,
+      "hold_ann_return": -0.5159,
+      "excess": 0.4111,
+      "up_days": 0.401,
+      "n": 16882
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.2737,
+      "hold_ann_return": -0.8976,
+      "excess": 0.6239,
+      "up_days": 0.421,
+      "n": 10150
+     },
+     "2023": {
+      "ann_return": 0.1905,
+      "hold_ann_return": 1.1615,
+      "excess": -0.9709,
+      "up_days": 0.376,
+      "n": 12166
+     },
+     "2024": {
+      "ann_return": 0.0647,
+      "hold_ann_return": 0.7739,
+      "excess": -0.7092,
+      "up_days": 0.391,
+      "n": 12810
+     },
+     "2025": {
+      "ann_return": -0.1162,
+      "hold_ann_return": -0.6276,
+      "excess": 0.5115,
+      "up_days": 0.405,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.289,
+      "hold_ann_return": -1.0968,
+      "excess": 0.8079,
+      "up_days": 0.358,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": 0.007,
+      "hold_ann_return": 0.0794,
+      "excess": -0.0724,
+      "up_days": 0.423,
+      "n": 28243
+     },
+     "bull": {
+      "ann_return": -0.0144,
+      "hold_ann_return": 0.3492,
+      "excess": -0.3636,
+      "up_days": 0.338,
+      "n": 16999
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": -0.0435,
+      "hold_ann_return": -0.005,
+      "excess": -0.0386,
+      "up_days": 0.396,
+      "n": 25512
+     },
+     "low": {
+      "ann_return": -0.0358,
+      "hold_ann_return": 0.1404,
+      "excess": -0.1763,
+      "up_days": 0.394,
+      "n": 25539
+     }
+    }
+   }
+  },
+  "daily_ma50": {
+   "template_id": null,
+   "status": "hidden: failed G3",
+   "rule": "Daily close vs 50-day average; long above, cash below.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.2312,
+    "hold_ann_return": 0.1936,
+    "excess": 0.0376,
+    "up_days": 0.2,
+    "n": 45207
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.0878,
+      "hold_ann_return": 0.1704,
+      "excess": -0.2582,
+      "up_days": 0.106,
+      "n": 16331
+     },
+     "bull": {
+      "ann_return": 0.4116,
+      "hold_ann_return": 0.2067,
+      "excess": 0.2049,
+      "up_days": 0.253,
+      "n": 28876
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.2426,
+      "hold_ann_return": 0.4368,
+      "excess": -0.1943,
+      "up_days": 0.186,
+      "n": 19734
+     },
+     "low": {
+      "ann_return": 0.2224,
+      "hold_ann_return": 0.0051,
+      "excess": 0.2173,
+      "up_days": 0.211,
+      "n": 25473
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0832,
+      "hold_ann_return": 0.5297,
+      "excess": -0.613,
+      "up_days": 0.098,
+      "n": 8695
+     },
+     "bear/low": {
+      "ann_return": -0.0931,
+      "hold_ann_return": -0.2389,
+      "excess": 0.1458,
+      "up_days": 0.116,
+      "n": 7636
+     },
+     "bull/high": {
+      "ann_return": 0.4992,
+      "hold_ann_return": 0.3636,
+      "excess": 0.1355,
+      "up_days": 0.255,
+      "n": 11039
+     },
+     "bull/low": {
+      "ann_return": 0.3575,
+      "hold_ann_return": 0.1096,
+      "excess": 0.2479,
+      "up_days": 0.251,
+      "n": 17837
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.8843,
+      "hold_ann_return": 0.4114,
+      "excess": 0.4729,
+      "up_days": 0.315,
+      "n": 16379
+     },
+     "low": {
+      "ann_return": 0.027,
+      "hold_ann_return": 0.1435,
+      "excess": -0.1166,
+      "up_days": 0.106,
+      "n": 14442
+     },
+     "mid": {
+      "ann_return": -0.3074,
+      "hold_ann_return": -0.0043,
+      "excess": -0.3031,
+      "up_days": 0.164,
+      "n": 14386
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.4908,
+      "hold_ann_return": -0.7023,
+      "excess": 0.2115,
+      "up_days": 0.139,
+      "n": 4933
+     },
+     "2023": {
+      "ann_return": 0.9516,
+      "hold_ann_return": 1.1804,
+      "excess": -0.2288,
+      "up_days": 0.267,
+      "n": 11678
+     },
+     "2024": {
+      "ann_return": 0.5771,
+      "hold_ann_return": 0.7816,
+      "excess": -0.2045,
+      "up_days": 0.241,
+      "n": 12671
+     },
+     "2025": {
+      "ann_return": -0.2585,
+      "hold_ann_return": -0.6276,
+      "excess": 0.3692,
+      "up_days": 0.151,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.7143,
+      "hold_ann_return": -1.0968,
+      "excess": 0.3825,
+      "up_days": 0.079,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": 0.0617,
+      "hold_ann_return": 0.1021,
+      "excess": -0.0404,
+      "up_days": 0.117,
+      "n": 28209
+     },
+     "bull": {
+      "ann_return": 0.5125,
+      "hold_ann_return": 0.3454,
+      "excess": 0.1671,
+      "up_days": 0.338,
+      "n": 16998
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": 0.1933,
+      "hold_ann_return": 0.1247,
+      "excess": 0.0685,
+      "up_days": 0.202,
+      "n": 20743
+     },
+     "low": {
+      "ann_return": 0.2634,
+      "hold_ann_return": 0.2519,
+      "excess": 0.0114,
+      "up_days": 0.198,
+      "n": 24464
+     }
+    }
+   }
+  },
+  "daily_ma100": {
+   "template_id": null,
+   "status": "hidden: failed G3",
+   "rule": "Daily close vs 100-day average.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.2064,
+    "hold_ann_return": 0.1936,
+    "excess": 0.0129,
+    "up_days": 0.196,
+    "n": 45207
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.1118,
+      "hold_ann_return": 0.1704,
+      "excess": -0.2821,
+      "up_days": 0.056,
+      "n": 16331
+     },
+     "bull": {
+      "ann_return": 0.3864,
+      "hold_ann_return": 0.2067,
+      "excess": 0.1797,
+      "up_days": 0.274,
+      "n": 28876
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.1875,
+      "hold_ann_return": 0.4368,
+      "excess": -0.2493,
+      "up_days": 0.187,
+      "n": 19734
+     },
+     "low": {
+      "ann_return": 0.2211,
+      "hold_ann_return": 0.0051,
+      "excess": 0.216,
+      "up_days": 0.202,
+      "n": 25473
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1622,
+      "hold_ann_return": 0.5297,
+      "excess": -0.692,
+      "up_days": 0.056,
+      "n": 8695
+     },
+     "bear/low": {
+      "ann_return": -0.0543,
+      "hold_ann_return": -0.2389,
+      "excess": 0.1845,
+      "up_days": 0.056,
+      "n": 7636
+     },
+     "bull/high": {
+      "ann_return": 0.463,
+      "hold_ann_return": 0.3636,
+      "excess": 0.0993,
+      "up_days": 0.29,
+      "n": 11039
+     },
+     "bull/low": {
+      "ann_return": 0.339,
+      "hold_ann_return": 0.1096,
+      "excess": 0.2294,
+      "up_days": 0.265,
+      "n": 17837
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.902,
+      "hold_ann_return": 0.4114,
+      "excess": 0.4906,
+      "up_days": 0.342,
+      "n": 16379
+     },
+     "low": {
+      "ann_return": 0.1326,
+      "hold_ann_return": 0.1435,
+      "excess": -0.0109,
+      "up_days": 0.081,
+      "n": 14442
+     },
+     "mid": {
+      "ann_return": -0.5114,
+      "hold_ann_return": -0.0043,
+      "excess": -0.5072,
+      "up_days": 0.144,
+      "n": 14386
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.5792,
+      "hold_ann_return": -0.7023,
+      "excess": 0.1232,
+      "up_days": 0.089,
+      "n": 4933
+     },
+     "2023": {
+      "ann_return": 0.7268,
+      "hold_ann_return": 1.1804,
+      "excess": -0.4536,
+      "up_days": 0.26,
+      "n": 11678
+     },
+     "2024": {
+      "ann_return": 0.6017,
+      "hold_ann_return": 0.7816,
+      "excess": -0.1799,
+      "up_days": 0.256,
+      "n": 12671
+     },
+     "2025": {
+      "ann_return": -0.285,
+      "hold_ann_return": -0.6276,
+      "excess": 0.3427,
+      "up_days": 0.164,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.0896,
+      "hold_ann_return": -1.0968,
+      "excess": 1.0072,
+      "up_days": 0.01,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": 0.0205,
+      "hold_ann_return": 0.1021,
+      "excess": -0.0815,
+      "up_days": 0.068,
+      "n": 28209
+     },
+     "bull": {
+      "ann_return": 0.5149,
+      "hold_ann_return": 0.3454,
+      "excess": 0.1695,
+      "up_days": 0.407,
+      "n": 16998
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": 0.1844,
+      "hold_ann_return": 0.1247,
+      "excess": 0.0597,
+      "up_days": 0.225,
+      "n": 20743
+     },
+     "low": {
+      "ann_return": 0.2251,
+      "hold_ann_return": 0.2519,
+      "excess": -0.0268,
+      "up_days": 0.17,
+      "n": 24464
+     }
+    }
+   }
+  },
+  "daily_ma200": {
+   "template_id": null,
+   "status": "hidden: failed G3",
+   "rule": "Daily close vs 200-day average.",
+   "universe": "35 coins, equal-weight coin-days",
+   "overall": {
+    "ann_return": 0.1142,
+    "hold_ann_return": 0.1936,
+    "excess": -0.0794,
+    "up_days": 0.184,
+    "n": 45207
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.0231,
+      "hold_ann_return": 0.1704,
+      "excess": -0.1934,
+      "up_days": 0.035,
+      "n": 16331
+     },
+     "bull": {
+      "ann_return": 0.1919,
+      "hold_ann_return": 0.2067,
+      "excess": -0.0148,
+      "up_days": 0.268,
+      "n": 28876
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.128,
+      "hold_ann_return": 0.4368,
+      "excess": -0.3088,
+      "up_days": 0.186,
+      "n": 19734
+     },
+     "low": {
+      "ann_return": 0.1035,
+      "hold_ann_return": 0.0051,
+      "excess": 0.0984,
+      "up_days": 0.181,
+      "n": 25473
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0487,
+      "hold_ann_return": 0.5297,
+      "excess": -0.5784,
+      "up_days": 0.026,
+      "n": 8695
+     },
+     "bear/low": {
+      "ann_return": 0.0061,
+      "hold_ann_return": -0.2389,
+      "excess": 0.2449,
+      "up_days": 0.045,
+      "n": 7636
+     },
+     "bull/high": {
+      "ann_return": 0.2672,
+      "hold_ann_return": 0.3636,
+      "excess": -0.0964,
+      "up_days": 0.312,
+      "n": 11039
+     },
+     "bull/low": {
+      "ann_return": 0.1452,
+      "hold_ann_return": 0.1096,
+      "excess": 0.0357,
+      "up_days": 0.24,
+      "n": 17837
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.4615,
+      "hold_ann_return": 0.4114,
+      "excess": 0.0501,
+      "up_days": 0.324,
+      "n": 16379
+     },
+     "low": {
+      "ann_return": 0.0233,
+      "hold_ann_return": 0.1435,
+      "excess": -0.1202,
+      "up_days": 0.068,
+      "n": 14442
+     },
+     "mid": {
+      "ann_return": -0.19,
+      "hold_ann_return": -0.0043,
+      "excess": -0.1857,
+      "up_days": 0.14,
+      "n": 14386
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.2286,
+      "hold_ann_return": -0.7023,
+      "excess": 0.4737,
+      "up_days": 0.033,
+      "n": 4933
+     },
+     "2023": {
+      "ann_return": 0.5163,
+      "hold_ann_return": 1.1804,
+      "excess": -0.664,
+      "up_days": 0.237,
+      "n": 11678
+     },
+     "2024": {
+      "ann_return": 0.5033,
+      "hold_ann_return": 0.7816,
+      "excess": -0.2783,
+      "up_days": 0.268,
+      "n": 12671
+     },
+     "2025": {
+      "ann_return": -0.4758,
+      "hold_ann_return": -0.6276,
+      "excess": 0.1518,
+      "up_days": 0.153,
+      "n": 12775
+     },
+     "2026": {
+      "ann_return": -0.0118,
+      "hold_ann_return": -1.0968,
+      "excess": 1.0851,
+      "up_days": 0.004,
+      "n": 3150
+     }
+    },
+    "coin_trend": {
+     "bear": {
+      "ann_return": -0.0129,
+      "hold_ann_return": 0.1021,
+      "excess": -0.115,
+      "up_days": 0.0,
+      "n": 28209
+     },
+     "bull": {
+      "ann_return": 0.3252,
+      "hold_ann_return": 0.3454,
+      "excess": -0.0202,
+      "up_days": 0.488,
+      "n": 16998
+     }
+    },
+    "coin_vol": {
+     "high": {
+      "ann_return": 0.0878,
+      "hold_ann_return": 0.1247,
+      "excess": -0.037,
+      "up_days": 0.22,
+      "n": 20743
+     },
+     "low": {
+      "ann_return": 0.1366,
+      "hold_ann_return": 0.2519,
+      "excess": -0.1153,
+      "up_days": 0.152,
+      "n": 24464
+     }
+    }
+   }
+  },
+  "funding_fade": {
+   "template_id": "funding_fade_majors",
+   "status": "shown: experimental (failed profit gate)",
+   "rule": "BTC+ETH: short when funding z is high, long when low (top-half |z|), 24h holds, plus funding.",
+   "universe": "BTC+ETH pool",
+   "overall": {
+    "ann_return": 0.1594,
+    "hold_ann_return": 0.2294,
+    "excess": -0.07,
+    "up_days": 0.443,
+    "n": 1520
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": 0.8047,
+      "hold_ann_return": -0.0258,
+      "excess": 0.8305,
+      "up_days": 0.511,
+      "n": 497
+     },
+     "bull": {
+      "ann_return": -0.2363,
+      "hold_ann_return": 0.5788,
+      "excess": -0.8152,
+      "up_days": 0.402,
+      "n": 854
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.5377,
+      "hold_ann_return": 0.1836,
+      "excess": 0.3541,
+      "up_days": 0.476,
+      "n": 760
+     },
+     "low": {
+      "ann_return": -0.219,
+      "hold_ann_return": 0.2751,
+      "excess": -0.4941,
+      "up_days": 0.409,
+      "n": 760
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 1.1772,
+      "hold_ann_return": 0.4406,
+      "excess": 0.7366,
+      "up_days": 0.541,
+      "n": 266
+     },
+     "bear/low": {
+      "ann_return": 0.3757,
+      "hold_ann_return": -0.5629,
+      "excess": 0.9386,
+      "up_days": 0.476,
+      "n": 231
+     },
+     "bull/high": {
+      "ann_return": 0.1262,
+      "hold_ann_return": 0.4276,
+      "excess": -0.3014,
+      "up_days": 0.436,
+      "n": 328
+     },
+     "bull/low": {
+      "ann_return": -0.4624,
+      "hold_ann_return": 0.6731,
+      "excess": -1.1356,
+      "up_days": 0.38,
+      "n": 526
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": -0.2483,
+      "hold_ann_return": 0.2574,
+      "excess": -0.5057,
+      "up_days": 0.363,
+      "n": 507
+     },
+     "low": {
+      "ann_return": 0.6333,
+      "hold_ann_return": 0.7421,
+      "excess": -0.1088,
+      "up_days": 0.487,
+      "n": 507
+     },
+     "mid": {
+      "ann_return": 0.0931,
+      "hold_ann_return": -0.3124,
+      "excess": 0.4055,
+      "up_days": 0.478,
+      "n": 506
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": 0.5229,
+      "hold_ann_return": -0.6054,
+      "excess": 1.1283,
+      "up_days": 0.479,
+      "n": 334
+     },
+     "2023": {
+      "ann_return": 0.2886,
+      "hold_ann_return": 0.895,
+      "excess": -0.6064,
+      "up_days": 0.414,
+      "n": 365
+     },
+     "2024": {
+      "ann_return": 0.0947,
+      "hold_ann_return": 0.7591,
+      "excess": -0.6644,
+      "up_days": 0.413,
+      "n": 366
+     },
+     "2025": {
+      "ann_return": -0.3195,
+      "hold_ann_return": 0.0911,
+      "excess": -0.4106,
+      "up_days": 0.452,
+      "n": 365
+     },
+     "2026": {
+      "ann_return": 0.4915,
+      "hold_ann_return": -0.9656,
+      "excess": 1.4571,
+      "up_days": 0.511,
+      "n": 90
+     }
+    }
+   }
+  },
+  "funding_fade_keep": {
+   "template_id": null,
+   "status": "variant: not built, picked after results",
+   "rule": "Funding fade that keeps the position when the signal is unchanged.",
+   "universe": "BTC+ETH pool",
+   "overall": {
+    "ann_return": 0.2576,
+    "hold_ann_return": 0.2294,
+    "excess": 0.0282,
+    "up_days": 0.455,
+    "n": 1520
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": 0.8946,
+      "hold_ann_return": -0.0258,
+      "excess": 0.9204,
+      "up_days": 0.517,
+      "n": 497
+     },
+     "bull": {
+      "ann_return": -0.1355,
+      "hold_ann_return": 0.5788,
+      "excess": -0.7143,
+      "up_days": 0.417,
+      "n": 854
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.6304,
+      "hold_ann_return": 0.1836,
+      "excess": 0.4467,
+      "up_days": 0.483,
+      "n": 760
+     },
+     "low": {
+      "ann_return": -0.1152,
+      "hold_ann_return": 0.2751,
+      "excess": -0.3904,
+      "up_days": 0.426,
+      "n": 760
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 1.2411,
+      "hold_ann_return": 0.4406,
+      "excess": 0.8004,
+      "up_days": 0.541,
+      "n": 266
+     },
+     "bear/low": {
+      "ann_return": 0.4957,
+      "hold_ann_return": -0.5629,
+      "excess": 1.0586,
+      "up_days": 0.489,
+      "n": 231
+     },
+     "bull/high": {
+      "ann_return": 0.2356,
+      "hold_ann_return": 0.4276,
+      "excess": -0.1921,
+      "up_days": 0.445,
+      "n": 328
+     },
+     "bull/low": {
+      "ann_return": -0.3668,
+      "hold_ann_return": 0.6731,
+      "excess": -1.0399,
+      "up_days": 0.399,
+      "n": 526
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": -0.1562,
+      "hold_ann_return": 0.2574,
+      "excess": -0.4137,
+      "up_days": 0.367,
+      "n": 507
+     },
+     "low": {
+      "ann_return": 0.7026,
+      "hold_ann_return": 0.7421,
+      "excess": -0.0394,
+      "up_days": 0.501,
+      "n": 507
+     },
+     "mid": {
+      "ann_return": 0.2262,
+      "hold_ann_return": -0.3124,
+      "excess": 0.5387,
+      "up_days": 0.496,
+      "n": 506
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": 0.627,
+      "hold_ann_return": -0.6054,
+      "excess": 1.2324,
+      "up_days": 0.488,
+      "n": 334
+     },
+     "2023": {
+      "ann_return": 0.3934,
+      "hold_ann_return": 0.895,
+      "excess": -0.5016,
+      "up_days": 0.436,
+      "n": 365
+     },
+     "2024": {
+      "ann_return": 0.1898,
+      "hold_ann_return": 0.7591,
+      "excess": -0.5693,
+      "up_days": 0.413,
+      "n": 366
+     },
+     "2025": {
+      "ann_return": -0.2282,
+      "hold_ann_return": 0.0911,
+      "excess": -0.3194,
+      "up_days": 0.468,
+      "n": 365
+     },
+     "2026": {
+      "ann_return": 0.5817,
+      "hold_ann_return": -0.9656,
+      "excess": 1.5474,
+      "up_days": 0.522,
+      "n": 90
+     }
+    }
+   }
+  },
+  "carry_live": {
+   "template_id": null,
+   "status": "cash-and-carry bot as built: failed profit gate",
+   "rule": "BTC+ETH long spot / short perp while the latest funding >= 0 (bot as built), with fees.",
+   "universe": "BTC+ETH pool",
+   "overall": {
+    "ann_return": -0.1992,
+    "hold_ann_return": 0.2294,
+    "excess": -0.4286,
+    "up_days": 0.522,
+    "n": 1520
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": -0.3653,
+      "hold_ann_return": -0.0258,
+      "excess": -0.3395,
+      "up_days": 0.28,
+      "n": 497
+     },
+     "bull": {
+      "ann_return": -0.0792,
+      "hold_ann_return": 0.5788,
+      "excess": -0.658,
+      "up_days": 0.706,
+      "n": 854
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": -0.2566,
+      "hold_ann_return": 0.1836,
+      "excess": -0.4402,
+      "up_days": 0.436,
+      "n": 760
+     },
+     "low": {
+      "ann_return": -0.1419,
+      "hold_ann_return": 0.2751,
+      "excess": -0.417,
+      "up_days": 0.609,
+      "n": 760
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.4344,
+      "hold_ann_return": 0.4406,
+      "excess": -0.8751,
+      "up_days": 0.173,
+      "n": 266
+     },
+     "bear/low": {
+      "ann_return": -0.2857,
+      "hold_ann_return": -0.5629,
+      "excess": 0.2771,
+      "up_days": 0.403,
+      "n": 231
+     },
+     "bull/high": {
+      "ann_return": -0.0811,
+      "hold_ann_return": 0.4276,
+      "excess": -0.5087,
+      "up_days": 0.713,
+      "n": 328
+     },
+     "bull/low": {
+      "ann_return": -0.078,
+      "hold_ann_return": 0.6731,
+      "excess": -0.7511,
+      "up_days": 0.702,
+      "n": 526
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.0184,
+      "hold_ann_return": 0.2574,
+      "excess": -0.239,
+      "up_days": 0.848,
+      "n": 507
+     },
+     "low": {
+      "ann_return": -0.4011,
+      "hold_ann_return": 0.7421,
+      "excess": -1.1431,
+      "up_days": 0.211,
+      "n": 507
+     },
+     "mid": {
+      "ann_return": -0.215,
+      "hold_ann_return": -0.3124,
+      "excess": 0.0974,
+      "up_days": 0.508,
+      "n": 506
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": -0.3456,
+      "hold_ann_return": -0.6054,
+      "excess": 0.2599,
+      "up_days": 0.278,
+      "n": 334
+     },
+     "2023": {
+      "ann_return": -0.1328,
+      "hold_ann_return": 0.895,
+      "excess": -1.0279,
+      "up_days": 0.603,
+      "n": 365
+     },
+     "2024": {
+      "ann_return": -0.0389,
+      "hold_ann_return": 0.7591,
+      "excess": -0.798,
+      "up_days": 0.779,
+      "n": 366
+     },
+     "2025": {
+      "ann_return": -0.2444,
+      "hold_ann_return": 0.0911,
+      "excess": -0.3356,
+      "up_days": 0.485,
+      "n": 365
+     },
+     "2026": {
+      "ann_return": -0.3937,
+      "hold_ann_return": -0.9656,
+      "excess": 0.5719,
+      "up_days": 0.211,
+      "n": 90
+     }
+    }
+   }
+  },
+  "carry_always": {
+   "template_id": null,
+   "status": "variant: not built, picked after results",
+   "rule": "BTC+ETH long spot / short perp held permanently.",
+   "universe": "BTC+ETH pool",
+   "overall": {
+    "ann_return": 0.0331,
+    "hold_ann_return": 0.2294,
+    "excess": -0.1963,
+    "up_days": 0.795,
+    "n": 1520
+   },
+   "conditions": {
+    "market_trend": {
+     "bear": {
+      "ann_return": 0.0104,
+      "hold_ann_return": -0.0258,
+      "excess": 0.0362,
+      "up_days": 0.684,
+      "n": 497
+     },
+     "bull": {
+      "ann_return": 0.0494,
+      "hold_ann_return": 0.5788,
+      "excess": -0.5295,
+      "up_days": 0.885,
+      "n": 854
+     }
+    },
+    "market_vol": {
+     "high": {
+      "ann_return": 0.0302,
+      "hold_ann_return": 0.1836,
+      "excess": -0.1534,
+      "up_days": 0.729,
+      "n": 760
+     },
+     "low": {
+      "ann_return": 0.036,
+      "hold_ann_return": 0.2751,
+      "excess": -0.2391,
+      "up_days": 0.861,
+      "n": 760
+     }
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.0005,
+      "hold_ann_return": 0.4406,
+      "excess": -0.4401,
+      "up_days": 0.583,
+      "n": 266
+     },
+     "bear/low": {
+      "ann_return": 0.0217,
+      "hold_ann_return": -0.5629,
+      "excess": 0.5846,
+      "up_days": 0.801,
+      "n": 231
+     },
+     "bull/high": {
+      "ann_return": 0.06,
+      "hold_ann_return": 0.4276,
+      "excess": -0.3676,
+      "up_days": 0.878,
+      "n": 328
+     },
+     "bull/low": {
+      "ann_return": 0.0427,
+      "hold_ann_return": 0.6731,
+      "excess": -0.6304,
+      "up_days": 0.89,
+      "n": 526
+     }
+    },
+    "funding": {
+     "high": {
+      "ann_return": 0.067,
+      "hold_ann_return": 0.2574,
+      "excess": -0.1905,
+      "up_days": 0.925,
+      "n": 507
+     },
+     "low": {
+      "ann_return": 0.0082,
+      "hold_ann_return": 0.7421,
+      "excess": -0.7339,
+      "up_days": 0.621,
+      "n": 507
+     },
+     "mid": {
+      "ann_return": 0.0242,
+      "hold_ann_return": -0.3124,
+      "excess": 0.3366,
+      "up_days": 0.838,
+      "n": 506
+     }
+    },
+    "year": {
+     "2022": {
+      "ann_return": 0.011,
+      "hold_ann_return": -0.6054,
+      "excess": 0.6164,
+      "up_days": 0.662,
+      "n": 334
+     },
+     "2023": {
+      "ann_return": 0.0392,
+      "hold_ann_return": 0.895,
+      "excess": -0.8558,
+      "up_days": 0.811,
+      "n": 365
+     },
+     "2024": {
+      "ann_return": 0.0624,
+      "hold_ann_return": 0.7591,
+      "excess": -0.6967,
+      "up_days": 0.904,
+      "n": 366
+     },
+     "2025": {
+      "ann_return": 0.0252,
+      "hold_ann_return": 0.0911,
+      "excess": -0.0659,
+      "up_days": 0.852,
+      "n": 365
+     },
+     "2026": {
+      "ann_return": 0.0031,
+      "hold_ann_return": -0.9656,
+      "excess": 0.9687,
+      "up_days": 0.544,
+      "n": 90
+     }
+    }
+   }
+  }
+ },
+ "grid_hourly": {
+  "caution": "Hourly-bar spot grid, 35 coins, 2022-02..2026-03. Descriptive and in-sample; a hypothesis, not an edge.",
+  "choppy_er_max": 0.1066,
+  "trending_er_min": 0.2393,
+  "runs": {
+   "10bps_maker_w5": {
+    "overall": {
+     "ann_return": -1.9313,
+     "hold_ann_return": 0.0849,
+     "excess": -2.0162,
+     "up_days": 0.515,
+     "n": 51157
+    },
+    "coins_positive": 0,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -1.7261,
+      "hold_ann_return": -0.5197,
+      "excess": -1.2064,
+      "up_days": 0.512,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -1.8054,
+      "hold_ann_return": 0.1001,
+      "excess": -1.9054,
+      "up_days": 0.518,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": -2.2624,
+      "hold_ann_return": 0.6744,
+      "excess": -2.9368,
+      "up_days": 0.517,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -2.1986,
+      "hold_ann_return": -0.6466,
+      "excess": -1.552,
+      "up_days": 0.507,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -2.0409,
+      "hold_ann_return": 0.1695,
+      "excess": -2.2104,
+      "up_days": 0.518,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": -1.6162,
+      "hold_ann_return": 0.7483,
+      "excess": -2.3646,
+      "up_days": 0.523,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.5446,
+     "hold_ann_return": 0.1448,
+     "excess": -0.6894,
+     "up_days": 0.409,
+     "n": 259
+    },
+    "last30_range_wider": {
+     "ann_return": -1.9384,
+     "hold_ann_return": 0.0846,
+     "excess": -2.023,
+     "up_days": 0.516,
+     "n": 50898
+    },
+    "btc": {
+     "ann_return": -0.5994,
+     "hold_ann_return": 0.2725,
+     "excess": -0.8719,
+     "up_days": 0.506,
+     "n": 1520
+    }
+   },
+   "10bps_maker_w10": {
+    "overall": {
+     "ann_return": -0.6294,
+     "hold_ann_return": 0.0849,
+     "excess": -0.7143,
+     "up_days": 0.497,
+     "n": 51157
+    },
+    "coins_positive": 0,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.5871,
+      "hold_ann_return": -0.5197,
+      "excess": -0.0674,
+      "up_days": 0.477,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -0.5715,
+      "hold_ann_return": 0.1001,
+      "excess": -0.6715,
+      "up_days": 0.496,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": -0.7296,
+      "hold_ann_return": 0.6744,
+      "excess": -1.404,
+      "up_days": 0.517,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.8807,
+      "hold_ann_return": -0.6466,
+      "excess": -0.2341,
+      "up_days": 0.49,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -0.6749,
+      "hold_ann_return": 0.1695,
+      "excess": -0.8444,
+      "up_days": 0.502,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": -0.3645,
+      "hold_ann_return": 0.7483,
+      "excess": -1.1129,
+      "up_days": 0.502,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.2196,
+     "hold_ann_return": 0.0327,
+     "excess": -0.2523,
+     "up_days": 0.408,
+     "n": 4706
+    },
+    "last30_range_wider": {
+     "ann_return": -0.6709,
+     "hold_ann_return": 0.0902,
+     "excess": -0.7611,
+     "up_days": 0.506,
+     "n": 46451
+    },
+    "btc": {
+     "ann_return": -0.1197,
+     "hold_ann_return": 0.2725,
+     "excess": -0.3922,
+     "up_days": 0.378,
+     "n": 1520
+    }
+   },
+   "10bps_maker_w20": {
+    "overall": {
+     "ann_return": -0.1473,
+     "hold_ann_return": 0.0849,
+     "excess": -0.2322,
+     "up_days": 0.444,
+     "n": 51157
+    },
+    "coins_positive": 7,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.2157,
+      "hold_ann_return": -0.5197,
+      "excess": 0.304,
+      "up_days": 0.431,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -0.194,
+      "hold_ann_return": 0.1001,
+      "excess": -0.2941,
+      "up_days": 0.433,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": -0.0321,
+      "hold_ann_return": 0.6744,
+      "excess": -0.7065,
+      "up_days": 0.467,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.3921,
+      "hold_ann_return": -0.6466,
+      "excess": 0.2545,
+      "up_days": 0.442,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -0.1465,
+      "hold_ann_return": 0.1695,
+      "excess": -0.316,
+      "up_days": 0.444,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": 0.0809,
+      "hold_ann_return": 0.7483,
+      "excess": -0.6674,
+      "up_days": 0.447,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.2286,
+     "hold_ann_return": -0.1165,
+     "excess": -0.1121,
+     "up_days": 0.414,
+     "n": 22932
+    },
+    "last30_range_wider": {
+     "ann_return": -0.0812,
+     "hold_ann_return": 0.2485,
+     "excess": -0.3297,
+     "up_days": 0.467,
+     "n": 28225
+    },
+    "btc": {
+     "ann_return": 0.0788,
+     "hold_ann_return": 0.2725,
+     "excess": -0.1937,
+     "up_days": 0.336,
+     "n": 1520
+    }
+   },
+   "10bps_maker_w40": {
+    "overall": {
+     "ann_return": 0.0096,
+     "hold_ann_return": 0.0849,
+     "excess": -0.0753,
+     "up_days": 0.404,
+     "n": 51157
+    },
+    "coins_positive": 19,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.1022,
+      "hold_ann_return": -0.5197,
+      "excess": 0.4176,
+      "up_days": 0.409,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -0.0064,
+      "hold_ann_return": 0.1001,
+      "excess": -0.1064,
+      "up_days": 0.401,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": 0.1375,
+      "hold_ann_return": 0.6744,
+      "excess": -0.5369,
+      "up_days": 0.402,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.2195,
+      "hold_ann_return": -0.6466,
+      "excess": 0.427,
+      "up_days": 0.395,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": 0.0643,
+      "hold_ann_return": 0.1695,
+      "excess": -0.1052,
+      "up_days": 0.411,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": 0.1746,
+      "hold_ann_return": 0.7483,
+      "excess": -0.5737,
+      "up_days": 0.407,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.0456,
+     "hold_ann_return": -0.1217,
+     "excess": 0.0761,
+     "up_days": 0.403,
+     "n": 44020
+    },
+    "last30_range_wider": {
+     "ann_return": 0.3506,
+     "hold_ann_return": 1.3593,
+     "excess": -1.0087,
+     "up_days": 0.412,
+     "n": 7137
+    },
+    "btc": {
+     "ann_return": 0.0422,
+     "hold_ann_return": 0.2725,
+     "excess": -0.2303,
+     "up_days": 0.265,
+     "n": 1520
+    }
+   },
+   "2bps_maker_w5": {
+    "overall": {
+     "ann_return": -1.1669,
+     "hold_ann_return": 0.0849,
+     "excess": -1.2518,
+     "up_days": 0.56,
+     "n": 51157
+    },
+    "coins_positive": 0,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -1.0418,
+      "hold_ann_return": -0.5197,
+      "excess": -0.522,
+      "up_days": 0.557,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -1.0727,
+      "hold_ann_return": 0.1001,
+      "excess": -1.1727,
+      "up_days": 0.561,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": -1.3863,
+      "hold_ann_return": 0.6744,
+      "excess": -2.0607,
+      "up_days": 0.562,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -1.3994,
+      "hold_ann_return": -0.6466,
+      "excess": -0.7529,
+      "up_days": 0.553,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -1.246,
+      "hold_ann_return": 0.1695,
+      "excess": -1.4155,
+      "up_days": 0.561,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": -0.9076,
+      "hold_ann_return": 0.7483,
+      "excess": -1.6559,
+      "up_days": 0.566,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.4067,
+     "hold_ann_return": 0.1448,
+     "excess": -0.5515,
+     "up_days": 0.44,
+     "n": 259
+    },
+    "last30_range_wider": {
+     "ann_return": -1.1708,
+     "hold_ann_return": 0.0846,
+     "excess": -1.2554,
+     "up_days": 0.56,
+     "n": 50898
+    },
+    "btc": {
+     "ann_return": -0.2791,
+     "hold_ann_return": 0.2725,
+     "excess": -0.5516,
+     "up_days": 0.549,
+     "n": 1520
+    }
+   },
+   "2bps_maker_w10": {
+    "overall": {
+     "ann_return": -0.3416,
+     "hold_ann_return": 0.0849,
+     "excess": -0.4265,
+     "up_days": 0.516,
+     "n": 51157
+    },
+    "coins_positive": 0,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.3379,
+      "hold_ann_return": -0.5197,
+      "excess": 0.1818,
+      "up_days": 0.496,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -0.3025,
+      "hold_ann_return": 0.1001,
+      "excess": -0.4025,
+      "up_days": 0.514,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": -0.3843,
+      "hold_ann_return": 0.6744,
+      "excess": -1.0587,
+      "up_days": 0.538,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.5766,
+      "hold_ann_return": -0.6466,
+      "excess": 0.07,
+      "up_days": 0.511,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -0.3722,
+      "hold_ann_return": 0.1695,
+      "excess": -0.5417,
+      "up_days": 0.52,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": -0.1013,
+      "hold_ann_return": 0.7483,
+      "excess": -0.8496,
+      "up_days": 0.521,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.1344,
+     "hold_ann_return": 0.0327,
+     "excess": -0.1671,
+     "up_days": 0.423,
+     "n": 4706
+    },
+    "last30_range_wider": {
+     "ann_return": -0.3626,
+     "hold_ann_return": 0.0902,
+     "excess": -0.4528,
+     "up_days": 0.525,
+     "n": 46451
+    },
+    "btc": {
+     "ann_return": -0.0301,
+     "hold_ann_return": 0.2725,
+     "excess": -0.3026,
+     "up_days": 0.389,
+     "n": 1520
+    }
+   },
+   "2bps_maker_w20": {
+    "overall": {
+     "ann_return": -0.0576,
+     "hold_ann_return": 0.0849,
+     "excess": -0.1426,
+     "up_days": 0.45,
+     "n": 51157
+    },
+    "coins_positive": 12,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.1389,
+      "hold_ann_return": -0.5197,
+      "excess": 0.3808,
+      "up_days": 0.438,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": -0.112,
+      "hold_ann_return": 0.1001,
+      "excess": -0.2121,
+      "up_days": 0.44,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": 0.078,
+      "hold_ann_return": 0.6744,
+      "excess": -0.5964,
+      "up_days": 0.473,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.2945,
+      "hold_ann_return": -0.6466,
+      "excess": 0.3521,
+      "up_days": 0.449,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": -0.0524,
+      "hold_ann_return": 0.1695,
+      "excess": -0.2218,
+      "up_days": 0.451,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": 0.1607,
+      "hold_ann_return": 0.7483,
+      "excess": -0.5876,
+      "up_days": 0.453,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.1766,
+     "hold_ann_return": -0.1165,
+     "excess": -0.0601,
+     "up_days": 0.419,
+     "n": 22932
+    },
+    "last30_range_wider": {
+     "ann_return": 0.039,
+     "hold_ann_return": 0.2485,
+     "excess": -0.2095,
+     "up_days": 0.475,
+     "n": 28225
+    },
+    "btc": {
+     "ann_return": 0.103,
+     "hold_ann_return": 0.2725,
+     "excess": -0.1695,
+     "up_days": 0.342,
+     "n": 1520
+    }
+   },
+   "2bps_maker_w40": {
+    "overall": {
+     "ann_return": 0.0322,
+     "hold_ann_return": 0.0849,
+     "excess": -0.0527,
+     "up_days": 0.406,
+     "n": 51157
+    },
+    "coins_positive": 22,
+    "coins": 35,
+    "chop_known": {
+     "choppy": {
+      "ann_return": -0.0822,
+      "hold_ann_return": -0.5197,
+      "excess": 0.4376,
+      "up_days": 0.411,
+      "n": 17052
+     },
+     "mixed": {
+      "ann_return": 0.0142,
+      "hold_ann_return": 0.1001,
+      "excess": -0.0859,
+      "up_days": 0.403,
+      "n": 17053
+     },
+     "trending": {
+      "ann_return": 0.1647,
+      "hold_ann_return": 0.6744,
+      "excess": -0.5097,
+      "up_days": 0.403,
+      "n": 17052
+     }
+    },
+    "chop_hindsight": {
+     "choppy": {
+      "ann_return": -0.1938,
+      "hold_ann_return": -0.6466,
+      "excess": 0.4528,
+      "up_days": 0.397,
+      "n": 16674
+     },
+     "mixed": {
+      "ann_return": 0.0883,
+      "hold_ann_return": 0.1695,
+      "excess": -0.0812,
+      "up_days": 0.413,
+      "n": 16774
+     },
+     "trending": {
+      "ann_return": 0.1934,
+      "hold_ann_return": 0.7483,
+      "excess": -0.5549,
+      "up_days": 0.409,
+      "n": 16719
+     }
+    },
+    "last30_range_within_band": {
+     "ann_return": -0.0262,
+     "hold_ann_return": -0.1217,
+     "excess": 0.0955,
+     "up_days": 0.404,
+     "n": 44020
+    },
+    "last30_range_wider": {
+     "ann_return": 0.393,
+     "hold_ann_return": 1.3593,
+     "excess": -0.9663,
+     "up_days": 0.413,
+     "n": 7137
+    },
+    "btc": {
+     "ann_return": 0.0487,
+     "hold_ann_return": 0.2725,
+     "excess": -0.2238,
+     "up_days": 0.269,
+     "n": 1520
+    }
+   }
+  }
+ },
+ "deandree_41": {
+  "caution": "DEANDREE (2020) 41 rules, replayed 2022-02..2026-03 on 35 coins (out of sample for the article). Descriptive, in-sample buckets labelled with the previous day's regime; a hypothesis, not an edge.",
+  "spa": {
+   "equal-weight basket": {
+    "p_return": 0.202,
+    "p_sharpe": 0.439,
+    "best": "ma20d_slope_EMA"
+   },
+   "BTC": {
+    "p_return": 0.781,
+    "p_sharpe": 0.8315,
+    "best": "ma20d_slope_WMA"
+   }
+  },
+  "by_range": {
+   "Jan 2022 - Mar 2026 (all)": {
+    "hold": -0.5674040018158631,
+    "best": "xma_5d40d_WVMA",
+    "best_v": 0.7942934723742523,
+    "median": -0.07828114893001002,
+    "beat": 40.0,
+    "btc_beat": 16.0,
+    "btc_hold": 0.461177127207105
+   },
+   "Jan 2023 - Mar 2026": {
+    "hold": 0.42938929391417036,
+    "best": "xma_5d40d_WVMA",
+    "best_v": 1.8445149219900778,
+    "median": 0.5616548368880853,
+    "beat": 25.0,
+    "btc_beat": 0.0,
+    "btc_hold": 3.126484718364331
+   },
+   "Jan 2024 - Mar 2026": {
+    "hold": -0.389263263587043,
+    "best": "bb_breakout_5d_LRC",
+    "best_v": 0.08346651336310622,
+    "median": -0.21349914286555577,
+    "beat": 37.0,
+    "btc_beat": 6.0,
+    "btc_hold": 0.6132581662875758
+   },
+   "2022 (bear)": {
+    "hold": -0.6859396784483387,
+    "best": "ma20d_slope_LRC",
+    "best_v": -0.10645651332773962,
+    "median": -0.3243762355435686,
+    "beat": 41.0,
+    "btc_beat": 41.0,
+    "btc_hold": -0.6459026927436948
+   },
+   "2023": {
+    "hold": 2.2583829157107584,
+    "best": "xma_5d40d_TEMA",
+    "best_v": 1.7003529224541518,
+    "median": 1.3270934295822059,
+    "beat": 0.0,
+    "btc_beat": 0.0,
+    "btc_hold": 1.5578576353096572
+   },
+   "2024": {
+    "hold": 0.6074054268680029,
+    "best": "xma_5d40d_ZLEMA",
+    "best_v": 1.054955506130548,
+    "median": 0.6779571006912356,
+    "beat": 23.0,
+    "btc_beat": 0.0,
+    "btc_hold": 1.2123409882369738
+   },
+   "2025": {
+    "hold": -0.5761127565774643,
+    "best": "xma_5d40d_WVMA",
+    "best_v": -0.16298350927967736,
+    "median": -0.48471853385074387,
+    "beat": 35.0,
+    "btc_beat": 6.0,
+    "btc_hold": -0.061617514988946964
+   }
+  },
+  "rules": {
+   "xma_5d40d_EMA": {
+    "overall": {
+     "ann_return": 0.1268,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.926,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1176,
+      "hold_ann_return": 0.5174,
+      "excess": -0.635,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.2851,
+      "hold_ann_return": -0.2791,
+      "excess": -0.006,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3815,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0258,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3578,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2141,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_EMA": {
+    "overall": {
+     "ann_return": 0.1383,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.874,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1507,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6681,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.0461,
+      "hold_ann_return": -0.2791,
+      "excess": 0.3251,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2231,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1326,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3479,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2042,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_EMA": {
+    "overall": {
+     "ann_return": 0.2116,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.931,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1456,
+      "hold_ann_return": 0.5174,
+      "excess": -0.663,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2281,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5072,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3068,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0489,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3886,
+      "hold_ann_return": 0.1437,
+      "excess": 0.245,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_LRC": {
+    "overall": {
+     "ann_return": 0.0484,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.857,
+     "g2": 0.92,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.121,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6384,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2561,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5352,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2898,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0659,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0794,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0642,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_LRC": {
+    "overall": {
+     "ann_return": -0.0398,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.771,
+     "g2": 0.834,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1758,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6932,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.4047,
+      "hold_ann_return": -0.2791,
+      "excess": 0.6838,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": -0.0856,
+      "hold_ann_return": 0.3557,
+      "excess": -0.4413,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": -0.0473,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1909,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_LRC": {
+    "overall": {
+     "ann_return": 0.104,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.857,
+     "g2": 0.903,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0708,
+      "hold_ann_return": 0.5174,
+      "excess": -0.5882,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.3079,
+      "hold_ann_return": -0.2791,
+      "excess": 0.587,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2596,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0961,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0439,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0997,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_HMA": {
+    "overall": {
+     "ann_return": 0.1032,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.971,
+     "g2": 0.926,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.1177,
+      "hold_ann_return": 0.5174,
+      "excess": -0.3997,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.5508,
+      "hold_ann_return": -0.2791,
+      "excess": 0.8299,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.1594,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1963,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0051,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1386,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_HMA": {
+    "overall": {
+     "ann_return": -0.0506,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.8,
+     "g2": 0.817,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1048,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6222,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2378,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5169,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": -0.1076,
+      "hold_ann_return": 0.3557,
+      "excess": -0.4633,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": -0.0095,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1532,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_HMA": {
+    "overall": {
+     "ann_return": 0.1229,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.926,
+     "g3_p_adj": 0.894,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1607,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6781,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2765,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5556,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2454,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1103,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1169,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0267,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_WMA": {
+    "overall": {
+     "ann_return": 0.1552,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.926,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1873,
+      "hold_ann_return": 0.5174,
+      "excess": -0.7047,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.126,
+      "hold_ann_return": -0.2791,
+      "excess": 0.1531,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.4512,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0955,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3718,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2281,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_WMA": {
+    "overall": {
+     "ann_return": 0.0457,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.829,
+     "g2": 0.823,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3318,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8492,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1271,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4062,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.1209,
+      "hold_ann_return": 0.3557,
+      "excess": -0.2348,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2103,
+      "hold_ann_return": 0.1437,
+      "excess": 0.0667,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_WMA": {
+    "overall": {
+     "ann_return": 0.166,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.92,
+     "g3_p_adj": 0.335,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2397,
+      "hold_ann_return": 0.5174,
+      "excess": -0.7571,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2202,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4992,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3454,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0103,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3144,
+      "hold_ann_return": 0.1437,
+      "excess": 0.1708,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_KAMA": {
+    "overall": {
+     "ann_return": 0.1141,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.92,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1051,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6225,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.041,
+      "hold_ann_return": -0.2791,
+      "excess": 0.32,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3404,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0153,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2398,
+      "hold_ann_return": 0.1437,
+      "excess": 0.0962,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_KAMA": {
+    "overall": {
+     "ann_return": -0.059,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.686,
+     "g2": 0.823,
+     "g3_p_adj": null,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.5264,
+      "hold_ann_return": 0.5174,
+      "excess": -1.0438,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2926,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5717,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.0155,
+      "hold_ann_return": 0.3557,
+      "excess": -0.3402,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0253,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1184,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_KAMA": {
+    "overall": {
+     "ann_return": 0.1095,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.931,
+     "g3_p_adj": 0.335,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3275,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8449,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.478,
+      "hold_ann_return": -0.2791,
+      "excess": 0.7571,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3018,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0539,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1302,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0135,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_SuperSmoother": {
+    "overall": {
+     "ann_return": 0.0527,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.897,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2704,
+      "hold_ann_return": 0.5174,
+      "excess": -0.7878,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.0661,
+      "hold_ann_return": -0.2791,
+      "excess": 0.3452,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2866,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0691,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1901,
+      "hold_ann_return": 0.1437,
+      "excess": 0.0465,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_SuperSmoother": {
+    "overall": {
+     "ann_return": 0.0132,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.829,
+     "g2": 0.834,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.4066,
+      "hold_ann_return": 0.5174,
+      "excess": -0.924,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.334,
+      "hold_ann_return": -0.2791,
+      "excess": 0.6131,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.0662,
+      "hold_ann_return": 0.3557,
+      "excess": -0.2895,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1291,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0146,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_SuperSmoother": {
+    "overall": {
+     "ann_return": 0.0891,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.869,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0973,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6147,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.0827,
+      "hold_ann_return": -0.2791,
+      "excess": 0.3618,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2704,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0853,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1529,
+      "hold_ann_return": 0.1437,
+      "excess": 0.0092,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_WVMA": {
+    "overall": {
+     "ann_return": 0.209,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.954,
+     "g3_p_adj": 0.224,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.0281,
+      "hold_ann_return": 0.5174,
+      "excess": -0.5455,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.2308,
+      "hold_ann_return": -0.2791,
+      "excess": 0.0482,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.5372,
+      "hold_ann_return": 0.3557,
+      "excess": 0.1815,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.4277,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2841,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_WVMA": {
+    "overall": {
+     "ann_return": 0.0785,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.891,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2773,
+      "hold_ann_return": 0.5174,
+      "excess": -0.7947,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.0104,
+      "hold_ann_return": -0.2791,
+      "excess": 0.2686,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.1292,
+      "hold_ann_return": 0.3557,
+      "excess": -0.2265,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2902,
+      "hold_ann_return": 0.1437,
+      "excess": 0.1465,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_WVMA": {
+    "overall": {
+     "ann_return": 0.1473,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.943,
+     "g3_p_adj": 0.224,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.2944,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8118,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.0176,
+      "hold_ann_return": -0.2791,
+      "excess": 0.2615,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.4807,
+      "hold_ann_return": 0.3557,
+      "excess": 0.125,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3441,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2004,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_TEMA": {
+    "overall": {
+     "ann_return": 0.0949,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.897,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1522,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6696,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2815,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5606,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3096,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0461,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1135,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0302,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_TEMA": {
+    "overall": {
+     "ann_return": -0.1269,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.743,
+     "g2": 0.84,
+     "g3_p_adj": null,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3458,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8632,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1627,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4418,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": -0.0231,
+      "hold_ann_return": 0.3557,
+      "excess": -0.3788,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": -0.0063,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1499,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_TEMA": {
+    "overall": {
+     "ann_return": 0.057,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.914,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3877,
+      "hold_ann_return": 0.5174,
+      "excess": -0.9051,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.4179,
+      "hold_ann_return": -0.2791,
+      "excess": 0.6969,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2305,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1252,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0831,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0606,
+      "n": 18190
+     }
+    }
+   },
+   "xma_5d40d_ZLEMA": {
+    "overall": {
+     "ann_return": 0.0796,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.857,
+     "g2": 0.897,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.0345,
+      "hold_ann_return": 0.5174,
+      "excess": -0.4829,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2028,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4819,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2555,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1002,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0484,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0953,
+      "n": 18190
+     }
+    }
+   },
+   "price_over_ma30d_ZLEMA": {
+    "overall": {
+     "ann_return": -0.0419,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.686,
+     "g2": 0.806,
+     "g3_p_adj": null,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1365,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6539,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1924,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4715,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": -0.0834,
+      "hold_ann_return": 0.3557,
+      "excess": -0.4391,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0407,
+      "hold_ann_return": 0.1437,
+      "excess": -0.1029,
+      "n": 18190
+     }
+    }
+   },
+   "ma20d_slope_ZLEMA": {
+    "overall": {
+     "ann_return": 0.0316,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.857,
+     "g2": 0.891,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.374,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8914,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.385,
+      "hold_ann_return": -0.2791,
+      "excess": 0.664,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.0659,
+      "hold_ann_return": 0.3557,
+      "excess": -0.2898,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1164,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0272,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_3d_EMA": {
+    "overall": {
+     "ann_return": 0.0816,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.931,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3396,
+      "hold_ann_return": 0.5174,
+      "excess": -0.857,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2471,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5262,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3599,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0042,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1216,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0221,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_3d_LRC": {
+    "overall": {
+     "ann_return": 0.0959,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.874,
+     "g3_p_adj": 0.782,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.316,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8334,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2633,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5424,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.28,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0757,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0937,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0499,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_3d_SuperSmoother": {
+    "overall": {
+     "ann_return": 0.1169,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.891,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3192,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8366,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.3839,
+      "hold_ann_return": -0.2791,
+      "excess": 0.663,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.283,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0727,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.1187,
+      "hold_ann_return": 0.1437,
+      "excess": -0.0249,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_5d_EMA": {
+    "overall": {
+     "ann_return": 0.1072,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.891,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3459,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8633,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1964,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4755,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2679,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0878,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3042,
+      "hold_ann_return": 0.1437,
+      "excess": 0.1605,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_5d_LRC": {
+    "overall": {
+     "ann_return": 0.1854,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.931,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3264,
+      "hold_ann_return": 0.5174,
+      "excess": -0.8438,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.3115,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5906,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.4161,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0604,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.375,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2313,
+      "n": 18190
+     }
+    }
+   },
+   "bb_breakout_5d_SuperSmoother": {
+    "overall": {
+     "ann_return": 0.1585,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.943,
+     "g2": 0.937,
+     "g3_p_adj": 0.447,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.3436,
+      "hold_ann_return": 0.5174,
+      "excess": -0.861,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.2816,
+      "hold_ann_return": -0.2791,
+      "excess": 0.5607,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3781,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0224,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3642,
+      "hold_ann_return": 0.1437,
+      "excess": 0.2206,
+      "n": 18190
+     }
+    }
+   },
+   "hilo_5d": {
+    "overall": {
+     "ann_return": 0.0832,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.92,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.4903,
+      "hold_ann_return": 0.5174,
+      "excess": -1.0077,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1846,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4637,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3131,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0426,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2547,
+      "hold_ann_return": 0.1437,
+      "excess": 0.111,
+      "n": 18190
+     }
+    }
+   },
+   "hilo_10d": {
+    "overall": {
+     "ann_return": 0.1248,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.914,
+     "g2": 0.897,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1886,
+      "hold_ann_return": 0.5174,
+      "excess": -0.706,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.1773,
+      "hold_ann_return": -0.2791,
+      "excess": 0.4564,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2275,
+      "hold_ann_return": 0.3557,
+      "excess": -0.1282,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2681,
+      "hold_ann_return": 0.1437,
+      "excess": 0.1244,
+      "n": 18190
+     }
+    }
+   },
+   "regression_slope_5d": {
+    "overall": {
+     "ann_return": 0.0489,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.949,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.4825,
+      "hold_ann_return": 0.5174,
+      "excess": -0.9999,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.455,
+      "hold_ann_return": -0.2791,
+      "excess": 0.7341,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.283,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0727,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.0317,
+      "hold_ann_return": 0.1437,
+      "excess": -0.112,
+      "n": 18190
+     }
+    }
+   },
+   "regression_slope_10d": {
+    "overall": {
+     "ann_return": 0.149,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.971,
+     "g2": 0.903,
+     "g3_p_adj": 0.112,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.1533,
+      "hold_ann_return": 0.5174,
+      "excess": -0.6707,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.0655,
+      "hold_ann_return": -0.2791,
+      "excess": 0.3446,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.2775,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0782,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.3136,
+      "hold_ann_return": 0.1437,
+      "excess": 0.1699,
+      "n": 18190
+     }
+    }
+   },
+   "regression_slope_15d": {
+    "overall": {
+     "ann_return": 0.1533,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.931,
+     "g3_p_adj": 0.335,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": 0.0472,
+      "hold_ann_return": 0.5174,
+      "excess": -0.4702,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": 0.021,
+      "hold_ann_return": -0.2791,
+      "excess": 0.3,
+      "n": 7837
+     },
+     "bull/high": {
+      "ann_return": 0.3256,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0301,
+      "n": 11292
+     },
+     "bull/low": {
+      "ann_return": 0.2426,
+      "hold_ann_return": 0.1437,
+      "excess": 0.0989,
+      "n": 18190
+     }
+    }
+   },
+   "supertrend_5d_x1.5": {
+    "overall": {
+     "ann_return": 0.1067,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.857,
+     "g2": 0.88,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.5738,
+      "hold_ann_return": 0.5174,
+      "excess": -1.0912,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.1559,
+      "hold_ann_return": -0.2791,
+      "excess": 0.1232,
+      "n": 7836
+     },
+     "bull/high": {
+      "ann_return": 0.3197,
+      "hold_ann_return": 0.3557,
+      "excess": -0.036,
+      "n": 11291
+     },
+     "bull/low": {
+      "ann_return": 0.5705,
+      "hold_ann_return": 0.1437,
+      "excess": 0.4269,
+      "n": 18188
+     }
+    }
+   },
+   "supertrend_5d_x2.0": {
+    "overall": {
+     "ann_return": 0.1755,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.943,
+     "g2": 0.931,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.447,
+      "hold_ann_return": 0.5174,
+      "excess": -0.9644,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.2347,
+      "hold_ann_return": -0.2791,
+      "excess": 0.0444,
+      "n": 7836
+     },
+     "bull/high": {
+      "ann_return": 0.429,
+      "hold_ann_return": 0.3557,
+      "excess": 0.0733,
+      "n": 11291
+     },
+     "bull/low": {
+      "ann_return": 0.6359,
+      "hold_ann_return": 0.1437,
+      "excess": 0.4923,
+      "n": 18188
+     }
+    }
+   },
+   "supertrend_5d_x2.5": {
+    "overall": {
+     "ann_return": 0.1589,
+     "hold_ann_return": 0.0785
+    },
+    "gate": {
+     "g1": 0.886,
+     "g2": 0.88,
+     "g3_p_adj": 1.0,
+     "verdict": "FAIL"
+    },
+    "regime": {
+     "bear/high": {
+      "ann_return": -0.535,
+      "hold_ann_return": 0.5174,
+      "excess": -1.0524,
+      "n": 8874
+     },
+     "bear/low": {
+      "ann_return": -0.2887,
+      "hold_ann_return": -0.2791,
+      "excess": -0.0096,
+      "n": 7836
+     },
+     "bull/high": {
+      "ann_return": 0.2981,
+      "hold_ann_return": 0.3557,
+      "excess": -0.0576,
+      "n": 11291
+     },
+     "bull/low": {
+      "ann_return": 0.7104,
+      "hold_ann_return": 0.1437,
+      "excess": 0.5667,
+      "n": 18188
+     }
+    }
+   }
+  }
+ }
+}

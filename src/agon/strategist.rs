@@ -114,8 +114,13 @@ impl StrategistPrefs {
         Ok(())
     }
 
+    /// Whether the strategist may move a bot onto `template`. Only templates that
+    /// passed the publication gate are ever switch targets; a bot already on a
+    /// hidden template is still recognised (see [`template_ids`]) and can be
+    /// moved off it, but never onto one.
     pub fn allows(&self, template: &str) -> bool {
-        self.allowed_templates.is_empty() || self.allowed_templates.iter().any(|t| t == template)
+        strategy_library::ai_switchable(template)
+            && (self.allowed_templates.is_empty() || self.allowed_templates.iter().any(|t| t == template))
     }
 }
 
@@ -619,7 +624,12 @@ pub async fn market_brief(cassandra: Option<&CassandraClient>, symbol: &str) -> 
         let klines = sources::to_klines(&candles, Interval::OneHour);
         regime = regime_label(&klines);
         if let Some(r) = &regime {
-            out.push_str(&format!("Market regime (platform classifier, 7-day window; it lags): {r}\n\n"));
+            // regime_persistence.py (2026-11-24): this label's median spell is ~1 day (~300 changes per coin
+            // per year) and 97% of spells end inside the default 72h cooldown, so it is context, not a signal.
+            out.push_str(&format!(
+                "Market regime (platform classifier, 7-day window; it lags AND is unstable: it usually changes \
+                 within a day, so it is context only, never a reason to switch on its own): {r}\n\n"
+            ));
         }
         let closes: Vec<f64> = candles.iter().map(|c| c.close).collect();
         let m = desk::measures(&closes);
@@ -1170,21 +1180,21 @@ mod tests {
     #[test]
     fn auto_switch_needs_confirmation_then_passes_on_paper() {
         let b = bot(Some("drawdown_shield"), true);
-        let r = rec("vol_gated_mean_reversion", "medium");
+        let r = rec("balanced_shield", "medium");
         let now = Utc::now();
         assert!(auto_guard(&auto(), &b, &r, &[], now, false, false).unwrap_err().contains("consecutive"));
-        let hist = vec![past("drawdown_shield", "vol_gated_mean_reversion", 12, false)];
+        let hist = vec![past("drawdown_shield", "balanced_shield", 12, false)];
         assert_eq!(auto_guard(&auto(), &b, &r, &hist, now, false, false), Ok(()));
     }
 
     #[test]
     fn guardrails_block() {
         let now = Utc::now();
-        let r = rec("vol_gated_mean_reversion", "medium");
+        let r = rec("balanced_shield", "medium");
         let one = StrategistPrefs { confirmations: 1, ..auto() };
         assert!(auto_guard(&StrategistPrefs::default(), &bot(Some("drawdown_shield"), true), &r, &[], now, true, true).is_err(), "off/suggest never auto-applies");
         assert!(auto_guard(&one, &bot(None, true), &r, &[], now, true, true).unwrap_err().contains("custom bot"));
-        assert!(auto_guard(&one, &bot(Some("drawdown_shield"), true), &rec("vol_gated_mean_reversion", "low"), &[], now, true, true).is_err());
+        assert!(auto_guard(&one, &bot(Some("drawdown_shield"), true), &rec("balanced_shield", "low"), &[], now, true, true).is_err());
         let cooldown = vec![past("balanced_shield", "drawdown_shield", 10, true)];
         assert!(auto_guard(&one, &bot(Some("drawdown_shield"), true), &r, &cooldown, now, true, true).unwrap_err().contains("cooldown"));
         let many: Vec<StrategyCall> = (0..4).map(|i| past("a", "b", 100 + i * 100, true)).collect();
@@ -1196,7 +1206,7 @@ mod tests {
     #[test]
     fn live_bots_need_user_operator_and_record() {
         let now = Utc::now();
-        let r = rec("vol_gated_mean_reversion", "high");
+        let r = rec("balanced_shield", "high");
         let live = bot(Some("drawdown_shield"), false);
         let one = StrategistPrefs { confirmations: 1, ..auto() };
         assert!(auto_guard(&one, &live, &r, &[], now, true, true).unwrap_err().contains("not allowed auto switches"));
@@ -1213,8 +1223,11 @@ mod tests {
         assert_eq!(r.decision, "keep", "switching to the same strategy is a keep");
         assert!(parse_recommendation(r#"{"decision":"switch","template_id":"indicator_timing","conviction":"high"}"#, None, &p).is_none());
         let narrow = StrategistPrefs { allowed_templates: vec!["drawdown_shield".into()], ..Default::default() };
-        let r = parse_recommendation(r#"{"decision":"switch","template_id":"vol_gated_mean_reversion","conviction":"high","rationale":"","what_would_change_my_mind":""}"#, Some("drawdown_shield"), &narrow).unwrap();
+        let r = parse_recommendation(r#"{"decision":"switch","template_id":"balanced_shield","conviction":"high","rationale":"","what_would_change_my_mind":""}"#, Some("drawdown_shield"), &narrow).unwrap();
         assert_eq!(r.decision, "keep");
+        let hidden = parse_recommendation(r#"{"decision":"switch","template_id":"vol_gated_mean_reversion","conviction":"high","rationale":"","what_would_change_my_mind":""}"#, Some("drawdown_shield"), &p).unwrap();
+        assert_eq!(hidden.decision, "keep", "a hidden template is never a switch target");
+        assert!(!catalog_brief(&p).contains("[vol_gated_mean_reversion]"), "hidden templates are not on the AI menu");
     }
 
     #[test]

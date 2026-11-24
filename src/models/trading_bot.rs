@@ -182,6 +182,12 @@ pub struct IndicatorConfig {
     /// same as `grid_config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub donchian_config: Option<crate::trading::donchian::DonchianConfig>,
+    /// Composite config, required when `bot_type == "composite"`: several
+    /// directional strategies vote a 0–100% target and the bot holds their
+    /// equal-weight average. Rides on the `indicator_config` JSON column (no
+    /// schema change), same as `grid_config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composite_config: Option<crate::trading::composite::CompositeConfig>,
     /// Adaptive market-regime filter. Lives inside `IndicatorConfig` so it
     /// rides on the `indicator_config` JSON column without a Cassandra schema
     /// change. `None` (legacy default) → no regime gating; the runtime config

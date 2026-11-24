@@ -215,3 +215,127 @@ pub async fn reset_hard_halt(
     }
     Ok(Json(RiskLimitResponse { success: true }))
 }
+
+// ── External cash flows (deposits / withdrawals) ────────────────────────────
+//
+// The account-scope drawdown breaker measures an exchange account's equity
+// curve. Moving money in or out changes equity without any trading gain or
+// loss, so it must be recorded here: a withdrawal otherwise reads as a
+// drawdown (and can latch the peak hard halt), and a deposit lifts the peak
+// and masks later losses. Flows are identified by the bot whose exchange
+// account they hit (all bots sharing a stored credential share one account).
+
+#[derive(Debug, Deserialize)]
+pub struct CashFlowRequest {
+    /// Any bot trading on the affected exchange account.
+    pub bot_id: Uuid,
+    /// Signed amount in the quote currency (USD-equivalent): deposit > 0,
+    /// withdrawal < 0.
+    pub amount: rust_decimal::Decimal,
+    /// When the transfer happened (defaults to now).
+    #[serde(default)]
+    pub occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Caller-supplied idempotency key (e.g. the exchange's transfer id).
+    /// A repeat with the same key is ignored.
+    #[serde(default)]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CashFlowRecordResponse {
+    pub success: bool,
+    /// False when this `external_id` was already recorded.
+    pub recorded: bool,
+    pub account_scope_id: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CashFlowQuery {
+    pub bot_id: Uuid,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CashFlowListResponse {
+    pub account_scope_id: Uuid,
+    pub flows: Vec<crate::risk::CashFlow>,
+}
+
+#[derive(scylla::DeserializeRow)]
+struct BotAccountRow {
+    broker: String,
+    simulation_mode: bool,
+    credential_id: Option<Uuid>,
+    api_key_encrypted: Option<String>,
+}
+
+/// Resolve (and authorize — the row must belong to the caller) the exchange
+/// account a bot trades on.
+async fn account_scope_for_bot(app_state: &AppState, user_id: Uuid, bot_id: Uuid) -> Result<Uuid, StatusCode> {
+    let rows: Vec<BotAccountRow> = app_state
+        .cassandra
+        .execute_typed(
+            "SELECT broker, simulation_mode, credential_id, api_key_encrypted FROM trading_bots WHERE user_id = ? AND bot_id = ?",
+            (user_id, bot_id),
+            scylla::statement::Consistency::One,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let row = rows.into_iter().next().ok_or(StatusCode::NOT_FOUND)?;
+    if row.simulation_mode {
+        // Paper bots have no exchange account curve.
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    Ok(crate::risk::account_scope_id(
+        user_id,
+        &row.broker,
+        row.credential_id,
+        row.api_key_encrypted.as_deref(),
+    ))
+}
+
+pub async fn record_cash_flow(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    JsonBody(request): JsonBody<CashFlowRequest>,
+) -> Result<Json<CashFlowRecordResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if request.amount.is_zero() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let account_scope_id = account_scope_for_bot(&app_state, user_id, request.bot_id).await?;
+    let external_id = request
+        .external_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let recorded = RiskService::new(app_state.cassandra.clone())
+        .record_cash_flow(
+            user_id,
+            account_scope_id,
+            request.amount,
+            request.occurred_at.unwrap_or_else(chrono::Utc::now),
+            "manual",
+            &external_id,
+            request.note.as_deref(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CashFlowRecordResponse { success: true, recorded, account_scope_id }))
+}
+
+pub async fn list_cash_flows(
+    State(app_state): State<AppState>,
+    Extension(user): Extension<UserInfo>,
+    Query(query): Query<CashFlowQuery>,
+) -> Result<Json<CashFlowListResponse>, StatusCode> {
+    let user_id = Uuid::parse_str(&user.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let account_scope_id = account_scope_for_bot(&app_state, user_id, query.bot_id).await?;
+    let flows = RiskService::new(app_state.cassandra.clone())
+        .list_cash_flows(user_id, account_scope_id, query.limit.unwrap_or(50))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(CashFlowListResponse { account_scope_id, flows }))
+}

@@ -3,8 +3,10 @@
 //! fund deployment).
 //!
 //! Research candidates and their executable configs live here. A template is
-//! recommended or fund-deployable only after its exact executed rule clears
-//! validation; as of the 2026-11 audit none does. The earlier registry studies
+//! shown to users only if its exact executed rule passed the publication gate
+//! ([`publicly_validated`]); everything else stays hidden from the picker and
+//! from the AI strategist. Fund deployment is a separate, stricter allow-list
+//! that is still empty. The earlier registry studies
 //! often tested a related mechanism rather than the catalog config. Users may
 //! still build custom bots, but no candidate should inherit another rule's
 //! validated label.
@@ -221,6 +223,57 @@ pub fn cross_asset_validated(id: &str) -> bool {
     )
 }
 
+/// The publication gate: the ONLY templates shown to users (strategy picker, AI
+/// strategist menu, beginner guide). A template is listed here only after its
+/// exact executed rule passed all three pre-registered tests in
+/// `scripts/research/buy_and_hold_study/catalog_gate.py`
+/// (docs/STRATEGIES_VS_BUY_AND_HOLD.md, Part 3):
+///   G1 smaller worst loss than holding on >= 75% of 35 coins,
+///   G2 smaller worst loss in >= 75% of coin x fold cells,
+///   G3 drawdown timing better than random timing with the same exposure,
+///      trades and costs (Bonferroni-adjusted p < 0.10).
+/// Passing means "validated as a drawdown tool", never "beats buy-and-hold":
+/// no rule passed the SPA return test (doc Part 2). Everything else stays
+/// hidden but keeps running for existing bots.
+/// Round 1 (2026-11-22, catalog_gate.py): drawdown_shield and balanced_shield
+/// pass; drawdown_shield_fast fails G1 (26/35).
+/// Round 2 (2026-11-22, catalog_gate_round2.py, Bonferroni count 9): the
+/// composite bot (default config) and its Donchian and bull-regime members
+/// alone pass; the spot grid at ±10/20/40% fails G3 (its smaller drawdowns
+/// come from holding ~25% inventory, not from timing).
+/// Round 3 (2026-11-22, catalog_gate_round3.py, Bonferroni count 15): daily
+/// close vs 50/100/200-day average, with and without a 2-day wait, all fail G3
+/// (their drawdown cuts come from time in cash, not timing). Counting all 15
+/// tests, bull_regime_composite's G3 p rises to 0.135 and it is hidden;
+/// balanced_shield sits at 0.09.
+/// Templates the replay cannot reproduce (regime filter presets, ADX, funding)
+/// are untested by the gate and therefore hidden.
+pub fn publicly_validated(id: &str) -> bool {
+    matches!(id, "drawdown_shield" | "balanced_shield" | "trend_composite" | "breakout_composite")
+}
+
+/// Templates shown to users WITHOUT having passed a gate, at the product
+/// owner's explicit decision (2026-11-22): Funding Fade failed the profit gate
+/// (doc §25) but is listed as an experimental crisis strategy. These never earn
+/// validation badges, are never AI switch targets, and are never fund-deployable;
+/// the API marks them `status: "experimental"` so the card says so.
+pub fn experimental_listed(id: &str) -> bool {
+    matches!(id, "funding_fade_majors")
+}
+
+/// Everything users can pick from the strategy picker.
+pub fn publicly_listed(id: &str) -> bool {
+    publicly_validated(id) || experimental_listed(id)
+}
+
+/// Whether the AI strategist may switch a bot onto this template. Gate-passing
+/// templates that run on the plain signal engine only: moving a bot onto a
+/// different bot type (e.g. composite) is a separate execution path that has
+/// no switching record yet, so it stays a manual choice.
+pub fn ai_switchable(id: &str) -> bool {
+    publicly_validated(id) && get(id).is_some_and(|t| t.config.bot_type.is_none())
+}
+
 /// The curated catalog. Order = display order; presets are grouped by `family`
 /// (Mean-reversion, Trend-following, Defensive, Market-neutral, Diversified) so
 /// the variants of one mechanism sit together. Each card LEADS with when-to-turn-
@@ -396,7 +449,7 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                       price reclaims the trend. It does nothing else; it just rides the \
                       trend and steps aside in downturns. What it's trying to do: take the \
                       deepest drawdowns out of simply holding crypto. In the latest replay \
-                      it reduced full-period drawdown on 14 of 18 assets, net of fees.",
+                      it had a smaller worst loss than holding on 30 of 35 coins, net of fees.",
             honest_caveat: "It is a drawdown tool, not a return engine: it does NOT improve \
                             risk-adjusted return (Sharpe) on average — cash days and whipsaws \
                             around the trend cost you — and it lags a clean bull market. Use \
@@ -410,18 +463,19 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                          fees and can sell the bottom of a shakeout — so it lags plain \
                          holding when the trend never really breaks.",
             in_regime: "Holds while price is above its long-term trend, sells to cash the \
-                        moment it drops below, buys back on reclaim. It reduced drawdown \
-                        in 74 of 90 contiguous test folds, but not on every asset.",
+                        moment it drops below, buys back on reclaim. It had a smaller \
+                        worst loss in 155 of 175 test periods, but not on every coin.",
             out_of_regime: "In a choppy market that keeps crossing the trend line it whipsaws: \
                             it sells after the drop and buys back after the recovery (the gate \
                             lags), so you repeatedly lock in the round-trip cost.",
             is_variant: false,
-            validation: "Historically supported risk control — MA400/vol70 hourly entry replay cut full-period drawdown on 14/18 assets and 74/90 contiguous folds, net of 15bps per leg. Earlier ~95% claim was not reproduced. AI timing and live performance are unvalidated.",
+            validation: "Passed the publication gate (2026-11-22) as a DRAWDOWN tool: exact hourly replay on 35 coins 2022-01→2026-03, 15 bps per leg — smaller worst loss on 30/35 coins and 155/175 folds, and better drawdown timing than random (adjusted p=0.015 over all 15 gate tests). Not a return claim: it lagged holding BTC. AI timing and live performance are unvalidated.",
             metrics: vec![
-                stat("Replay", "18 assets · 5 contiguous folds · 15bps per leg"),
-                stat("Lower drawdown", "14/18 assets; 74/90 folds"),
-                stat("vs. buy & hold", "BTC −28.6% vs +49.0% return; lower drawdown"),
-                stat("Limit", "spot sizing assumption; no new-data holdout"),
+                stat("Tested on", "35 coins · 5 folds each · 15 bps per leg"),
+                stat("Smaller worst loss", "30/35 coins; 155/175 folds"),
+                stat("Median worst loss", "75% vs 94% holding (2022 bear included)"),
+                stat("vs. buy & hold", "BTC −5.4%/yr vs +12.0%/yr holding; does NOT beat holding"),
+                stat("Limit", "~200 trend crossings a year; no untouched holdout"),
             ],
             // Research-supported defensive tool, but not cleared for fund money:
             // the latest independent replay did not reproduce the older 95%
@@ -473,11 +527,10 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             summary: "What it does: holds the asset fully while it's above its long-term \
                       trend (the 800-hour ≈ 33-day moving average), and stays HALF-invested \
                       (not all-cash) when it dips below — automatically re-investing when \
-                      the trend recovers. What it's trying to do: keep essentially all of \
-                      buy-and-hold's return while clipping the worst of the drawdowns. In \
-                      testing it kept ~100% of the market's return and cut max drawdown ~18% \
-                      on 97% of 35 coins, net of fees — the closest thing to a free lunch we \
-                      found (and there isn't one; see the heads-up).",
+                      the trend recovers. What it's trying to do: stay mostly invested while \
+                      clipping the worst of the drawdowns. In an exact replay on 35 coins it \
+                      had a smaller worst loss than holding on 32 of them, net of fees. It is \
+                      not a free lunch: on BTC it earned a bit less than simply holding.",
             honest_caveat: "Milder protection than the full Drawdown Shield by design — it \
                             stays partly invested in downturns, so it still takes real \
                             drawdowns, just shallower ones. There's a genuine trade-off: more \
@@ -490,18 +543,18 @@ pub fn catalog() -> Vec<StrategyTemplate> {
                          trend by design, so it still takes real (if shallower) drawdowns. \
                          Use the full Drawdown Shield if capital preservation comes first.",
             in_regime: "Holds fully above its 800h trend, trims to ~50% invested below it, \
-                        re-investing on recovery — keeping ~100% of the market's return while \
-                        cutting max drawdown ~18%.",
+                        re-investing on recovery — on BTC it kept most of holding's return \
+                        (12.8%/yr vs 15.9%/yr) with a smaller worst loss (55% vs 67%).",
             out_of_regime: "Because it never fully exits, a deep sustained bear still hits it \
                             — softer than holding, but it does not protect capital the way a \
                             full cash exit does.",
             is_variant: false,
-            validation: "Walk-forward (35 assets × 6 folds): kept ~100% of bull-market return, cut drawdown ~18% on 97% of coins. Live rebalances to target exposure on trend crossings. Bot-only for now (offline-backtest parity for partial exposure pending → not fund-deployable yet).",
+            validation: "Passed the publication gate (2026-11-22) as a DRAWDOWN tool: exact hourly replay on 35 coins 2022-01→2026-03, 15 bps per leg — smaller worst loss on 32/35 coins and 165/175 folds, and better drawdown timing than random (adjusted p=0.09 over all 15 gate tests, the thinnest margin of the passing presets). Not a return claim. Bot-only (offline-backtest parity for partial exposure pending → not fund-deployable).",
             metrics: vec![
-                stat("Tested on", "35 coins · 6 walk-forward folds · net of fees"),
-                stat("Return kept", "~100% of buy & hold"),
-                stat("Drawdown cut", "~18% (median)"),
-                stat("Cut drawdown on", "97% of coins"),
+                stat("Tested on", "35 coins · 5 folds each · 15 bps per leg"),
+                stat("Smaller worst loss", "32/35 coins; 165/175 folds"),
+                stat("Median worst loss", "83% vs 93% holding (2022 bear included)"),
+                stat("vs. buy & hold", "BTC +12.8%/yr vs +15.9%/yr holding; does NOT beat holding"),
                 stat("Trade-off", "milder protection; still takes real drawdowns"),
             ],
             // Live path validated (frontier search + live rebalancer). Bot-only:
@@ -549,48 +602,41 @@ pub fn catalog() -> Vec<StrategyTemplate> {
         // ── Market-neutral ──────────────────────────────────────────────────
         StrategyTemplate {
             id: "funding_fade_majors",
-            name: "Funding Fade (BTC + ETH)",
+            name: "Funding Fade (BTC + ETH) — experimental",
             family: "Market-neutral",
-            category: "Market-neutral / non-price edge",
-            summary: "What it does: ignores price indicators entirely and trades crowded \
-                      perpetual funding. When the funding rate gets extreme (one side is \
-                      paying a lot to hold its position) it fades the crowd: shorts when \
-                      longs are over-crowded, longs when shorts are, on BTC and ETH only, \
-                      holding ~24h. What it's trying to do: harvest the small, repeatable \
-                      reversion that follows over-crowded positioning — an effect that would \
-                      be independent of whether the market goes up or down. This is the \
-                      'diversify your information' lesson made concrete: a signal orthogonal \
-                      to every price indicator.",
-            honest_caveat: "NOT a confirmed edge. As of 2026-08-08 this is UNREFUTED, not \
-                            validated: its supporting walk-forward came from the same family \
-                            of research harness that produced a false positive we withdrew \
-                            (the order-flow divergence filter, removed 2026-08-08 — if you \
-                            used it before, it no longer does anything). The fade itself is \
-                            awaiting a re-audit under an execution-faithful protocol. Treat \
-                            any figure below as unconfirmed. Majors only (BTC/ETH) — the \
-                            signal is noise on smaller alts. Even taken at face value it is \
-                            NOT a market-beater: over a bull run plain buy-and-hold still \
-                            out-returns it. A 'Live' bot runs as PAPER until the operator \
-                            enables live perpetual orders (FUNDING_FADE_LIVE_ENABLED).",
-            best_when: "You want a return stream that DOESN'T depend on market direction — \
-                        it makes its money from crowded funding, up or down. Best as a \
-                        diversifier alongside a directional book, on BTC/ETH.",
-            avoid_when: "You want to bet on price, or to run it on alts — funding_z is noise \
-                         off the majors. And it will NOT out-return simply holding through a \
-                         bull; it's a diversifier, not a replacement for a long.",
-            in_regime: "Fades extreme funding on BTC/ETH (24h holds), aiming at a small \
-                        reversion uncorrelated with the market. The pooled net Sharpe ≈1.15 \
-                        reported for it after costs is from the harness now under re-audit.",
-            out_of_regime: "When funding is calm there's nothing to fade, so it mostly sits \
-                            out; it's not a wrong-regime blow-up so much as a \
-                            small-and-uncorrelated stream a bull run will out-return.",
+            category: "Experimental / crisis strategy",
+            summary: "What it does: ignores price charts and trades crowded perpetual funding \
+                      on BTC and ETH. When funding is unusually high (longs are crowded and \
+                      paying) it goes short for 24 hours; when it is unusually low it goes \
+                      long. What it's trying to do: profit when a crowded side gets squeezed. \
+                      In a replay of these exact rules from 2022 to March 2026 it made about \
+                      16% a year, mostly in falling and volatile markets.",
+            honest_caveat: "EXPERIMENTAL — it did not pass our profit test. The 16% a year was \
+                            not statistically significant (one in five times luck would do as \
+                            well), it lost money in 2024–25 and at double fees, and its worst \
+                            drawdown was 59%. It is a 1x long-or-short bet on BTC and ETH, not \
+                            a safe or steady income. It runs on paper until live perpetual \
+                            orders are enabled for your account.",
+            best_when: "Falling, volatile, panicky markets. In the replay it averaged about \
+                        +81% a year while BTC was below its 200-day average and +70% a year \
+                        in high volatility.",
+            avoid_when: "A calm or steadily rising market. In the replay it averaged about \
+                         −26% a year while BTC was above its 200-day average and −38% a \
+                         year in low volatility, because it keeps betting against a trend \
+                         that doesn't reverse.",
+            in_regime: "In panics and sell-offs, crowded positions unwind and fading them \
+                        pays: 2022 +52%, 2023 +29% in the replay.",
+            out_of_regime: "In a calm bull it keeps fading a crowd that is right: 2025 −32% in \
+                            the replay. Nobody, including our AI, has a proven way to tell \
+                            in advance which kind of market is coming.",
             is_variant: false,
-            validation: "UNCONFIRMED — pooled BTC+ETH walk-forward t≈3.36 net of 10bps taker, but from a harness under re-audit since 2026-08-08",
+            validation: "NOT CONFIRMED — the 2026-11-22 execution-faithful replay of the live rule (BTC+ETH, 2022-02→2026-03, 10 bps round trip plus perp funding) made ~+16%/yr but failed the profit gate: bootstrap p=0.20, negative at double fees, 59% worst drawdown. The earlier pooled t≈3.36 is not reproduced.",
             metrics: vec![
-                stat("Tested on", "BTC + ETH · walk-forward · 10bps taker round-trip"),
-                stat("Net Sharpe", "≈1.15 claimed (pooled majors, after costs) — unconfirmed"),
-                stat("Signal", "fade top-50% |funding z|, 24h holds"),
-                stat("vs. buy & hold", "does NOT beat it in a bull; direction-agnostic + uncorrelated"),
+                stat("Tested on", "BTC + ETH · 2022-02 to 2026-03 · 10bps round trip + funding"),
+                stat("Yearly return", "+15.9% (not significant, p=0.20)"),
+                stat("Worst drawdown", "59%"),
+                stat("By year", "2022 +52% · 2023 +29% · 2024 +10% · 2025 −32%"),
+                stat("vs. buy & hold", "BTC held: +27%/yr arithmetic; does NOT beat holding"),
             ],
             fund_deployable: false,
             config: funding_fade_majors(&empty),
@@ -644,6 +690,110 @@ pub fn catalog() -> Vec<StrategyTemplate> {
             fund_deployable: false,
             config: funding_fade_majors(&empty),
         },
+        // ── Composite (several trend signals, one position) ─────────────────
+        // bot_type "composite" (trading/composite.rs). Passed the round-2
+        // publication gate on 2026-11-22; see publicly_validated().
+        StrategyTemplate {
+            id: "trend_composite",
+            name: "Trend Composite (four trend signals, one position)",
+            family: "Composite",
+            category: "Capital preservation (lowest drawdown)",
+            summary: "What it does: four trend signals vote on one position. They are a 400-hour \
+                      trend line, a 200-hour trend line, a bull-market detector and a 20-day \
+                      breakout. The bot holds the average of their votes, scaled down when the \
+                      market is very volatile. When all four say cash, it is fully in cash. What \
+                      it's trying to do: take the deepest crashes out of holding crypto without \
+                      betting everything on one signal. In an exact replay on 35 coins its worst \
+                      loss was smaller than holding on 34 of them, net of fees.",
+            honest_caveat: "It is a drawdown tool, not a return engine. It was invested only about \
+                            a quarter of the time, so it misses much of a bull run: on Bitcoin it \
+                            lost 6% a year while holding made 16% a year.",
+            best_when: "You want crypto exposure but your priority is avoiding a 70–90% crash, and \
+                        you accept missing a large part of the upside to get that.",
+            avoid_when: "A steady bull market. It steps aside on every wobble and lags simply \
+                         holding, sometimes by a lot.",
+            in_regime: "In a sustained downtrend all four signals drop to cash. In the 2022–2026 \
+                        test the median coin's worst loss was 52% against 93% for holding.",
+            out_of_regime: "In a strong but choppy bull it keeps cutting and rebuilding the \
+                            position, paying fees and lagging holding.",
+            is_variant: false,
+            validation: "Passed the publication gate (2026-11-22, round 2) as a DRAWDOWN tool: the live composite decision code replayed on 35 coins 2022-01→2026-03, 15 bps per unit traded — smaller worst loss on 34/35 coins and 172/175 folds, and better drawdown timing than random (adjusted p=0.015 over all 15 gate tests). Not a return claim: it lagged holding BTC.",
+            metrics: vec![
+                stat("Tested on", "35 coins · 5 folds each · 15 bps per unit traded"),
+                stat("Smaller worst loss", "34/35 coins; 172/175 folds"),
+                stat("Median worst loss", "52% vs 93% holding (2022 bear included)"),
+                stat("vs. buy & hold", "BTC −6.2%/yr vs +15.9%/yr holding; does NOT beat holding"),
+                stat("Time invested", "~26% on the median coin"),
+            ],
+            fund_deployable: false,
+            config: trend_composite(&empty),
+        },
+        StrategyTemplate {
+            id: "breakout_composite",
+            name: "Breakout Rider (20-day high in, 10-day low out)",
+            family: "Composite",
+            category: "Lower drawdown, trend participation",
+            summary: "What it does: buys when the price closes above its highest point of the \
+                      last 20 days and goes back to cash when it closes below its lowest point of \
+                      the last 10 days, sized down when volatility is high. What it's trying to \
+                      do: be in the market during strong moves up and out of it during long \
+                      falls. In an exact replay on 35 coins its worst loss was smaller than \
+                      holding on all 35, net of fees.",
+            honest_caveat: "It does not beat holding a rising coin: on Bitcoin it made 7.6% a year \
+                            while holding made 15.9% a year. Breakouts often fail, so expect many \
+                            small losing trades between the big winners.",
+            best_when: "Markets that make long, clear moves (up or down) rather than drifting \
+                        sideways.",
+            avoid_when: "A sideways market full of false breakouts. Each one costs a round trip.",
+            in_regime: "Rides a breakout until the price makes a 10-day low. In the 2022–2026 test \
+                        the median coin's worst loss was 53% against 93% for holding.",
+            out_of_regime: "In a range it buys near the top of each false breakout and sells near \
+                            the bottom.",
+            is_variant: false,
+            validation: "Passed the publication gate (2026-11-22, round 2) as a DRAWDOWN tool: the live composite decision code (one Donchian 480/240h member) replayed on 35 coins 2022-01→2026-03, 15 bps per unit traded — smaller worst loss on 35/35 coins and 173/175 folds, and better drawdown timing than random (adjusted p=0.015 over all 15 gate tests). Not a return claim: it lagged holding BTC.",
+            metrics: vec![
+                stat("Tested on", "35 coins · 5 folds each · 15 bps per unit traded"),
+                stat("Smaller worst loss", "35/35 coins; 173/175 folds"),
+                stat("Median worst loss", "53% vs 93% holding (2022 bear included)"),
+                stat("vs. buy & hold", "BTC +7.6%/yr vs +15.9%/yr holding; does NOT beat holding"),
+                stat("Time invested", "~23% on the median coin"),
+            ],
+            fund_deployable: false,
+            config: breakout_composite(&empty),
+        },
+        StrategyTemplate {
+            id: "bull_regime_composite",
+            name: "Bull-Market Only (in during confirmed uptrends)",
+            family: "Composite",
+            category: "Capital preservation (lowest drawdown)",
+            summary: "What it does: holds the coin only while a market-regime detector says it is \
+                      in a confirmed, steady uptrend, and sits in cash the rest of the time, sized \
+                      down when volatility is high. What it's trying to do: avoid bear markets and \
+                      violent chop entirely. In an exact replay on 35 coins its worst loss was \
+                      smaller than holding on all 35, net of fees.",
+            honest_caveat: "It was invested only about 12% of the time, so it misses most of every \
+                            rally: on Bitcoin it made 1.4% a year while holding made 15.9% a year. \
+                            Its edge over random timing was the thinnest of the passing \
+                            strategies.",
+            best_when: "Capital preservation comes first and you are fine sitting in cash most of \
+                        the time.",
+            avoid_when: "You want to capture bull markets. The detector confirms an uptrend late \
+                         and leaves early.",
+            in_regime: "Holds through confirmed steady uptrends only. In the 2022–2026 test the \
+                        median coin's worst loss was 45% against 93% for holding.",
+            out_of_regime: "In fast rallies or recoveries it is usually still in cash.",
+            is_variant: false,
+            validation: "Passed the publication gate (2026-11-22, round 2) as a DRAWDOWN tool: the live composite decision code (one bull-regime member) replayed on 35 coins 2022-01→2026-03, 15 bps per unit traded — smaller worst loss on 35/35 coins and 175/175 folds, and better drawdown timing than random (adjusted p=0.081, the thinnest margin of the passing strategies). Not a return claim.",
+            metrics: vec![
+                stat("Tested on", "35 coins · 5 folds each · 15 bps per unit traded"),
+                stat("Smaller worst loss", "35/35 coins; 175/175 folds"),
+                stat("Median worst loss", "45% vs 93% holding (2022 bear included)"),
+                stat("vs. buy & hold", "BTC +1.4%/yr vs +15.9%/yr holding; does NOT beat holding"),
+                stat("Time invested", "~12% on the median coin"),
+            ],
+            fund_deployable: false,
+            config: bull_regime_composite(&empty),
+        },
     ]
 }
 
@@ -676,6 +826,9 @@ fn build_template_config(id: &str, params: &serde_json::Value) -> Result<Indicat
         // The diversified book's "Use" applies its anchor sleeve (the funding fade);
         // the card copy explains the other two sleeves to deploy alongside it.
         "diversified_book" => Ok(funding_fade_majors(params)),
+        "trend_composite" => Ok(trend_composite(params)),
+        "breakout_composite" => Ok(breakout_composite(params)),
+        "bull_regime_composite" => Ok(bull_regime_composite(params)),
         other => Err(format!("strategy template '{other}' is not in the curated library")),
     }
 }
@@ -686,6 +839,44 @@ pub fn is_fund_deployable(id: &str) -> bool {
 }
 
 // ── Config builders (one per template) ───────────────────────────────────────
+
+/// A `bot_type == "composite"` config. Composite presets take no per-asset
+/// overrides: the gate validated these exact members and settings.
+fn composite(members: Option<Vec<crate::trading::composite::MemberSpec>>) -> IndicatorConfig {
+    let mut c = crate::trading::composite::CompositeConfig::default();
+    if let Some(m) = members {
+        c.members = m;
+    }
+    let mut cfg = IndicatorConfig::default();
+    cfg.bot_type = Some("composite".to_string());
+    cfg.composite_config = Some(c);
+    cfg
+}
+
+/// The default composite: 400h trend, 200h trend, bull regime, Donchian 480/240.
+fn trend_composite(_params: &serde_json::Value) -> IndicatorConfig {
+    composite(None)
+}
+
+/// The default composite's Donchian member on its own (480h entry / 240h exit).
+fn breakout_composite(_params: &serde_json::Value) -> IndicatorConfig {
+    use crate::trading::composite::MemberSpec;
+    let member = crate::trading::composite::CompositeConfig::default()
+        .members
+        .into_iter()
+        .find(|m| matches!(m, MemberSpec::Donchian { .. }));
+    composite(member.map(|m| vec![m]))
+}
+
+/// The default composite's bull-regime member on its own.
+fn bull_regime_composite(_params: &serde_json::Value) -> IndicatorConfig {
+    use crate::trading::composite::MemberSpec;
+    let member = crate::trading::composite::CompositeConfig::default()
+        .members
+        .into_iter()
+        .find(|m| matches!(m, MemberSpec::RegimeBull { .. }));
+    composite(member.map(|m| vec![m]))
+}
 
 /// Vol-gated mean-reversion: buy dips, ADX vol-gate suppresses signals outside
 /// the high-vol regime; inverse-vol sizing for risk parity.
@@ -904,6 +1095,37 @@ fn regime_filter(params: &serde_json::Value, t: RegimeToggles) -> RegimeFilterCo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_set_is_gate_passing_non_variant_catalog_templates() {
+        let catalog = catalog();
+        let public: Vec<&str> = catalog.iter().filter(|t| publicly_validated(t.id)).map(|t| t.id).collect();
+        assert_eq!(
+            public,
+            vec!["drawdown_shield", "balanced_shield", "trend_composite", "breakout_composite"]
+        );
+        assert!(!publicly_validated("bull_regime_composite"), "G3 p=0.135 once all 15 gate tests are counted");
+        for t in catalog.iter().filter(|t| publicly_validated(t.id)) {
+            assert!(!t.is_variant, "{}: variants are never public", t.id);
+            assert!(t.validation.starts_with("Passed the publication gate"), "{}: badge must cite the gate", t.id);
+            assert!(t.metrics.iter().any(|m| m.value.contains("does NOT beat holding")), "{}: no return claim", t.id);
+        }
+        assert!(!publicly_validated("drawdown_shield_fast"), "failed G1 in the 2026-11-22 gate run");
+        assert!(!publicly_validated("indicator_timing"), "rejected research is never public");
+        for id in ["trend_composite", "breakout_composite", "bull_regime_composite"] {
+            let cfg = build_config(id, &serde_json::Value::Null).unwrap();
+            assert_eq!(cfg.bot_type.as_deref(), Some("composite"));
+            cfg.composite_config.as_ref().unwrap().validate().unwrap();
+            assert!(!ai_switchable(id), "{id}: bot-type changes are not AI switch targets");
+        }
+        assert_eq!(build_config("breakout_composite", &serde_json::Value::Null).unwrap().composite_config.unwrap().members.len(), 1);
+        assert!(ai_switchable("balanced_shield"));
+        assert!(publicly_listed("funding_fade_majors") && !publicly_validated("funding_fade_majors"));
+        assert!(!ai_switchable("funding_fade_majors"), "experimental listings are never AI switch targets");
+        let fade = get("funding_fade_majors").unwrap();
+        assert!(!fade.fund_deployable);
+        assert!(fade.honest_caveat.starts_with("EXPERIMENTAL"));
+    }
 
     #[test]
     fn rejected_catalog_is_nonempty_with_unique_ids_and_evidence() {

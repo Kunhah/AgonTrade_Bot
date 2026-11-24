@@ -310,7 +310,7 @@ pub async fn funding_zscore_heatmap(symbols: &[String], venue: Venue, lookback: 
         buckets,
         cells,
         coverage,
-        caveat: "This is the only funding measure on this platform with any research behind it — a pooled short-side funding-fade test on BTC and ETH cleared costs at t = 3.36. That result does not transfer to an arbitrary altcoin, and this grid is a screen, not that strategy.".into(),
+        caveat: "Funding readings are context, not a trading signal. An earlier funding-fade test on BTC and ETH looked strong (t = 3.36), but a 2026-11-22 replay of the live bot's exact rules was not statistically significant and lost money at double fees. This grid is a screen, not a strategy.".into(),
     }
 }
 

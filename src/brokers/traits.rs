@@ -368,6 +368,15 @@ pub trait Broker: Send + Sync {
         &self,
     ) -> Result<Vec<Position>, Box<dyn std::error::Error + Send + Sync>>;
 
+    /// True when `get_balances` already reports *account value* — i.e. the
+    /// open positions' unrealized PnL is folded into the balance (Hyperliquid's
+    /// `marginSummary.accountValue`). The equity valuation must then not add
+    /// `Position::unrealized_pnl` a second time. Default `false`: venues report
+    /// the wallet / cash balance (Binance `balance`, Bybit `walletBalance`).
+    fn balances_include_unrealized_pnl(&self) -> bool {
+        false
+    }
+
     /// Set leverage for a symbol (futures only)
     async fn set_leverage(
         &self,

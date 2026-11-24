@@ -804,6 +804,12 @@ impl Broker for HyperliquidBroker {
         BrokerType::Hyperliquid
     }
 
+    /// `get_balances` reports `marginSummary.accountValue`, which already
+    /// includes unrealized PnL.
+    fn balances_include_unrealized_pnl(&self) -> bool {
+        true
+    }
+
     async fn get_symbol_filters(&self, symbol: &str) -> BrokerResult<Option<SymbolFilters>> {
         let (_, info) = self.asset(symbol).await?;
         Ok(Some(SymbolFilters {

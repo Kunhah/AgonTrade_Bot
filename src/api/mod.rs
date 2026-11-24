@@ -801,6 +801,8 @@ pub fn create_router(
         .route("/api/risk/limits", post(risk::upsert_risk_limits))
         .route("/api/risk/limits", get(risk::get_risk_limits))
         .route("/api/risk/reset-hard-halt", post(risk::reset_hard_halt))
+        .route("/api/risk/cash-flows", post(risk::record_cash_flow))
+        .route("/api/risk/cash-flows", get(risk::list_cash_flows))
         // Agon risk desk: events, the caller's opt-in, the settled scorecard
         .route("/api/agon/events", get(agon::list_events))
         .route("/api/agon/prefs", get(agon::get_prefs))

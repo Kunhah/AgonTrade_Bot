@@ -806,9 +806,10 @@ pub async fn quant_signals(symbol: &str, venue: Venue, interval: Interval) -> Qu
                     Some(value) => format!("Funding is {value:+.2} standard deviations from its own mean — inside the normal range."),
                     None => "Funding has been constant, so it has no z-score.".into(),
                 },
-                research_status: "validated".into(),
-                research_note: "The only reading on this platform with a walk-forward result behind it: a pooled short-side funding fade on BTC and ETH cleared 10 bps of costs at t = 3.36. \
-That result is for those two symbols pooled, at that horizon. It does not transfer to an arbitrary altcoin, and this row is the reading, not the strategy.".into(),
+                research_status: "rejected".into(),
+                research_note: "Not confirmed as an edge. An earlier pooled test of fading extreme funding on BTC and ETH looked strong (t = 3.36), \
+but a 2026-11-22 replay of the live bot's exact rules (2022-2026, 10 bps round trip plus funding payments) was not statistically significant \
+(p = 0.20) and lost money at double fees. This row is the reading, not a trading signal.".into(),
             });
         }
         Ok(_) => coverage.window_truncated = true,

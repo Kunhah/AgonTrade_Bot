@@ -517,19 +517,22 @@ async fn breaker_reduce_multiplier(
     user_id: Uuid,
     bot_id: Uuid,
 ) -> Decimal {
-    for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
-        if risk_service
-            .read_breaker_runtime(user_id, "user", stype, sid)
-            .await
-            .reduce_active
-        {
-            return effective_limits
-                .dd_reduce_size_mult
-                .filter(|m| *m > Decimal::ZERO)
-                .unwrap_or(Decimal::new(5, 1));
+    let reduce_mult = || {
+        effective_limits
+            .dd_reduce_size_mult
+            .filter(|m| *m > Decimal::ZERO)
+            .unwrap_or(Decimal::new(5, 1))
+    };
+    match risk_service.entry_breaker_windows(user_id, Some(bot_id)).await {
+        Ok(windows) if windows.iter().any(|w| w.reduce_active) => reduce_mult(),
+        Ok(_) => Decimal::ONE,
+        // Can't tell whether a reduce window is open → assume it is. (A halt
+        // read failure is caught, fail-closed, by `check_pre_trade`.)
+        Err(e) => {
+            tracing::warn!(%bot_id, error = %e, "breaker reduce read failed — sizing as if the reduce tier is active");
+            reduce_mult()
         }
     }
-    Decimal::ONE
 }
 
 /// Shared "Risk Management Layer" ENTRY gates: the position-level rules
@@ -571,13 +574,23 @@ async fn risk_management_entry_gates(
     // Self-managed strategies (grid / market-making / cash-carry / funding-fade)
     // are exempt — they control drawdown intrinsically and carry no per-position
     // stop, so requiring one would permanently block them.
-    if effective_limits.require_stop_loss.unwrap_or(false)
-        && stop_loss_pct(bot).is_err()
-        && !is_self_managed_strategy(bot)
-    {
+    let stop_required = effective_limits.require_stop_loss.unwrap_or(false) && !is_self_managed_strategy(bot);
+    if stop_required && stop_loss_pct(bot).is_err() {
         let reason =
             "Entry refused: a stop-loss is required by risk controls but none is configured".to_string();
         record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_require_stop", &reason).await;
+        return Err(anyhow!("Risk check failed: {}", reason));
+    }
+    // A required stop must also be able to FIRE. Live protective exits only
+    // place real orders when STOP_LOSS_LIVE_ENABLED is set; without it a live
+    // bot's stop is paper-only ("would close") and the position rides the loss.
+    // Refuse the entry rather than open a position whose mandatory stop is
+    // decorative. Paper bots are unaffected (their stops are simulated anyway).
+    if stop_required && !bot.simulation_mode && !stop_loss_live_enabled() {
+        let reason = "Entry refused: a stop-loss is required, but live stop execution is disabled on this \
+                      server (STOP_LOSS_LIVE_ENABLED is off) — the stop would only be simulated"
+            .to_string();
+        record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_stop_not_live", &reason).await;
         return Err(anyhow!("Risk check failed: {}", reason));
     }
 
@@ -594,27 +607,47 @@ async fn risk_management_entry_gates(
         }
     }
 
-    // Portfolio-level percentage caps. Polls balances + positions once.
+    // One account poll serves the percentage caps, gap risk and the drawdown
+    // breakers. Previously the poll only happened when a percentage cap was
+    // set, so with only gap-risk or breaker thresholds configured the equity
+    // read as 0 and both gates silently never ran.
     let plimits = crate::risk::PortfolioLimits {
         max_total_exposure_pct: effective_limits.max_total_exposure_pct,
         max_single_position_pct: effective_limits.max_single_position_pct,
         max_concurrent_positions: effective_limits.max_concurrent_positions,
         max_portfolio_leverage: effective_limits.max_portfolio_leverage,
     };
-    let portfolio = crate::risk::check_portfolio_limits(broker, symbol, notional, &plimits).await?;
-    if let RiskDecision::Deny { reason } = &portfolio.decision {
-        record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_portfolio", reason).await;
-        return Err(anyhow!("Portfolio limit check failed: {}", reason));
+    let gap_mult = effective_limits.gap_risk_multiplier.filter(|m| *m > Decimal::ZERO);
+    let thresholds = breaker_thresholds_from(effective_limits);
+    let needs_account = !plimits.is_empty() || (!bot.simulation_mode && (gap_mult.is_some() || !thresholds.is_empty()));
+    let account = if needs_account {
+        Some(crate::risk::poll_account(broker).await.map_err(|e| {
+            anyhow!("Risk check failed: could not value the account for portfolio/drawdown gates: {e}")
+        })?)
+    } else {
+        None
+    };
+
+    // Portfolio-level percentage caps.
+    let mut equity = account.as_ref().map(|a| a.valuation.equity);
+    if !plimits.is_empty() {
+        if let Some(acct) = account.as_ref() {
+            let portfolio = crate::risk::evaluate_portfolio_limits(acct, symbol, notional, &plimits);
+            if let RiskDecision::Deny { reason } = &portfolio.decision {
+                record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_portfolio", reason).await;
+                return Err(anyhow!("Portfolio limit check failed: {}", reason));
+            }
+            equity = Some(portfolio.portfolio_value);
+        }
     }
 
     // Gap risk: assume an adverse move gaps THROUGH the stop by
     // `gap_risk_multiplier`×. Refuse when that modelled loss exceeds the
-    // gap-loss budget (2% of portfolio). Needs a stop and a known portfolio
-    // value; otherwise a no-op.
-    if let Some(gap_mult) = effective_limits.gap_risk_multiplier.filter(|m| *m > Decimal::ZERO) {
-        if let (Ok(stop_pct), true) = (stop_loss_pct(bot), portfolio.portfolio_value > Decimal::ZERO) {
+    // gap-loss budget (2% of equity). Needs a stop and a known equity.
+    if let Some(gap_mult) = gap_mult {
+        if let (Ok(stop_pct), Some(eq)) = (stop_loss_pct(bot), equity.filter(|e| *e > Decimal::ZERO)) {
             let gap_loss = notional * stop_pct * gap_mult;
-            let budget = Decimal::new(2, 2) * portfolio.portfolio_value; // 2%
+            let budget = Decimal::new(2, 2) * eq; // 2%
             if gap_loss > budget {
                 let reason = format!(
                     "Gap-risk cap: a {}× gap through the {}% stop models a ${} loss, over the ${} budget (2% of ${} portfolio)",
@@ -622,7 +655,7 @@ async fn risk_management_entry_gates(
                     (stop_pct * Decimal::from(100)).round_dp(2),
                     gap_loss.round_dp(2),
                     budget.round_dp(2),
-                    portfolio.portfolio_value.round_dp(2),
+                    eq.round_dp(2),
                 );
                 record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_gap_risk", &reason).await;
                 return Err(anyhow!("Risk check failed: {}", reason));
@@ -630,25 +663,30 @@ async fn risk_management_entry_gates(
         }
     }
 
-    // Tiered equity-drawdown breakers. Feeding the freshly-polled portfolio
-    // value both advances the high-water state and returns the live outcome, so
-    // a breach halts this order immediately. Evaluated at the bot scope and the
-    // account scope; a peak breach latches until manual reset.
-    let thresholds = breaker_thresholds_from(effective_limits);
-    if !thresholds.is_empty() && portfolio.portfolio_value > Decimal::ZERO {
-        for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
-            if let Ok(outcome) = risk_service
-                .update_equity_and_evaluate(user_id, "user", stype, sid, portfolio.portfolio_value, &thresholds)
-                .await
-            {
-                if outcome.level.is_halt() {
-                    let reason = outcome
+    // Tiered equity-drawdown breakers on the bot's own curve and on the
+    // exchange account's curve. Feeding fresh readings both advances the
+    // high-water state and returns the live outcome, so a breach halts this
+    // order immediately. A failed evaluation on a LIVE bot fails closed.
+    if !thresholds.is_empty() {
+        match evaluate_bot_breakers(risk_service, bot, broker, account.as_ref(), &thresholds).await {
+            Ok(evals) => {
+                if let Some(halt) = evals.iter().find(|e| e.halted) {
+                    let reason = halt
+                        .outcome
                         .reason
                         .clone()
                         .unwrap_or_else(|| "Drawdown circuit breaker halted trading".to_string());
                     record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_breaker", &reason).await;
                     return Err(anyhow!("Risk check failed: {}", reason));
                 }
+            }
+            Err(e) if !bot.simulation_mode => {
+                let reason = format!("drawdown breaker could not be evaluated ({e}) — refusing the entry");
+                record_risk_reject(user_id, bot.org_id, bot_id, symbol, "pre_trade_breaker_error", &reason).await;
+                return Err(anyhow!("Risk check failed: {}", reason));
+            }
+            Err(e) => {
+                tracing::warn!(%bot_id, error = %e, "paper bot: drawdown breaker evaluation failed — continuing");
             }
         }
     }
@@ -2049,9 +2087,12 @@ pub(crate) async fn flatten_perp_for_symbol(
         .get_positions()
         .await
         .map_err(|e| anyhow!(e.to_string()))?;
+    // Tolerant match: an exact-string compare missed venues whose position
+    // symbol differs from the order symbol (Hyperliquid: `BTC-USDC` vs `BTC`)
+    // and reported "already flat" while the position stayed open.
     let pos = match positions
         .into_iter()
-        .find(|p| p.symbol == venue_symbol && p.size > Decimal::ZERO)
+        .find(|p| p.size > Decimal::ZERO && position_matches_symbol(&p.symbol, &venue_symbol, symbol))
     {
         Some(p) => p,
         None => return Ok(None),
@@ -2563,14 +2604,191 @@ pub async fn execute_full_exit_for_bot(
         .map(Some)
 }
 
+// ── Drawdown-breaker attribution ────────────────────────────────────────────
+
+/// The exchange-account scope a LIVE bot trades on (`None` for paper bots —
+/// they have no real account to value).
+fn bot_account_scope(bot: &BotExecRow) -> Option<Uuid> {
+    if bot.simulation_mode {
+        return None;
+    }
+    Some(crate::risk::account_scope_id(
+        bot.user_id,
+        &bot.broker,
+        bot.credential_id,
+        bot.api_key_encrypted.as_deref(),
+    ))
+}
+
+/// Every symbol a bot may hold: its primary symbol plus its watchlist.
+fn bot_symbols(bot: &BotExecRow) -> Vec<String> {
+    let mut out = vec![bot.symbol.clone()];
+    for s in bot.watchlist.iter().flatten() {
+        if !out.iter().any(|o| symbols_match(o, s)) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+/// Does a venue-reported position symbol refer to this bot symbol? Tolerates
+/// separators (`BTC-USDT` vs `BTCUSDT`) and venues that address perps by coin
+/// (Hyperliquid reports positions as `BTC-USDC` but orders by `BTC`).
+fn position_matches_symbol(position_symbol: &str, venue_symbol: &str, bot_symbol: &str) -> bool {
+    if symbols_match(position_symbol, venue_symbol) || symbols_match(position_symbol, bot_symbol) {
+        return true;
+    }
+    // Coin-addressed venue symbol (no quote): compare base assets.
+    if crate::brokers::symbols::split_symbol(venue_symbol).is_none() {
+        if let Some((base, _)) = crate::brokers::symbols::split_symbol(position_symbol) {
+            return symbols_match(&base, venue_symbol);
+        }
+    }
+    false
+}
+
+/// Cumulative realized PnL the bot has booked (`bot_performance_metrics`).
+async fn bot_realized_pnl(cassandra: &CassandraClient, bot_id: Uuid) -> Result<Decimal> {
+    use rust_decimal::prelude::FromPrimitive;
+    #[derive(DeserializeRow)]
+    struct Row {
+        total_profit_loss: Option<f64>,
+    }
+    let rows: Vec<Row> = cassandra
+        .execute_typed(
+            "SELECT total_profit_loss FROM bot_performance_metrics WHERE bot_id = ?",
+            (bot_id,),
+            Consistency::One,
+        )
+        .await
+        .map_err(|e| anyhow!("bot realized pnl: {e}"))?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.total_profit_loss)
+        .and_then(Decimal::from_f64)
+        .unwrap_or(Decimal::ZERO))
+}
+
+/// The bot's own mark-to-market PnL: booked realized PnL plus the unrealized
+/// PnL on what IT holds — never the rest of the shared account.
+///   * live perp bots: Σ venue `unrealized_pnl` of positions on the bot's symbols
+///   * spot (and paper) bots: open FIFO lots from the bot's own fills, marked
+///     at the current price (`trading_history` has no symbol column, so lots are
+///     marked at the primary symbol's price)
+async fn bot_mark_pnl(
+    cassandra: &CassandraClient,
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    account: Option<&crate::risk::AccountSnapshot>,
+) -> Result<Decimal> {
+    let realized = bot_realized_pnl(cassandra, bot.bot_id).await?;
+    let broker_type = broker.get_type();
+
+    if !is_spot_broker(broker_type) && !bot.simulation_mode {
+        let account = account.ok_or_else(|| anyhow!("perp bot mark-to-market needs an account snapshot"))?;
+        let symbols = bot_symbols(bot);
+        let unrealized: Decimal = account
+            .positions
+            .iter()
+            .filter(|p| {
+                symbols.iter().any(|s| {
+                    position_matches_symbol(&p.symbol, &crate::brokers::canonical_broker_symbol(broker_type, s), s)
+                })
+            })
+            .map(|p| p.unrealized_pnl)
+            .sum();
+        return Ok(realized + unrealized);
+    }
+
+    let lots = match crate::trading::trade_recording::load_open_cost_basis_lots(cassandra, bot.bot_id).await {
+        Ok(l) => l,
+        // An over-sold history (opening fills predate recording) can't be
+        // matched; treat as flat rather than invent a position.
+        Err(e) => {
+            tracing::debug!(bot_id = %bot.bot_id, error = %e, "bot mark-to-market: cost basis unavailable, treating as flat");
+            Vec::new()
+        }
+    };
+    let qty: Decimal = lots.iter().map(|l| l.remaining_quantity).sum();
+    if qty <= Decimal::ZERO {
+        return Ok(realized);
+    }
+    let cost: Decimal = lots.iter().map(|l| l.remaining_cost).sum();
+    let venue_symbol = crate::brokers::canonical_broker_symbol(broker_type, &bot.symbol);
+    let mark = broker
+        .get_market_data(&venue_symbol)
+        .await
+        .map_err(|e| anyhow!("bot mark-to-market: price for {venue_symbol} unavailable: {e}"))?
+        .price;
+    if mark <= Decimal::ZERO {
+        return Err(anyhow!("bot mark-to-market: non-positive price for {venue_symbol}"));
+    }
+    Ok(realized + qty * mark - cost)
+}
+
+/// Capital a bot's drawdown is measured against, used only on its first
+/// observation (then frozen in `risk_equity_state.capital_base`):
+/// the Fund-tier AUM cap → the paper bankroll → `balance_allocation_pct` of the
+/// account → the whole account.
+fn bot_capital_base_candidate(bot: &BotExecRow, account: Option<&crate::risk::AccountSnapshot>) -> Option<Decimal> {
+    use rust_decimal::prelude::FromPrimitive;
+    if let Some(cap) = sizing_equity_cap(bot) {
+        return Some(cap);
+    }
+    if bot.simulation_mode {
+        return Decimal::from_f64(PAPER_BANKROLL_USD);
+    }
+    let equity = account.map(|a| a.valuation.equity).filter(|e| *e > Decimal::ZERO)?;
+    let pct = bot
+        .balance_allocation_pct
+        .clone()
+        .and_then(|d| from_cassandra_decimal(d).ok())
+        .filter(|p| *p > Decimal::ZERO && *p <= Decimal::ONE);
+    Some(pct.map(|p| equity * p).unwrap_or(equity))
+}
+
+/// Feed the drawdown breakers for one bot: its own PnL curve, and (live bots)
+/// the exchange account it trades on. Shared by the order path and the idle
+/// risk monitor so both measure the same thing.
+async fn evaluate_bot_breakers(
+    risk_service: &RiskService,
+    bot: &BotExecRow,
+    broker: &Arc<dyn Broker>,
+    account: Option<&crate::risk::AccountSnapshot>,
+    thresholds: &crate::risk::BreakerThresholds,
+) -> Result<Vec<crate::risk::EquityEvaluation>> {
+    let cassandra = risk_service.cassandra();
+    let account_scope = bot_account_scope(bot);
+    let mut out = Vec::with_capacity(2);
+
+    if let (Some(acct_id), Some(acct)) = (account_scope, account) {
+        out.push(
+            risk_service
+                .evaluate_account_equity(bot.user_id, acct_id, acct.valuation.equity, thresholds)
+                .await?,
+        );
+    } else if account_scope.is_some() {
+        return Err(anyhow!("live bot breaker evaluation needs an account snapshot"));
+    }
+
+    let pnl = bot_mark_pnl(cassandra, bot, broker, account).await?;
+    let base = bot_capital_base_candidate(bot, account).unwrap_or(Decimal::ZERO);
+    out.push(
+        risk_service
+            .evaluate_bot_equity(bot.user_id, bot.bot_id, account_scope, pnl, base, thresholds)
+            .await?,
+    );
+    Ok(out)
+}
+
 /// Idle-time drawdown-breaker check for one bot (the risk-monitor worker's unit
 /// of work). Resolves the bot's effective breaker thresholds; if none are set,
-/// returns immediately without touching the network. Otherwise it polls the
-/// account's mark-to-market equity, feeds it to the tiered breakers at the bot
-/// and account scope (updating the high-water state), and — when a halt trips
-/// and the scope's `breaker_action` is `auto_liquidate` — best-effort flattens
-/// the bot's position. This is what catches a drawdown when the strategy has
-/// stopped trading and the order path is therefore never exercised.
+/// returns immediately without touching the network. Otherwise it values the
+/// bot's exchange account and the bot's own PnL, feeds both curves to the
+/// tiered breakers, and — while a halt window is in force and the scope's
+/// `breaker_action` is `auto_liquidate` — flattens the bot's positions. This
+/// is what catches a drawdown when the strategy has stopped trading and the
+/// order path is therefore never exercised.
 pub async fn run_breaker_check_for_bot(
     cassandra: &Arc<CassandraClient>,
     user_id: Uuid,
@@ -2585,27 +2803,97 @@ pub async fn run_breaker_check_for_bot(
     if thresholds.is_empty() {
         return Ok(());
     }
-    let equity = crate::risk::poll_portfolio_equity(&broker).await?;
-    if equity <= Decimal::ZERO {
-        return Ok(());
-    }
+    let account = if bot.simulation_mode { None } else { Some(crate::risk::poll_account(&broker).await?) };
+    let evals = evaluate_bot_breakers(&risk_service, &bot, &broker, account.as_ref(), &thresholds).await?;
+
     let auto_liquidate =
         effective.breaker_action.as_deref() == Some(crate::risk::BREAKER_ACTION_AUTO_LIQUIDATE);
-    for (stype, sid) in [("bot", bot_id), ("user", user_id)] {
-        if let Ok(outcome) = risk_service
-            .update_equity_and_evaluate(user_id, "user", stype, sid, equity, &thresholds)
-            .await
-        {
-            if outcome.level.is_halt() && auto_liquidate {
-                tracing::warn!(%bot_id, scope = stype, reason = ?outcome.reason,
-                    "risk monitor: breaker halt with auto_liquidate — flattening bot position");
-                if let Err(e) = execute_full_exit_for_bot(cassandra, user_id, bot_id).await {
-                    tracing::warn!(%bot_id, error = %e, "risk monitor: auto-liquidation flatten failed");
-                }
-            }
+    if let Some(halt) = evals.iter().find(|e| e.halted) {
+        if auto_liquidate {
+            tracing::warn!(%bot_id, reason = ?halt.outcome.reason,
+                "risk monitor: breaker halt with auto_liquidate — flattening bot positions");
+            liquidate_bot_positions(cassandra, user_id, bot_id).await?;
         }
     }
     Ok(())
+}
+
+/// Flatten everything a bot holds, for the breaker's `auto_liquidate` action.
+///
+/// * Perp venues: closes the open position on EVERY bot symbol (primary +
+///   watchlist), both long and short, matching venue position symbols
+///   tolerantly (see [`position_matches_symbol`]).
+/// * Spot venues: sells, per symbol, the bot's own recorded open quantity
+///   capped at the free base balance — not the whole account's balance of that
+///   asset, which may belong to other bots or to the user. A multi-pair spot
+///   bot's fills can't be split by symbol, so for those the free balance of
+///   each pair is sold (logged).
+///
+/// Every symbol is attempted; failures are collected and returned together so
+/// one bad leg can't leave the rest open. Idempotent: a flat bot is a no-op,
+/// and the monitor retries on its next pass while the halt stands.
+pub async fn liquidate_bot_positions(
+    cassandra: &Arc<CassandraClient>,
+    user_id: Uuid,
+    bot_id: Uuid,
+) -> Result<Vec<OrderResponse>> {
+    let (bot, broker_type, broker) = load_bot_and_broker(cassandra, user_id, bot_id).await?;
+    let symbols = bot_symbols(&bot);
+    let mut filled = Vec::new();
+    let mut errors = Vec::new();
+
+    if !is_spot_broker(broker_type) {
+        for symbol in &symbols {
+            match flatten_perp_for_symbol(cassandra, user_id, bot_id, symbol).await {
+                Ok(Some(resp)) => filled.push(resp),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("{symbol}: {e}")),
+            }
+        }
+    } else {
+        let own_qty = crate::trading::trade_recording::net_open_position_quantity(cassandra, bot_id)
+            .await
+            .unwrap_or(Decimal::ZERO);
+        let balances = if bot.simulation_mode {
+            Vec::new()
+        } else {
+            broker
+                .get_balances()
+                .await
+                .map_err(|e| anyhow!("liquidation: failed to load balances: {e}"))?
+        };
+        let multi_pair = symbols.len() > 1;
+        if multi_pair {
+            tracing::warn!(%bot_id, ?symbols,
+                "liquidation: multi-pair spot bot — fills can't be split by symbol, selling each pair's free balance");
+        }
+        for symbol in &symbols {
+            let (base_asset, _) = split_symbol_assets(symbol);
+            let Some(base_asset) = base_asset else { continue };
+            let qty = if bot.simulation_mode {
+                if multi_pair { Decimal::ZERO } else { own_qty }
+            } else {
+                let free = balance_free_for_asset(&balances, &base_asset).unwrap_or(Decimal::ZERO);
+                if multi_pair { free } else { free.min(own_qty) }
+            };
+            if qty <= Decimal::ZERO {
+                continue;
+            }
+            let mut leg = bot.clone();
+            leg.symbol = symbol.clone();
+            match place_market_order(cassandra, user_id, bot_id, leg, broker.clone(), OrderSide::Sell, qty, false).await {
+                Ok(resp) => filled.push(resp),
+                Err(e) => errors.push(format!("{symbol}: {e}")),
+            }
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(filled)
+    } else {
+        tracing::error!(%bot_id, ?errors, "liquidation: one or more legs FAILED — exposure may remain open");
+        Err(anyhow!("liquidation incomplete: {}", errors.join("; ")))
+    }
 }
 
 // ── Live protective exit (stop-loss / take-profit / trailing / partial / …) ──
@@ -3709,5 +3997,32 @@ mod settle_money_path_tests {
         );
         assert_eq!(adverse_fill_slippage_bps(OrderSide::Buy, Decimal::ZERO, quote), None);
         assert_eq!(adverse_fill_slippage_bps(OrderSide::Buy, quote, Decimal::ZERO), None);
+    }
+}
+
+#[cfg(test)]
+mod liquidation_match_tests {
+    use super::position_matches_symbol;
+
+    #[test]
+    fn exact_and_separator_tolerant_matches() {
+        assert!(position_matches_symbol("BTCUSDT", "BTCUSDT", "BTC/USDT"));
+        assert!(position_matches_symbol("BTC-USDT", "BTCUSDT", "BTCUSDT"));
+    }
+
+    #[test]
+    fn coin_addressed_venue_matches_its_position_symbol() {
+        // Hyperliquid: orders by coin, reports positions as COIN-USDC. The old
+        // exact compare returned "already flat" here and never closed.
+        assert!(position_matches_symbol("BTC-USDC", "BTC", "BTC-USDC"));
+        assert!(position_matches_symbol("BTC-USDC", "BTC", "BTCUSDT"));
+    }
+
+    #[test]
+    fn different_assets_or_quotes_do_not_match() {
+        assert!(!position_matches_symbol("ETHUSDT", "BTCUSDT", "BTCUSDT"));
+        assert!(!position_matches_symbol("ETH-USDC", "BTC", "BTC-USDC"));
+        // A quoted venue symbol never falls back to base-only matching.
+        assert!(!position_matches_symbol("BTCUSDC", "BTCUSDT", "BTCUSDT"));
     }
 }

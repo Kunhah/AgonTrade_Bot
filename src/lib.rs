@@ -19,6 +19,7 @@ pub mod research;
 pub mod research_portfolio;
 pub mod regime;
 pub mod strategy_library;
+pub mod strategy_conditions;
 pub mod strategy_lifecycle;
 pub mod research_compute;
 pub mod strategy_search;

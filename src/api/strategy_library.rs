@@ -33,7 +33,7 @@ use crate::{
     api::strategies::{record_validation_run, NewValidationRun, ENGINE_VERSION},
     api::AppState,
     models::trading_bot::IndicatorConfig,
-    strategy_library::{cross_asset_validated, rejected_catalog, StrategyStat},
+    strategy_library::{experimental_listed, publicly_listed, publicly_validated, rejected_catalog, StrategyStat},
 };
 
 /// The platform-owned partition for catalog validation runs. Catalog evidence
@@ -97,6 +97,9 @@ struct StrategyTemplateDto {
     /// These describe the original registry study (35-alt sweeps etc.).
     metrics: Vec<StrategyStat>,
     fund_deployable: bool,
+    /// "validated" (passed a publication gate) or "experimental" (listed by
+    /// product decision without passing one). The card must show which.
+    status: &'static str,
     /// The validated config the frontend pre-fills the bot form with.
     config: IndicatorConfig,
     /// Evidence badges, derived from the newest stored catalog run when one
@@ -174,7 +177,8 @@ fn badges_for_template(
     let mut badges = Vec::with_capacity(5);
 
     // ── Historical validation ──
-    let wf_label = if template_id == "drawdown_shield" {
+    let gated = publicly_validated(template_id);
+    let wf_label = if gated {
         "Historical risk tested"
     } else {
         "Walk-forward validated"
@@ -205,10 +209,9 @@ fn badges_for_template(
         _ => BadgeDto {
             key: "walk_forward",
             label: wf_label,
-            earned: static_validation.starts_with("Validated")
-                || static_validation.starts_with("Historically supported risk control"),
-            detail: if template_id == "drawdown_shield" {
-                format!("From the documented retrospective replay (no stored engine run yet): {static_validation}")
+            earned: gated,
+            detail: if gated {
+                format!("From the documented publication-gate replay (no stored engine run yet): {static_validation}")
             } else {
                 format!("From the registry study (no stored engine run yet): {static_validation}")
             },
@@ -220,8 +223,8 @@ fn badges_for_template(
         key: "costs_included",
         label: "Costs included",
         earned: true,
-        detail: if template_id == "drawdown_shield" {
-            "Independent hourly replay charged 15 bps per entry and exit; it did not separately model slippage or funding.".to_string()
+        detail: if gated {
+            "The publication-gate hourly replay charged 15 bps per entry and exit; it did not separately model slippage or funding.".to_string()
         } else {
             "The backtest engine charges fees, slippage and funding inside the simulation.".to_string()
         },
@@ -256,13 +259,14 @@ fn badges_for_template(
     });
 
     // ── Cross-asset: a recorded fact of the original study. ──
-    let cross = cross_asset_validated(template_id);
+    // Only the publication gate grants this; the registry list alone no longer does.
+    let cross = gated;
     badges.push(BadgeDto {
         key: "cross_asset",
         label: "Cross-asset",
         earned: cross,
-        detail: if template_id == "drawdown_shield" {
-            "The latest independent hourly replay reduced drawdown on 14/18 assets and 74/90 folds; the older 35-asset claim was not reproduced at its reported rate.".to_string()
+        detail: if gated {
+            "Publication gate: the exact live rule was replayed on 35 coins and had a smaller worst loss than holding on at least 75% of coins and of test folds.".to_string()
         } else if cross {
             "Validated across the 35-alt sweep / pooled majors in the registry study, not on a single symbol.".to_string()
         } else {
@@ -297,17 +301,22 @@ fn badges_for_template(
     (badges, last_validated)
 }
 
-/// Offer research-supported risk tools separately from the stricter fund
-/// deployment allow-list. A newer failing engine run still removes a tool.
-/// A newer failing or unreadable engine run removes a preset from the public
-/// picker until it is investigated. The full catalog remains available to
-/// internal research and existing bot configurations.
+/// Only templates that passed the publication gate
+/// ([`publicly_validated`]) reach the public picker; the stricter fund
+/// deployment allow-list is separate. A newer failing or unreadable engine run
+/// removes a preset until it is investigated. The full catalog remains
+/// available to internal research and existing bot configurations.
 fn show_as_recommended(
     template: &crate::strategy_library::StrategyTemplate,
     run: Option<&CatalogRunRow>,
 ) -> bool {
-    if template.id != "drawdown_shield" || template.is_variant {
+    if !publicly_listed(template.id) || template.is_variant {
         return false;
+    }
+    // Experimental listings are a product decision, not evidence: a stored
+    // engine run can't promote or demote them.
+    if experimental_listed(template.id) {
+        return true;
     }
     if let Some(run) = run {
         let verdict = serde_json::from_str::<Value>(&run.report)
@@ -315,7 +324,7 @@ fn show_as_recommended(
             .and_then(|report| report.get("validation")?.get("verdict")?.as_str().map(str::to_owned));
         return verdict.as_deref() == Some("Validated");
     }
-    template.validation.starts_with("Historically supported risk control")
+    true
 }
 
 /// GET /api/strategy-library — the curated catalog with evidence badges, plus
@@ -343,6 +352,7 @@ pub async fn list_strategy_library(State(app_state): State<AppState>) -> impl In
             validation: t.validation,
             metrics: t.metrics,
             fund_deployable: t.fund_deployable,
+            status: if publicly_validated(t.id) { "validated" } else { "experimental" },
             config: t.config,
             badges,
             last_validated,
@@ -396,7 +406,10 @@ mod tests {
         let catalog = crate::strategy_library::catalog();
         let visible: Vec<_> = catalog.iter().filter(|t| show_as_recommended(t, None))
             .map(|t| t.id).collect();
-        assert_eq!(visible, vec!["drawdown_shield"]);
+        assert_eq!(
+            visible,
+            vec!["drawdown_shield", "balanced_shield", "funding_fade_majors", "trend_composite", "breakout_composite"]
+        );
         let passing = CatalogRunRow {
             created_at: CqlTimestamp(1_780_000_000_000),
             run_id: Uuid::new_v4(),
@@ -421,7 +434,7 @@ mod tests {
         let wf = badges.iter().find(|b| b.key == "walk_forward").unwrap();
         assert!(wf.earned);
         assert_eq!(wf.label, "Historical risk tested");
-        assert!(wf.detail.contains("14/18"));
+        assert!(wf.detail.contains("30/35"));
         let costs = badges.iter().find(|b| b.key == "costs_included").unwrap();
         assert!(costs.detail.contains("15 bps"));
         assert!(!badges.iter().find(|b| b.key == "live_tested").unwrap().earned);
@@ -451,8 +464,8 @@ mod tests {
         assert!(last.is_none());
         let wf = badges.iter().find(|b| b.key == "walk_forward").unwrap();
         assert!(
-            wf.earned,
-            "static 'Validated' registry entry earns the fallback badge"
+            !wf.earned,
+            "copy that says 'Validated' earns nothing; only the publication gate does"
         );
         assert!(
             wf.detail.contains("registry study"),

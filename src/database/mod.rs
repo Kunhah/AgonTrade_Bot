@@ -1424,6 +1424,50 @@ pub async fn initialize_postgres_schema(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
+    // Breaker-attribution columns:
+    //   * `capital_base`  — a BOT scope's equity curve is capital_base + the
+    //     bot's own mark-to-market PnL (not the shared account's equity). The
+    //     base is frozen at the first observation.
+    //   * `account_scope_id` — on a BOT row: the exchange-account scope the bot
+    //     trades on, so the pre-trade gate can honour that account's breaker.
+    //   * `flows_applied_through` — on an ACCOUNT row: external cash flows
+    //     recorded after this instant have not yet shifted the anchors.
+    for ddl in [
+        "ALTER TABLE risk_equity_state ADD COLUMN IF NOT EXISTS capital_base NUMERIC",
+        "ALTER TABLE risk_equity_state ADD COLUMN IF NOT EXISTS account_scope_id UUID",
+        "ALTER TABLE risk_equity_state ADD COLUMN IF NOT EXISTS flows_applied_through TIMESTAMPTZ",
+    ] {
+        sqlx::query(ddl).execute(pool).await?;
+    }
+
+    // External cash flows (deposits +, withdrawals −) per exchange account, so
+    // the drawdown breakers don't read moving money as a gain or a loss.
+    // `external_id` de-duplicates imports; manual entries get a random one.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS risk_cash_flows (
+            flow_id UUID PRIMARY KEY,
+            user_id UUID NOT NULL,
+            account_scope_id UUID NOT NULL,
+            amount NUMERIC NOT NULL,
+            occurred_at TIMESTAMPTZ NOT NULL,
+            recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+            source TEXT NOT NULL,
+            external_id TEXT NOT NULL,
+            note TEXT,
+            UNIQUE (user_id, account_scope_id, source, external_id)
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_risk_cash_flows_account_recorded \
+         ON risk_cash_flows (user_id, account_scope_id, recorded_at)",
+    )
+    .execute(pool)
+    .await?;
+
     // Live protective-exit runtime state (stop-loss / take-profit / trailing /
     // partial / break-even / time). One row per open position; seeded when a
     // position opens, updated each evaluation (peak/latches/fired rungs), and

@@ -214,6 +214,9 @@ pub struct TradingEngine {
     /// only on above→below transitions (one liquidation, then suppress) instead
     /// of fetching balances / re-selling every bar.
     pub trend_gate_cash: Arc<dashmap::DashMap<Uuid, bool>>,
+    /// Per-bot member state for `bot_type == "composite"` bots. Rebuilt from
+    /// the stream history after a restart (see `composite::prime`).
+    pub composite_states: Arc<dashmap::DashMap<Uuid, crate::trading::composite::CompositeState>>,
     /// Last applied state of the confluence risk overlay. This makes a
     /// risk-off period issue one protective exit rather than an exit attempt
     /// on every closed candle.
@@ -327,6 +330,7 @@ impl TradingEngine {
             regime_states: Arc::new(dashmap::DashMap::new()),
             execution_lease_checked: Arc::new(dashmap::DashMap::new()),
             trend_gate_cash: Arc::new(dashmap::DashMap::new()),
+            composite_states: Arc::new(dashmap::DashMap::new()),
             confluence_risk_off: Arc::new(dashmap::DashMap::new()),
             decision_last: Arc::new(dashmap::DashMap::new()),
             data_service: Arc::new(crate::trading::data_service::EngineDataService::new(
@@ -1863,6 +1867,14 @@ impl TradingEngine {
             .map(|cfg| filter_verdict.allows_exit(cfg))
             .unwrap_or(true);
 
+        // Composite bots: directional strategies vote a target exposure and the
+        // bot holds their equal-weight average (`crate::trading::composite`).
+        if matches!(bot_type_of(&bot), Some("composite")) {
+            self.process_composite_for_bot(&bot, signal, &stream_key, filter_allows_entry, filter_allows_exit)
+                .await;
+            return Ok(());
+        }
+
         // Two-sided slow-trend gate (the validated "Drawdown Shield"). When
         // `indicator_config.trend_filter_ma_bars` is set, the bot is driven
         // ENTIRELY by the trend: fully long (vol-target sized) above the SMA of
@@ -2850,6 +2862,135 @@ impl TradingEngine {
     /// (ENTER/EXIT/REBALANCE/TRADE/ERROR) pass `collapsible = false` and are
     /// always written. A failed write is logged, never propagated — the
     /// journal must never affect a trading decision.
+    /// One bar of a composite bot: advance every member on the stream history,
+    /// average their votes into a target weight, and rebalance toward it when
+    /// it moved past the band. Live orders additionally need the operator flag
+    /// `COMPOSITE_LIVE_ENABLED=true`; until then a live bot only journals.
+    async fn process_composite_for_bot(
+        &self,
+        bot: &TradingBot,
+        signal: &WebSocketSignal,
+        stream_key: &StreamKey,
+        filter_allows_entry: bool,
+        filter_allows_exit: bool,
+    ) {
+        use crate::brokers::Kline;
+        use crate::trading::composite::{self, Clock};
+        let bot_id = bot.id;
+        let price = signal.kline.close;
+        let Some(cfg) = bot.indicator_config.as_ref().and_then(|c| c.composite_config.clone()) else {
+            self.record_decision(bot_id, true, DecisionRecord::new(
+                decision_log::action::ERROR,
+                "Composite bot has no composite_config — nothing to run".to_string(),
+                &signal.symbol, price,
+            )).await;
+            return;
+        };
+
+        // Copy the stream history out in a tight block so the DashMap guard
+        // drops before any .await.
+        let bars: Vec<Kline> = match self.calculators.get(stream_key) {
+            Some(calc) => (0..calc.prices.len())
+                .map(|i| Kline {
+                    open_time: i as i64 * 3_600_000,
+                    open: calc.opens.get(i).copied().unwrap_or(calc.prices[i]),
+                    high: calc.highs.get(i).copied().unwrap_or(calc.prices[i]),
+                    low: calc.lows.get(i).copied().unwrap_or(calc.prices[i]),
+                    close: calc.prices[i],
+                    volume: calc.volumes.get(i).copied().unwrap_or(Decimal::ZERO),
+                    close_time: i as i64 * 3_600_000 + 3_600_000,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        let clock = Clock::for_timeframe(&signal.timeframe);
+        let mut state = self.composite_states.get(&bot_id).map(|s| s.clone()).unwrap_or_default();
+        if !state.primed {
+            composite::prime(&cfg, &bars, clock, &mut state);
+        }
+        let decision = composite::step(&cfg, &bars, clock, &mut state);
+        let Some(decision) = decision else {
+            self.composite_states.insert(bot_id, state);
+            self.record_decision(bot_id, true, DecisionRecord::new(
+                decision_log::action::WARMUP,
+                format!(
+                    "Warming up — the composite needs {} bars of history, has {}",
+                    cfg.required_bars(), bars.len()
+                ),
+                &signal.symbol, price,
+            )).await;
+            return;
+        };
+        let summary = decision.summary();
+        let target = decision.target;
+        let prev = state.last_applied;
+
+        if !composite::should_rebalance(prev, target, cfg.rebalance_band) {
+            self.composite_states.insert(bot_id, state);
+            self.record_decision(bot_id, true, DecisionRecord::new(
+                decision_log::action::HOLD,
+                format!("Holding — {summary}"),
+                &signal.symbol, price,
+            )).await;
+            return;
+        }
+
+        let increasing = target > prev.unwrap_or(0.0);
+        if !bot.simulation_mode
+            && std::env::var("COMPOSITE_LIVE_ENABLED").ok().as_deref() != Some("true")
+        {
+            self.composite_states.insert(bot_id, state);
+            self.record_decision(bot_id, true, DecisionRecord::new(
+                decision_log::action::SUPPRESSED,
+                format!("Live composite orders are not enabled yet; would rebalance — {summary}"),
+                &signal.symbol, price,
+            )).await;
+            return;
+        }
+        if (increasing && !filter_allows_entry) || (!increasing && !filter_allows_exit) {
+            // Leave `last_applied` alone so the move is retried next bar.
+            self.composite_states.insert(bot_id, state);
+            self.record_decision(bot_id, true, DecisionRecord::new(
+                decision_log::action::FILTER_HOLD,
+                format!("Market filter defers the rebalance — {summary}"),
+                &signal.symbol, price,
+            )).await;
+            return;
+        }
+        // While the Agon risk desk holds entries on this market, only reduce.
+        let held = matches!(
+            crate::risk::agon_overlay::entry_verdict(bot.user_id, &bot.broker, &bot.symbol).await,
+            crate::risk::agon_overlay::AgonVerdict::Block { .. }
+        );
+        let (action, reason) = match crate::trading::execution::rebalance_to_target_weight_limited(
+            &self.cassandra, bot.user_id, bot_id, target, !held,
+        )
+        .await
+        {
+            Ok(_) if held && increasing => (
+                decision_log::action::FILTER_HOLD,
+                format!("Risk desk holds new entries here — {summary}"),
+            ),
+            Ok(Some(_)) => {
+                state.last_applied = Some(target);
+                (decision_log::action::REBALANCE, format!("Rebalanced — {summary}"))
+            }
+            Ok(None) => {
+                state.last_applied = Some(target);
+                (decision_log::action::HOLD, format!("Already at target — {summary}"))
+            }
+            Err(e) => (
+                decision_log::action::ERROR,
+                format!("Rebalance failed ({e}); will retry next bar — {summary}"),
+            ),
+        };
+        self.composite_states.insert(bot_id, state);
+        self.record_decision(bot_id, action != decision_log::action::REBALANCE, DecisionRecord::new(
+            action, reason, &signal.symbol, price,
+        )).await;
+    }
+
     async fn record_decision(
         &self,
         bot_id: Uuid,
@@ -4750,6 +4891,10 @@ fn required_history_bars_for(
 
     if let Some(c) = cfg {
         windows.extend(c.trend_filter_ma_bars);
+        if let Some(comp) = c.composite_config.as_ref() {
+            // Warm-up plus room to rebuild member state on restart.
+            windows.push(comp.required_bars().saturating_add(200));
+        }
         if let Some(overlay) = c.confluence_risk.as_ref().filter(|o| o.is_active()) {
             // IndicatorConfig does not own the bot's Ichimoku periods; use the
             // standard defaults here. The normal bot periods are already in
@@ -4823,6 +4968,7 @@ impl Clone for TradingEngine {
             regime_states: Arc::clone(&self.regime_states),
             execution_lease_checked: Arc::clone(&self.execution_lease_checked),
             trend_gate_cash: Arc::clone(&self.trend_gate_cash),
+            composite_states: Arc::clone(&self.composite_states),
             confluence_risk_off: Arc::clone(&self.confluence_risk_off),
             decision_last: Arc::clone(&self.decision_last),
             data_service: Arc::clone(&self.data_service),

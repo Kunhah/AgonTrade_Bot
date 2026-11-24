@@ -416,6 +416,8 @@ pub async fn strategist_catalog() -> Json<Vec<CatalogEntry>> {
     Json(
         crate::strategy_library::catalog()
             .into_iter()
+            // Hidden templates are not offered to users or the AI strategist.
+            .filter(|t| crate::strategy_library::publicly_validated(t.id))
             .map(|t| CatalogEntry { id: t.id, name: t.name, family: t.family, best_when: t.best_when, avoid_when: t.avoid_when, validation: t.validation })
             .collect(),
     )

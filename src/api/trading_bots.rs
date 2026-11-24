@@ -1432,9 +1432,15 @@ fn validate_grid_bot_config(
     if bot_type == "donchian" {
         return validate_donchian_config(cfg);
     }
+    if bot_type == "composite" {
+        return match cfg.composite_config.as_ref() {
+            None => Some("composite bot requires composite_config".to_string()),
+            Some(c) => c.validate().err(),
+        };
+    }
     if bot_type != "grid" {
         return Some(format!(
-            "Unknown bot_type '{}': expected 'signal', 'grid', 'cash_carry', 'funding_fade', 'market_making', or 'donchian'",
+            "Unknown bot_type '{}': expected 'signal', 'grid', 'cash_carry', 'funding_fade', 'market_making', 'donchian', or 'composite'",
             bot_type
         ));
     }

@@ -62,7 +62,9 @@ async fn run_once(context: &Arc<WorkerContext>) -> anyhow::Result<()> {
         match run_breaker_check_for_bot(&context.cassandra, bot.user_id, bot.bot_id).await {
             Ok(()) => checked += 1,
             Err(err) => {
-                tracing::debug!(bot_id = %bot.bot_id, error = %err, "risk monitor: breaker check skipped for bot");
+                // Warn, not debug: a bot whose breaker can't be evaluated is a
+                // bot running without drawdown protection.
+                tracing::warn!(bot_id = %bot.bot_id, error = %err, "risk monitor: breaker check FAILED for bot — drawdown protection not evaluated this pass");
             }
         }
     }

@@ -3628,6 +3628,7 @@ impl HistoricalIndicatorConfig {
             // Donchian breakout is a live bot_type; the research backtest builds
             // signal configs, not bot_type configs (same rationale as above).
             donchian_config: None,
+            composite_config: None,
             // Carry the slow-trend drawdown gate through so a Drawdown-Shield
             // backtest actually honors it (the live engine + research.rs backtest
             // both read IndicatorConfig::trend_filter_ma_bars). Without this the

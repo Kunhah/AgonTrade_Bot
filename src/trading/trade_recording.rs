@@ -75,7 +75,7 @@ struct MetricsRow {
 /// Cassandra-only twin of `api::trading::load_open_cost_basis_lots` (which
 /// takes the full `AppState`). Reads the bot's open BUY lots from
 /// `trading_history` so a SELL can be matched against its cost basis.
-async fn load_open_cost_basis_lots(
+pub(crate) async fn load_open_cost_basis_lots(
     cassandra: &CassandraClient,
     bot_id: Uuid,
 ) -> Result<Vec<CostBasisLot>> {

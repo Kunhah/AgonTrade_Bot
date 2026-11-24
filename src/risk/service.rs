@@ -127,7 +127,15 @@ pub struct BreakerRuntime {
     pub reduce_active: bool,
     /// The reason recorded when the window was last set.
     pub reason: Option<String>,
+    /// On a BOT row: the exchange-account scope the bot trades on (see
+    /// `account_scope_id` in `risk_equity_state`).
+    pub account_scope_id: Option<Uuid>,
 }
+
+/// Scope type of the per-exchange-account equity curve. Distinct from the
+/// "user" scope because one user may run several exchange accounts; mixing
+/// their equities into one curve reads switching between them as a crash.
+pub const ACCOUNT_EQUITY_SCOPE: &str = "account";
 
 #[derive(Debug, Clone, FromRow)]
 struct RiskLimitRow {
@@ -239,6 +247,11 @@ pub struct RiskService {
 }
 
 impl RiskService {
+    /// The Cassandra client this service was built with.
+    pub fn cassandra(&self) -> &std::sync::Arc<CassandraClient> {
+        &self.cassandra
+    }
+
     pub fn new(cassandra: std::sync::Arc<CassandraClient>) -> Self {
         let database_url = std::env::var("POSTGRES_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -273,7 +286,7 @@ impl RiskService {
             (Some(org_id), Some(bot_id)) => {
                 crate::desks::service::lookup_active_desk_for_bot(&self.pg_pool, org_id, bot_id)
                     .await
-                    .unwrap_or(None)
+                    .map_err(|e| anyhow!("desk lookup for bot {bot_id}: {e}"))?
             }
             _ => None,
         };
@@ -336,31 +349,18 @@ impl RiskService {
             });
         }
 
-        // Active equity-drawdown halt window (rest-of-day / rest-of-week). The
-        // breaker state is written by `update_equity_and_evaluate` (order path
-        // or the risk-monitor worker); here we just honor an open window at the
-        // bot scope and, failing that, the account scope.
-        let breaker_scopes: &[(&str, Uuid)] = match bot_id {
-            Some(bid) => &[("bot", bid)],
-            None => &[],
-        };
-        for (stype, sid) in breaker_scopes.iter().copied() {
-            let rt = self.read_breaker_runtime(user_id, "user", stype, sid).await;
+        // Active equity-drawdown halt windows (rest-of-day / rest-of-week). The
+        // breaker state is written by `evaluate_bot_equity` /
+        // `evaluate_account_equity` (order path or the risk-monitor worker);
+        // here we honour any open window on the bot's own curve, the exchange
+        // account it trades on, or the legacy user-wide curve. A read failure
+        // propagates (fail closed) instead of reading as "not halted".
+        for rt in self.entry_breaker_windows(user_id, bot_id).await? {
             if rt.halted {
                 return Ok(RiskDecision::Deny {
                     reason: rt
                         .reason
                         .unwrap_or_else(|| "Drawdown circuit breaker halted trading".to_string()),
-                });
-            }
-        }
-        {
-            let rt = self.read_breaker_runtime(user_id, "user", "user", user_id).await;
-            if rt.halted {
-                return Ok(RiskDecision::Deny {
-                    reason: rt
-                        .reason
-                        .unwrap_or_else(|| "Account drawdown circuit breaker halted trading".to_string()),
                 });
             }
         }
@@ -373,7 +373,7 @@ impl RiskService {
                     Some(bid) => ("bot", bid),
                     None => ("user", user_id),
                 };
-                let count = self.current_daily_trades(user_id, stype, sid).await.unwrap_or(0);
+                let count = self.current_daily_trades(user_id, stype, sid).await?;
                 if count >= max_trades {
                     return Ok(RiskDecision::Deny {
                         reason: format!("Daily-trade cap reached: {} trades today (limit {})", count, max_trades),
@@ -1092,7 +1092,7 @@ impl RiskService {
             let loss = (-realized_today.unwrap_or(0.0)).max(0.0);
             (loss / limit * 100.0).min(100.0)
         });
-        let breaker = self.read_breaker_runtime(user_id, "user", "bot", bot_id).await;
+        let breaker = self.read_breaker_runtime(user_id, "user", "bot", bot_id).await?;
         Ok(BotRiskUsage {
             max_daily_loss,
             realized_today,
@@ -1127,7 +1127,7 @@ impl RiskService {
             (Some(org_id), Some(bot_id)) => {
                 crate::desks::service::lookup_active_desk_for_bot(&self.pg_pool, org_id, bot_id)
                     .await
-                    .unwrap_or(None)
+                    .map_err(|e| anyhow!("desk lookup for bot {bot_id}: {e}"))?
             }
             _ => None,
         };
@@ -1539,23 +1539,25 @@ impl RiskService {
     // org can each carry an independent equity curve.
 
     /// Read the currently-active breaker window for a scope. Fast (one indexed
-    /// row) and safe to call on the hot path. Best-effort: a read error yields
-    /// the default (not halted) so a store hiccup never blocks trading.
+    /// row) and safe to call on the hot path. A read error is returned, not
+    /// swallowed: callers on the entry path must fail closed, because "could not
+    /// read the breaker" is not the same as "the breaker is not tripped".
     pub async fn read_breaker_runtime(
         &self,
         owner_id: Uuid,
         owner_kind: &str,
         scope_type: &str,
         scope_id: Uuid,
-    ) -> BreakerRuntime {
+    ) -> Result<BreakerRuntime> {
         #[derive(FromRow)]
         struct Row {
             reduce_until: Option<DateTime<Utc>>,
             halt_until: Option<DateTime<Utc>>,
             last_reason: Option<String>,
+            account_scope_id: Option<Uuid>,
         }
         let row = sqlx::query_as::<_, Row>(
-            "SELECT reduce_until, halt_until, last_reason FROM risk_equity_state \
+            "SELECT reduce_until, halt_until, last_reason, account_scope_id FROM risk_equity_state \
              WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
         )
         .bind(owner_id)
@@ -1564,52 +1566,79 @@ impl RiskService {
         .bind(scope_id)
         .fetch_optional(&self.pg_pool)
         .await
-        .ok()
-        .flatten();
-        match row {
+        .map_err(|e| anyhow!("read breaker state ({scope_type}): {e}"))?;
+        Ok(match row {
             Some(r) => {
                 let now = Utc::now();
                 BreakerRuntime {
                     halted: r.halt_until.map(|t| t > now).unwrap_or(false),
                     reduce_active: r.reduce_until.map(|t| t > now).unwrap_or(false),
                     reason: r.last_reason,
+                    account_scope_id: r.account_scope_id,
                 }
             }
             None => BreakerRuntime::default(),
-        }
+        })
     }
 
-    /// Feed a mark-to-market equity observation for a scope: roll the day/week
-    /// anchors and all-time peak forward, evaluate the tiered breakers, persist
-    /// the resulting reduce/halt windows, and hard-halt the scope on a peak
-    /// breach. Returns the evaluated outcome so callers can act (log / deny /
-    /// auto-liquidate) immediately.
-    pub async fn update_equity_and_evaluate(
+    /// The breaker windows that bind a bot's (or, with `bot_id = None`, a
+    /// user's manual) new entries, in severity-check order: the bot's own curve,
+    /// the exchange account it trades on, and the legacy user-wide curve.
+    ///
+    /// Manual orders (`bot_id = None`) don't know which exchange account they
+    /// hit, so they honour ANY of the user's account-scope windows —
+    /// conservative, and the same blast radius the old user-wide curve had.
+    pub async fn entry_breaker_windows(&self, user_id: Uuid, bot_id: Option<Uuid>) -> Result<Vec<BreakerRuntime>> {
+        let mut out = Vec::with_capacity(3);
+        match bot_id {
+            Some(bid) => {
+                let bot_rt = self.read_breaker_runtime(user_id, "user", "bot", bid).await?;
+                let account = bot_rt.account_scope_id;
+                out.push(bot_rt);
+                if let Some(acct) = account {
+                    out.push(self.read_breaker_runtime(user_id, "user", ACCOUNT_EQUITY_SCOPE, acct).await?);
+                }
+            }
+            None => {
+                #[derive(FromRow)]
+                struct Row {
+                    reduce_until: Option<DateTime<Utc>>,
+                    halt_until: Option<DateTime<Utc>>,
+                    last_reason: Option<String>,
+                }
+                let rows = sqlx::query_as::<_, Row>(
+                    "SELECT reduce_until, halt_until, last_reason FROM risk_equity_state \
+                     WHERE owner_id = $1 AND owner_kind = 'user' AND scope_type = $2",
+                )
+                .bind(user_id)
+                .bind(ACCOUNT_EQUITY_SCOPE)
+                .fetch_all(&self.pg_pool)
+                .await
+                .map_err(|e| anyhow!("read account breaker state: {e}"))?;
+                let now = Utc::now();
+                out.extend(rows.into_iter().map(|r| BreakerRuntime {
+                    halted: r.halt_until.map(|t| t > now).unwrap_or(false),
+                    reduce_active: r.reduce_until.map(|t| t > now).unwrap_or(false),
+                    reason: r.last_reason,
+                    account_scope_id: None,
+                }));
+            }
+        }
+        out.push(self.read_breaker_runtime(user_id, "user", "user", user_id).await?);
+        Ok(out)
+    }
+
+    /// Load the persisted anchors + attribution columns for one scope.
+    async fn load_equity_state(
         &self,
         owner_id: Uuid,
         owner_kind: &str,
         scope_type: &str,
         scope_id: Uuid,
-        current_equity: Decimal,
-        thresholds: &crate::risk::circuit_breaker::BreakerThresholds,
-    ) -> Result<crate::risk::circuit_breaker::BreakerOutcome> {
-        use crate::risk::circuit_breaker::{evaluate, BreakerLevel, EquitySnapshot};
-
-        let now = Utc::now();
-        let today = now.date_naive();
-        // ISO week anchor: the Monday of the current week.
-        let week_start_date = today - Duration::days(today.weekday().num_days_from_monday() as i64);
-
-        #[derive(FromRow)]
-        struct StateRow {
-            peak_equity: Option<Decimal>,
-            day_date: Option<chrono::NaiveDate>,
-            day_start_equity: Option<Decimal>,
-            week_start: Option<chrono::NaiveDate>,
-            week_start_equity: Option<Decimal>,
-        }
-        let existing = sqlx::query_as::<_, StateRow>(
-            "SELECT peak_equity, day_date, day_start_equity, week_start, week_start_equity \
+    ) -> Result<Option<EquityStateRow>> {
+        sqlx::query_as::<_, EquityStateRow>(
+            "SELECT peak_equity, day_date, day_start_equity, week_start, week_start_equity, \
+                    capital_base, flows_applied_through \
              FROM risk_equity_state WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
         )
         .bind(owner_id)
@@ -1617,35 +1646,116 @@ impl RiskService {
         .bind(scope_type)
         .bind(scope_id)
         .fetch_optional(&self.pg_pool)
-        .await?;
+        .await
+        .map_err(|e| anyhow!("load equity state ({scope_type}): {e}"))
+    }
 
-        // Roll anchors forward. A new day/week (or a first-ever observation)
-        // re-anchors to the current equity; the peak is a monotone high-water.
-        let (peak, day_start, week_start_equity) = match existing {
-            Some(s) => {
-                let peak = s.peak_equity.map(|p| p.max(current_equity)).unwrap_or(current_equity);
-                let day_start = match (s.day_date, s.day_start_equity) {
-                    (Some(d), Some(v)) if d == today => v,
-                    _ => current_equity,
-                };
-                let week_start_equity = match (s.week_start, s.week_start_equity) {
-                    (Some(w), Some(v)) if w == week_start_date => v,
-                    _ => current_equity,
-                };
-                (peak, day_start, week_start_equity)
+    /// Feed a BOT's equity curve: `capital_base + bot_pnl`, where `bot_pnl` is
+    /// the bot's own mark-to-market PnL (realized + unrealized on what it
+    /// holds). This keeps one bot's losses from halting its siblings on a shared
+    /// account, and makes a bot's drawdown limit a fraction of *its* capital.
+    ///
+    /// `capital_base` is frozen at the first observation (from
+    /// `base_candidate`). A legacy row with no base — anchored to the whole
+    /// account's equity before this change — is re-anchored from scratch rather
+    /// than compared against an unrelated curve.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_bot_equity(
+        &self,
+        user_id: Uuid,
+        bot_id: Uuid,
+        account_scope_id: Option<Uuid>,
+        bot_pnl: Decimal,
+        base_candidate: Decimal,
+        thresholds: &crate::risk::circuit_breaker::BreakerThresholds,
+    ) -> Result<EquityEvaluation> {
+        let existing = self.load_equity_state(user_id, "user", "bot", bot_id).await?;
+        let (capital_base, stored) = match existing.as_ref().and_then(|r| r.capital_base.map(|b| (b, r))) {
+            Some((b, row)) => (b, Some(row.anchors())),
+            None => (base_candidate, None),
+        };
+        if capital_base <= Decimal::ZERO {
+            return Err(anyhow!("bot {bot_id}: no positive capital base to measure drawdown against"));
+        }
+        self.observe_equity(EquityObservation {
+            owner_id: user_id,
+            owner_kind: "user",
+            scope_type: "bot",
+            scope_id: bot_id,
+            current_equity: capital_base + bot_pnl,
+            stored,
+            net_flow: Decimal::ZERO,
+            capital_base: Some(capital_base),
+            account_scope_id,
+            flows_applied_through: None,
+            latch: ("bot", bot_id),
+            thresholds,
+        })
+        .await
+    }
+
+    /// Feed an exchange ACCOUNT's equity curve (one per credential, see
+    /// [`account_scope_id`]). Net external cash flows recorded since the last
+    /// observation shift the anchors so deposits/withdrawals aren't read as
+    /// gains/losses. A peak breach latches the USER-scope hard halt (the account
+    /// scope has no limits row of its own); resetting the user scope clears it.
+    pub async fn evaluate_account_equity(
+        &self,
+        user_id: Uuid,
+        account_scope_id: Uuid,
+        current_equity: Decimal,
+        thresholds: &crate::risk::circuit_breaker::BreakerThresholds,
+    ) -> Result<EquityEvaluation> {
+        let existing = self
+            .load_equity_state(user_id, "user", ACCOUNT_EQUITY_SCOPE, account_scope_id)
+            .await?;
+        let (net_flow, through) = match existing.as_ref() {
+            // First observation: history before it is already in the anchor.
+            None => (Decimal::ZERO, Utc::now()),
+            Some(row) => {
+                let since = row.flows_applied_through.unwrap_or_else(Utc::now);
+                let (sum, max_at) = self.cash_flows_since(user_id, account_scope_id, since).await?;
+                (sum, max_at.unwrap_or(since))
             }
-            None => (current_equity, current_equity, current_equity),
         };
+        if !net_flow.is_zero() {
+            tracing::info!(%user_id, %account_scope_id, %net_flow,
+                "account breaker: shifting drawdown anchors by recorded external cash flow");
+        }
+        self.observe_equity(EquityObservation {
+            owner_id: user_id,
+            owner_kind: "user",
+            scope_type: ACCOUNT_EQUITY_SCOPE,
+            scope_id: account_scope_id,
+            current_equity,
+            stored: existing.as_ref().map(EquityStateRow::anchors),
+            net_flow,
+            capital_base: None,
+            account_scope_id: None,
+            flows_applied_through: Some(through),
+            latch: ("user", user_id),
+            thresholds,
+        })
+        .await
+    }
 
-        let snapshot = EquitySnapshot {
-            current: current_equity,
-            day_start,
-            week_start: week_start_equity,
-            peak,
-        };
-        let outcome = evaluate(&snapshot, thresholds);
+    /// Roll anchors, evaluate the tiers, persist, and latch a hard halt.
+    ///
+    /// Windows only ever EXTEND here: a "halt for the rest of the day" stays in
+    /// force even if equity recovers a little above the threshold before the
+    /// day ends (previously the next evaluation overwrote it with NULL and the
+    /// halt flapped off). Only `reset_hard_halt` clears an active window.
+    async fn observe_equity(&self, obs: EquityObservation<'_>) -> Result<EquityEvaluation> {
+        use crate::risk::circuit_breaker::{evaluate, roll_anchors, BreakerLevel};
 
-        // Translate the tier into concrete windows.
+        let now = Utc::now();
+        let today = now.date_naive();
+        // ISO week anchor: the Monday of the current week.
+        let week_start_date = today - Duration::days(today.weekday().num_days_from_monday() as i64);
+
+        let snapshot = roll_anchors(obs.stored.as_ref(), obs.current_equity, today, week_start_date, obs.net_flow);
+        let outcome = evaluate(&snapshot, obs.thresholds);
+
         let end_of_day: DateTime<Utc> =
             (today + Duration::days(1)).and_hms_opt(0, 0, 0).unwrap().and_utc();
         let end_of_week: DateTime<Utc> =
@@ -1659,13 +1769,19 @@ impl RiskService {
             BreakerLevel::HardHalt => (None, Some(now + Duration::days(3650))),
         };
 
-        sqlx::query(
+        #[derive(FromRow)]
+        struct Persisted {
+            reduce_until: Option<DateTime<Utc>>,
+            halt_until: Option<DateTime<Utc>>,
+        }
+        let persisted = sqlx::query_as::<_, Persisted>(
             r#"
             INSERT INTO risk_equity_state (
                 owner_id, owner_kind, scope_type, scope_id,
                 current_equity, peak_equity, day_date, day_start_equity,
-                week_start, week_start_equity, reduce_until, halt_until, last_reason, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+                week_start, week_start_equity, reduce_until, halt_until, last_reason,
+                capital_base, account_scope_id, flows_applied_through, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NOW())
             ON CONFLICT (owner_id, owner_kind, scope_type, scope_id)
             DO UPDATE SET
                 current_equity = EXCLUDED.current_equity,
@@ -1674,33 +1790,121 @@ impl RiskService {
                 day_start_equity = EXCLUDED.day_start_equity,
                 week_start = EXCLUDED.week_start,
                 week_start_equity = EXCLUDED.week_start_equity,
-                reduce_until = EXCLUDED.reduce_until,
-                halt_until = EXCLUDED.halt_until,
-                last_reason = EXCLUDED.last_reason,
+                reduce_until = CASE WHEN risk_equity_state.reduce_until > NOW()
+                    THEN GREATEST(risk_equity_state.reduce_until, EXCLUDED.reduce_until)
+                    ELSE EXCLUDED.reduce_until END,
+                halt_until = CASE WHEN risk_equity_state.halt_until > NOW()
+                    THEN GREATEST(risk_equity_state.halt_until, EXCLUDED.halt_until)
+                    ELSE EXCLUDED.halt_until END,
+                last_reason = COALESCE(
+                    EXCLUDED.last_reason,
+                    CASE WHEN risk_equity_state.halt_until > NOW() OR risk_equity_state.reduce_until > NOW()
+                         THEN risk_equity_state.last_reason END
+                ),
+                capital_base = COALESCE(EXCLUDED.capital_base, risk_equity_state.capital_base),
+                account_scope_id = COALESCE(EXCLUDED.account_scope_id, risk_equity_state.account_scope_id),
+                flows_applied_through = COALESCE(EXCLUDED.flows_applied_through, risk_equity_state.flows_applied_through),
                 updated_at = NOW()
+            RETURNING reduce_until, halt_until
             "#,
         )
-        .bind(owner_id)
-        .bind(owner_kind)
-        .bind(scope_type)
-        .bind(scope_id)
-        .bind(current_equity)
-        .bind(peak)
+        .bind(obs.owner_id)
+        .bind(obs.owner_kind)
+        .bind(obs.scope_type)
+        .bind(obs.scope_id)
+        .bind(obs.current_equity)
+        .bind(snapshot.peak)
         .bind(today)
-        .bind(day_start)
+        .bind(snapshot.day_start)
         .bind(week_start_date)
-        .bind(week_start_equity)
+        .bind(snapshot.week_start)
         .bind(reduce_until)
         .bind(halt_until)
         .bind(outcome.reason.clone())
-        .execute(&self.pg_pool)
-        .await?;
+        .bind(obs.capital_base)
+        .bind(obs.account_scope_id)
+        .bind(obs.flows_applied_through)
+        .fetch_one(&self.pg_pool)
+        .await
+        .map_err(|e| anyhow!("persist equity state ({}): {e}", obs.scope_type))?;
 
         if outcome.level == BreakerLevel::HardHalt {
-            self.set_hard_halt(owner_id, owner_kind, scope_type, scope_id).await.ok();
+            let (latch_type, latch_id) = obs.latch;
+            self.set_hard_halt(obs.owner_id, obs.owner_kind, latch_type, latch_id).await?;
         }
 
-        Ok(outcome)
+        let halted = persisted.halt_until.map(|t| t > now).unwrap_or(false);
+        let reduce = persisted.reduce_until.map(|t| t > now).unwrap_or(false);
+        Ok(EquityEvaluation { outcome, halted, reduce })
+    }
+
+    /// Net external cash flow recorded for an account after `since`, and the
+    /// latest `recorded_at` among those rows (the new "applied through" mark).
+    async fn cash_flows_since(
+        &self,
+        user_id: Uuid,
+        account_scope_id: Uuid,
+        since: DateTime<Utc>,
+    ) -> Result<(Decimal, Option<DateTime<Utc>>)> {
+        let row: (Option<Decimal>, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT SUM(amount), MAX(recorded_at) FROM risk_cash_flows \
+             WHERE user_id = $1 AND account_scope_id = $2 AND recorded_at > $3",
+        )
+        .bind(user_id)
+        .bind(account_scope_id)
+        .bind(since)
+        .fetch_one(&self.pg_pool)
+        .await
+        .map_err(|e| anyhow!("read cash flows: {e}"))?;
+        Ok((row.0.unwrap_or(Decimal::ZERO), row.1))
+    }
+
+    /// Record an external cash flow (deposit `amount > 0`, withdrawal `< 0`) on
+    /// an exchange account. Idempotent on `(source, external_id)`: returns
+    /// `false` when that flow was already recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_cash_flow(
+        &self,
+        user_id: Uuid,
+        account_scope_id: Uuid,
+        amount: Decimal,
+        occurred_at: DateTime<Utc>,
+        source: &str,
+        external_id: &str,
+        note: Option<&str>,
+    ) -> Result<bool> {
+        if amount.is_zero() {
+            return Err(anyhow!("cash flow amount must be non-zero"));
+        }
+        let result = sqlx::query(
+            "INSERT INTO risk_cash_flows (flow_id, user_id, account_scope_id, amount, occurred_at, source, external_id, note) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (user_id, account_scope_id, source, external_id) DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(account_scope_id)
+        .bind(amount)
+        .bind(occurred_at)
+        .bind(source)
+        .bind(external_id)
+        .bind(note)
+        .execute(&self.pg_pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Most recent cash flows for an account (newest first).
+    pub async fn list_cash_flows(&self, user_id: Uuid, account_scope_id: Uuid, limit: i64) -> Result<Vec<CashFlow>> {
+        Ok(sqlx::query_as::<_, CashFlow>(
+            "SELECT flow_id, amount, occurred_at, recorded_at, source, note FROM risk_cash_flows \
+             WHERE user_id = $1 AND account_scope_id = $2 ORDER BY recorded_at DESC LIMIT $3",
+        )
+        .bind(user_id)
+        .bind(account_scope_id)
+        .bind(limit.clamp(1, 500))
+        .fetch_all(&self.pg_pool)
+        .await?)
     }
 
     /// Latch the hard-halt flag on the scope's limits row (UPSERT, like
@@ -1755,9 +1959,17 @@ impl RiskService {
             .bind(scope_id)
             .execute(&self.pg_pool)
             .await?;
+        // Clear the windows AND re-anchor every reference to the current equity:
+        // a reset means "the operator accepted this loss". Leaving the old peak
+        // in place would re-trip the hard halt on the very next evaluation.
+        // Resetting the USER scope also resets that user's exchange-account
+        // curves, whose peak breaches latch the user-scope hard halt.
         sqlx::query(
-            "UPDATE risk_equity_state SET halt_until = NULL, reduce_until = NULL, last_reason = NULL, updated_at = NOW() \
-             WHERE owner_id = $1 AND owner_kind = $2 AND scope_type = $3 AND scope_id = $4",
+            "UPDATE risk_equity_state SET halt_until = NULL, reduce_until = NULL, last_reason = NULL, \
+                 peak_equity = current_equity, day_start_equity = current_equity, \
+                 week_start_equity = current_equity, updated_at = NOW() \
+             WHERE owner_id = $1 AND owner_kind = $2 \
+               AND ((scope_type = $3 AND scope_id = $4) OR ($3 = 'user' AND scope_type = 'account'))",
         )
         .bind(owner_id)
         .bind(owner_kind)
@@ -1766,6 +1978,122 @@ impl RiskService {
         .execute(&self.pg_pool)
         .await?;
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct EquityStateRow {
+    peak_equity: Option<Decimal>,
+    day_date: Option<chrono::NaiveDate>,
+    day_start_equity: Option<Decimal>,
+    week_start: Option<chrono::NaiveDate>,
+    week_start_equity: Option<Decimal>,
+    capital_base: Option<Decimal>,
+    flows_applied_through: Option<DateTime<Utc>>,
+}
+
+impl EquityStateRow {
+    fn anchors(&self) -> crate::risk::circuit_breaker::StoredAnchors {
+        crate::risk::circuit_breaker::StoredAnchors {
+            peak: self.peak_equity,
+            day_date: self.day_date,
+            day_start: self.day_start_equity,
+            week_start_date: self.week_start,
+            week_start: self.week_start_equity,
+        }
+    }
+}
+
+struct EquityObservation<'a> {
+    owner_id: Uuid,
+    owner_kind: &'a str,
+    scope_type: &'a str,
+    scope_id: Uuid,
+    current_equity: Decimal,
+    /// `None` = treat as a first observation.
+    stored: Option<crate::risk::circuit_breaker::StoredAnchors>,
+    net_flow: Decimal,
+    capital_base: Option<Decimal>,
+    account_scope_id: Option<Uuid>,
+    flows_applied_through: Option<DateTime<Utc>>,
+    /// Limits-row scope whose `hard_halted` latch a peak breach sets.
+    latch: (&'a str, Uuid),
+    thresholds: &'a crate::risk::circuit_breaker::BreakerThresholds,
+}
+
+/// Result of one equity observation: the freshly-evaluated tier, plus whether
+/// a halt / reduce window is in force after persisting (a window set earlier
+/// today can outlive a slightly better reading).
+#[derive(Debug, Clone)]
+pub struct EquityEvaluation {
+    pub outcome: crate::risk::circuit_breaker::BreakerOutcome,
+    pub halted: bool,
+    pub reduce: bool,
+}
+
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct CashFlow {
+    pub flow_id: Uuid,
+    pub amount: Decimal,
+    pub occurred_at: DateTime<Utc>,
+    pub recorded_at: DateTime<Utc>,
+    pub source: String,
+    pub note: Option<String>,
+}
+
+/// Stable id of the exchange account a bot trades on — the key of the
+/// account-scope equity curve and of its cash-flow ledger. A stored credential
+/// identifies the account; legacy inline-key bots fall back to
+/// (broker, encrypted key blob). Derived by hashing so no lookup table is
+/// needed.
+pub fn account_scope_id(
+    user_id: Uuid,
+    broker: &str,
+    credential_id: Option<Uuid>,
+    api_key_encrypted: Option<&str>,
+) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let material = match credential_id {
+        Some(c) => format!("agontrade-account:cred:{user_id}:{c}"),
+        None => format!(
+            "agontrade-account:inline:{user_id}:{}:{}",
+            broker.trim().to_ascii_lowercase(),
+            api_key_encrypted.unwrap_or("")
+        ),
+    };
+    let digest = Sha256::digest(material.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Stamp RFC 4122 version 5-style bits so it reads as a name-based UUID.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+#[cfg(test)]
+mod account_scope_tests {
+    use super::account_scope_id;
+    use uuid::Uuid;
+
+    #[test]
+    fn same_credential_is_same_account_across_bots_and_brokers_labels() {
+        let user = Uuid::new_v4();
+        let cred = Uuid::new_v4();
+        assert_eq!(
+            account_scope_id(user, "binance_spot", Some(cred), Some("blob-a")),
+            account_scope_id(user, "BINANCE_SPOT", Some(cred), Some("blob-b")),
+        );
+    }
+
+    #[test]
+    fn different_credentials_or_users_are_different_accounts() {
+        let (u1, u2, c1, c2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        assert_ne!(account_scope_id(u1, "bybit", Some(c1), None), account_scope_id(u1, "bybit", Some(c2), None));
+        assert_ne!(account_scope_id(u1, "bybit", Some(c1), None), account_scope_id(u2, "bybit", Some(c1), None));
+        assert_ne!(
+            account_scope_id(u1, "bybit", None, Some("k")),
+            account_scope_id(u1, "okx", None, Some("k")),
+        );
     }
 }
 

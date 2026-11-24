@@ -11,6 +11,7 @@ pub mod trade_recording;
 pub mod grid;
 pub mod market_making;
 pub mod donchian;
+pub mod composite;
 pub mod protective_exit;
 pub mod market_filter;
 pub mod sentiment_gate;

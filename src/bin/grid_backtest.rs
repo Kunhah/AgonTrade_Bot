@@ -23,7 +23,14 @@
 //!   * A width grid is swept and the winner is deflated (López de Prado).
 //!
 //! Usage: cargo run --release --bin grid_backtest --target-dir target-local
-//!        [SYMBOL ...] [--maker-fee-bps F]
+//!        [SYMBOL ...] [--maker-fee-bps F] [--emit-paths DIR]
+//!
+//! `--emit-paths DIR` skips the report and writes one CSV per symbol and width
+//! (`DIR/<SYMBOL>_w<pct>.csv`, columns `t,equity,weight,close`) for the
+//! publication gate (scripts/research/buy_and_hold_study/catalog_gate_round2.py).
+//! With `--emit-paths`, `--bar-hours H` simulates on H-hour bars instead of
+//! daily ones (more fills captured in choppy markets) and `--widths 0.05,0.1`
+//! overrides the half-widths.
 
 use anyhow::Result;
 use agontrade::data::{load_klines_full, resample_klines_full, KlineFull};
@@ -54,6 +61,8 @@ fn f64_of(d: Decimal) -> f64 {
 struct GridRun {
     net_return: f64,
     per_bar_returns: Vec<f64>,
+    /// Inventory value / equity at each bar's close (aligned with per_bar_returns).
+    per_bar_weights: Vec<f64>,
     fills: u64,
     breaches: u32,
     fee_paid: f64,
@@ -88,6 +97,7 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
     let mut fills = 0u64;
     let mut breaches = 0u32;
     let mut per_bar_returns: Vec<f64> = Vec::new();
+    let mut per_bar_weights: Vec<f64> = Vec::new();
 
     let mut state = GridState::default();
     let mut cfg = grid_cfg(klines[0].close, half_width, total_quote);
@@ -112,8 +122,10 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
             }
             breaches += 1;
             state = GridState::default();
-            // Re-deploy the SAME capital (cash) as the new grid's budget.
-            cfg = grid_cfg(bar.close, half_width, cash.max(1e-9));
+            // Re-deploy the capital actually left: fees are tracked separately in
+            // `fee_paid` (never taken out of `cash`), so the budget must net them
+            // out or each restart trades with money already spent on fees.
+            cfg = grid_cfg(bar.close, half_width, (cash - fee_paid).max(1e-9));
             let _ = bootstrap(&mut state, &cfg, dec(bar.close));
         } else {
             // 2. Fill resting orders whose price the bar crossed. Process in the
@@ -166,6 +178,7 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
         // (realized PnL is already captured in cash/base; the *0.0 keeps the field
         // referenced without double counting.)
         per_bar_returns.push((equity - equity_prev) / total_quote);
+        per_bar_weights.push(if equity > 0.0 { base * bar.close / equity } else { 0.0 });
         equity_prev = equity;
     }
 
@@ -183,6 +196,7 @@ fn simulate(klines: &[KlineFull], half_width: f64, maker_fee: f64) -> GridRun {
     GridRun {
         net_return: (final_equity - total_quote) / total_quote,
         per_bar_returns,
+        per_bar_weights,
         fills,
         breaches,
         fee_paid,
@@ -284,6 +298,7 @@ fn simulate_futures(klines: &[KlineFull], half_width: f64, maker_fee: f64, fundi
     GridRun {
         net_return: pnl / capital,
         per_bar_returns,
+        per_bar_weights: Vec::new(), // signed perp exposure; not used by the gate
         fills,
         breaches,
         fee_paid,
@@ -294,8 +309,20 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
     let mut symbols: Vec<String> = Vec::new();
     let mut maker_fee_bps = DEFAULT_MAKER_FEE_BPS;
+    let mut emit_dir: Option<String> = None;
+    let mut bar_ms: i64 = DAY_MS;
+    let mut widths: Vec<f64> = WIDTH_GRID.to_vec();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--emit-paths" => emit_dir = args.next(),
+            "--bar-hours" => {
+                bar_ms = args.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(24).max(1) * 3_600_000;
+            }
+            "--widths" => {
+                if let Some(v) = args.next() {
+                    widths = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                }
+            }
             "--maker-fee-bps" => {
                 maker_fee_bps = args.next().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_MAKER_FEE_BPS);
             }
@@ -312,6 +339,31 @@ fn main() -> Result<()> {
             .iter().map(|s| s.to_string()).collect();
     }
     let maker_fee = maker_fee_bps / 10_000.0;
+
+    if let Some(dir) = emit_dir {
+        use std::io::Write;
+        std::fs::create_dir_all(&dir)?;
+        for sym in &symbols {
+            let Ok(base) = load_klines_full("past_data", sym, "5m", None) else { continue };
+            let Ok(daily) = resample_klines_full(&base, FIVE_MIN_MS, bar_ms) else { continue };
+            if daily.len() < 200 {
+                continue;
+            }
+            for &w in &widths {
+                let run = simulate(&daily, w, maker_fee);
+                let path = format!("{dir}/{sym}_w{:.0}.csv", w * 100.0);
+                let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+                writeln!(f, "t,equity,weight,close")?;
+                let mut eq = 1.0;
+                writeln!(f, "{},{eq},0,{}", daily[0].open_time, daily[0].close)?;
+                for (i, (r, wt)) in run.per_bar_returns.iter().zip(&run.per_bar_weights).enumerate() {
+                    eq += r;
+                    writeln!(f, "{},{eq},{wt},{}", daily[i + 1].open_time, daily[i + 1].close)?;
+                }
+            }
+        }
+        return Ok(());
+    }
 
     println!("== Grid profitability backtest (daily bars, sequential static grids) ==");
     println!("maker_fee={maker_fee_bps}bps  terminal/breach_taker={}bps  grid_lines={GRID_COUNT}\n", TAKER_FEE * 1e4);

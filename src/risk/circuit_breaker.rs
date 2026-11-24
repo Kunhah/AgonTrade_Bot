@@ -192,6 +192,52 @@ pub fn evaluate(snapshot: &EquitySnapshot, thr: &BreakerThresholds) -> BreakerOu
     }
 }
 
+/// Drawdown reference points persisted from the previous observation of a scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoredAnchors {
+    pub peak: Option<Decimal>,
+    pub day_date: Option<chrono::NaiveDate>,
+    pub day_start: Option<Decimal>,
+    pub week_start_date: Option<chrono::NaiveDate>,
+    pub week_start: Option<Decimal>,
+}
+
+/// Roll a scope's drawdown references forward to a new equity observation.
+///
+/// * A first-ever observation anchors everything to `current`.
+/// * A new day / ISO week re-anchors that reference to `current`.
+/// * The peak is a high-water mark: `max(previous peak, current)`.
+/// * `net_flow` is the net *external* cash flow since the previous observation
+///   (deposits positive, withdrawals negative). It shifts every carried-over
+///   reference by the same amount, so moving money in or out of the account is
+///   neither a gain nor a drawdown: withdrawing half the account doesn't read as
+///   a 50% loss, and a deposit doesn't lift the peak and mask later losses.
+///   References are clamped at zero.
+///
+/// Pure — the service persists the result.
+pub fn roll_anchors(
+    stored: Option<&StoredAnchors>,
+    current: Decimal,
+    today: chrono::NaiveDate,
+    week_start_date: chrono::NaiveDate,
+    net_flow: Decimal,
+) -> EquitySnapshot {
+    let Some(s) = stored else {
+        return EquitySnapshot { current, day_start: current, week_start: current, peak: current };
+    };
+    let shift = |v: Decimal| (v + net_flow).max(Decimal::ZERO);
+    let peak = s.peak.map(shift).map(|p| p.max(current)).unwrap_or(current);
+    let day_start = match (s.day_date, s.day_start) {
+        (Some(d), Some(v)) if d == today => shift(v),
+        _ => current,
+    };
+    let week_start = match (s.week_start_date, s.week_start) {
+        (Some(w), Some(v)) if w == week_start_date => shift(v),
+        _ => current,
+    };
+    EquitySnapshot { current, day_start, week_start, peak }
+}
+
 /// Format a fraction as a percentage string for reasons (e.g. `0.031` → `3.10%`).
 fn pct(fraction: Decimal) -> String {
     format!("{:.2}%", fraction * Decimal::from(100))
@@ -309,6 +355,69 @@ mod tests {
         let out = evaluate(&snap, &thr);
         assert_eq!(out.level, BreakerLevel::Reduce);
         assert_eq!(out.size_mult, default_reduce_mult());
+    }
+
+    fn day(d: u32) -> chrono::NaiveDate {
+        chrono::NaiveDate::from_ymd_opt(2026, 11, d).unwrap()
+    }
+
+    fn anchors(peak: &str, day_start: &str, week_start: &str) -> StoredAnchors {
+        StoredAnchors {
+            peak: Some(dec(peak)),
+            day_date: Some(day(23)),
+            day_start: Some(dec(day_start)),
+            week_start_date: Some(day(23)),
+            week_start: Some(dec(week_start)),
+        }
+    }
+
+    #[test]
+    fn roll_first_observation_anchors_to_current() {
+        let s = roll_anchors(None, dec("5000"), day(23), day(23), Decimal::ZERO);
+        assert_eq!(s, flat("5000"));
+    }
+
+    #[test]
+    fn roll_peak_is_high_water_and_new_day_reanchors() {
+        let st = anchors("10000", "9800", "9900");
+        let s = roll_anchors(Some(&st), dec("10500"), day(23), day(23), Decimal::ZERO);
+        assert_eq!(s.peak, dec("10500"));
+        assert_eq!(s.day_start, dec("9800"));
+        let next = roll_anchors(Some(&st), dec("9500"), day(24), day(23), Decimal::ZERO);
+        assert_eq!(next.day_start, dec("9500"), "a new day re-anchors");
+        assert_eq!(next.week_start, dec("9900"), "same week keeps its anchor");
+    }
+
+    #[test]
+    fn withdrawal_is_not_a_drawdown() {
+        // Peak 10k; the user withdraws 5k → equity 5k. Without the flow this is
+        // a 50% peak drawdown and a latched hard halt.
+        let st = anchors("10000", "10000", "10000");
+        let naive = roll_anchors(Some(&st), dec("5000"), day(23), day(23), Decimal::ZERO);
+        assert_eq!(evaluate(&naive, &spec()).level, BreakerLevel::HardHalt);
+        let adjusted = roll_anchors(Some(&st), dec("5000"), day(23), day(23), dec("-5000"));
+        assert_eq!(adjusted, flat("5000"));
+        assert_eq!(evaluate(&adjusted, &spec()).level, BreakerLevel::None);
+    }
+
+    #[test]
+    fn deposit_does_not_mask_a_real_loss() {
+        // Peak 10k, lost 1.5k (−15%), then deposited 5k → equity 13.5k. Without
+        // the flow the deposit lifts the peak and hides the loss entirely.
+        let st = anchors("10000", "10000", "10000");
+        let naive = roll_anchors(Some(&st), dec("13500"), day(23), day(23), Decimal::ZERO);
+        assert_eq!(evaluate(&naive, &spec()).level, BreakerLevel::None);
+        let adjusted = roll_anchors(Some(&st), dec("13500"), day(23), day(23), dec("5000"));
+        assert_eq!(adjusted.peak, dec("15000"));
+        assert_eq!(evaluate(&adjusted, &spec()).level, BreakerLevel::HardHalt);
+    }
+
+    #[test]
+    fn huge_withdrawal_clamps_references_at_zero() {
+        let st = anchors("1000", "1000", "1000");
+        let s = roll_anchors(Some(&st), Decimal::ZERO, day(23), day(23), dec("-5000"));
+        assert_eq!(s.day_start, Decimal::ZERO);
+        assert_eq!(evaluate(&s, &spec()).level, BreakerLevel::None);
     }
 
     #[test]

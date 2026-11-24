@@ -155,8 +155,8 @@ pub(crate) struct HistoricalTradeCostRow {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CostBasisLot {
-    remaining_quantity: Decimal,
-    remaining_cost: Decimal,
+    pub(crate) remaining_quantity: Decimal,
+    pub(crate) remaining_cost: Decimal,
 }
 
 fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
