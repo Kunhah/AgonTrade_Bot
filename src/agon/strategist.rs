@@ -512,7 +512,7 @@ cross-sectional momentum, macro timing and ML direction models all FAILED. Never
 hold, or a light shield (Balanced Shield) that keeps most of the upside.\n\
 - Drawdown Shield (cash below a slow trend line, volatility-targeted size): cut max drawdown from 74% to 46% \
 on 18 of 18 coins. Best in bear markets and crashes; gives back a lot in strong bulls; whipsaws in chop.\n\
-- Vol-gated mean reversion (buys dips only when volatility is high): survived on 28 of 35 altcoins. Best in \
+- Vol-gated mean reversion (buys dips only when volatility is high): passed walk-forward on 28 of 35 altcoins (final locked test pending). The live preset uses an ADX filter instead and has NOT been validated against that study. Best in \
 down, choppy and high-volatility markets; lags strong bulls.\n\
 - Funding fade (fade crowded perpetual funding, BTC/ETH only): direction-agnostic, profits from crowded \
 positioning reversing; loses in a one-way trend without reversal. Currently paper-only pending re-audit.\n\
