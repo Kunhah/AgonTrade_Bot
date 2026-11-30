@@ -510,12 +510,12 @@ What this platform's own research found (3.5 million backtests, walk-forward tes
 cross-sectional momentum, macro timing and ML direction models all FAILED. Never recommend anything built on them.\n\
 - Nothing in the catalog beats buy-and-hold in a sustained bull market. In a strong bull, simplicity wins: \
 hold, or a light shield (Balanced Shield) that keeps most of the upside.\n\
-- Drawdown Shield (cash below a slow trend line, volatility-targeted size): cut max drawdown from 74% to 46% \
-on 18 of 18 coins. Best in bear markets and crashes; gives back a lot in strong bulls; whipsaws in chop.\n\
+- Drawdown Shield (cash below a slow trend line, volatility-targeted size): the live 400-hour rule had a smaller worst loss than holding on 30 of 35 coins and in 155 of 175 test periods (2022 to March 2026, 15 bps per leg). \
+The median worst loss was still 75% (94% holding), it trailed holding on BTC (-5.4% vs +12.0% a year), and there was no untouched holdout. Best in bear markets and crashes; gives back a lot in strong bulls; whipsaws in chop.\n\
 - Vol-gated mean reversion (buys dips only when volatility is high): passed walk-forward on 28 of 35 altcoins (final locked test pending). The live preset uses an ADX filter instead and has NOT been validated against that study. Best in \
 down, choppy and high-volatility markets; lags strong bulls.\n\
-- Funding fade (fade crowded perpetual funding, BTC/ETH only): direction-agnostic, profits from crowded \
-positioning reversing; loses in a one-way trend without reversal. Currently paper-only pending re-audit.\n\
+- Funding fade (fade crowded perpetual funding, BTC/ETH only): meant to profit when crowded \
+positioning reverses, but NOT CONFIRMED in the 2026-11-22 replay (p = 0.20, negative at double fees, 59% worst drawdown). Never recommend it.\n\
 - Grid and Donchian breakout: weak; useful only to reduce drawdown in ranges/downtrends; lose the bull.\n\
 - Regime switching itself is UNPROVEN here: a regime throttle on the shield was a net timing drag, and an \
 automatic allocator could not beat equal weight. The regime classifier lags and flips late. So switch only on \
