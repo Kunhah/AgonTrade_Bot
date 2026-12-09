@@ -63,12 +63,6 @@ struct HistoryRow {
 }
 
 #[derive(Debug, DeserializeRow)]
-struct CountersRow {
-    total_trades: i64,
-    winning_trades: i64,
-}
-
-#[derive(Debug, DeserializeRow)]
 struct MetricsRow {
     total_profit_loss: f64,
     max_profit: f64,
@@ -111,19 +105,8 @@ fn dec_to_f64(d: &CqlDecimal) -> f64 {
 
 /// All-time totals from the never-TTL'd counter/metric tables, as a JSON blob.
 async fn load_lifetime(app_state: &AppState, bot_id: Uuid) -> serde_json::Value {
-    let counters: Vec<CountersRow> = app_state
-        .cassandra
-        .execute_typed(
-            "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?",
-            (bot_id,),
-            Consistency::Quorum,
-        )
-        .await
-        .unwrap_or_default();
-    let (total_trades, winning_trades) = counters
-        .first()
-        .map(|c| (c.total_trades, c.winning_trades))
-        .unwrap_or((0, 0));
+    let (total_trades, winning_trades) =
+        crate::trading::trade_recording::load_bot_counters(&app_state.cassandra, bot_id).await;
 
     let metrics: Vec<MetricsRow> = app_state
         .cassandra

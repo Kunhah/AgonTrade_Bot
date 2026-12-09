@@ -184,12 +184,6 @@ struct BotInfoRow {
 }
 
 #[derive(Debug, DeserializeRow)]
-struct CountersRow {
-    total_trades: i64,
-    winning_trades: i64,
-}
-
-#[derive(Debug, DeserializeRow)]
 struct MetricsRow {
     total_profit_loss: f64,
     max_profit: f64,
@@ -664,17 +658,8 @@ struct BotCardStats {
 }
 
 async fn fetch_bot_card_stats(app_state: &AppState, bot_id: Uuid) -> BotCardStats {
-    let counters_q =
-        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
-    let counter_rows: Vec<CountersRow> = app_state
-        .cassandra
-        .execute_typed(counters_q, (bot_id,), Consistency::Quorum)
-        .await
-        .unwrap_or_default();
-    let (total_trades, winning_trades) = counter_rows
-        .first()
-        .map(|r| (r.total_trades, r.winning_trades))
-        .unwrap_or((0, 0));
+    let (total_trades, winning_trades) =
+        crate::trading::trade_recording::load_bot_counters(&app_state.cassandra, bot_id).await;
 
     let metrics_q =
         "SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?";
@@ -1266,17 +1251,8 @@ pub async fn get_ml_status(
         0.0
     };
 
-    let counters_q =
-        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
-    let counter_rows: Vec<CountersRow> = app_state
-        .cassandra
-        .execute_typed(counters_q, (bot_id,), Consistency::Quorum)
-        .await
-        .unwrap_or_default();
-    let (total_trades, winning_trades) = counter_rows
-        .first()
-        .map(|r| (r.total_trades, r.winning_trades))
-        .unwrap_or((0, 0));
+    let (total_trades, winning_trades) =
+        crate::trading::trade_recording::load_bot_counters(&app_state.cassandra, bot_id).await;
 
     let metrics_q = "SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?";
     let metric_rows: Vec<MetricsRow> = app_state
@@ -3786,18 +3762,8 @@ pub async fn get_bot_performance(
         None => return Err(StatusCode::NOT_FOUND),
     };
 
-    let counters_q =
-        "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?";
-    let counter_rows: Vec<CountersRow> = app_state
-        .cassandra
-        .execute_typed(counters_q, (bot_id,), Consistency::Quorum)
-        .await
-        .unwrap_or_default();
-
-    let (total_trades, winning_trades) = counter_rows
-        .first()
-        .map(|r| (r.total_trades, r.winning_trades))
-        .unwrap_or((0, 0));
+    let (total_trades, winning_trades) =
+        crate::trading::trade_recording::load_bot_counters(&app_state.cassandra, bot_id).await;
 
     let metrics_q = "SELECT total_profit_loss, max_profit, max_loss FROM bot_performance_metrics WHERE bot_id = ?";
     let metric_rows: Vec<MetricsRow> = app_state

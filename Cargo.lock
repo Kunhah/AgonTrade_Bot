@@ -178,6 +178,7 @@ dependencies = [
  "urlencoding",
  "uuid 1.22.0",
  "zeroize",
+ "zip",
 ]
 
 [[package]]

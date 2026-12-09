@@ -23,12 +23,12 @@ use chrono::Utc;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use scylla::statement::Consistency;
-use scylla::value::CqlTimestamp;
+use scylla::value::{Counter, CqlTimestamp};
 use scylla::DeserializeRow;
 use uuid::Uuid;
 
 use crate::api::trading::{
-    build_open_cost_basis_lots, consume_cost_basis_lots, fee_cost_for_trade, network_cost_for_trade,
+    build_open_cost_basis_lots, consume_available_cost_basis, fee_cost_for_trade, network_cost_for_trade,
     trade_net_proceeds, CostBasisLot, HistoricalTradeCostRow,
 };
 use crate::brokers::traits::{BrokerType, OrderSide};
@@ -70,6 +70,43 @@ struct MetricsRow {
     total_profit_loss: f64,
     max_profit: f64,
     max_loss: f64,
+}
+
+/// `bot_performance_counters` row. The columns are CQL `counter`, which the
+/// driver only reads into (and writes from) [`Counter`] — a plain `i64` fails
+/// the type check, which silently zeroed every reader and failed every SELL's
+/// counter update. A counter never incremented reads back as NULL.
+#[derive(Debug, DeserializeRow)]
+struct CountersRow {
+    total_trades: Option<Counter>,
+    winning_trades: Option<Counter>,
+}
+
+/// `(total_trades, winning_trades)` for a bot; zeros when it has no row or the
+/// lookup fails.
+pub async fn load_bot_counters(cassandra: &CassandraClient, bot_id: Uuid) -> (i64, i64) {
+    let rows: Vec<CountersRow> = match cassandra
+        .execute_typed(
+            "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?",
+            (bot_id,),
+            Consistency::Quorum,
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(%bot_id, error = ?err, "load_bot_counters: counter lookup failed");
+            return (0, 0);
+        }
+    };
+    rows.first()
+        .map(|r| {
+            (
+                r.total_trades.map(|c| c.0).unwrap_or(0),
+                r.winning_trades.map(|c| c.0).unwrap_or(0),
+            )
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Cassandra-only twin of `api::trading::load_open_cost_basis_lots` (which
@@ -169,14 +206,30 @@ pub async fn record_bot_trade(
     // FIFO cost basis; if there isn't enough open quantity (e.g. the opening
     // BUY predates trade recording), fall back to zero rather than failing.
     let profit_loss = if is_sell {
-        let mut lots = load_open_cost_basis_lots(cassandra, bot_id)
-            .await
-            .unwrap_or_default();
-        match consume_cost_basis_lots(&mut lots, filled_quantity) {
-            Ok(entry_cost_basis) => {
-                trade_net_proceeds(total_amount, execution_fee_cost, network_cost) - entry_cost_basis
+        let mut lots = match load_open_cost_basis_lots(cassandra, bot_id).await {
+            Ok(lots) => lots,
+            Err(err) => {
+                tracing::warn!(%bot_id, error = ?err,
+                    "record_bot_trade: could not load cost basis — this SELL will realize no PnL");
+                Vec::new()
             }
-            Err(_) => Decimal::ZERO,
+        };
+        // Realize PnL on whatever part of the sell has a recorded entry. A sell
+        // larger than the recorded position (its BUY expired from the 90-day
+        // history, or predates recording) realizes only the matched part.
+        let (entry_cost_basis, matched_quantity) =
+            consume_available_cost_basis(&mut lots, filled_quantity);
+        if matched_quantity < filled_quantity {
+            tracing::warn!(
+                %bot_id, %filled_quantity, %matched_quantity,
+                "record_bot_trade: SELL exceeds the recorded open position — realized PnL covers only the matched part"
+            );
+        }
+        if matched_quantity <= Decimal::ZERO {
+            Decimal::ZERO
+        } else {
+            let net_proceeds = trade_net_proceeds(total_amount, execution_fee_cost, network_cost);
+            net_proceeds * matched_quantity / filled_quantity - entry_cost_basis
         }
     } else {
         Decimal::ZERO
@@ -223,7 +276,7 @@ pub async fn record_bot_trade(
         cassandra
             .execute_rows(
                 r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1, winning_trades = winning_trades + ? WHERE bot_id = ?"#,
-                (win, bot_id),
+                (Counter(win), bot_id),
                 Consistency::Quorum,
             )
             .await
@@ -339,7 +392,7 @@ pub async fn record_strategy_fill(
         cassandra
             .execute_rows(
                 r#"UPDATE bot_performance_counters SET total_trades = total_trades + 1, winning_trades = winning_trades + ? WHERE bot_id = ?"#,
-                (win, bot_id),
+                (Counter(win), bot_id),
                 Consistency::Quorum,
             )
             .await

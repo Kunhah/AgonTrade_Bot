@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgonTrade Graveyard Test</title>
+<style>
+  :root {
+    --ground: #030407; --raised: #0b1118; --tertiary: #17202a; --cyan: #00b2fc; --cyan-bright: #7fd3ff;
+    --ink-on-cyan: #04101f; --green: #3fcf9b; --gold: #e7c078; --text: #edf3f8; --muted: #a7b3c1;
+    --placeholder: #7d8b9a; --red: #ff4757; --orange: #ff6b35;
+    --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --display: "Inter Tight", Inter, sans-serif;
+    --mono: "IBM Plex Mono", SFMono-Regular, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--text); font: 400 1rem/1.55 var(--sans); }
+  main { max-width: 1040px; margin: 0 auto; padding: 48px 20px 80px; }
+  header .brand { font: 600 .6875rem/1 var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--cyan-bright); }
+  h1 { font: 700 clamp(2.4rem, 1.4rem + 4vw, 4rem)/1.05 var(--display); margin: 12px 0 16px; letter-spacing: -.02em; }
+  h2 { font: 700 1.5rem/1.2 var(--display); margin: 0 0 6px; }
+  .lede { color: var(--muted); font-size: 1.125rem; max-width: 720px; }
+  section { margin-top: 48px; }
+  .panel { background: var(--raised); border: 1px solid var(--tertiary); border-radius: 14px; padding: 22px; }
+  .sub { color: var(--muted); margin: 0 0 18px; max-width: 760px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  .set-title { font: 600 .6875rem/1 var(--sans); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); margin-bottom: 10px; }
+  .set-title b { color: var(--text); }
+  table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+  th { text-align: right; font-weight: 600; color: var(--placeholder); font-size: .75rem; padding: 6px 6px; border-bottom: 1px solid var(--tertiary); }
+  th:first-child, td:first-child { text-align: left; }
+  td { text-align: right; padding: 8px 6px; border-bottom: 1px solid var(--tertiary); font-family: var(--mono); font-size: .8125rem; }
+  td:first-child { font-family: var(--sans); font-size: .875rem; }
+  tr.hold td:first-child { color: var(--gold); }
+  .neg { color: var(--red); } .pos { color: var(--green); }
+  .bars { display: flex; flex-direction: column; gap: 10px; }
+  .bar { display: grid; grid-template-columns: 140px 1fr 96px; gap: 12px; align-items: center; font-size: .875rem; }
+  .track { background: var(--tertiary); border-radius: 4px; height: 12px; overflow: hidden; }
+  .fill { background: var(--red); height: 100%; }
+  .bar .v { font-family: var(--mono); text-align: right; }
+  .pill { display: inline-block; font: 600 .6875rem/1 var(--sans); letter-spacing: .08em; text-transform: uppercase; padding: 5px 8px; border-radius: 999px; }
+  .pill.pass { background: rgba(63, 207, 155, .14); color: var(--green); }
+  .pill.fail { background: rgba(255, 71, 87, .12); color: var(--red); }
+  .pill.wait { background: rgba(231, 192, 120, .12); color: var(--gold); }
+  .pill.dead { background: rgba(255, 107, 53, .14); color: var(--orange); }
+  .ok { color: var(--green); } .no { color: var(--red); }
+  .wallet-row { display: flex; gap: 10px; flex-wrap: wrap; }
+  button { font: 600 .95rem var(--sans); border: 0; border-radius: 10px; padding: 12px 18px; cursor: pointer; }
+  button.primary { background: var(--cyan); color: var(--ink-on-cyan); }
+  button.secondary { background: var(--tertiary); color: var(--text); }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan-bright); outline-offset: 2px; }
+  input { flex: 1; min-width: 260px; background: var(--ground); color: var(--text); border: 1px solid var(--tertiary); border-radius: 10px; padding: 12px 14px; font: 400 .9rem var(--mono); }
+  .token { display: grid; grid-template-columns: 120px 150px 1fr; gap: 14px; align-items: start; padding: 14px 0; border-bottom: 1px solid var(--tertiary); }
+  @media (max-width: 760px) { .token { grid-template-columns: 1fr; gap: 6px; } }
+  .token .sym { font-weight: 700; } .token .pool { color: var(--placeholder); font-size: .75rem; }
+  .muted { color: var(--muted); } .small { font-size: .8125rem; }
+  .status { color: var(--muted); margin-top: 14px; min-height: 1.4em; }
+  .note { border-left: 3px solid var(--gold); padding: 4px 0 4px 14px; color: var(--muted); margin-top: 18px; }
+  ul.method { color: var(--muted); padding-left: 18px; } ul.method li { margin: 6px 0; }
+  footer { margin-top: 56px; color: var(--placeholder); font-size: .8125rem; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand">AgonTrade · Graveyard Test</div>
+    <h1>Backtests lie when the dead tokens are missing.</h1>
+    <p class="lede">Most Solana strategy results are measured on tokens that are still trading today. We take every pool
+      launched in a window, including the ones that died, and test AgonTrade's strategies on all of them with
+      Coingecko's onchain data. Then we ask whether each strategy is better than random timing.</p>
+  </header>
+
+  <section id="cohort">
+    <h2>Survivors vs. everyone</h2>
+    <p class="sub" id="cohort-sub">Loading the latest report…</p>
+    <div class="grid2" id="sets"></div>
+  </section>
+
+  <section id="death">
+    <h2>How fast pools die</h2>
+    <p class="sub">Share of pools in the cohort with too little trading left to sell a position, by days since launch. The second number is how many pools were old enough to tell.</p>
+    <div class="panel"><div class="bars" id="death-bars"></div></div>
+  </section>
+
+  <section id="gate">
+    <h2>The gate</h2>
+    <p class="sub">The same three checks AgonTrade uses before it calls any strategy "validated". All must pass.
+      A pass means a drawdown tool. It never means the strategy beats holding.</p>
+    <div class="panel"><table id="gate-table"></table></div>
+  </section>
+
+  <section id="wallet">
+    <h2>Test my wallet</h2>
+    <p class="sub">Connect a Solana wallet (read-only: we only read your token list, nothing is signed) or paste an address.
+      Each token's main pool gets the same rules and a per-token version of the gate.</p>
+    <div class="panel">
+      <div class="wallet-row">
+        <button class="primary" id="connect">Connect Phantom</button>
+        <input id="addr" placeholder="…or paste a Solana wallet address" autocomplete="off" spellcheck="false" aria-label="Solana wallet address">
+        <button class="secondary" id="check">Check</button>
+      </div>
+      <div class="status" id="wallet-status" role="status"></div>
+      <div id="tokens"></div>
+      <div class="note small" id="wallet-note" hidden></div>
+    </div>
+  </section>
+
+  <section id="method">
+    <h2>How it works</h2>
+    <ul class="method">
+      <li><b>Cohort:</b> every Solana pool created in an age window, from Coingecko's megafilter, with no filter on today's volume or liquidity. Filtering on today would bring the survivorship bias back.</li>
+      <li><b>Prices:</b> hourly pool OHLCV from Coingecko, back to each pool's launch. Single-candle spikes that revert straight away are dropped as bad prints.</li>
+      <li><b>Death:</b> a pool is dead when less than the account size trades over the final week. A position still held then is valued at the recovery rate, 0% by default, because it can't be sold.</li>
+      <li><b>Fills:</b> orders fill only in hours with real swaps. Each fill pays the pool fee plus price impact estimated from that day's volume.</li>
+      <li><b>No look-ahead:</b> every decision uses the bar's close and earlier data only.</li>
+      <li><b>G1</b> smaller worst drop than holding on ≥75% of tokens · <b>G2</b> on ≥75% of token × period cells · <b>G3</b> better than shuffling the strategy's own in/out spells, Bonferroni-adjusted p &lt; 0.10.</li>
+    </ul>
+  </section>
+
+  <footer id="foot">Data: Coingecko API. Research tool, not investment advice.</footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) k === 'class' ? (e.className = v) : e.setAttribute(k, v);
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k));
+  return e;
+};
+const pct = (x, sign = true) => (x == null || !isFinite(x)) ? 'n/a' : (sign && x > 0 ? '+' : '') + (x * 100).toFixed(1) + '%';
+const signed = (x) => el('span', { class: x < 0 ? 'neg' : x > 0 ? 'pos' : '' }, pct(x));
+const NAMES = { drawdown_shield: 'Drawdown Shield', balanced_shield: 'Balanced Shield', breakout: 'Breakout' };
+
+function setTable(s, startDays) {
+  const t = el('table');
+  t.append(el('tr', {}, el('th', {}, ''), el('th', {}, '$1 in each'), el('th', {}, 'Median'), el('th', {}, 'Worst drop (med.)'), el('th', {}, 'Lost ≥90%')));
+  const row = (name, st, cls = '') => t.append(el('tr', { class: cls }, el('td', {}, name), el('td', {}, signed(st.portfolio_return)),
+    el('td', {}, signed(st.median_return)), el('td', {}, pct(st.median_max_dd, false)), el('td', {}, pct(st.share_lost_90pct, false))));
+  row('Hold from launch', s.hold_from_launch, 'hold');
+  row(`Hold from day ${startDays.toFixed(0)}`, s.hold_from_rule_start, 'hold');
+  for (const [id, st] of s.rules) row(NAMES[id] || id, st);
+  return t;
+}
+
+async function loadReport() {
+  let r;
+  try {
+    const resp = await fetch('/api/report');
+    if (!resp.ok) throw new Error(await resp.text());
+    r = await resp.json();
+  } catch (e) {
+    $('cohort-sub').textContent = 'No cohort report yet: run `graveyard study` to create one. You can still test a wallet below.';
+    return;
+  }
+  const c = r.config.costs;
+  $('cohort-sub').textContent = `${r.pools_with_data} Solana pools, ${r.dead_at_end} of them dead by the end of the window. ` +
+    `Strategies start on day ${r.rule_start_days.toFixed(0)} after launch, once they have enough history; "Hold from day ${r.rule_start_days.toFixed(0)}" is their fair comparison. ` +
+    `Costs: ${(c.fee * 100).toFixed(2)}% pool fee plus price impact on a $${c.capital_usd.toFixed(0)} account. Source: ${r.data_source}.`;
+  for (const s of r.sets) {
+    const label = s.set === 'all_pools' ? 'All pools, dead included' : 'Survivors only (the usual backtest)';
+    $('sets').append(el('div', { class: 'panel' }, el('div', { class: 'set-title' }, label, ' · ', el('b', {}, `${s.pools} pools`)), setTable(s, r.rule_start_days)));
+  }
+  for (const [d, share, n] of r.dead_within) {
+    if (!n || share == null) continue;
+    const fill = el('div', { class: 'fill' });
+    fill.style.width = (share * 100).toFixed(1) + '%';
+    $('death-bars').append(el('div', { class: 'bar' }, el('span', {}, `within ${d} day${d > 1 ? 's' : ''}`),
+      el('div', { class: 'track' }, fill), el('span', { class: 'v', title: `${n} pools old enough to tell` }, `${pct(share, false)} · ${n}`)));
+  }
+  const g = $('gate-table');
+  g.append(el('tr', {}, el('th', {}, 'Strategy'), el('th', {}, 'Tokens'), el('th', {}, 'G1'), el('th', {}, 'G2'), el('th', {}, 'G3 (adj. p)'), el('th', {}, 'All pools'), el('th', {}, 'Survivors only')));
+  const mark = (ok, txt) => el('span', { class: ok ? 'ok' : 'no' }, txt);
+  const pill = (pass) => el('span', { class: 'pill ' + (pass ? 'pass' : 'fail') }, pass ? 'Pass' : 'Fail');
+  for (const row of r.gate) {
+    const a = row.all_pools;
+    g.append(el('tr', {}, el('td', {}, NAMES[row.rule] || row.rule), el('td', {}, String(a.tokens)),
+      el('td', {}, mark(a.pass_g1, pct(a.g1, false))), el('td', {}, mark(a.pass_g2, pct(a.g2, false))),
+      el('td', {}, mark(a.pass_g3, a.p_adj.toFixed(3))), el('td', {}, pill(a.pass)), el('td', {}, pill(row.survivors_only.pass))));
+  }
+  if (r.gate[0]) $('foot').textContent = `Bonferroni count: ${r.gate[0].all_pools.tests_counted} tests. Data: Coingecko API. Research tool, not investment advice.`;
+}
+
+const VERDICT = { pass: ['pass', 'Passes'], fail: ['fail', 'Fails'], dead: ['dead', 'Dead pool'], not_enough_history: ['wait', 'Too new'],
+  no_pool: ['wait', 'No pool'], stablecoin: ['wait', 'Stablecoin'] };
+
+async function checkWallet(addr) {
+  addr = addr.trim();
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr)) { $('wallet-status').textContent = 'That doesn’t look like a Solana address.'; return; }
+  $('tokens').replaceChildren();
+  $('wallet-note').hidden = true;
+  $('wallet-status').textContent = 'Reading your tokens and their price history. This can take a minute the first time…';
+  try {
+    const resp = await fetch('/api/wallet/' + encodeURIComponent(addr));
+    if (!resp.ok) throw new Error(await resp.text());
+    const w = await resp.json();
+    $('wallet-status').textContent = w.tokens.length ? `${w.tokens.length} token${w.tokens.length > 1 ? 's' : ''} checked.` : 'No tokens found in this wallet.';
+    for (const t of w.tokens) {
+      const [cls, label] = VERDICT[t.verdict] || ['wait', t.verdict];
+      $('tokens').append(el('div', { class: 'token' },
+        el('div', {}, el('div', { class: 'sym' }, t.symbol), el('div', { class: 'pool' }, t.pool_name || '')),
+        el('div', {}, el('span', { class: 'pill ' + cls }, label)),
+        el('div', { class: 'small' }, t.summary)));
+    }
+    $('wallet-note').textContent = w.note;
+    $('wallet-note').hidden = false;
+  } catch (e) {
+    $('wallet-status').textContent = 'Could not check this wallet: ' + e.message;
+  }
+}
+
+$('connect').addEventListener('click', async () => {
+  const provider = window.phantom?.solana || window.solana;
+  if (!provider?.isPhantom) { $('wallet-status').textContent = 'Phantom not found. Install it, or paste an address instead.'; return; }
+  try {
+    const { publicKey } = await provider.connect();
+    $('addr').value = publicKey.toString();
+    checkWallet(publicKey.toString());
+  } catch { $('wallet-status').textContent = 'Connection cancelled.'; }
+});
+$('check').addEventListener('click', () => checkWallet($('addr').value));
+$('addr').addEventListener('keydown', (e) => { if (e.key === 'Enter') checkWallet($('addr').value); });
+loadReport();
+</script>
+</body>
+</html>

@@ -143,6 +143,8 @@ tracing-subscriber = "0.3"
 # `as usize` cast but no new version has been published.
 samael = { git = "https://github.com/njaremko/samael", rev = "b404c4e286d72e5735dbccda1c2bd10927b2ece1" }
 flate2 = "1.0"
+# Unpacks Binance public-data archives in src/bin/download_past_data.rs.
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
 urlencoding = "2.1"
 
 # Math for Monte Carlo simulation

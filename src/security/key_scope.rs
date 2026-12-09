@@ -460,8 +460,32 @@ pub async fn withdrawal_scope(
         }
     } else if broker.starts_with("hyperliquid") {
         hyperliquid_withdrawal_scope(api_key, secret_key).await
+    } else if broker.starts_with("pacifica") || broker.starts_with("solana_perps") {
+        pacifica_withdrawal_scope(api_key, secret_key)
     } else {
         WithdrawalScope::Unknown
+    }
+}
+
+/// Solana Perps (Pacifica): `api_key` is the wallet address, `secret_key` the
+/// signing key. A key whose address is the wallet itself is the user's own
+/// wallet key: it controls the wallet, so it is rejected. Any other key is an
+/// agent. The venue's API lets an agent sign a withdrawal request, which pays
+/// out to the account's own wallet and nowhere else, so an agent is neither
+/// "cannot withdraw" nor able to take funds: it is reported as `Unknown`, and
+/// there is no public endpoint that lists an account's bound agents to check
+/// against. No network call is made.
+pub fn pacifica_withdrawal_scope(api_key: &str, secret_key: &str) -> WithdrawalScope {
+    use solana_sdk::signature::{Keypair, Signer};
+    let raw = secret_key.trim();
+    let bytes: Option<Vec<u8>> = if raw.starts_with('[') {
+        serde_json::from_str(raw).ok()
+    } else {
+        bs58::decode(raw).into_vec().ok()
+    };
+    match bytes.and_then(|b| Keypair::from_bytes(&b).ok()) {
+        Some(key) if key.pubkey().to_string() == api_key.trim() => WithdrawalScope::Enabled,
+        _ => WithdrawalScope::Unknown,
     }
 }
 
@@ -639,6 +663,17 @@ mod tests {
             parse_bitget_account_info(&json!({ "code": "00000", "data": { "userId": "1" } })),
             WithdrawalScope::Unknown
         );
+    }
+
+    #[test]
+    fn solana_perps_rejects_the_wallet_key_and_does_not_vouch_for_an_agent() {
+        use solana_sdk::signature::{Keypair, Signer};
+        let wallet = Keypair::new();
+        let agent = Keypair::new();
+        let address = wallet.pubkey().to_string();
+        assert_eq!(pacifica_withdrawal_scope(&address, &wallet.to_base58_string()), WithdrawalScope::Enabled);
+        assert_eq!(pacifica_withdrawal_scope(&address, &agent.to_base58_string()), WithdrawalScope::Unknown);
+        assert_eq!(pacifica_withdrawal_scope(&address, "not a key"), WithdrawalScope::Unknown);
     }
 
     #[test]

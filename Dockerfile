@@ -109,26 +109,22 @@ COPY migrations ./migrations
 RUN --mount=type=cache,id=backend-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=backend-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=backend-target,target=/app/target,sharing=locked \
-    cargo build --release --bin main --bin live_collector --bin l2_collector --bin options_surface_collector --bin bybit_l2_collector \
+    cargo build --release --bin main --bin live_collector --bin l2_collector --bin options_surface_collector --bin bybit_l2_collector --bin download_past_data \
  && cp /app/target/release/main /app/agontrade \
  && cp /app/target/release/live_collector /app/live_collector \
  && cp /app/target/release/l2_collector /app/l2_collector \
  && cp /app/target/release/options_surface_collector /app/options_surface_collector \
- && cp /app/target/release/bybit_l2_collector /app/bybit_l2_collector
+ && cp /app/target/release/bybit_l2_collector /app/bybit_l2_collector \
+ && cp /app/target/release/download_past_data /app/download_past_data
 
 # Runtime stage
 FROM debian:bookworm-slim
 
 # Install runtime dependencies.
-# python3 + python3-requests support an explicit, operator-requested past_data
-# seed. The entrypoint never launches that download during an ordinary deploy.
-# They add ~50 MB but keep the ~742 MB historical CSVs out of the image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libpq5 \
     curl \
-    python3 \
-    python3-requests \
     libxmlsec1-openssl \
  && update-ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -158,7 +154,7 @@ COPY --chown=agontrade:agontrade migrations /app/migrations
 
 # past_data CSVs live in a named docker volume mounted at /app/past_data,
 # NOT baked into the image (that used to add ~742MB). The entrypoint only runs
-# download_past_data.py when agontrade_SEED_PAST_DATA=1 is explicitly set;
+# download_past_data when agontrade_SEED_PAST_DATA=1 is explicitly set;
 # normal container starts leave an empty volume empty. Volume is declared in
 # the compose files.
 # Trained chart-reader model (~250KB of JSON). Unlike past_data this IS baked
@@ -167,7 +163,8 @@ COPY --chown=agontrade:agontrade migrations /app/migrations
 # Regenerate with `cargo run --release --bin train_chart_reader -- models/chart_reader_model.json`.
 COPY --chown=agontrade:agontrade models /app/models
 
-COPY --chown=agontrade:agontrade download_past_data.py /app/download_past_data.py
+# Operator-requested past_data seed (see docker/entrypoint.sh).
+COPY --from=builder --chown=agontrade:agontrade /app/download_past_data /app/download_past_data
 COPY --chown=agontrade:agontrade docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh \
  && mkdir -p /app/past_data \

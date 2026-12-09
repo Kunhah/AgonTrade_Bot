@@ -198,6 +198,12 @@ pub fn baseline_schedule(broker: BrokerType, contract: ContractType) -> FeeSched
         // Spot-mode orders ride the 1x perp, so funding applies either way.
         // Backtests charge taker; live maker-first orders usually pay less.
         BrokerType::Hyperliquid => FeeSchedule::perp(1.5, 4.5, 8.0, PERP_FUNDING_BPS_PER_DAY),
+        // Pacifica tier 1: 1.5 bps maker / 4 bps taker, no gas per trade
+        // (docs.pacifica.fi/trading-on-pacifica/trading-fees, read 2026-12-08).
+        // Books are thinner than Hyperliquid's outside BTC, ETH and SOL, so
+        // slippage is set higher. Spot-mode orders ride the 1x perp, so
+        // funding applies either way.
+        BrokerType::Pacifica => FeeSchedule::perp(1.5, 4.0, 12.0, PERP_FUNDING_BPS_PER_DAY),
     }
 }
 
@@ -332,6 +338,7 @@ pub fn parse_broker_type(broker: &str) -> Option<BrokerType> {
         "onchain" => Some(BrokerType::OnChain),
         "gmx" | "gmx_v2" | "gmxv2" => Some(BrokerType::GmxV2),
         "hyperliquid" | "hl" => Some(BrokerType::Hyperliquid),
+        "pacifica" | "solana_perps" => Some(BrokerType::Pacifica),
         _ => None,
     }
 }
@@ -475,7 +482,7 @@ mod tests {
         for slug in [
             "binance_spot", "binance_futures", "coinbase", "kraken", "kucoin", "coinex",
             "coinw", "mexc", "okx", "bybit", "bitget", "blofin", "pancakeswap",
-            "sushiswap", "onchain", "gmx_v2", "hyperliquid",
+            "sushiswap", "onchain", "gmx_v2", "hyperliquid", "pacifica",
         ] {
             assert!(parse_broker_type(slug).is_some(), "{slug} did not parse");
             assert!(parse_broker_type(&slug.to_uppercase()).is_some(), "{slug} is case-sensitive");
@@ -484,7 +491,7 @@ mod tests {
 
     #[test]
     fn perp_funding_is_the_data_driven_default() {
-        for broker in [BrokerType::BinanceFutures, BrokerType::Bybit, BrokerType::Bitget, BrokerType::BloFin, BrokerType::Hyperliquid] {
+        for broker in [BrokerType::BinanceFutures, BrokerType::Bybit, BrokerType::Bitget, BrokerType::BloFin, BrokerType::Hyperliquid, BrokerType::Pacifica] {
             let s = baseline_schedule(broker, ContractType::LinearPerpetual);
             assert_eq!(s.funding_bps_per_day, PERP_FUNDING_BPS_PER_DAY, "{broker:?}");
         }

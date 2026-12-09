@@ -12,6 +12,7 @@ pub mod copy_trading;
 pub mod copytrade_live;
 pub mod credentials;
 pub mod hyperliquid_agent;
+pub mod pacifica_agent;
 pub mod dca;
 pub mod desks;
 pub mod evm_swaps;
@@ -27,6 +28,8 @@ pub mod options;
 pub mod org_research;
 pub mod orgs;
 pub mod performance;
+pub mod pool_check;
+pub mod graveyard;
 pub mod bot_terminal;
 pub mod portfolio;
 pub mod product_api;
@@ -313,6 +316,12 @@ pub fn create_router(
         // Public EVM swap endpoints (on-chain performance fee via smart contract)
         .route("/api/evm/chains", get(evm_swaps::get_supported_chains))
         .route("/api/evm/quote", post(evm_swaps::get_swap_quote))
+        // Pools, depth and checks for a pair before swapping (read-only).
+        .route("/api/evm/pool-check", get(pool_check::get_pool_check))
+        // Graveyard Test: survivorship-free strategy gate for Solana tokens (read-only).
+        .route("/api/graveyard/report", get(graveyard::get_report))
+        .route("/api/graveyard/token/{mint}", get(graveyard::get_token))
+        .route("/api/graveyard/wallet/{owner}", get(graveyard::get_wallet))
         .route("/api/evm/build-tx", post(evm_swaps::build_transaction))
         .route(
             "/api/evm/build-approve-tx",
@@ -632,6 +641,15 @@ pub fn create_router(
         .route(
             "/api/brokers/hyperliquid/agent/confirm",
             post(hyperliquid_agent::confirm_agent),
+        )
+        // Solana Perps: wallet signs one agent binding → stored credential
+        .route(
+            "/api/brokers/pacifica/agent/prepare",
+            post(pacifica_agent::prepare_agent),
+        )
+        .route(
+            "/api/brokers/pacifica/agent/confirm",
+            post(pacifica_agent::confirm_agent),
         )
         .route("/api/credentials", get(credentials::list_credentials))
         .route(

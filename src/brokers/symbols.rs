@@ -230,6 +230,9 @@ pub fn canonical_broker_symbol(broker: BrokerType, input: &str) -> String {
 
         // Hyperliquid addresses perps by coin (BTC, kPEPE); everything is USDC-quoted.
         BrokerType::Hyperliquid => crate::brokers::hyperliquid::coin_for_symbol(input),
+
+        // Same idea on Pacifica: markets are named by their base (BTC, kPEPE).
+        BrokerType::Pacifica => crate::brokers::pacifica::market_for_symbol(input),
     }
 }
 

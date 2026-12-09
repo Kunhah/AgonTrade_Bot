@@ -15,6 +15,7 @@ use crate::brokers::{
     okx::OkxBroker,
     gmx_v2::GmxV2Broker,
     hyperliquid::HyperliquidBroker,
+    pacifica::PacificaBroker,
     pancakeswap::PancakeSwapBroker,
     sushiswap::SushiSwapBroker,
 };
@@ -122,6 +123,11 @@ impl BrokerFactory {
                 // agent's private key (trade-only; cannot withdraw).
                 Arc::new(HyperliquidBroker::new(config.api_key, config.secret_key, config.is_testnet)?)
             },
+            BrokerType::Pacifica => {
+                // api_key = the user's Solana wallet address, secret_key = the
+                // bound agent's secret key (signs orders for that account).
+                Arc::new(PacificaBroker::new(config.api_key, config.secret_key, config.is_testnet)?)
+            },
             BrokerType::PancakeSwap => {
                 match config.onchain {
                     Some(onchain) => Arc::new(PancakeSwapBroker::with_config(onchain)?),
@@ -153,6 +159,7 @@ impl BrokerFactory {
         // new user can start from a wallet instead of an exchange account.
         vec![
             BrokerType::Hyperliquid,
+            BrokerType::Pacifica,
             BrokerType::BinanceSpot,
             BrokerType::BinanceFutures,
             BrokerType::Coinbase,
@@ -183,6 +190,7 @@ impl BrokerFactory {
                 | BrokerType::BloFin
                 | BrokerType::GmxV2
                 | BrokerType::Hyperliquid
+                | BrokerType::Pacifica
         )
     }
 
@@ -205,6 +213,9 @@ impl BrokerFactory {
             // Per-asset caps from `meta` (40x BTC, 25x ETH, 3–20x alts); the
             // broker clamps each order to its coin's cap.
             BrokerType::Hyperliquid => Some((1, 40)),
+            // Per-market caps from `info` (50x BTC, 20x SOL, lower on alts);
+            // the broker clamps each order to its market's cap.
+            BrokerType::Pacifica => Some((1, 50)),
             _ => None, // Spot trading doesn't support leverage
         }
     }
@@ -230,6 +241,18 @@ impl BrokerFactory {
                 }
                 if config.secret_key.trim().is_empty() {
                     return Err("Hyperliquid needs an approved agent wallet — connect your wallet to create one".to_string());
+                }
+            }
+            BrokerType::Pacifica => {
+                // A Solana address is 32 bytes in base58.
+                let is_address = bs58::decode(config.api_key.trim())
+                    .into_vec()
+                    .is_ok_and(|bytes| bytes.len() == 32);
+                if !is_address {
+                    return Err("Solana Perps needs the Solana wallet address of the account to trade".to_string());
+                }
+                if config.secret_key.trim().is_empty() {
+                    return Err("Solana Perps needs a bound agent wallet: connect your wallet to create one".to_string());
                 }
             }
             BrokerType::PancakeSwap | BrokerType::SushiSwap => {

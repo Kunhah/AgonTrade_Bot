@@ -60,9 +60,9 @@ struct BotRow {
 /// Typed representation for metrics row (from bot_performance_metrics)
 #[derive(Debug, DeserializeRow)]
 struct MetricsRow {
-    max_profit: Option<String>,
-    max_loss: Option<String>,
-    total_profit_loss: Option<String>,
+    max_profit: Option<f64>,
+    max_loss: Option<f64>,
+    total_profit_loss: Option<f64>,
 }
 
 #[derive(Debug, DeserializeRow)]
@@ -179,6 +179,7 @@ fn broker_type_from_str(broker: &str) -> Option<BrokerType> {
         "onchain" => Some(BrokerType::OnChain),
         "gmx" | "gmx_v2" | "gmxv2" => Some(BrokerType::GmxV2),
         "hyperliquid" | "hl" => Some(BrokerType::Hyperliquid),
+        "pacifica" | "solana_perps" => Some(BrokerType::Pacifica),
         _ => None,
     }
 }
@@ -263,14 +264,14 @@ fn resolve_leverage(
 async fn load_bot_credentials(
     cassandra: Arc<crate::database::cassandra::CassandraClient>,
     bot: &BotRow,
-) -> Result<(String, String, Option<String>), AxumStatusCode> {
+) -> Result<(String, String, Option<String>, bool), AxumStatusCode> {
     if let Some(credential_id) = bot.credential_id {
         let vault = VaultService::new();
         let creds = vault
             .load_credentials(bot.user_id, bot.org_id, credential_id, Some(bot.user_id))
             .await
             .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?;
-        return Ok((creds.api_key, creds.secret_key, creds.passphrase));
+        return Ok((creds.api_key, creds.secret_key, creds.passphrase, creds.is_testnet));
     }
 
     // Inline keys: decrypt under the owner's per-tenant DEK (legacy fallback inside).
@@ -294,7 +295,8 @@ async fn load_bot_credentials(
         None => None,
     };
 
-    Ok((api_key, secret_key, passphrase))
+    // Inline keys carry no network flag: they are main-network keys.
+    Ok((api_key, secret_key, passphrase, false))
 }
 
 fn decimal_from_bps(bps: i64) -> Decimal {
@@ -538,6 +540,22 @@ pub(crate) fn consume_cost_basis_lots(
     }
 }
 
+/// Like [`consume_cost_basis_lots`] but never fails: consumes as much of
+/// `quantity_to_close` as the open lots cover and returns
+/// `(consumed_cost, matched_quantity)`.
+pub(crate) fn consume_available_cost_basis(
+    lots: &mut Vec<CostBasisLot>,
+    quantity_to_close: Decimal,
+) -> (Decimal, Decimal) {
+    let open: Decimal = lots
+        .iter()
+        .map(|lot| lot.remaining_quantity.max(Decimal::ZERO))
+        .sum();
+    let matched = quantity_to_close.min(open).max(Decimal::ZERO);
+    let cost = consume_cost_basis_lots(lots, matched).unwrap_or(Decimal::ZERO);
+    (cost, matched)
+}
+
 pub(crate) fn build_open_cost_basis_lots(
     history_rows: Vec<HistoricalTradeCostRow>,
 ) -> Result<Vec<CostBasisLot>, String> {
@@ -574,7 +592,10 @@ pub(crate) fn build_open_cost_basis_lots(
                 remaining_cost: trade_total_cost(total_amount, execution_fee_cost, network_cost),
             });
         } else if row.order_type.eq_ignore_ascii_case("SELL") {
-            consume_cost_basis_lots(&mut lots, quantity)?;
+            // A historical sell with no recorded entry (its BUY expired from
+            // the 90-day history) must not fail the replay — that made every
+            // later sell of the bot realize nothing.
+            consume_available_cost_basis(&mut lots, quantity);
         }
     }
 
@@ -1376,11 +1397,11 @@ pub async fn buy_order(
 
     // Execute trade (or simulation)
     if !simulation_mode {
-        let (api_key, secret_key, passphrase) = if matches!(
+        let (api_key, secret_key, passphrase, is_testnet) = if matches!(
             broker_type,
             BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
         ) {
-            (String::new(), String::new(), None)
+            (String::new(), String::new(), None, false)
         } else {
             load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
         };
@@ -1390,7 +1411,7 @@ pub async fn buy_order(
             api_key,
             secret_key,
             passphrase,
-            is_testnet: false,
+            is_testnet,
             onchain: None,
             gmx_chain_id: None,
         };
@@ -1880,11 +1901,11 @@ pub async fn sell_order(
 
     // Execute or simulate
     if !simulation_mode {
-        let (api_key, secret_key, passphrase) = if matches!(
+        let (api_key, secret_key, passphrase, is_testnet) = if matches!(
             broker_type,
             BrokerType::PancakeSwap | BrokerType::SushiSwap | BrokerType::OnChain
         ) {
-            (String::new(), String::new(), None)
+            (String::new(), String::new(), None, false)
         } else {
             load_bot_credentials(app_state.cassandra.clone(), &bot_row).await?
         };
@@ -1894,7 +1915,7 @@ pub async fn sell_order(
             api_key,
             secret_key,
             passphrase,
-            is_testnet: false,
+            is_testnet,
             onchain: None,
             gmx_chain_id: None,
         };
@@ -2237,7 +2258,10 @@ pub async fn sell_order(
         .cassandra
         .execute_rows(
             update_counters_q,
-            (if is_winning_trade { 1_i64 } else { 0_i64 }, request.bot_id),
+            (
+                scylla::value::Counter(if is_winning_trade { 1_i64 } else { 0_i64 }),
+                request.bot_id,
+            ),
             Consistency::Quorum,
         )
         .await
@@ -2254,30 +2278,25 @@ pub async fn sell_order(
         .await
         .unwrap_or_default();
 
-    if let Some(mrow) = metrics_rows.into_iter().next() {
-        let prev_max =
-            Decimal::from_str(mrow.max_profit.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
-        let prev_min =
-            Decimal::from_str(mrow.max_loss.as_deref().unwrap_or("0")).unwrap_or(Decimal::ZERO);
-        let total_profit = Decimal::from_str(mrow.total_profit_loss.as_deref().unwrap_or("0"))
-            .unwrap_or(Decimal::ZERO);
+    // Cassandra UPDATE is an upsert, so this also creates the row on a bot's
+    // first sell.
+    {
+        let prior = metrics_rows.into_iter().next();
+        let prev_max = prior.as_ref().and_then(|m| m.max_profit).unwrap_or(0.0);
+        let prev_min = prior.as_ref().and_then(|m| m.max_loss).unwrap_or(0.0);
+        let prev_total = prior.as_ref().and_then(|m| m.total_profit_loss).unwrap_or(0.0);
+        let pnl = profit_loss.to_f64().unwrap_or(0.0);
 
-        let max_profit_new = prev_max.max(profit_loss);
-        let max_loss_new = prev_min.min(profit_loss);
-        let total_profit_new = total_profit + profit_loss;
-
-        let update_metrics_q = r#"UPDATE bot_performance_metrics SET total_profit_loss = ?, max_profit = ?, max_loss = ? WHERE bot_id = ?"#;
+        let update_metrics_q = r#"UPDATE bot_performance_metrics SET total_profit_loss = ?, max_profit = ?, max_loss = ?, updated_at = ? WHERE bot_id = ?"#;
         app_state
             .cassandra
             .execute_rows(
                 update_metrics_q,
                 (
-                    to_cassandra_decimal(&total_profit_new)
-                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                    to_cassandra_decimal(&max_profit_new)
-                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
-                    to_cassandra_decimal(&max_loss_new)
-                        .map_err(|_| AxumStatusCode::INTERNAL_SERVER_ERROR)?,
+                    prev_total + pnl,
+                    prev_max.max(pnl),
+                    prev_min.min(pnl),
+                    CqlTimestamp(Utc::now().timestamp_millis()),
                     request.bot_id,
                 ),
                 Consistency::Quorum,
@@ -2914,6 +2933,30 @@ mod tests {
         let mut lots = vec![lot(1, 100)];
         let result = consume_cost_basis_lots(&mut lots, Decimal::new(2, 0));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn history_replay_survives_a_sell_with_no_recorded_entry() {
+        // Rows arrive newest-first. The oldest is a SELL whose BUY has expired
+        // from the history; the later BUYs must still open lots.
+        let rows = vec![
+            hist_row("BUY", 1, Some("FILLED")),
+            hist_row("BUY", 1, Some("FILLED")),
+            hist_row("SELL", 1, Some("FILLED")),
+        ];
+        let lots = build_open_cost_basis_lots(rows).unwrap();
+        let open: Decimal = lots.iter().map(|l| l.remaining_quantity).sum();
+        assert_eq!(open, Decimal::new(2, 0));
+    }
+
+    #[test]
+    fn available_cost_basis_matches_only_what_is_held() {
+        let mut lots = vec![lot(1, 100)];
+        let (cost, matched) = consume_available_cost_basis(&mut lots, Decimal::new(3, 0));
+        assert_eq!(matched, Decimal::new(1, 0));
+        assert_eq!(cost, Decimal::new(100, 0));
+        let (cost, matched) = consume_available_cost_basis(&mut lots, Decimal::new(1, 0));
+        assert_eq!((cost, matched), (Decimal::ZERO, Decimal::ZERO));
     }
 
     #[test]

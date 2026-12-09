@@ -210,36 +210,22 @@ impl BotGrpcService {
     /// a handful of bots. Lookup failures leave the zeroed defaults in place.
     async fn enrich_bot_summaries(&self, summaries: &mut [BotSummary]) {
         #[derive(DeserializeRow)]
-        struct CountersRow {
-            total_trades: i64,
-            winning_trades: i64,
-        }
-        #[derive(DeserializeRow)]
         struct MetricsRow {
             total_profit_loss: f64,
         }
 
         for summary in summaries.iter_mut() {
             let Ok(bot_id) = Uuid::parse_str(&summary.id) else { continue; };
-            let counters: Vec<CountersRow> = self
-                .app_state
-                .cassandra
-                .execute_typed(
-                    "SELECT total_trades, winning_trades FROM bot_performance_counters WHERE bot_id = ?",
-                    (bot_id,),
-                    Consistency::Quorum,
-                )
-                .await
-                .unwrap_or_default();
-            if let Some(c) = counters.first() {
-                summary.total_trades = c.total_trades as i32;
-                summary.winning_trades = c.winning_trades as i32;
-                summary.win_rate = if c.total_trades > 0 {
-                    (c.winning_trades as f64 / c.total_trades as f64) * 100.0
-                } else {
-                    0.0
-                };
-            }
+            let (total_trades, winning_trades) =
+                crate::trading::trade_recording::load_bot_counters(&self.app_state.cassandra, bot_id)
+                    .await;
+            summary.total_trades = total_trades as i32;
+            summary.winning_trades = winning_trades as i32;
+            summary.win_rate = if total_trades > 0 {
+                (winning_trades as f64 / total_trades as f64) * 100.0
+            } else {
+                0.0
+            };
             let metrics: Vec<MetricsRow> = self
                 .app_state
                 .cassandra
@@ -796,6 +782,11 @@ fn build_brokers() -> Vec<BrokerInfo> {
                 BrokerType::Hyperliquid => (
                     "Hyperliquid (on-chain perps)".to_string(),
                     "hyperliquid".to_string(),
+                    vec!["wallet_address".to_string()],
+                ),
+                BrokerType::Pacifica => (
+                    "Solana Perps (on-chain perps)".to_string(),
+                    "pacifica".to_string(),
                     vec!["wallet_address".to_string()],
                 ),
                 BrokerType::KrakenFutures | BrokerType::OnChain => unreachable!("unsupported brokers must not be advertised"),

@@ -656,7 +656,7 @@ struct MlIndicatorParams {
 /// **What this does, end-to-end:**
 ///
 /// 1. **Load candles** from `past_data/{symbol}/{timeframe}/*.csv` (the same
-///    files [`download_past_data.py`] populates from Binance).
+///    files [`download_past_data`] populates from Binance).
 /// 2. **Walk the candles in time order**, computing technical-indicator
 ///    values at each bar (this is exactly what the live strategy does — so
 ///    train-time and inference-time features come from identical code).

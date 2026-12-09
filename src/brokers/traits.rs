@@ -271,6 +271,8 @@ pub enum BrokerType {
     OnChain,
     GmxV2,
     Hyperliquid,
+    /// Perpetuals on Pacifica (Solana). Shown in the app as "Solana Perps".
+    Pacifica,
 }
 
 /// A venue's order-sizing filters for one symbol, distilled from its

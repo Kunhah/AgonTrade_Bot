@@ -154,6 +154,24 @@ impl ChainOnChainConfig {
     }
 }
 
+/// A token declared for `chain` in `config/chains.yaml`, by symbol (any case).
+/// Read-only lookups for tools that need no operator key.
+pub fn configured_token(chain: &str, symbol: &str) -> Option<TokenInfo> {
+    let symbol = symbol.trim().to_ascii_uppercase();
+    CHAINS
+        .chains
+        .get(&normalize_chain(chain))?
+        .tokens
+        .iter()
+        .find(|t| t.symbol.to_ascii_uppercase() == symbol)
+        .cloned()
+}
+
+/// The public RPC declared for `chain` in `config/chains.yaml`, if any.
+pub fn configured_rpc(chain: &str) -> Option<String> {
+    CHAINS.chains.get(&normalize_chain(chain)).map(|c| c.rpc_http.clone())
+}
+
 fn normalize_chain(chain: &str) -> String {
     chain.trim().to_ascii_lowercase()
 }

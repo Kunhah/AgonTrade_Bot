@@ -1,0 +1,13 @@
+# Small mixed test set for development (keyless API, last 180 days).
+# Not a cohort: a real study uses `graveyard cohort` (Analyst plan) so nobody hand-picks pools.
+58oQChx4yWmvKdwLLZzBi4ChoCc2fqCUWBkwMihLYQo2
+5zpyutJu9ee6jFymDGoK7F6S5Kczqtc9FomP3ueKuyA9
+2Sra9Xw28W25LecbFhHzV4nP2BoWx7G1mqyMJPnJHFF5
+32sUzfWontWhnMUvSbmrGU67qdra6jNN3iv1CUzfdFGD
+C9H81fePsagCjHMuaMFMaW5M4ZmDZhYwU2QChdN2psQi
+EEowYvJLaAwF6uxDSVV1U4W4uQqNTR8NWZz95HhexBkg
+CZvokTffyW1nj3mRLuu32zd5EyH4rgLDXPcoNMe84twX
+32sVdS9h4xxTmT7fNWeuSTD1Bbmk1qwQn5xUtyyJyfeT
+2eLU9zLZamAa8UBgBEiJWB5HdVdX4DbaQrBohTy6RVc3
+76beg4SzWP8D9MnEmXwKch252yE1JCqpzLYx8sKeDSQS
+6KS17yzNS5jCpbReadbEGE4pPcud6nV7ybK2WvNn8Af2
