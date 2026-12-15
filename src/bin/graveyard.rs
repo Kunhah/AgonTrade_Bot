@@ -178,7 +178,8 @@ async fn main() -> Result<()> {
             let app = axum::Router::new()
                 .route("/api/graveyard/report", axum::routing::get(agontrade::api::graveyard::get_report))
                 .route("/api/graveyard/token/{mint}", axum::routing::get(agontrade::api::graveyard::get_token))
-                .route("/api/graveyard/wallet/{owner}", axum::routing::get(agontrade::api::graveyard::get_wallet));
+                .route("/api/graveyard/wallet/{owner}", axum::routing::get(agontrade::api::graveyard::get_wallet))
+                .route("/api/graveyard/study", axum::routing::post(agontrade::api::graveyard::run_study));
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
             println!("Graveyard API on http://127.0.0.1:{port}");
             axum::serve(listener, app).await?;
