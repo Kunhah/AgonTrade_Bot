@@ -25,6 +25,7 @@ Commands:
                       --pools <cohort.json or address list> --out <file>
   token MINT        Test one token
   wallet ADDRESS    Test every token in a Solana wallet
+  serve             Serve the /api/graveyard routes locally (--port 8092)
 
 Options (all commands):
   --timeframe hour|day    bar size (default hour, matching the live presets)
@@ -169,6 +170,18 @@ async fn main() -> Result<()> {
                 println!("{:<10} {:<20} {}", t.symbol, t.verdict, t.summary);
             }
             println!("\n{}", rep.note);
+        }
+        "serve" => {
+            // The three read-only /api/graveyard routes on their own, for a
+            // local demo without the rest of the bot's services.
+            let port: u16 = num(&opts, "port", 8092)?;
+            let app = axum::Router::new()
+                .route("/api/graveyard/report", axum::routing::get(agontrade::api::graveyard::get_report))
+                .route("/api/graveyard/token/{mint}", axum::routing::get(agontrade::api::graveyard::get_token))
+                .route("/api/graveyard/wallet/{owner}", axum::routing::get(agontrade::api::graveyard::get_wallet));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            println!("Graveyard API on http://127.0.0.1:{port}");
+            axum::serve(listener, app).await?;
         }
         other => bail!("unknown command: {other}\n\n{HELP}"),
     }
